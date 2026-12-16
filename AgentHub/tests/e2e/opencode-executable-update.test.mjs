@@ -25,7 +25,7 @@ async function install(source, target) {
 
 for (const rollback of [false, true]) {
   test(rollback ? "OpenCode failed readiness restores the old executable and its exact session"
-    : "OpenCode stages during an active run and adopts the new version without losing the session", {
+    : "OpenCode manual install and restore keep the session", {
     skip: !canRun, timeout: 45_000,
   }, async t => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "hub-opencode-version-"));
@@ -49,11 +49,12 @@ for (const rollback of [false, true]) {
         directory, method: "POST", body: { title: "Existing session", location: { directory } },
       });
       const { signal } = new AbortController();
-      await server.checkForUpdate({ canSwitch: () => false, signal });
-      assert.equal(server.updateDiagnostics.status, "deferred-active-runs");
+      const staged = await server.prepareManualUpdate({ version: "2.5.1" }, { signal });
+      assert.equal(await server.applyManualUpdate(staged, { canSwitch: () => false, signal }), false);
       assert.equal(await server.connect(), old);
       assert.equal(old.lifetime.aborted, false);
-      await server.checkForUpdate({ canSwitch: () => true, signal });
+      if (rollback) await assert.rejects(server.applyManualUpdate(staged, { canSwitch: () => true, signal }));
+      else assert.equal(await server.applyManualUpdate(staged, { canSwitch: () => true, signal }), true);
       const replacement = await server.connect();
       const info = await replacement.request("/api/info");
       const expected = rollback ? "2.4.5" : "2.5.1";
@@ -62,13 +63,19 @@ for (const rollback of [false, true]) {
       assert.equal((await replacement.request("/api/session/" + session.id, { directory })).data.id, session.id);
       const receipt = path.join(profileDirectory, "managed-release.json");
       if (rollback) {
-        assert.equal(server.updateDiagnostics.status, "update-failed");
         await assert.rejects(readFile(receipt), { code: "ENOENT" });
       } else {
-        assert.equal(JSON.parse(await readFile(receipt, "utf8")).version, expected);
+        const saved = JSON.parse(await readFile(receipt, "utf8"));
+        assert.equal(saved.version, expected);
+        assert.deepEqual(saved.backups.map(backup => backup.version), ["2.4.5"]);
         await server.close();
         server = make();
         assert.equal((await server.connect()).version, expected);
+        const backup = await server.prepareManualUpdate(null, { previous: true, signal });
+        assert.equal(await server.applyManualUpdate(backup, { canSwitch: () => true, signal }), true);
+        const restored = await server.connect();
+        assert.equal(restored.version, "2.4.5");
+        assert.equal((await restored.request("/api/session/" + session.id, { directory })).data.id, session.id);
       }
     } finally { await server.close(); }
   });
@@ -112,7 +119,8 @@ test("OpenCode shutdown closes the second bridge before a held candidate can spa
   server.callHubTool = async () => assert.fail("Compatibility check invoked a tool");
   try {
     await server.connect();
-    const update = server.checkForUpdate({ canSwitch: () => true, signal: abort.signal });
+    const prepared = await server.prepareManualUpdate({ version: "2.5.1" }, { signal: abort.signal });
+    const update = server.applyManualUpdate(prepared, { canSwitch: () => true, signal: abort.signal }).catch(error => error);
     await entered.promise;
     assert.equal(bridges.length, 2);
     assert.equal(bridges[1].listening, true);

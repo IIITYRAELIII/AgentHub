@@ -760,13 +760,22 @@ export async function createProviderApplicationComposition({
   if (openCodeProvider) hubMcpService.setOpenCodeSupportsActiveClaim(openCodeProvider.supportsActiveClaim);
   if (openCodeServer) agentHubRuntimeHealth.setDiagnosticSource("openCodeExecutableUpdate", () => openCodeServer.updateDiagnostics);
   const providerExecutableUpdates = createProviderExecutableUpdateComposition({
-    timers: runtimeTimers,
     isReady: () => agentHubRuntimeHealth.snapshot().ready,
     isStopping: () => hostState.stopping,
     activeRuns: () => runtimeData.taskRuns.values().filter(taskRunIsActive),
-    claudeUpdates,
-    installedClaudeVersion: () => providerProcess.resolveClaudeInvocation().version,
-    openCodeProvider,
+    owners: {
+      codex: Object.fromEntries(["supported", "status", "check", "prepare", "apply"].map(method =>
+        [method, (...args) => ports.codexLifecycle.api.operateExecutableUpdate(method, ...args)])),
+      claude: claudeUpdates && {
+        status: claudeUpdates.diagnostics,
+        check: ({ signal }) => claudeUpdates.checkManual(providerProcess.resolveClaudeInvocation(), signal),
+        prepare: (release, options) => claudeUpdates.prepareManual(release, {
+          ...options, installed: providerProcess.resolveClaudeInvocation(),
+        }),
+        apply: claudeUpdates.applyManual,
+      },
+      opencode: openCodeProvider?.executableUpdates,
+    },
   });
 
   return {

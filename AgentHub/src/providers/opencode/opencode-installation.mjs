@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { link, lstat, mkdir, mkdtemp, readFile, realpath, rmdir, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, realpath, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import yauzl from "yauzl";
 import { authenticodeCommonName, compareCodexVersions, verifyWindowsAuthenticode } from "../../infrastructure/process/codex-executable.mjs";
 import {
-  managedOpenCodeExecutable, OPEN_CODE_EXECUTABLE_NAME, OPEN_CODE_MANAGED_RELEASE, usesManagedOpenCode,
+  managedOpenCodeExecutable, OPEN_CODE_EXECUTABLE_NAME, OPEN_CODE_MANAGED_RELEASE,
 } from "./opencode-release.mjs";
 
 export function supportsOpenCodeInstallation(platform = process.platform, arch = process.arch) {
@@ -54,11 +54,11 @@ async function downloadArchive(file, release, request, stopSignal) {
   }
 }
 
-async function installOpenCode(configDirectory, release, verify, request, signal) {
+async function installOpenCode(configDirectory, release, verify, request, signal, verifyArchive = false) {
   const relativePath = managedOpenCodeExecutable(release);
   const target = path.resolve(configDirectory, relativePath);
   const existing = await verify(target);
-  if (existing) return existing;
+  if (existing && !verifyArchive) return existing;
   const directory = path.dirname(target);
   await mkdir(directory, { recursive: true });
   const stage = await mkdtemp(path.join(directory, ".install-"));
@@ -120,9 +120,7 @@ export async function verifyManagedOpenCodeUpdate(configDirectory, release, veri
   }
 }
 
-export async function stageManagedOpenCodeUpdate(configDirectory, minimumVersion, {
-  request = fetch, verifySignature = verifyPublisher, signal,
-} = {}) {
+export async function readManagedOpenCodeRelease(minimumVersion, { request = fetch, signal } = {}) {
   const lookup = AbortSignal.timeout(20_000);
   const response = await request("https://api.github.com/repos/anomalyco/opencode/releases/latest", {
     signal: signal ? AbortSignal.any([lookup, signal]) : lookup, redirect: "error",
@@ -139,19 +137,17 @@ export async function stageManagedOpenCodeUpdate(configDirectory, minimumVersion
   if (!archiveSha256 || !Number.isSafeInteger(asset?.size) || asset.size <= 0 || asset.size > 256 * 1024 * 1024) {
     throw new Error("Unexpected Windows OpenCode release manifest");
   }
-  const release = { version, archiveBytes: asset.size, archiveSha256 };
+  return { version, archiveBytes: asset.size, archiveSha256 };
+}
+
+export async function stageManagedOpenCodeUpdate(configDirectory, minimumVersion, {
+  request = fetch, verifySignature = verifyPublisher, signal, release: selectedRelease,
+} = {}) {
+  const release = selectedRelease ?? await readManagedOpenCodeRelease(minimumVersion, { request, signal });
+  if (!release) return null;
   const executableSha256 = await installOpenCode(configDirectory, release, async file => {
     const sha256 = await executableDigest(file);
     return sha256 && (await verifySignature(file)).valid ? sha256 : null;
-  }, request, signal);
-  return { version, executableSha256 };
-}
-
-export async function prepareManagedOpenCode(configPath, release) {
-  if (!supportsOpenCodeInstallation()) return;
-  const config = await readFile(configPath, "utf8").then(JSON.parse, error => {
-    if (error.code !== "ENOENT") throw error;
-    return null;
-  });
-  if (usesManagedOpenCode(config?.openCode)) await provisionOpenCode(configPath, { release });
+  }, request, signal, Boolean(selectedRelease));
+  return { version: release.version, executableSha256 };
 }

@@ -48,7 +48,7 @@ export function createAgentHubDeferredPorts() {
   ]);
   const codexLifecycle = createDeferredCompositionPort("Codex lifecycle wiring", [
     "start", "stop", "restartAfterCrash", "sendRpc", "invalidateThreadRead", "readThread",
-    "sendNotification", "respondRpc", "transportGeneration", "initialize",
+    "sendNotification", "respondRpc", "transportGeneration", "initialize", "operateExecutableUpdate",
   ]);
   const providerStartup = createDeferredCompositionPort("provider startup wiring", [
     "initializeProvider", "attachCodexThread", "createThread", "listThreads",

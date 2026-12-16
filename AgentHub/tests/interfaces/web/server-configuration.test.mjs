@@ -108,19 +108,7 @@ test("server configuration exposes only its editable non-secret fields", () => {
   }, { logMaxFiles: 7 });
   assert.equal(entries.length, 16);
   assert.equal(JSON.stringify(entries).includes("secret"), false);
-  assert.deepEqual(entries.find((entry) => entry.key === "codexExecutableAutoUpdate"), {
-    key: "codexExecutableAutoUpdate",
-    name: "Автообновление Codex",
-    hint: "На безопасном перезапуске проверяет новейший уже установленный официальный Codex. Не скачивает бинарники и не переключается во время активного хода.",
-    type: "boolean",
-    value: true,
-    display: "Включено",
-    unit: "",
-    min: null,
-    max: null,
-    pending: false,
-    presentation: "advanced",
-  });
+  assert.equal(entries.some((entry) => entry.key === "codexExecutableAutoUpdate"), false);
   assert.deepEqual(entries.find((entry) => entry.key === "logMaxFiles"), {
     key: "logMaxFiles", name: "Хранение диагностических логов", type: "integer", value: 7,
     hint: "Сколько архивных файлов обычных событий и ошибок хранит Hub. Самые старые удаляются автоматически.",
@@ -187,12 +175,11 @@ test("server configuration persists only validated whitelisted values", async (c
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-server-config-"));
   const configPath = path.join(directory, "config.json");
   context.after(() => rm(directory, { recursive: true, force: true }));
-  await writeFile(configPath, JSON.stringify({ telegramBotToken: "secret", components: { codexContextCleanup: false }, codexRolloutContext: {}, unrelated: 1 }), "utf8");
+  await writeFile(configPath, JSON.stringify({ telegramBotToken: "secret", codexExecutableAutoUpdate: false, components: { codexContextCleanup: false }, codexRolloutContext: {}, unrelated: 1 }), "utf8");
   const result = await updateServerConfiguration({
     configPath,
     changes: {
       autoApproveOnStart: true,
-      codexExecutableAutoUpdate: false,
       "codexRolloutContext.scanIntervalSeconds": 45,
       "contextAutomation.autoCompactAfterTurn": true,
       "contextAutomation.autoCompactThresholdPercent": 75,
@@ -206,7 +193,6 @@ test("server configuration persists only validated whitelisted values", async (c
   });
   assert.deepEqual(result, {
     autoApproveOnStart: true,
-    codexExecutableAutoUpdate: false,
     "codexRolloutContext.scanIntervalSeconds": 2700,
     "contextAutomation.autoCompactAfterTurn": true,
     "contextAutomation.autoCompactThresholdPercent": 75,
@@ -219,6 +205,10 @@ test("server configuration persists only validated whitelisted values", async (c
   assert.equal(saved.telegramBotToken, "secret");
   assert.equal(saved.unrelated, 1);
   assert.equal(saved.codexExecutableAutoUpdate, false);
+  await assert.rejects(
+    updateServerConfiguration({ configPath, changes: { codexExecutableAutoUpdate: true }, environment: {}, protectConfig: async () => {} }),
+    /нельзя менять/u,
+  );
   assert.deepEqual(saved.components, { codexContextCleanup: false });
   assert.deepEqual(saved.codexRolloutContext, { scanIntervalSeconds: 2700 });
   assert.deepEqual(saved.contextAutomation, {

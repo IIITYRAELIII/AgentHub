@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { isCodexBundleSignatureRejectionMessage, sameCodexBundleIdentity, validCodexBundle } from "./codex-executable-bundle.mjs";
@@ -84,6 +84,7 @@ function initialState() {
     background: null,
     failedIdentity: null,
     standaloneFailures: [],
+    backups: [],
     canary: null,
     lastKnownGoodCanary: null,
     status: "uninitialized",
@@ -118,6 +119,7 @@ export class CodexExecutableUpdateService {
     stateFile,
     requestedExecutable = "",
     autoUpdateEnabled = true,
+    manualUpdates = false,
     versionPin = "",
     discover = discoverOfficialCodexExecutables,
     checkDirectPackage = null,
@@ -143,10 +145,13 @@ export class CodexExecutableUpdateService {
       stateFile,
       requestedExecutable: String(requestedExecutable ?? "").trim(),
       autoUpdateEnabled: autoUpdateEnabled !== false,
+      manualUpdates,
+      backupDirectory: path.join(path.dirname(stateFile), "codex-executable-backups"),
       versionPin: String(versionPin ?? "").trim(),
       discover,
       checkDirectPackage,
-      verifyRecorded,
+      verifyRecorded: (candidate, options) => verifyRecorded(candidate, { ...options,
+        backupDirectory: path.join(path.dirname(stateFile), "codex-executable-backups") }),
       runCanary,
       activeRuns,
       now,
@@ -185,6 +190,10 @@ export class CodexExecutableUpdateService {
         throw new Error("invalid standalone failure identities");
       }
       const state = { ...initialState(), ...parsed };
+      if (!Array.isArray(state.backups) || state.backups.some(value => !validIdentity(value))) {
+        throw new Error("invalid backup identities");
+      }
+      if (this.manualUpdates) state.prepared = null;
       state.lastKnownGoodCanary = safeToolProof(state.lastKnownGoodCanary, state.lastKnownGood)
         ?? safeToolProof(state.canary, state.lastKnownGood);
       if (!isCodexBundleSignatureRejectionMessage(state.recordedSignatureRejection)) {
@@ -268,6 +277,7 @@ export class CodexExecutableUpdateService {
       if (error?.code !== CODEX_CANDIDATE_MISSING) return { status: "unchecked" };
       missing = codexExecutableRejectionMessage(error);
     }
+    if (this.manualUpdates) return { status: "blocked", rejection: missing, reason: "recorded-version-unavailable" };
     if (this.#usablePrepared(state)) {
       const prepared = await this.#freshRecorded(state.prepared).catch(() => null);
       if (prepared) return { status: "eligible", rejection: missing };
@@ -375,7 +385,7 @@ export class CodexExecutableUpdateService {
 
   waitForCustodyRelease() { return this.#custodyReleased; }
 
-  async selectForStart() {
+  async selectForStart(manualCandidate = null) {
     const startedAt = performance.now();
     const selection = { startedAtMs: Date.now(), phases: {} };
     if ((this.#rollbackIdentity || this.#rediscoverOnStart) && this.#startupSelection?.outcome) {
@@ -389,7 +399,7 @@ export class CodexExecutableUpdateService {
       finally { selection.phases[phase] = (selection.phases[phase] ?? 0) + Math.round(performance.now() - start); }
     };
     try {
-      const command = await this.#selectForStart(measure);
+      const command = await this.#selectForStart(measure, manualCandidate);
       selection.outcome = "succeeded";
       return command;
     } catch (error) {
@@ -416,7 +426,7 @@ export class CodexExecutableUpdateService {
     }
   }
 
-  async #selectForStart(measure) {
+  async #selectForStart(measure, manualCandidate) {
     if (this.requestedExecutable) {
       this.#selection = { path: this.requestedExecutable, version: null, sha256: null, source: "manual-override" };
       this.#state.status = "manual-override";
@@ -445,6 +455,12 @@ export class CodexExecutableUpdateService {
         if (command) return command;
       }
     }
+    if (manualCandidate) {
+      const command = await this.#selectRecorded(manualCandidate, {
+        prepared: true, status: "candidate-starting", reason: "manual-install", measure,
+      });
+      if (command) return command;
+    }
     const prepared = this.#state.prepared;
     if (this.#usablePrepared(this.#state) && !this.#hasActiveCodexRuns()) {
       const command = await this.#selectRecorded(prepared, {
@@ -458,6 +474,10 @@ export class CodexExecutableUpdateService {
         : this.#hasActiveCodexRuns() && prepared ? "deferred-active-runs"
           : this.versionPin ? "pinned" : "current" });
       if (command) return command;
+      if (this.manualUpdates) {
+        this.#state.status = "recorded-unavailable";
+        throw new Error("Сохранённая версия Codex недоступна. Выбери версию в Аккаунтах.");
+      }
       this.#recoverUnavailable = this.canRecoverUnavailableSelection() === true;
     }
     if (this.#recoverUnavailable && this.#usablePrepared(this.#state)) {
@@ -598,6 +618,7 @@ export class CodexExecutableUpdateService {
   }
 
   startBackgroundChecks({ canCheck = () => true, onPrepared = async () => {}, intervalMs = 60_000 } = {}) {
+    if (this.manualUpdates) return;
     if (this.#backgroundTimer || this.requestedExecutable || this.platform !== "win32") return;
     this.#backgroundTimer = setInterval(async () => {
       if (this.#backgroundCheckRunning || !canCheck()) return;
@@ -624,6 +645,7 @@ export class CodexExecutableUpdateService {
   }
 
   refreshInBackground() {
+    if (this.manualUpdates) return Promise.resolve();
     if (this.#refreshPromise) return this.#refreshPromise;
     const controller = new AbortController();
     this.#backgroundAbort = controller;
@@ -712,9 +734,92 @@ export class CodexExecutableUpdateService {
     await this.#save();
   }
 
-  async markStartupSuccess() {
+  get supportsManualUpdates() {
+    return this.platform === "win32" && !this.requestedExecutable && !this.versionPin;
+  }
+
+  async manualStatus() {
+    await this.#load();
+    return { activeVersion: this.#state.lastKnownGood?.version, previousVersion: this.#state.backups[0]?.version,
+      needsReplacement: this.#state.status === "recorded-unavailable" };
+  }
+
+  async #backupManualCurrent() {
+    const current = this.#state.lastKnownGood;
+    if (!current) return null;
+    const verified = await this.#freshRecorded(current);
+    if (!verified.bundle) throw new Error("Cannot verify complete Codex backup");
+    const { root, installRoot, files } = verified.bundle;
+    const backupRoot = path.relative(this.backupDirectory, installRoot).split(path.sep);
+    if (/^[a-f0-9]{64}$/u.test(backupRoot[0]) && backupRoot[1] === verified.source) return verified;
+    const relative = path.relative(installRoot, root);
+    if (relative.split(path.sep).includes("..")) throw new Error("Invalid Codex backup source");
+    const key = standaloneFailureKey(verified);
+    await mkdir(this.backupDirectory, { recursive: true });
+    const directory = path.join(this.backupDirectory, key);
+    const command = path.join(directory, verified.source, path.relative(installRoot, verified.path));
+    const candidate = { ...verified, path: command };
+    try {
+      return await this.#freshRecorded(candidate);
+    } catch (error) {
+      if (!unavailableRecordedIdentity(error)) throw error;
+    }
+    const stage = await mkdtemp(path.join(this.backupDirectory, ".copy-"));
+    let custody;
+    try {
+      custody = await this.acquireCustody(verified.bundle);
+      for (const { name } of files) {
+        const destination = path.join(stage, verified.source, relative, name);
+        await mkdir(path.dirname(destination), { recursive: true });
+        await copyFile(path.join(root, name), destination);
+      }
+      await rename(stage, directory);
+      return await this.#freshRecorded(candidate);
+    } finally {
+      await custody?.release();
+      await rm(stage, { recursive: true, force: true });
+    }
+  }
+
+  async prepareManualCandidate({ release, previous, provision, signal }) {
+    if (!this.supportsManualUpdates) throw new Error("Ручное обновление для закреплённого Codex недоступно");
+    await this.#load();
+    const current = await this.#backupManualCurrent().catch(error => {
+      if (this.canRecoverUnavailableSelection() && unavailableRecordedIdentity(error)) return null;
+      throw error;
+    });
+    let candidate;
+    if (previous) {
+      for (const backup of this.#state.backups) {
+        try { candidate = await this.#freshRecorded(backup); break; }
+        catch (error) { if (!unavailableRecordedIdentity(error)) throw error; }
+      }
+    } else {
+      await provision(release);
+      const { candidates } = await this.discover(this.#discoveryOptions());
+      candidate = candidates.find(entry => entry.source === "standalone" && entry.version === release.version);
+    }
+    if (!candidate || isRejectedCandidate(candidate, this.#state)) throw new Error("Проверенная версия Codex недоступна");
+    const custody = candidate.bundle ? await this.acquireCustody(candidate.bundle) : null;
+    let result;
+    try { result = await this.runCanary(candidate); }
+    finally { await custody?.release(); }
+    signal.throwIfAborted();
+    const verified = await this.#freshRecorded(candidate);
+    if (result?.ok !== true || !sameIdentity(verified, candidate)) throw new Error("Codex compatibility canary did not pass");
+    this.#state.canary = { identity: identity(candidate), status: "passed", evidence: result.evidence ?? null };
+    return { candidate: identity(candidate), current: identity(current) };
+  }
+
+  async markStartupSuccess(manualBackup = null) {
     if (!validIdentity(this.#selection)) return;
     await this.#load();
+    const previousState = structuredClone(this.#state);
+    if (manualBackup) {
+      const backups = [manualBackup, ...this.#state.backups].filter(entry => entry.version !== this.#selection.version);
+      this.#state.backups = backups.filter((entry, index) =>
+        backups.findIndex(other => other.version === entry.version) === index).slice(0, 2);
+    }
     this.#state.active = identity(this.#selection);
     this.#state.selected = identity(this.#selection);
     this.#state.lastKnownGood = identity(this.#selection);
@@ -724,10 +829,25 @@ export class CodexExecutableUpdateService {
     this.#state.reason = null;
     this.#state.lastError = null;
     this.#recoverUnavailable = false;
-    await this.#save();
+    try { await this.#save(); }
+    catch (error) {
+      this.#state = previousState;
+      throw error;
+    }
+    if (manualBackup) {
+      const slot = entry => path.relative(this.backupDirectory, entry.path).split(path.sep)[0];
+      const retained = new Set([this.#state.active, ...this.#state.backups].map(slot));
+      for (const entry of previousState.backups) {
+        const name = slot(entry);
+        if (!/^[a-f0-9]{64}$/u.test(name) || retained.has(name)) continue;
+        const directory = path.join(this.backupDirectory, name);
+        const canonical = await realpath(directory).catch(() => null);
+        if (canonical === directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+      }
+    }
   }
 
-  async markStartupFailure(error) {
+  async markStartupFailure(error, manualBackup = null) {
     await this.releaseUnboundSelection();
     if (!validIdentity(this.#selection)) return false;
     await this.#load();
@@ -739,7 +859,7 @@ export class CodexExecutableUpdateService {
       this.#state.status = "startup-failed";
       this.#state.reason = "rollback-unavailable";
       await this.#save();
-      if (lost && this.autoUpdateEnabled && !this.requestedExecutable) {
+      if (lost && !this.manualUpdates && this.autoUpdateEnabled && !this.requestedExecutable) {
         this.#recoverUnavailable = this.canRecoverUnavailableSelection() === true;
         this.#rediscoverOnStart = true;
         // The lifecycle owns one retry. Rediscovery/canary still owns trust;
@@ -748,7 +868,7 @@ export class CodexExecutableUpdateService {
       }
       return false;
     }
-    this.#rollbackIdentity = identity(verifiedLkg);
+    this.#rollbackIdentity = identity(manualBackup ?? verifiedLkg);
     this.#state.status = "startup-failed-rollback-pending";
     this.#state.reason = `failed-${this.#selection.version}`;
     await this.#save();
@@ -761,7 +881,7 @@ export class CodexExecutableUpdateService {
     return {
       policy: this.requestedExecutable
         ? "manual-override"
-        : this.autoUpdateEnabled ? (this.versionPin ? "version-pin" : "automatic") : "disabled",
+        : this.versionPin ? "version-pin" : this.manualUpdates ? "manual" : this.autoUpdateEnabled ? "automatic" : "disabled",
       versionPin: this.versionPin || null,
       status: this.#state.status,
       reason: this.#state.reason,

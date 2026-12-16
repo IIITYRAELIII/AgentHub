@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { codexStandaloneRoot, compareCodexVersions, verifyOpenAiAuthenticode } from "./codex-executable.mjs";
+import { compareCodexVersions, verifyOpenAiAuthenticode } from "./codex-executable.mjs";
 import { downloadVerifiedCliFile } from "./verified-cli-download.mjs";
 import { trustedWindowsPowerShellPath } from "./system-boot-identity.mjs";
 
@@ -50,22 +52,45 @@ async function installedEntry(directory) {
   }
 }
 
-export async function provisionDirectCodexPackage({ root, minimumVersion, request = fetch,
-  verifySignature = verifyOpenAiAuthenticode, executeTar = execute, signal: stopSignal } = {}) {
-  const signal = AbortSignal.any([AbortSignal.timeout(240_000), ...(stopSignal ? [stopSignal] : [])]);
+async function packageDigests(directory, base = directory) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const digests = [];
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) digests.push(...await packageDigests(file, base));
+    else if (entry.isFile()) {
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(file)) hash.update(chunk);
+      digests.push([path.relative(base, file), hash.digest("hex")]);
+    } else throw new Error("Unexpected Codex package member");
+  }
+  return digests;
+}
+
+export async function readDirectCodexRelease({ minimumVersion, request = fetch, signal } = {}) {
   const channel = await metadata(request, origin + "/channels/latest", signal);
   const version = /^rust-v(\d+\.\d+\.\d+)$/u.exec(channel?.tag_name)?.[1];
   if (!version) throw new Error("Unexpected OpenAI Codex release version");
-  if (minimumVersion && compareCodexVersions(version, minimumVersion) < 0) return;
-  await mkdir(root, { recursive: true });
-  const canonicalRoot = await realpath(root);
-  const directory = path.join(canonicalRoot, version);
-  if (await installedEntry(directory)) return;
-  const releaseUrl = origin + "/releases/" + version;
-  const release = await metadata(request, releaseUrl + "/release.json", signal);
+  if (minimumVersion && compareCodexVersions(version, minimumVersion) <= 0) return null;
+  const release = await metadata(request, origin + "/releases/" + version + "/release.json", signal);
   const asset = release?.assets?.find(entry => entry.name === archiveName);
   const digest = /^sha256:([a-f0-9]{64})$/iu.exec(asset?.digest)?.[1]?.toLowerCase();
   if (release?.tag_name !== channel.tag_name || !digest) throw new Error("OpenAI Codex package checksum unavailable");
+  return { version, digest };
+}
+
+export async function provisionDirectCodexPackage({ root, minimumVersion, release, request = fetch,
+  verifySignature = verifyOpenAiAuthenticode, executeTar = execute, signal: stopSignal } = {}) {
+  const signal = AbortSignal.any([AbortSignal.timeout(240_000), ...(stopSignal ? [stopSignal] : [])]);
+  const candidate = release ?? await readDirectCodexRelease({ minimumVersion, request, signal });
+  if (!candidate) return;
+  const { version, digest } = candidate;
+  if (!/^\d+\.\d+\.\d+$/u.test(version) || !/^[a-f0-9]{64}$/u.test(digest)) throw new Error("Invalid Codex release");
+  await mkdir(root, { recursive: true });
+  const canonicalRoot = await realpath(root);
+  const directory = path.join(canonicalRoot, version);
+  if (!release && await installedEntry(directory)) return;
+  const releaseUrl = origin + "/releases/" + version;
 
   const stage = await mkdtemp(path.join(canonicalRoot, ".download-"));
   const contents = path.join(stage, "package");
@@ -93,25 +118,12 @@ export async function provisionDirectCodexPackage({ root, minimumVersion, reques
       await rename(contents, directory);
     } catch (error) {
       if (!await installedEntry(directory)) throw error;
+      if (release && (await realpath(directory) !== directory
+        || JSON.stringify(await packageDigests(contents)) !== JSON.stringify(await packageDigests(directory)))) {
+        throw new Error("Installed Codex package does not match the confirmed release");
+      }
     }
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
-}
-
-export function createDirectCodexPackageCheck({ environment = process.env, platform = process.platform,
-  arch = process.arch, now = Date.now, provision = provisionDirectCodexPackage } = {}) {
-  const root = codexStandaloneRoot(environment);
-  if (!root || platform !== "win32" || arch !== "x64") return null;
-  let nextCheck = 0;
-  return async ({ minimumVersion, signal }) => {
-    if (now() < nextCheck) return;
-    try {
-      await provision({ root, minimumVersion, signal });
-      nextCheck = now() + 6 * 60 * 60_000;
-    } catch (error) {
-      if (!signal?.aborted) nextCheck = now() + 5 * 60_000;
-      throw error;
-    }
-  };
 }

@@ -193,7 +193,7 @@ const VSCODE_DIRECT_SEND_HEDGE_DELAY_MS = 250;
 const HTTP_CONTROL_RETRY_DELAYS_MS = Object.freeze([150, 600, 1_500]);
 // These commands have no durable result to reconcile if the gateway loses the reply.
 const HTTP_CONTROL_NO_GATEWAY_RETRY = new Set([
-  "opencode-credentials", "start-provider-login", "cancel-provider-login", "submit-provider-login-code",
+  "opencode-credentials", "start-provider-login", "cancel-provider-login", "submit-provider-login-code", "provider-cli-update",
   "save-provider-model-default",
 ]);
 const confirmedProviderModelDefaults = new Map();
@@ -8325,6 +8325,82 @@ agentHub.on("opencode:usage", async params => {
     if (request === openCodeUsageRequest) agentHub.setOpenCodeUsage({ error: error.message });
   }
 });
+
+const cliUpdatePanels = new Map();
+window.AgentHubProviderCliUpdates = (provider) => {
+  if (!["codex", "claude", "opencode"].includes(provider)) return null;
+  if (cliUpdatePanels.has(provider)) return cliUpdatePanels.get(provider);
+  const panel = document.createElement("div");
+  panel.className = "server-account-actions";
+  panel.hidden = true;
+  const primary = document.createElement("button");
+  const previous = document.createElement("button");
+  for (const button of [primary, previous]) {
+    button.type = "button";
+    button.className = "chip-button";
+  }
+  previous.textContent = "Установить предыдущую";
+  const notice = document.createElement("small");
+  notice.setAttribute("role", "status");
+  panel.append(primary, previous, notice);
+
+  const busyPhases = new Set(["checking", "installing", "waiting"]);
+  let state = {};
+  let timer;
+  let submitting = false;
+
+  function render() {
+    panel.hidden = !state.supported;
+    const { phase, version, previousVersion } = state;
+    primary.textContent = ({
+      available: "Установить", current: "Обновления нет", checking: "Проверяем…",
+      installing: "Устанавливаем…", waiting: "Ждём завершения ходов…",
+    })[phase] ?? "Проверить обновления...";
+    primary.disabled = submitting || busyPhases.has(phase) || phase === "current";
+    previous.disabled = submitting || busyPhases.has(phase) || !previousVersion;
+    previous.title = previousVersion ? `Версия ${previousVersion}` : "";
+    notice.textContent = state.error ?? (phase === "available" ? `Доступна версия ${version}` : "");
+    clearTimeout(timer);
+    timer = null;
+    if (submitting) return;
+    if (phase === "current") timer = setTimeout(refresh, Math.max(1, state.remainingMs));
+    else if (busyPhases.has(phase)) timer = setTimeout(refresh, 750);
+  }
+
+  async function refresh() {
+    try { state = await control("provider-cli-update-status", { provider }) ?? { supported: false }; }
+    catch (error) {
+      if (busyPhases.has(state.phase)) { timer = setTimeout(refresh, 1500); return; }
+      state = { ...state, phase: "idle", error: hubErrorMessage(error) };
+    }
+    render();
+  }
+
+  async function submit(operation) {
+    if (submitting) return;
+    submitting = true;
+    render();
+    let uncertain = false;
+    try {
+      state = await control("provider-cli-update", { provider, operation,
+        ...(operation === "install" ? { version: state.version } : {}) });
+    } catch (error) {
+      state = { ...state, error: hubErrorMessage(error) };
+      // A lost reply must never send the install or rollback again.
+      uncertain = true;
+    } finally {
+      submitting = false;
+      render();
+      if (uncertain && !timer) timer = setTimeout(refresh, 750);
+    }
+  }
+
+  primary.addEventListener("click", () => void submit(state.phase === "available" ? "install" : "check"));
+  previous.addEventListener("click", () => void submit("previous"));
+  cliUpdatePanels.set(provider, panel);
+  void refresh();
+  return panel;
+};
 
 function applyProviderLoginReply(result) {
   if (!Array.isArray(result?.accounts)) return;

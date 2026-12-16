@@ -97,7 +97,8 @@ export class RateLimitTelemetryService {
       // prevents project/user MCP servers from starting merely for /usage.
       "--safe-mode", "--no-session-persistence",
       "--print", "--output-format", "text", "--permission-mode", "dontAsk", "/usage",
-    ], { timeoutMs: 15_000, maxOutputBytes: 64 * 1024 });
+    ], { timeoutMs: 15_000, maxOutputBytes: 64 * 1024,
+      env: { ...process.env, DISABLE_AUTOUPDATER: "1" } });
     if (result.error) throw result.error;
     if (result.code !== 0) {
       throw new Error(result.stderr.trim() || `Claude Code завершился с кодом ${result.code}`);

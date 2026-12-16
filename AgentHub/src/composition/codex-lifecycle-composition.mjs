@@ -3,7 +3,8 @@ import path from "node:path";
 import {
   CodexExecutableUpdateService, sameCodexExecutableIdentity,
 } from "../infrastructure/process/codex-executable-update-service.mjs";
-import { createDirectCodexPackageCheck } from "../infrastructure/process/codex-executable-download.mjs";
+import { provisionDirectCodexPackage, readDirectCodexRelease } from "../infrastructure/process/codex-executable-download.mjs";
+import { codexStandaloneRoot } from "../infrastructure/process/codex-executable.mjs";
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
@@ -28,10 +29,9 @@ export function createCodexLifecycleComposition({
   const executableUpdates = new CodexExecutableUpdateService({
     stateFile: path.join(config.dataDir, "codex-executable-state.json"),
     requestedExecutable: config.codexExecutable,
-    autoUpdateEnabled: config.codexExecutableAutoUpdate,
+    manualUpdates: true,
     versionPin: config.codexExecutableVersionPin,
     activeRuns: runtimeDependencies.activeRuns,
-    checkDirectPackage: createDirectCodexPackageCheck(),
     executableArgs: config.codexExecutableArgs,
     rpcTimeoutMs,
     canRecoverUnavailableSelection: () => !runtime.running,
@@ -42,15 +42,21 @@ export function createCodexLifecycleComposition({
       logger: runtimeDependencies.logger ?? console,
     }),
   });
+  let switching = null;
   const runtime = new CodexAppServerLifecycle({
-    resolveExecutable: () => executableUpdates.selectForStart(),
+    resolveExecutable: candidate => executableUpdates.selectForStart(candidate),
     verifyExecutableForLaunch: (command) => executableUpdates.verifySelectedForLaunch(command),
     onStartupSuccess: async () => {
-      await executableUpdates.markStartupSuccess();
+      const { selected } = executableUpdates.diagnostics();
+      await executableUpdates.markStartupSuccess(sameCodexExecutableIdentity(selected, switching?.candidate) ? switching.current : null);
       warmCodexAdmissionWorker();
       observeAgentHubProviderInitialized();
     },
-    onStartupFailure: (error) => executableUpdates.markStartupFailure(error),
+    onStartupFailure: error => {
+      const { selected } = executableUpdates.diagnostics();
+      return executableUpdates.markStartupFailure(error,
+        sameCodexExecutableIdentity(selected, switching?.candidate) ? switching.current : null);
+    },
     bindSpawnedProcess: child => executableUpdates.bindSpawnedProcess(child),
     onInitializationPending: observeAgentHubProviderInitializing,
     onInitializationFailure: observeAgentHubProviderInitializationFailure,
@@ -84,28 +90,45 @@ export function createCodexLifecycleComposition({
   agentHubRuntimeHealth.setDiagnosticSource("codexExactTurnCallers", codexExactTurnCallerDiagnostics);
   agentHubRuntimeHealth.setDiagnosticSource("codexRolloutActivityScans", codexRolloutActivityScanDiagnostics);
 
-  async function start() {
-    executableUpdates.startBackgroundChecks({
-      canCheck: () => Boolean(agentHubRuntimeHealth.snapshot().startup?.completedAtMs)
-        && !runtimeDependencies.isStopping(),
-      onPrepared: async () => {
-        const previous = executableUpdates.diagnostics().active;
-        if (!await runtime.applyPreparedUpdate() || runtimeDependencies.isStopping()) return;
+  const root = codexStandaloneRoot(process.env);
+  const supportsManualUpdates = () => Boolean(root && process.arch === "x64" && executableUpdates.supportsManualUpdates);
+  const executableUpdate = {
+    supported: supportsManualUpdates,
+    status: () => executableUpdates.manualStatus(),
+    async check({ signal }) {
+      const { activeVersion, needsReplacement } = await executableUpdates.manualStatus();
+      return readDirectCodexRelease({ minimumVersion: needsReplacement ? undefined : activeVersion, signal });
+    },
+    prepare: (release, { previous, signal }) => executableUpdates.prepareManualCandidate({
+      release, previous, signal, provision: exact => provisionDirectCodexPackage({ root, release: exact, signal }),
+    }),
+    async apply(selection, { isIdle, signal }) {
+      if (!isIdle()) return false;
+      let attempted = false;
+      switching = selection;
+      try {
+        const result = await runtime.applyPreparedUpdate({ candidate: selection.candidate, signal,
+          onAttempt: () => { attempted = true; } });
+        if (!attempted) return false;
         const { active } = executableUpdates.diagnostics();
-        if (active && !sameCodexExecutableIdentity(previous, active)) {
-          const canRefresh = () => !runtimeDependencies.isStopping()
-            && sameCodexExecutableIdentity(active, executableUpdates.diagnostics().active);
-          void Promise.resolve().then(() => runtimeDependencies.refreshCodexModelsAfterUpdate?.(canRefresh))
-            .catch(error => (runtimeDependencies.logger ?? console)
-              .warn?.("Cannot refresh Codex models after an executable update:", error.message));
+        if (!result || !sameCodexExecutableIdentity(active, selection.candidate)) {
+          throw new Error("Codex оставлен на рабочей версии");
         }
-      },
-    });
+        const canRefresh = () => !runtimeDependencies.isStopping()
+          && sameCodexExecutableIdentity(active, executableUpdates.diagnostics().active);
+        if (canRefresh()) void Promise.resolve().then(() => runtimeDependencies.refreshCodexModelsAfterUpdate?.(canRefresh))
+          .catch(error => (runtimeDependencies.logger ?? console)
+            .warn?.("Cannot refresh Codex models after an executable update:", error.message));
+        return true;
+      } finally { switching = null; }
+    },
+  };
+
+  async function start() {
     await runtime.start();
   }
 
   async function stop() {
-    executableUpdates.stopBackgroundChecks();
     await runtime.stop();
     await executableUpdates.releaseUnboundSelection();
     await executableUpdates.waitForCustodyRelease();
@@ -163,6 +186,7 @@ export function createCodexLifecycleComposition({
     transport,
     controller,
     executableUpdates,
+    operateExecutableUpdate: (method, ...args) => executableUpdate[method](...args),
     start,
     stop,
     restartAfterCrash,

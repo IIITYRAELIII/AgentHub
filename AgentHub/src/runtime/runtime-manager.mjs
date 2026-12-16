@@ -17,7 +17,6 @@ import {
 import path from "node:path";
 import process from "node:process";
 import { execFile, spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { artifactVersionIdentity } from "../domain/agent-hub-version.mjs";
@@ -34,15 +33,14 @@ import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistenc
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
-import { prepareManagedOpenCode } from "../providers/opencode/opencode-installation.mjs";
 import { prepareRequiredRuntimeDependencies } from "./required-python-dependencies.mjs";
 import { withSourceInstallationConfiguration } from "./source-installation-configuration.mjs";
+import { retireLegacyCodexUpdater } from "./legacy-codex-updater-migration.mjs";
 
 export { prepareRequiredRuntimeDependencies };
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
-const openCodeReleaseModule = "src/providers/opencode/opencode-release.mjs";
 const chromiumAppEntry = "src/infrastructure/process/open-chromium-app.mjs";
 const chromiumAppShortcutName = "Agent Hub Window.lnk";
 const execute = promisify(execFile);
@@ -390,9 +388,8 @@ async function commitPreparedRuntime({
   beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, panelHandoff,
   writePointer, protectPointer, restorePointer, configurationIncludesMigration,
 }) {
-  if (declaresFile(targetManifest, openCodeReleaseModule)) {
-    const { OPEN_CODE_MANAGED_RELEASE } = await import(pathToFileURL(path.join(releaseRoot, openCodeReleaseModule)).href);
-    if (OPEN_CODE_MANAGED_RELEASE) await prepareManagedOpenCode(layout.configFile, OPEN_CODE_MANAGED_RELEASE);
+  if (declaresFile(targetManifest, "src/runtime/legacy-codex-updater-migration.mjs")) {
+    await retireLegacyCodexUpdater(layout.root);
   }
   const installedPanelRelease = currentPointer.localWindowRelease ?? currentPointer.current;
   const priorPanel = process.platform === "win32" && installedPanelRelease

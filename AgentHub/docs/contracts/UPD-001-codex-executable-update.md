@@ -19,15 +19,15 @@ availability. See ADR-0138.
 
 ## Trust boundary
 
-- Automatic discovery is Windows-only. It enumerates the Hub-managed OpenAI
+- First-start discovery is Windows-only. It enumerates the Hub-managed OpenAI
   standalone package and the installed OpenAI Desktop and VS Code layouts for
-  the current user. For automated Windows x64 staging, Hub reads the stable
+  the current user. On manual Windows x64 update checks, Hub reads the stable
   channel and exact release checksum from `releases.openai.com`. It validates
   the official archive and main publisher before publishing the versioned
   package. A direct installation with an equal or newer version supersedes the
   previous source through the ordinary candidate proof. Existing usable
   installations remain available for startup and rollback.
-- The main `codex.exe` of every automatic candidate must have a valid
+- The main `codex.exe` of every managed candidate must have a valid
   Authenticode signature whose signer subject is OpenAI, must remain inside its canonical allowed install
   root, must report a parseable Codex version through a bounded `--version`
   invocation, and must have a SHA-256 digest computed from the same file.
@@ -48,12 +48,11 @@ availability. See ADR-0138.
   or directory modification time is never update authority.
 - The update channel never downloads, installs, copies, patches, or executes an
   untrusted candidate. A configured manual executable is an explicit operator
-  override outside automatic discovery and is diagnosed as such.
+  override outside managed discovery and is diagnosed as such.
 
 ## Activation invariants
 
-- Automatic adoption is opt-out and can be disabled. An explicit version pin
-  prevents adoption of every other discovered version. The existing explicit
+- An explicit version pin preserves the chosen version and disables managed updates. The existing explicit
   executable path remains the strongest manual pin.
 - A new executable is not active until a bounded isolated compatibility canary
   succeeds. The canary covers App Server initialize/health, new Thread,
@@ -103,11 +102,9 @@ availability. See ADR-0138.
   turn is active.
   Restart/resume begins only after the previous child emits process `close`, so
   its isolated SQLite state cannot overlap the replacement App Server.
-- An ordinary startup freshly verifies the persisted last-known-good or a
-  previously background-prepared candidate, including its complete bundle and
+- An ordinary startup freshly verifies the persisted last-known-good, including its complete bundle and
   effective features. Unchanged bytes reuse recorded publisher/version trust.
-  Missing main/helper files are not usable recorded identities: existing
-  official discovery and canary may select a trusted replacement. Before probing
+  A missing recorded bundle requires an explicit replacement. Before probing
   a recorded bundle, compare its current file inventory with the recorded
   identity. Native custody hashes each opened member against that identity in
   one pass while acquiring the same handles it holds through launch. Prior manifests validate against their original digest;
@@ -135,26 +132,15 @@ availability. See ADR-0138.
   the entire vendor package, including files outside `bin`. Hub never mixes
   files across packages or rewrites an active package. A pre-spawn disappearance uses the
   same single retry decision; no tool/turn/command effect is replayed.
-- A single-flight background check runs on a one-minute cadence after initial
-  startup settles, even if provider startup failed. It discovers installed
-  versions, stages direct releases on a separate download cadence, reuses
-  trust for unchanged bytes and canaries a new identity only
-  while no Codex run is active. A passed identity is persisted as `prepared`,
-  distinct from the actually initialized active identity. The existing lifecycle
-  can activate it automatically at an idle provider boundary: no live Codex run,
-  pending RPC, queued RPC or stopping/restarting owner. A synchronous provider
-  RPC fence retains new requests and their original identities through healthy
-  initialize. This idle update does not attach or recover a saved user Thread;
-  an explicit new input owns any later context load (ADR-HUB-476). A completed
-  automatic activation schedules a fresh background `model/list` through the
-  existing catalog owner after the RPC fence opens. Overlapping ticks share one
-  discovery and activation. A catalog read already in flight finishes first.
-  The new read still requires the same active identity and a running Hub after
-  that wait and on each RPC reply, before publishing or saving the catalog.
-  Rollback and deferral do not schedule a refresh. Catalog retrieval does not
-  gate activation. Background failure preserves the active/selected identity
-  and the working provider. Shutdown disables scheduling and fences late
-  background results.
+- The owner checks official release metadata in Accounts. Only a separate
+  Install action stages the exact checked release. A Restore action selects the
+  latest verified backup. Selection and previous-version receipts retain two
+  backups per provider. The existing lifecycle admits the switch only when runs
+  and RPCs are idle, fences new RPCs, and initializes without attaching an
+  existing Thread. Successful Codex activation refreshes the model catalog
+  through its existing owner. Stopping Hub or changing the active identity
+  fences stale catalog results. Rollback and deferral do not refresh the catalog.
+  No provider update is scheduled at startup or on a periodic timer.
 - A healthy transport is never replaced while a Codex run is active or requires
   recovery. A definitively unavailable recorded bundle with no running provider
   child may be replaced through the same verified owner while saved run lanes
@@ -184,17 +170,13 @@ contents.
 A main executable signature refusal reports a bounded Authenticode status.
 Historical member-signature diagnostics in durable state and prior installer
 receipts remain readable. The autonomous Windows installer checks the recorded
-identity before stopping the old runtime. If its main executable is missing,
-the selector may check fresh candidates using the same automatic policy.
-If no eligible independently verified candidate remains under the
-existing pin and adoption policy after a complete inspection, the original
-installer receipt records a pre-stop refusal. Incomplete enumeration,
+identity before stopping the old runtime. If its main executable is missing, the original installer receipt records a pre-stop refusal. Incomplete enumeration,
 signature timeouts and unavailable inspection do not establish absence. A positive preflight is availability evidence only; normal
 startup still verifies custody, canary requirements and Ready, with existing
 rollback. The preflight neither runs a compatibility canary nor updates
 the executable selection state (ADR-0017).
 
-Background progress/failure and the prepared identity are separate diagnostics;
+Manual update progress and candidate identity are separate diagnostics;
 they do not masquerade as a provider initialization failure.
 Successful real initialize reconciles its failed provider startup operation and
 capability at the canonical startup coordinator, without replaying completed
@@ -221,6 +203,6 @@ directory is still always removed.
 ## Readiness evidence
 
 Executable tests must cover official standalone, Desktop and VS Code discovery, semantic
-version ordering, invalid signatures and spoofed versions, pin/disable policy,
+version ordering, invalid signatures and spoofed versions, exact pin and manual selection,
 idempotent restart, active-run deferral, canary timeout/failure, successful
 activation, startup rollback, diagnostics, and secret-free state.

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream, renameSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { authenticodeCommonName, compareCodexVersions, verifyWindowsAuthenticode } from "../../infrastructure/process/codex-executable.mjs";
 import { downloadVerifiedCliFile } from "../../infrastructure/process/verified-cli-download.mjs";
@@ -16,15 +16,15 @@ function isOptOut(value) {
   return ["1", "true", "yes", "on"].includes(String(value ?? "").toLowerCase());
 }
 
-async function settingsChannel(environment) {
+async function settingsChannel(environment, manual = false) {
   const directory = environment.CLAUDE_CONFIG_DIR || path.join(environment.USERPROFILE || environment.HOME || "", ".claude");
   const file = await readFile(path.join(directory, "settings.json"), "utf8").catch(error => {
     if (error.code === "ENOENT") return "{}";
     throw error;
   });
   const settings = JSON.parse(file);
-  if (isOptOut(environment.DISABLE_AUTOUPDATER) || isOptOut(environment.DISABLE_UPDATES)
-    || isOptOut(settings.env?.DISABLE_AUTOUPDATER) || isOptOut(settings.env?.DISABLE_UPDATES)) return null;
+  if (!manual && (isOptOut(environment.DISABLE_AUTOUPDATER) || isOptOut(environment.DISABLE_UPDATES)
+    || isOptOut(settings.env?.DISABLE_AUTOUPDATER) || isOptOut(settings.env?.DISABLE_UPDATES))) return null;
   return settings.autoUpdatesChannel === "stable" ? "stable" : "latest";
 }
 
@@ -80,21 +80,26 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
   if (platform !== "win32" || arch !== "x64" || (config.claudeExecutable || "claude") !== "claude"
       || config.claudeExecutableArgs?.length || !path.isAbsolute(environment.LOCALAPPDATA || "")) return null;
   const root = path.join(environment.LOCALAPPDATA, "AgentHub", "toolchains", "claude");
+  const manualRoot = path.join(config.dataDir, "claude-executables");
   const stateFile = path.join(config.dataDir, "claude-executable-state.json");
+  const rootFor = release => release?.location === "hub-data" ? manualRoot : root;
   let active;
+  let backups = [];
   let prepared;
   let failedVersion;
   let nextCheck = 0;
   let status = "installed";
   const invocation = () => active && ({
-    command: path.join(root, active.version, "claude.exe"), prefixArgs: [], version: active.version, source: "managed",
+    command: path.join(rootFor(active), active.version, "claude.exe"), prefixArgs: [], version: active.version, source: "managed",
   });
 
   async function restore() {
     try {
       const current = JSON.parse(await readFile(stateFile, "utf8"));
-      if (await matchesRelease(root, current, verifySignature)) {
-        active = current;
+      if (await matchesRelease(rootFor(current), current, verifySignature)) {
+        const { backups: savedBackups = [], ...selection } = current;
+        active = selection;
+        backups = Array.isArray(savedBackups) ? savedBackups.slice(0, 2) : [];
         status = "current";
       } else {
         status = "recorded-unavailable";
@@ -116,6 +121,10 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     if (version === failedVersion || (minimum && versionPattern.test(minimum)
       && compareCodexVersions(version, minimum) <= 0)) return;
 
+    prepared = await install(await releaseMetadata(version, signal), signal);
+  }
+
+  async function releaseMetadata(version, signal) {
     const url = origin + "/" + version;
     const manifest = await (await officialResponse(request, url + "/manifest.json", signal)).json();
     const asset = manifest?.platforms?.["win32-x64"];
@@ -123,30 +132,35 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
       || !Number.isSafeInteger(asset?.size) || asset.size <= 0 || asset.size > maxExecutableBytes) {
       throw new Error("Unexpected Claude Code Windows manifest");
     }
-    const candidate = { version, sha256: asset.checksum };
-    await mkdir(root, { recursive: true });
-    const stage = await mkdtemp(path.join(root, ".install-"));
+    return { version, sha256: asset.checksum, size: asset.size };
+  }
+
+  async function install({ version, sha256, size }, signal, targetRoot = root) {
+    const url = origin + "/" + version;
+    const candidate = { version, sha256, ...(targetRoot === manualRoot && { location: "hub-data" }) };
+    await mkdir(targetRoot, { recursive: true });
+    const stage = await mkdtemp(path.join(targetRoot, ".install-"));
     const directory = path.join(stage, "package");
     const executable = path.join(directory, "claude.exe");
     const probeDirectory = path.join(stage, "canary");
     try {
-      const installed = await matchesRelease(root, candidate, verifySignature);
+      const installed = await matchesRelease(targetRoot, candidate, verifySignature);
       await mkdir(probeDirectory);
       if (installed) {
-        await runProbe(path.join(root, version, "claude.exe"), version, probeDirectory, signal);
+        await runProbe(path.join(targetRoot, version, "claude.exe"), version, probeDirectory, signal);
       } else {
         await mkdir(directory);
         await downloadVerifiedCliFile(request, url + "/win32-x64/claude.exe", executable, {
-          digest: candidate.sha256, size: asset.size, maximumBytes: maxExecutableBytes, signal,
+          digest: candidate.sha256, size, maximumBytes: maxExecutableBytes, signal,
         });
         if (!(await verifySignature(executable)).valid) throw new Error("Claude Code signature not trusted");
         await runProbe(executable, version, probeDirectory, signal);
         signal.throwIfAborted();
-        try { await rename(directory, path.join(root, version)); }
-        catch (error) { if (!await matchesRelease(root, candidate, verifySignature)) throw error; }
+        try { await rename(directory, path.join(targetRoot, version)); }
+        catch (error) { if (!await matchesRelease(targetRoot, candidate, verifySignature)) throw error; }
       }
       signal.throwIfAborted();
-      prepared = candidate;
+      return candidate;
     } finally {
       await rm(stage, { recursive: true, force: true });
     }
@@ -186,9 +200,102 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     }
   }
 
-  return { restore, tick, invocation, diagnostics: () => ({ status, activeVersion: active?.version, candidateVersion: prepared?.version }) };
+  async function installedVersion(installed, signal) {
+    if (versionPattern.test(installed?.version)) return installed.version;
+    if (!installed?.command) return null;
+    const result = await captureProcess(installed.command, [...(installed.prefixArgs ?? []), "--version"], {
+      env: claudeInvocationEnvironment(installed, environment), timeoutMs: 10_000, maxOutputBytes: 4096, signal,
+    });
+    const version = result.stdout.trim().split(/\s+/u)[0];
+    if (result.code !== 0 || !versionPattern.test(version)) throw new Error("Не удалось определить версию Claude Code");
+    return version;
+  }
+
+  async function checkManual(installed, signal) {
+    const current = active?.version ?? await installedVersion(installed, signal);
+    const channel = await settingsChannel(environment, true);
+    const response = await officialResponse(request, origin + "/" + channel, signal);
+    const version = (await response.text()).trim();
+    if (!versionPattern.test(version)) throw new Error("Unexpected Claude Code release version");
+    return current && compareCodexVersions(version, current) <= 0 ? null : releaseMetadata(version, signal);
+  }
+
+  async function backupInstalled(installed, signal) {
+    const version = await installedVersion(installed, signal);
+    if (!version) return null;
+    // A native installation can be retained byte-for-byte. An npm wrapper is
+    // represented by the signed official native package of that same version.
+    if (!path.isAbsolute(installed.command) || installed.prefixArgs?.length || !/\.exe$/iu.test(installed.command)) {
+      return install(await releaseMetadata(version, signal), signal, manualRoot);
+    }
+    const sha256 = await executableHash(installed.command);
+    const backup = { version, sha256, location: "hub-data" };
+    if (await matchesRelease(manualRoot, backup, verifySignature)) return backup;
+    await mkdir(manualRoot, { recursive: true });
+    const stage = await mkdtemp(path.join(manualRoot, ".backup-"));
+    try {
+      const executable = path.join(stage, "claude.exe");
+      await copyFile(installed.command, executable);
+      if (await executableHash(executable) !== sha256 || !(await verifySignature(executable)).valid) {
+        throw new Error("Не удалось проверить резервную копию Claude Code");
+      }
+      signal.throwIfAborted();
+      try { await rename(stage, path.join(manualRoot, version)); }
+      catch (error) { if (!await matchesRelease(manualRoot, backup, verifySignature)) throw error; }
+      return backup;
+    } finally { await rm(stage, { recursive: true, force: true }); }
+  }
+
+  async function prepareManual(release, { previous, installed, signal }) {
+    const current = active?.location === "hub-data" ? active : await backupInstalled(installed, signal);
+    if (previous) {
+      for (const backup of backups) {
+        if (await matchesRelease(rootFor(backup), backup, verifySignature)) return { current, candidate: backup };
+      }
+      throw new Error("Резервная копия Claude Code недоступна");
+    }
+    return { current, candidate: await install(release, signal, manualRoot) };
+  }
+
+  async function applyManual({ current, candidate }, { isIdle, signal }) {
+    if (!isIdle()) return false;
+    if (!await matchesRelease(rootFor(candidate), candidate, verifySignature)) throw new Error("Prepared Claude Code changed");
+    const previousBackups = backups;
+    const nextBackups = [current, ...backups].filter(Boolean).filter((entry, index, values) =>
+      entry.version !== candidate.version && values.findIndex(value => value.version === entry.version) === index).slice(0, 2);
+    const deferred = new Error("Claude run entered before executable publication");
+    try {
+      await writeState(stateFile, JSON.stringify({ ...candidate, backups: nextBackups }), {
+        renameImpl: (temporary, canonical) => {
+          signal.throwIfAborted();
+          if (!isIdle()) throw deferred;
+          renameSync(temporary, canonical);
+          active = candidate;
+          backups = nextBackups;
+          status = "current";
+        },
+      });
+    } catch (error) {
+      if (error !== deferred) throw error;
+      return false;
+    }
+    for (const backup of previousBackups) {
+      if (backup.location !== "hub-data" || !versionPattern.test(backup.version)
+        || candidate.version === backup.version || nextBackups.some(value => value.version === backup.version)) continue;
+      const directory = path.join(manualRoot, backup.version);
+      const canonical = await realpath(directory).catch(() => null);
+      if (canonical === directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+    return true;
+  }
+
+  return {
+    restore, tick, invocation, checkManual, prepareManual, applyManual,
+    diagnostics: () => ({ status, activeVersion: active?.version, candidateVersion: prepared?.version,
+      previousVersion: backups[0]?.version }),
+  };
 }
 
 export function claudeInvocationEnvironment(invocation, environment) {
-  return invocation.source === "managed" ? { ...environment, DISABLE_AUTOUPDATER: "1" } : environment;
+  return { ...environment, DISABLE_AUTOUPDATER: "1" };
 }

@@ -1,6 +1,6 @@
 # ADR-HUB-691 вЂ” Managed Windows provider CLI updates
 
-Status: Implemented
+Status: Superseded by [Manual provider CLI updates](ADR-HUB-691-manual-provider-cli-updates.md)
 
 ## Decision
 

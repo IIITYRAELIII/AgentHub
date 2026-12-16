@@ -189,6 +189,7 @@ export function createInteractionShellPhase({
       backgroundJobs: provider.backgroundJobs,
       rateLimitTelemetry: clients.rateLimitTelemetry,
       currentOpenCodeLimit: provider.currentOpenCodeLimit,
+      providerExecutableUpdates: provider.providerExecutableUpdates,
       rateLimitHistoryStore: infrastructure.rateLimitHistoryStore,
       providerTurnTelemetryStore: infrastructure.providerTurnTelemetryStore,
       commandTraceService: infrastructure.commandTraceService,

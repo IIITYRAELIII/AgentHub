@@ -13,6 +13,7 @@ export class CodexAppServerLifecycle {
   #startupTimings = {};
   #updateFlight = null;
   #updateCompletion = null;
+  #manualCandidate = null;
 
   constructor(dependencies) {
     this.#d = dependencies;
@@ -35,7 +36,9 @@ export class CodexAppServerLifecycle {
     const d = this.#d;
     this.#startupTimings = {};
     let phaseStartedAt = performance.now();
-    const selectedCommand = await d.resolveExecutable();
+    const candidate = this.#manualCandidate;
+    this.#manualCandidate = null;
+    const selectedCommand = await d.resolveExecutable(candidate);
     this.#startupTimings.selectionMs = Math.round(performance.now() - phaseStartedAt);
     phaseStartedAt = performance.now();
     const mcp = await d.unavailableMcpOverrides();
@@ -233,7 +236,7 @@ export class CodexAppServerLifecycle {
     }
   }
 
-  applyPreparedUpdate() {
+  applyPreparedUpdate({ candidate, signal, onAttempt } = {}) {
     const d = this.#d;
     if (this.#updateCompletion) return this.#updateCompletion;
     const lostTransport = !this.transport.running;
@@ -243,12 +246,15 @@ export class CodexAppServerLifecycle {
     // Set the provider-local RPC fence synchronously before yielding. Newly
     // admitted commands keep their original identities and wait; no replay.
     this.#updateFlight = Promise.resolve().then(async () => {
-      if (d.isStopping() || (!lostTransport && d.activeRuns().some(run => run.provider === "codex"
+      if (d.isStopping() || signal?.aborted || ((!lostTransport || candidate) && d.activeRuns().some(run => run.provider === "codex"
         && !["completed", "failed", "cancelled", "aborted"].includes(run.status)))) return false;
+      onAttempt?.();
       this.#restarting = true;
       try {
         d.onInitializationPending?.();
         await this.transport.stop();
+        if (!signal?.aborted && !d.isStopping()) this.#manualCandidate = candidate ?? null;
+        if (d.isStopping()) return false;
         await this.#start();
         const initialized = await this.#initialize({ attachSelectedThread: false,
           request: (method, params, options) => this.transport.request(method, params, options) });
