@@ -152,6 +152,16 @@ test("payload update resorts both projections and preserves statistics order/res
   assert.ok(texts(f.statistics).includes("1.1%"));
 });
 
+test("an explicit current snapshot renders in the header and Settings without replacing the fallback", () => {
+  const f = fixture({ entries: [series("codex:primary", "CODEX", 42)] });
+  f.controller.render({ status: "ready", series: [series("codex:primary", "CODEX", 17)], apiLimit: null });
+  f.controller.syncLayout();
+  assert.equal(limits(f.header)[0].getAttribute("aria-valuenow"), "17");
+  assert.equal(limits(f.settings)[0].getAttribute("aria-valuenow"), "17");
+  f.controller.render();
+  assert.equal(limits(f.header)[0].getAttribute("aria-valuenow"), "42");
+});
+
 test("unknown remains in Settings with its original status, never a zero ring", () => {
   const f = fixture({ entries: [series("codex:primary", "CODEX", null)], apiLimit: {
     provider: "opencode", label: "OpenCode → OpenAI", remaining: null, status: "Ориентир не задан" } });

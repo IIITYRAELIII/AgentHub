@@ -129,8 +129,7 @@
       return partition;
     }
 
-    function render() {
-      const { status, series, apiLimit } = getState();
+    function render({ status, series, apiLimit } = getState()) {
       const loading = status === "loading" || status === "idle";
       ready = !loading && status !== "error";
       items = normalizeCurrentLimits(loading ? [] : series, apiLimit);
