@@ -87,7 +87,7 @@ async function fixture(t, { wipOverrides = false, trackedWipRules = null } = {})
     publish: (value) => { publication = value; } };
 }
 
-test("ordinary Close retains the exact Codex selection after removing its Git checkout", async t => {
+test("ordinary Close and subsequent Delete retain the exact Codex Thread", async t => {
   const f = await fixture(t);
   const stream = f.catalog.createStream({ workspaceId: f.workspace.id, name: "Executor",
     settings: { workingDirectory: f.primary } });
@@ -111,8 +111,10 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
   const resolve = createTaskSelectionProjectResolver({
     findProject: directory => path.relative(directory, f.primary) === "" ? { path: f.primary } : null,
     findThread: identity => f.catalog.thread(identity),
+    findStream: id => f.catalog.stream(id),
     findTask: id => f.taskBoard.task(id, { required: false }),
     closedWorktreeEvidence: scope => f.taskBoard.closedWorktreeEvidence(scope),
+    hasDeletedWorktreeEvidence: scope => f.taskBoard.hasDeletedWorktreeEvidence(scope),
     taskGitWorkspaces: f.taskGitWorkspaces,
     samePath: (left, right) => path.relative(left, right) === "",
   });
@@ -228,6 +230,28 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
   assert.equal(admitted[0].threadId, successor.threadId);
   assert.equal(admitted[0].provider, successor.provider);
   assert.equal((await desktop.resolveTarget({ streamId: stream.id })).threadId, successor.threadId);
+
+  const deleteOptions = { taskId: task.id, operationId: "delete-closed-codex" };
+  const preview = await f.lifecycle.delete(deleteOptions);
+  assert.deepEqual(preview.preview.workspaces, []);
+  const result = await f.lifecycle.delete({
+    ...deleteOptions, confirmCleanup: true, expectedCleanupToken: preview.cleanupToken,
+  });
+  assert.equal(result.deleted, true);
+  assert.equal(f.taskBoard.task(task.id, { required: false }), null);
+  assert.deepEqual(f.catalog.thread(binding), retained);
+  assert.deepEqual((await desktop.openTask(binding)).history, history);
+  assert.deepEqual(await launch(binding), { cwd: f.primary, taskEditDirectory: null, workspaceWriteRoot: f.primary });
+  assert.equal(await resolve({ ...binding, streamId: "foreign-stream" }), null);
+  assert.equal(await resolve({ ...binding, projectRoot: projectRoot + "-foreign" }), null);
+
+  const scope = { ...f.taskGitWorkspaces.worktreeTaskScope(projectRoot),
+    streamId: stream.id, workspaceId: f.workspace.id, linkedAtMs: retained.linkedAtMs };
+  assert.equal(f.taskBoard.hasDeletedWorktreeEvidence(scope), true);
+  const close = f.taskBoard.lifecycleOutcome("close-codex");
+  assert.equal(f.taskBoard.hasDeletedWorktreeEvidence({ ...scope, linkedAtMs: close.completedAtMs + 1 }), false);
+  assert.equal(f.taskBoard.hasDeletedWorktreeEvidence({ ...scope, checkout: projectRoot + "-foreign" }), false);
+  assert.equal(f.taskBoard.hasDeletedWorktreeEvidence({ ...scope, workspaceId: "foreign-workspace" }), false);
 });
 
 test("Close follows an installation-root junction registered by Windows Git", { skip: process.platform !== "win32" }, async t => {

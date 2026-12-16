@@ -11,8 +11,11 @@ failed operations confer no authority.
 
 The direct Delete outcome records its cleanup plan. If the original Delete
 continued after partial cleanup, use the original confirmed plan retained
-in that same terminal outcome. These are existing durable formats and
-require no data migration. The plans establish identity for history
+in that same terminal outcome. When Delete removes an archived card after
+Close already removed the checkout, the earlier Close outcome must record
+that checkout for the same Task, Stream and Workspace. The Close outcome
+must fall between the Thread binding and the terminal Delete. These are
+existing durable formats and require no data migration. The plans establish identity for history
 selection and launch. They confer no file or Git authority on a deleted
 checkout.
 

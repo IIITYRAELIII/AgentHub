@@ -64,6 +64,8 @@ See [ADR-HUB-723](../decisions/ADR-HUB-723-codex-cwd-after-close.md).
 After explicit Delete, the terminal Delete outcome can prove ownership of the
 absent checkout for a retained Codex Thread in the recorded Stream and
 Workspace. A continued Delete can use its original confirmed cleanup plan.
+A Delete of an archived card with no checkout left to clean can use the
+same checkout's confirmed Close outcome between the Thread binding and Delete.
 Opening the history leaves deferred input pending. An explicit retry uses the
 original deferred command and Thread under the normal admission rules.
 See [ADR-HUB-745](../decisions/ADR-HUB-745-codex-cwd-after-delete.md).
