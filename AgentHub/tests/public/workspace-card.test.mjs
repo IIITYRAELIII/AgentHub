@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { WorkspaceCatalogService } from "../../src/application/workspace-catalog-service.mjs";
+import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { launchBrowser, openFixture, snapshot, bridgeCalls, applyFixtureSnapshot } from "./composer-production.fixture.mjs";
 
 async function withWorkspace(action) {
@@ -131,6 +136,87 @@ test("workspace card saves through existing workspace and board commands", async
   assert.equal((await bridgeCalls(page, "update-workspace-settings"))[0].params.settings.workingDirectory, "D:\\new");
   assert.deepEqual(await bridgeCalls(page, "board-column-move"), []);
 }));
+
+test("Workspace card saves only intended fields when folder policy changes in another window", { timeout: 25_000 }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-workspace-policy-card-"));
+  const store = new WorkspaceCatalogStore({ databaseFile: path.join(root, "journal.sqlite") });
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  await store.load();
+  const service = new WorkspaceCatalogService({ store });
+  const workspaceId = "workspace-1";
+  const { folder } = store.workspaceFolderCommand({
+    action: "create", requestId: "policy-card-folder", payload: { name: "Клиенты" },
+  }).result;
+  store.createWorkspace({
+    id: workspaceId, name: "Workspace", settings: { catalogFolder: folder.name, workingDirectory: "D:\\original" },
+  });
+  const setFolderPolicies = enabled => {
+    for (const ruleId of ["builtin-release-workflow", "builtin-auto-review"]) {
+      store.setContextRuleLink({ scopeType: "folder", scopeId: folder.id, ruleId, enabled });
+    }
+  };
+  setFolderPolicies(true);
+  const data = snapshot();
+  function readSnapshot() {
+    const workspace = store.hierarchy().find(item => item.id === workspaceId);
+    return {
+      ...data,
+      workspaces: [{ ...data.workspaces[0], ...workspace }],
+      workspaceFolders: store.workspaceFolderCatalog(),
+    };
+  }
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  page.setDefaultTimeout(8_000);
+  const calls = [];
+  await page.exposeFunction("__saveWorkspacePolicyCard", async ({ action, params }) => {
+    if (action === "update-workspace-settings") {
+      const { workspaceId, settings, mergeSettings } = params;
+      calls.push({ workspaceId, settings, mergeSettings });
+      await service.updateWorkspaceSettings(params);
+    }
+    return readSnapshot();
+  });
+  await page.addInitScript(() => { window.__fixtureFolderControl = window.__saveWorkspacePolicyCard; });
+  const errors = await openFixture(page, { fixtureSnapshot: readSnapshot() });
+  const modal = page.locator("[data-workspace-card-modal]");
+  const release = modal.getByRole("switch", { name: "Релизный процесс" });
+  const review = modal.getByRole("switch", { name: "Авто-ревью" });
+  const submit = modal.locator("[data-workspace-card-submit]");
+  await openWorkspace(page);
+  for (const toggle of [release, review]) {
+    assert.equal(await toggle.isChecked(), true);
+    assert.equal(await toggle.isDisabled(), true);
+  }
+
+  setFolderPolicies(false);
+  await service.updateWorkspaceSettings({ workspaceId, settings: { taskPrefix: "NEW" }, mergeSettings: true });
+  await directoryEdit(page, "[data-workspace-card-working-directory]", "D:\\revised");
+  await submit.click();
+  await modal.waitFor({ state: "hidden" });
+  assert.equal(store.workspace(workspaceId).settings.releaseWorkflowEnabled, false);
+  assert.notEqual(store.workspace(workspaceId).settings.autoReviewEnabled, true);
+  assert.equal(store.workspace(workspaceId).settings.taskPrefix, "NEW");
+  assert.equal(store.workspace(workspaceId).settings.workingDirectory, "D:\\revised");
+  assert.deepEqual(calls[0], { workspaceId, settings: { workingDirectory: "D:\\revised" }, mergeSettings: true });
+
+  await openWorkspace(page);
+  for (const toggle of [release, review]) {
+    assert.equal(await toggle.isChecked(), false);
+    assert.equal(await toggle.isDisabled(), false);
+  }
+  await modal.getByText("Релизный процесс", { exact: true }).click();
+  await modal.getByText("Авто-ревью", { exact: true }).click();
+  await submit.click();
+  await modal.waitFor({ state: "hidden" });
+  assert.deepEqual(calls[1], {
+    workspaceId, settings: { releaseWorkflowEnabled: true, autoReviewEnabled: true }, mergeSettings: true,
+  });
+  assert.equal(store.workspace(workspaceId).settings.releaseWorkflowEnabled, true);
+  assert.equal(store.workspace(workspaceId).settings.autoReviewEnabled, true);
+  assert.deepEqual(errors, []);
+});
 
 
 for (const scope of ["Workspace", "Stream"]) {

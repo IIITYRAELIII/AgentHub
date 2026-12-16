@@ -6187,20 +6187,18 @@ agentHub.on("workspace:update", ({
   const workspace = (lastSnapshot.workspaces ?? []).find((item) => item.id === workspaceId);
   if (!workspace) throw new Error("Workspace больше не доступен.");
   const edited = (key) => !changed || changed.includes(key);
-  const nextSettings = {
-    ...workspace.settings,
-    ...(edited("workingDirectory") ? { workingDirectory: String(workingDirectory ?? "").trim() } : {}),
-    ...(edited("taskPrefix") ? { taskPrefix: String(taskPrefix ?? "").trim() } : {}),
-    ...(edited("releaseWorkflowEnabled") ? { releaseWorkflowEnabled: releaseWorkflowEnabled === true } : {}),
+  const settings = {
+    ...(edited("workingDirectory") && workingDirectory !== undefined ? { workingDirectory: String(workingDirectory ?? "").trim() } : {}),
+    ...(edited("taskPrefix") && taskPrefix !== undefined ? { taskPrefix: String(taskPrefix ?? "").trim() } : {}),
+    ...(edited("releaseWorkflowEnabled") && releaseWorkflowEnabled !== undefined ? { releaseWorkflowEnabled: releaseWorkflowEnabled === true } : {}),
     ...(edited("autoReviewEnabled") && autoReviewEnabled !== undefined ? { autoReviewEnabled: autoReviewEnabled === true } : {}),
   };
   const moveTarget = folderTarget;
   const folderChanged = folderChangedByUser === true;
-  const settingsChanged = ["workingDirectory", "taskPrefix", "releaseWorkflowEnabled", "autoReviewEnabled"]
-    .some((key) => nextSettings[key] !== workspace.settings?.[key]);
-  if (settingsChanged) {
-    applySnapshot(await control("update-workspace-settings", { workspaceId, settings: nextSettings }));
-    committed?.("workingDirectory", "taskPrefix", "releaseWorkflowEnabled", "autoReviewEnabled");
+  const changedSettings = Object.keys(settings);
+  if (changedSettings.length) {
+    applySnapshot(await control("update-workspace-settings", { workspaceId, settings, mergeSettings: true }));
+    committed?.(...changedSettings);
   }
   if (edited("name") && workspace.kind !== "system" && name !== workspace.name) {
     await commitCatalogChange("rename-workspace", { workspaceId, name, clientTraceId });

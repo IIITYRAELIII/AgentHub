@@ -791,7 +791,7 @@ export class WorkspaceCatalogStore {
     return this.workspace(id);
   }
 
-  updateWorkspaceSettings(workspaceId, settings = {}) {
+  updateWorkspaceSettings(workspaceId, settings = {}, { mergeSettings = false } = {}) {
     return this.#transaction(() => {
       const id = safeIdentifier(workspaceId, "workspace id");
       const current = this.#directWorkspace(id);
@@ -803,7 +803,8 @@ export class WorkspaceCatalogStore {
       const enabled = explicitReleaseWorkflow && !this.#inheritsFolderPolicy(current, "builtin-release-workflow")
         ? releaseWorkflowEnabled(settings)
         : releaseWorkflowEnabled(current.settings);
-      const nextSettings = workspaceSettingsWithReleaseWorkflow(workspaceSettingsWithTaskPrefix(settings), enabled);
+      const values = mergeSettings === true ? { ...current.settings, ...settings } : settings;
+      const nextSettings = workspaceSettingsWithReleaseWorkflow(workspaceSettingsWithTaskPrefix(values), enabled);
       // Membership has its own checked command. A stale full settings form cannot
       // move a Workspace back into a renamed/deleted folder or clear membership.
       if (Object.hasOwn(settings, "catalogFolder")

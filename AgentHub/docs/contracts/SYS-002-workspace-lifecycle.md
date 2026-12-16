@@ -228,7 +228,10 @@ permissions and persistence. See
 - Workspace creation and editing show independent release workflow and
   auto-review switches. The Stream card shows effective release workflow as
   read-only and supports directly enabled auto-review when its scope allows it.
-  Settings updates that omit a direct flag preserve it. Built-in instructions
+  The Workspace card sends only edited settings. The catalog merges those edits
+  into the current direct settings in the write transaction, so inherited
+  display values and changes from another window stay separate. Settings updates
+  that omit a direct flag preserve it. Built-in instructions
   remain separate from authored Workspace rules.
 
 - Workspace and Stream cards use native click and double-click events without a
