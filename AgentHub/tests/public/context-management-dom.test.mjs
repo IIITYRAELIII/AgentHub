@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { previewHubDeveloperInstructions } from "../../src/composition/hub-developer-instructions-composition.mjs";
 import { PreTurnInstructionStore } from "../../src/infrastructure/persistence/pre-turn-instruction-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
-import { launchBrowser, openFixture } from "./composer-production.fixture.mjs";
+import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 async function contextFixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-context-ui-"));
@@ -47,13 +47,13 @@ async function contextFixture(t) {
   };
   const browser = await launchBrowser();
   t.after(() => browser.close());
-  const open = async (mobile, beforeReply) => {
+  const open = async (mobile, beforeReply, fixtureSnapshot) => {
     const page = await browser.newPage({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 },
       isMobile: mobile, hasTouch: mobile,
     });
     page.setDefaultTimeout(7500);
-    const errors = await openFixture(page, { surface: "web", localWeb: true, beforeNavigation: () => (
+    const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot, expectedTaskId: fixtureSnapshot?.tasks[0]?.streamId, beforeNavigation: () => (
       page.route("**/api/control*", async route => {
         const { action, params } = route.request().postDataJSON();
         const handler = handlers[action];
@@ -349,7 +349,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await view.locator("[data-context-library-section] > summary").click();
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
-    ["Релизный процесс", "Авто-ревью", "Релиз-менеджер", "Тим-лид", "Формат"]);
+    ["Релизный процесс", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид", "Формат"]);
   await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
   const editor = view.locator("[data-context-shared]");
   const parentOnly = editor.getByRole("switch", { name: "Только для Workspace/папки" });
@@ -357,6 +357,24 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.equal(await parentOnly.isChecked(), true);
   assert.equal(await parentOnly.isDisabled(), true);
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor();
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 850 });
+    const layout = await editor.evaluate(form => {
+      const bounds = element => element.getBoundingClientRect();
+      const name = bounds(form.elements.name);
+      const buttons = [...form.querySelectorAll("button")].map(bounds);
+      const switches = [...form.querySelectorAll(".setting-switch")].map(bounds);
+      const content = bounds(form.elements.content);
+      return {
+        toolbar: buttons.every(button => button.left >= name.right && button.top < name.bottom && button.bottom > name.top),
+        switches: switches.length === 2 && switches[0].top === switches[1].top && switches[0].right <= switches[1].left
+          && switches[0].top >= Math.max(...buttons.map(button => button.bottom)) && switches.every(control => control.bottom <= content.top),
+        fits: form.scrollWidth <= form.clientWidth,
+      };
+    });
+    assert.deepEqual(layout, { toolbar: true, switches: true, fits: true }, `rule editor at ${width}px`);
+  }
+  await page.setViewportSize({ width: 1280, height: 850 });
   await library.getByRole("button", { name: "Формат", exact: true }).click();
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor({ state: "hidden" });
   const confirmation = view.getByRole("dialog", { name: "Правило подключено к другим объектам" });
@@ -372,5 +390,100 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.equal(store.contextSharedRule(ruleId).scope, "workspace");
   assert.deepEqual(store.contextRuleTarget({ scopeType: "stream", scopeId: stream.id }).target.links, []);
   assert.equal(store.contextRuleTarget({ scopeType: "folder", scopeId: folder.id }).target.links[0].id, ruleId);
+  assert.deepEqual(errors, []);
+});
+
+test("rule cards group controls and save direct links at each available level", { timeout: 30_000 }, async t => {
+  const { open, store, folder, stream } = await contextFixture(t);
+  const ruleId = "one-c-work";
+  const workspaceId = stream.workspaceId;
+  const folderLink = { scopeType: "folder", scopeId: folder.id, ruleId };
+  const workspaceLink = { scopeType: "workspace", scopeId: workspaceId, ruleId };
+  const streamLink = { scopeType: "stream", scopeId: stream.id, ruleId };
+  store.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "1C work", content: "Правило 1С" });
+  store.saveContextSharedRule({ ruleId: "stream-only", expectedRevision: 0, name: "Только в потоке", content: "Поток", scope: "stream" });
+  store.setContextRuleLink({ ...folderLink, enabled: true });
+  const currentWorkspace = store.workspace(workspaceId);
+  const fixture = snapshot();
+  const fixtureStream = { ...fixture.workspaces[0].streams[0], id: stream.id, name: stream.name, displayName: stream.name };
+  fixture.workspaces = [{ ...currentWorkspace, streams: [fixtureStream] }];
+  fixture.tasks = [{ ...fixture.tasks[0], streamId: stream.id, streamName: stream.name, workspaceId, workspaceName: currentWorkspace.name }];
+  fixture.selected.streamId = stream.id;
+  const { page, errors } = await open(false, undefined, fixture);
+
+  const workspaceCard = page.locator("[data-workspace-card-modal]");
+  const streamCard = page.locator("[data-dialog-settings]");
+  const streamToggle = page.locator("[data-dialog-settings-toggle]");
+  const workspaceRules = workspaceCard.getByRole("group", { name: "Правила", exact: true });
+  const openWorkspace = async () => {
+    await streamToggle.click();
+    await streamCard.locator("[data-stream-card-workspace]").click();
+    await workspaceCard.waitFor();
+  };
+  const streamRules = streamCard.getByRole("group", { name: "Правила", exact: true });
+  const workspaceRule = workspaceRules.getByRole("switch", { name: "1C work" });
+  const streamRule = streamRules.getByRole("switch", { name: "1C work" });
+  const cancel = card => card.getByRole("button", { name: "Отмена", exact: true }).click();
+  const save = async card => {
+    await card.getByRole("button", { name: "Сохранить", exact: true }).click();
+    await card.waitFor({ state: "hidden" });
+  };
+  const change = rules => rules.getByText("1C work", { exact: true }).click();
+  const checkPlacement = async rules => {
+    const group = rules.getByRole("group", { name: "Подключённые правила" });
+    const own = await rules.getByRole("textbox", { name: /^Собственные правила/u }).boundingBox();
+    assert.ok((await group.boundingBox()).y >= own.y + own.height);
+    await group.getByRole("switch", { name: "Релизный процесс" }).waitFor();
+    await group.getByRole("switch", { name: "Авто-ревью" }).waitFor();
+  };
+
+  await openWorkspace();
+  await workspaceRule.waitFor();
+  await checkPlacement(workspaceRules);
+  assert.equal(await workspaceRule.isChecked(), true);
+  assert.equal(await workspaceRule.isDisabled(), true);
+  assert.equal(await workspaceRules.getByRole("switch", { name: "Только в потоке" }).count(), 0);
+  await cancel(workspaceCard);
+
+  await streamToggle.click();
+  await streamRule.waitFor();
+  await checkPlacement(streamRules);
+  assert.equal(await streamRule.isChecked(), true);
+  assert.equal(await streamRule.isDisabled(), true);
+  assert.equal(await streamRules.getByRole("switch", { name: "Только в потоке" }).count(), 1);
+  await cancel(streamCard);
+
+  store.setContextRuleLink({ ...folderLink, enabled: false });
+  await openWorkspace();
+  await workspaceRule.waitFor();
+  assert.equal(await workspaceRule.isChecked(), false);
+  assert.equal(await workspaceRule.isEnabled(), true);
+  await change(workspaceRules);
+  assert.equal(store.contextRuleTarget(workspaceLink).target.links.length, 0);
+  await save(workspaceCard);
+  assert.equal(store.contextRuleTarget(workspaceLink).target.links[0].id, ruleId);
+
+  await streamToggle.click();
+  await streamRule.waitFor();
+  assert.equal(await streamRule.isChecked(), true);
+  assert.equal(await streamRule.isDisabled(), true);
+  await cancel(streamCard);
+
+  await openWorkspace();
+  await workspaceRule.waitFor();
+  await change(workspaceRules);
+  await save(workspaceCard);
+  await streamToggle.click();
+  await streamRule.waitFor();
+  assert.equal(await streamRule.isChecked(), false);
+  assert.equal(await streamRule.isEnabled(), true);
+  await change(streamRules);
+  await cancel(streamCard);
+  assert.equal(store.contextRuleTarget(streamLink).target.links.length, 0);
+  await streamToggle.click();
+  await streamRule.waitFor();
+  await change(streamRules);
+  await save(streamCard);
+  assert.equal(store.contextRuleTarget(streamLink).target.links[0].id, ruleId);
   assert.deepEqual(errors, []);
 });

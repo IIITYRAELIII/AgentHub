@@ -585,11 +585,11 @@
       nameLabel.append(node("span","Наименование"),name); commentLabel.append(node("span","Комментарий"),comment);
       const summary = node("p","",{ hidden: "" }), helper = node("p","",{ hidden: "" });
       const error = node("p","",{ role: "alert", "aria-atomic": "true", class: "folder-catalog-alert", hidden: "" });
-      const fields = node("fieldset", "", { class: "folder-rule-fields", hidden: "", "data-folder-rules": "" });
+      const fields = node("fieldset", "", { class: "settings-rule-fields", hidden: "", "data-folder-rules": "" });
       const rulesLabel = node("label");
       const rulesInput = node("textarea", "", { rows: "4", "data-folder-edit-rules": "", spellcheck: "false" });
       rulesLabel.append(node("span", "Собственные правила"), rulesInput);
-      const links = node("div", "", { class: "folder-rule-links", role: "group", "aria-label": "Подключённые правила" });
+      const links = node("div", "", { class: "settings-rule-links", role: "group", "aria-label": "Подключённые правила" });
       const empty = node("p", "Общих правил пока нет.");
       fields.append(node("legend", "Правила"), rulesLabel, node("p", "Подключённые правила"), links, empty);
       content.append(nameLabel,commentLabel,error,summary,helper,fields);

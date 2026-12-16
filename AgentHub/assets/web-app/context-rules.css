@@ -142,8 +142,30 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
 }
 .context-rules-view .context-guide-section input:disabled { cursor: default; }
 .context-guide-section[data-section-disabled] summary { color: var(--text-muted); }
-.context-policy-switches { display: grid; gap: 0.55rem; margin: 0.9rem 0; }
-.context-rules-view .context-policy-switches .setting-switch { display: flex; }
+.context-shared-head {
+  align-items: end;
+  display: flex;
+  gap: 0.45rem;
+  margin-top: 0.65rem;
+}
+.context-shared-head > label { flex: 1 1 auto; min-width: 0; }
+.context-shared-actions { display: flex; gap: 0.25rem; max-width: 76%; }
+.context-shared-actions .chip-button {
+  justify-content: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding-inline: clamp(0.25rem, 1vw, 0.72rem);
+  text-align: center;
+  white-space: normal;
+}
+.context-policy-switches { display: flex; gap: 0.75rem; margin: 0.75rem 0; }
+.context-rules-view .context-policy-switches .setting-switch {
+  display: flex;
+  gap: 0.4rem;
+  justify-content: flex-start;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .context-rules-view .context-rules-list .setting-switch { display: flex; }
 .context-policy-switches .switch-track { flex: 0 0 var(--switch-track-width); }
 .context-rule-confirm { color: var(--text); width: min(32rem, calc(100% - 2rem)); max-height: 80dvh; }
@@ -157,3 +179,23 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   .context-rules-preview .context-rules-inline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .context-rules-preview .context-rules-inline button { justify-self: start; }
 }
+
+.settings-rule-fields {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 0;
+  min-width: 0;
+  padding: 0.55rem 0 0;
+}
+.settings-rule-fields legend { color: var(--text); font-weight: 600; padding-inline-end: 0.5rem; }
+.settings-rule-fields p { color: var(--text-soft); margin: 0.7rem 0 0.35rem; }
+.settings-rule-links, .settings-card-rule-links:not([hidden]) {
+  display: grid;
+  gap: 0.15rem;
+}
+.settings-rule-links .setting-switch {
+  display: flex;
+  min-height: 2rem;
+  overflow-wrap: anywhere;
+}
+.settings-rule-links .workspace-task-workflow-setting:not([hidden]) { min-height: 2rem; }

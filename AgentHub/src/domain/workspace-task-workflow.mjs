@@ -88,8 +88,8 @@ export function workspaceSettingsWithReleaseWorkflow(settings, enabled = false) 
 export const CONTEXT_POLICY_RULES = Object.freeze([
   { id: "builtin-release-workflow", setting: RELEASE_WORKFLOW_SETTING, name: "Релизный процесс", content: RELEASE_WORKFLOW_DEVELOPER_RULES, scope: "workspace", scopeLocked: true },
   { id: "builtin-auto-review", setting: "autoReviewEnabled", name: "Авто-ревью", content: AUTO_REVIEW_DEVELOPER_RULES, scope: "all", scopeLocked: false },
-  { id: "builtin-release-manager", setting: "releaseManager", name: "Релиз-менеджер", content: RELEASE_MANAGER_RELEASE_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
-  { id: "builtin-team-lead", setting: "teamLead", name: "Тим-лид", content: TEAM_LEAD_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
+  { id: "builtin-release-manager", setting: "releaseManager", name: "Роль: Релиз-менеджер", content: RELEASE_MANAGER_RELEASE_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
+  { id: "builtin-team-lead", setting: "teamLead", name: "Роль: Тим-лид", content: TEAM_LEAD_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
 ]);
 
 export function contextRuleAllowsScope(scope, scopeType) {

@@ -310,7 +310,6 @@ const dialogStreamTaskAcceptance = document.querySelector("[data-dialog-stream-t
 const dialogStreamTeamLead = document.querySelector("[data-dialog-stream-team-lead]");
 const dialogReleaseWorkflow = document.querySelector("[data-dialog-release-workflow]");
 const dialogAutoReview = document.querySelector("[data-dialog-auto-review]");
-const dialogStreamTeamLeadTooltip = document.querySelector("[data-stream-team-lead-tooltip]");
 const dialogStreamQuickMessagesEntry = document.querySelector("[data-dialog-stream-quick-messages-entry]");
 const dialogStreamQuickMessagesCount = document.querySelector("[data-dialog-stream-quick-messages-count]");
 const streamCardPin = document.querySelector("[data-stream-card-pin]");
@@ -350,7 +349,6 @@ const annotationsBox = document.querySelector("[data-annotations]");
 const attachmentsBox = document.querySelector("[data-attachments]");
 const TaskReferences = window.AgentHubTaskReferences;
 const streamRoleSettings = window.AgentHubStreamRoleSettings;
-streamRoleSettings?.renderTeamLeadTooltip(dialogStreamTeamLeadTooltip);
 const annotationContextMenu = document.querySelector("[data-annotation-context-menu]");
 const resourceContextMenu = document.querySelector("[data-resource-context-menu]");
 // Theme panels may clip their children (for example Lake uses overflow:hidden
@@ -6049,9 +6047,10 @@ function openWorkspaceCard(workspaceId) {
       ? "Сначала завершите активные ходы в этом Workspace"
       : "Переместить Workspace в бессрочный архив";
   }
-  workspaceCardDraft = { initial: readWorkspaceCard() };
+  workspaceCardDraft = { initial: readWorkspaceCard(), ruleLinks: new Map() };
   workspaceCardModal.querySelector("[data-settings-save-error]").hidden = true;
   workspaceCardModal.showModal();
+  emitIntent("context-card:open", { scopeType: "workspace", scopeId: workspaceCardId, ruleLinks: workspaceCardDraft.ruleLinks });
   (workspaceCardName.disabled ? workspaceCardComment : workspaceCardName).focus();
 }
 
@@ -6075,9 +6074,10 @@ function openNewWorkspaceCard() {
   updateAgentRulesLimit(workspaceCardRules, workspaceCardRulesCount);
   renderWorkspaceCardQuickMessages("");
   if (workspaceCardArchive) workspaceCardArchive.hidden = true;
-  workspaceCardDraft = { initial: readWorkspaceCard() };
+  workspaceCardDraft = { initial: readWorkspaceCard(), ruleLinks: new Map() };
   workspaceCardModal.querySelector("[data-settings-save-error]").hidden = true;
   workspaceCardModal.showModal();
+  emitIntent("context-card:open", { scopeType: "workspace" });
   workspaceCardName.focus();
 }
 
@@ -13186,7 +13186,7 @@ function setDialogSettingsOpen(open) {
         rules: agentRulesText(task.streamDeveloperRules ?? task.streamRules),
         settings: task.draftStream ? { provider: task.provider, ...task.streamSettings } : { ...task.streamSettings },
       };
-      streamCardDraft = { streamId: task.streamId, initial, values: { ...initial, settings: { ...initial.settings } } };
+      streamCardDraft = { streamId: task.streamId, initial, values: { ...initial, settings: { ...initial.settings } }, ruleLinks: new Map() };
       dialogSettings.querySelector("[data-settings-save-error]").hidden = true;
     }
     renderDialogSettings();
@@ -13196,7 +13196,10 @@ function setDialogSettingsOpen(open) {
       emit("opencode:models", { settingsStreamId: task.streamId, clientTraceId, started: trace.now() }, clientTraceId);
     }
     dialogSettings.hidden = false;
-    if (!dialogSettings.open) dialogSettings.showModal();
+    if (!dialogSettings.open) {
+      dialogSettings.showModal();
+      emitIntent("context-card:open", { scopeType: "stream", scopeId: streamCardDraft?.streamId, ruleLinks: streamCardDraft?.ruleLinks });
+    }
     dialogStreamName?.focus();
     dialogStreamName?.select();
     return;
@@ -13244,9 +13247,20 @@ function requestStreamCardClose() {
     saveStreamCard, () => setDialogSettingsOpen(false), { newStream });
 }
 
+function changedCardRuleLinks(draft) {
+  return [...(draft.ruleLinks ?? [])].flatMap(([ruleId, { initial, enabled }]) =>
+    initial === enabled ? [] : [{ ruleId, enabled }]);
+}
+
+function commitCardRuleLink(draft, ruleId, enabled) {
+  draft.ruleLinks.get(ruleId).initial = enabled;
+}
+
 function streamCardChanges(draft) {
   const { initial, values } = draft;
   const changes = {};
+  const ruleLinks = changedCardRuleLinks(draft);
+  if (ruleLinks.length) changes.ruleLinks = ruleLinks;
   if (values.name.trim() !== initial.name) changes.name = values.name.trim();
   if (values.rules !== initial.rules) changes.rules = values.rules;
   const editedSettings = { ...values.settings };
@@ -13284,6 +13298,7 @@ function saveStreamCard() {
   if (!Object.keys(changes).length) return setDialogSettingsOpen(false);
   saveSettingsCard(draft, dialogSettings, "stream:save-card", {
     streamId: draft.streamId, ...changes,
+    linkCommitted: (ruleId, enabled) => commitCardRuleLink(draft, ruleId, enabled),
     committed: (key) => {
       if (key === "settings") Object.assign(draft.initial.settings, changes.settings);
       else draft.initial[key] = changes[key];
@@ -13550,7 +13565,7 @@ function readWorkspaceCard() {
 
 function requestWorkspaceCardClose() {
   if (!workspaceCardDraft || workspaceCardDraft.saving) return;
-  requestSettingsClose(!sameData(readWorkspaceCard(), workspaceCardDraft.initial),
+  requestSettingsClose(!sameData(readWorkspaceCard(), workspaceCardDraft.initial) || changedCardRuleLinks(workspaceCardDraft).length > 0,
     () => workspaceCardForm.requestSubmit(), closeWorkspaceCard);
 }
 
@@ -13572,6 +13587,8 @@ workspaceCardForm?.addEventListener("submit", (event) => {
     workspaceId,
     folderTarget: workspaceCardFolderTarget(),
     sourceFolderId: workspaceCardFolder?.dataset.sourceFolderId || null,
+    ruleLinks: changedCardRuleLinks(draft),
+    linkCommitted: (ruleId, enabled) => commitCardRuleLink(draft, ruleId, enabled),
     folderChangedByUser: values.folderName !== draft.initial.folderName,
     beforeColumnId: creating && dashboardColumnOrder().includes("notes") ? "notes" : null,
     changed: creating ? null : Object.keys(values).filter((key) => !Object.is(values[key], draft.initial[key])),
@@ -14086,8 +14103,8 @@ function renderDialogSettings() {
   dialogAutoReview.closest("[data-dialog-auto-review-field]").hidden = !autoInherited && !autoInScope;
   contextSwitchName(dialogReleaseWorkflow, policyRules?.releaseWorkflowEnabled?.name, "Релизный процесс");
   contextSwitchName(dialogAutoReview, policyRules?.autoReviewEnabled?.name, "Авто-ревью");
-  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "Релиз-менеджер");
-  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "Тим-лид");
+  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "Роль: Релиз-менеджер");
+  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "Роль: Тим-лид");
   const pinned = window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, streamId);
   if (streamCardPin) {
     streamCardPin.textContent = window.AgentHubStreamTabs.pinnedStreamActionLabel(pinned);
