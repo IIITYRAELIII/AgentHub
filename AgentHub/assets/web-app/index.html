@@ -2068,12 +2068,16 @@
           <section class="server-card" data-context-shared-card aria-labelledby="context-shared-title" hidden>
             <h2 id="context-shared-title" data-context-shared-title>Правило</h2>
             <form data-context-shared>
-              <label>Название
-                <input name="name" required maxlength="160">
-              </label>
-              <label>Текст правила
-                <textarea class="root-agents-input" name="content" required spellcheck="false"></textarea>
-              </label>
+              <div class="context-shared-head">
+                <label>Название
+                  <input name="name" required maxlength="160">
+                </label>
+                <div class="context-shared-actions">
+                  <button type="submit" class="chip-button">Сохранить</button>
+                  <button type="button" class="chip-button ghost" data-context-discard>Перечитать</button>
+                  <button type="button" class="chip-button ghost" data-context-restore hidden>Восстановить стандартное правило</button>
+                </div>
+              </div>
               <div class="context-policy-switches">
                 <label class="setting-switch">
                   <input type="checkbox" role="switch" name="workspaceOnly">
@@ -2086,9 +2090,9 @@
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
               </div>
-              <button type="submit" class="chip-button">Сохранить</button>
-              <button type="button" class="chip-button ghost" data-context-discard>Перечитать</button>
-              <button type="button" class="chip-button ghost" data-context-restore hidden>Восстановить стандартное правило</button>
+              <label>Текст правила
+                <textarea class="root-agents-input" name="content" required spellcheck="false"></textarea>
+              </label>
             </form>
           </section>
         </div>

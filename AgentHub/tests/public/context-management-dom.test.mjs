@@ -349,7 +349,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await view.locator("[data-context-library-section] > summary").click();
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
-    ["Релизный процесс", "Авто-ревью", "Релиз-менеджер", "Тим-лид", "Формат"]);
+    ["Релизный процесс", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид", "Формат"]);
   await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
   const editor = view.locator("[data-context-shared]");
   const parentOnly = editor.getByRole("switch", { name: "Только для Workspace/папки" });
@@ -357,6 +357,24 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.equal(await parentOnly.isChecked(), true);
   assert.equal(await parentOnly.isDisabled(), true);
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor();
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 850 });
+    const layout = await editor.evaluate(form => {
+      const bounds = element => element.getBoundingClientRect();
+      const name = bounds(form.elements.name);
+      const buttons = [...form.querySelectorAll("button")].map(bounds);
+      const switches = [...form.querySelectorAll(".setting-switch")].map(bounds);
+      const content = bounds(form.elements.content);
+      return {
+        toolbar: buttons.every(button => button.left >= name.right && button.top < name.bottom && button.bottom > name.top),
+        switches: switches.length === 2 && switches[0].top === switches[1].top && switches[0].right <= switches[1].left
+          && switches[0].top >= Math.max(...buttons.map(button => button.bottom)) && switches.every(control => control.bottom <= content.top),
+        fits: form.scrollWidth <= form.clientWidth,
+      };
+    });
+    assert.deepEqual(layout, { toolbar: true, switches: true, fits: true }, `rule editor at ${width}px`);
+  }
+  await page.setViewportSize({ width: 1280, height: 850 });
   await library.getByRole("button", { name: "Формат", exact: true }).click();
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor({ state: "hidden" });
   const confirmation = view.getByRole("dialog", { name: "Правило подключено к другим объектам" });

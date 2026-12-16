@@ -87,6 +87,15 @@ export function configureWorkspaceContextRules(database) {
     INSERT OR IGNORE INTO hub_context_shared_rules(id, revision, name, content, scope) VALUES (?, 1, ?, ?, ?)
   `);
   for (const policy of CONTEXT_POLICY_RULES) provision.run(policy.id, policy.name, policy.content, policy.scope);
+
+  const migration = "context_role_names_v1";
+  if (!database.prepare("SELECT 1 FROM hub_workspace_catalog_meta WHERE key=?").get(migration)) {
+    const rename = database.prepare(
+      "UPDATE hub_context_shared_rules SET name=?, revision=revision+1 WHERE id=? AND name=?");
+    rename.run(policyById.get("builtin-release-manager").name, "builtin-release-manager", "Релиз-менеджер");
+    rename.run(policyById.get("builtin-team-lead").name, "builtin-team-lead", "Тим-лид");
+    database.prepare("INSERT INTO hub_workspace_catalog_meta(key,value) VALUES (?, 'completed')").run(migration);
+  }
 }
 
 // Uses the Workspace catalog connection and transaction owner.

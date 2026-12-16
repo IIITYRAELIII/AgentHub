@@ -189,7 +189,7 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   assert.match((await preview(stream.id)).content, /Особое правило тим-лида/u);
   await assert.rejects(catalog.saveContextSharedRule({ ruleId: team, expectedRevision: 2, scope: "all", name: "Координатор", content: "Текст" }), /нельзя/u);
   await catalog.saveContextSharedRule({ ruleId: team, expectedRevision: 2, restore: true });
-  assert.equal(catalog.contextSharedRule(team).name, "Тим-лид");
+  assert.equal(catalog.contextSharedRule(team).name, "Роль: Тим-лид");
   assert.doesNotMatch((await preview(stream.id)).content, /Особое правило тим-лида/u);
   assert.equal((await preview(stream.id)).content.split(AUTO_REVIEW_DEVELOPER_RULES).length, 2);
 
@@ -226,4 +226,45 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   await catalog.setContextRuleLink({ ...parent, ruleId: release, enabled: false });
   assert.equal(upgraded.workspace(workspace.id).settings.releaseWorkflowEnabled, false);
   assert.equal(upgraded.workspace(workspace.id).settings.workingDirectory, "D:/example");
+});
+
+test("retained role rules get the new standard names without losing customizations", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-role-names-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const store = new WorkspaceCatalogStore({ databaseFile });
+  t.after(async () => {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const manager = "builtin-release-manager";
+  const lead = "builtin-team-lead";
+  await store.load();
+  const workspace = store.createWorkspace({ name: "Проект" });
+  const stream = store.createStream({ workspaceId: workspace.id, name: "Релиз" });
+  const scope = { scopeType: "stream", scopeId: stream.id };
+  store.setContextRuleLink({ ...scope, ruleId: manager, enabled: true });
+  store.close();
+
+  const legacy = new DatabaseSync(databaseFile);
+  legacy.exec(`
+    DELETE FROM hub_workspace_catalog_meta WHERE key='context_role_names_v1';
+    UPDATE hub_context_shared_rules SET name='Релиз-менеджер', revision=4, content='Свой текст'
+      WHERE id='builtin-release-manager';
+    UPDATE hub_context_shared_rules SET name='Координатор', revision=3 WHERE id='builtin-team-lead';
+  `);
+  legacy.close();
+
+  await store.load();
+  const migrated = store.contextSharedRule(manager);
+  assert.equal(migrated.name, "Роль: Релиз-менеджер");
+  assert.equal(migrated.content, "Свой текст");
+  assert.equal(migrated.revision, 5);
+  assert.equal(store.contextSharedRule(lead).name, "Координатор");
+  assert.equal(store.contextSharedRule(lead).revision, 3);
+  assert.equal(store.contextRuleTarget(scope).target.policies.find(rule => rule.id === manager).enabled, true);
+
+  store.saveContextSharedRule({ ruleId: manager, expectedRevision: 5, name: "Релиз-менеджер", content: migrated.content });
+  store.close();
+  await store.load();
+  assert.equal(store.contextSharedRule(manager).name, "Релиз-менеджер");
 });
