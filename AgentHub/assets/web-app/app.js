@@ -8466,7 +8466,7 @@ function chatResultRows(messages, task, seenMessages) {
     const day = timestamp ? chatResultDateFormat.format(time) : "Дата неизвестна";
     const clock = timestamp ? chatResultTimeFormat.format(time) : "—";
     for (const link of body.querySelectorAll("a[data-hub-result]")) {
-      link.title = link.textContent;
+      if (!link.dataset.agentHubLocalLink) link.title = link.textContent;
       const sourceLink = el("a", { href, "data-agent-hub-turn-link": "", "data-chat-result-source": "",
         "aria-label": timestamp ? `${day} ${clock}` : "Время неизвестно" }, [
         timestamp ? el("time", { datetime: timestamp, text: clock }) : clock,
@@ -8582,6 +8582,7 @@ function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
   const resolved = resourceInteractions.resolveFileReference(raw, fileContext, options);
   if (!resolved?.localPath) return null;
   return {
+    absolutePath: resolved.absolutePath,
     candidates: resolved.candidates,
     href: vscodeMode || surface !== "desktop" ? "#" : resourceInteractions.vscodeFileHref(resolved.localPath),
     localPath: resolved.localPath,
@@ -8683,7 +8684,7 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
     href: targetLink.href,
     target: sameTab || targetLink.turnLink ? null : "_blank",
     rel: sameTab || targetLink.turnLink ? null : "noopener noreferrer",
-    title: linkTitle,
+    title: result && targetLink.absolutePath ? targetLink.absolutePath : linkTitle,
   });
   if (result) {
     link.dataset.hubResult = "";
