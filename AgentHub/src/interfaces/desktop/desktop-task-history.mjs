@@ -474,7 +474,7 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
       return taskSyncStore.historyTurn({ ...identity, requireUnique: false }) ? null : recovered;
     },
     readIndexedResultSource(identity) {
-      const message = taskSyncStore.searchMessage(identity);
+      const message = taskSyncStore.searchMessage({ ...identity, historyOnly: true });
       return message?.role === "agent" ? message.text : null;
     },
     async waitForHistoryRecovery(references) {

@@ -47,7 +47,7 @@ test("result history pages hydrate only marked answer candidates across retained
     catalog: { entries: () => [current, task], threadsForStream: () => [task, current] },
     historyReader: {
       readPage: (references, options) => f.store.readHistoryPage(references, options),
-      indexedResultSource: identity => f.store.searchMessage(identity)?.text,
+      indexedResultSource: createDesktopHistoryProjection({ taskSyncStore: f.store }).readIndexedResultSource,
     },
     runs: { forTask: () => null },
     historyMerger: { mergeActive() {}, mergeCompleted() {} },
@@ -72,6 +72,58 @@ test("result history pages hydrate only marked answer candidates across retained
   assert.equal(chunk.text, older.messages[2].text.slice(209_998));
   t.diagnostic(readTimes.filter(([stage]) => ["history-fallback-query", "history-hydrate-rows"].includes(stage))
     .map(([stage, ms]) => `${stage} ${ms.toFixed(2)} ms`).join(", "));
+});
+
+test("result history excludes older journal links when the current answer has no link", async t => {
+  const short = legacyTurn("revised-report", "01");
+  short.messages.pop();
+  short.answer = "Готово.";
+  const exactLimit = legacyTurn("revised-long-report", "02");
+  exactLimit.messages.pop();
+  exactLimit.answer = "x".repeat(40_000);
+  const turns = [short, exactLimit];
+  const f = await fixture(t, [[task, turns]], []);
+  const journal = new JournalDatabase(f.options.databaseFile);
+  const oldLink = '\n\n[Старый файл](/D:/old.txt "hub-result")';
+  try {
+    await journal.upsertRecords(turns.map(turn => ({
+      ...task, taskThreadId: task.threadId, turnId: turn.id, projectRoot: "D:/repo",
+      status: "completed", startedAt: turn.startedAt, completedAt: turn.startedAt, body: turn.answer + oldLink,
+    })));
+  } finally {
+    await journal.close();
+  }
+  await f.reopen();
+  const db = new DatabaseSync(f.options.databaseFile, { readOnly: true });
+  try {
+    const rows = db.prepare(`
+      SELECT source, message_text FROM task_message_search_documents
+      WHERE turn_id = ? AND role = 'agent' ORDER BY source
+    `);
+    for (const turn of turns) {
+      assert.deepEqual(rows.all(turn.id).map(row => [row.source, row.message_text]), [
+        ["history", turn.answer], ["journal", turn.answer + oldLink],
+      ]);
+    }
+  } finally {
+    db.close();
+  }
+  const binding = { ...task, streamId: "result-stream" };
+  const projection = createDesktopHistoryProjection({ taskSyncStore: f.store });
+  const history = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => null },
+    catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+    historyReader: {
+      readPage: (references, options) => f.store.readHistoryPage(references, options),
+      indexedResultSource: projection.readIndexedResultSource,
+    },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive() {}, mergeCompleted() {} },
+    responseBudget: { fit: payload => payload },
+  });
+  const params = { ...binding, includeActive: false };
+  assert.deepEqual((await history(params)).items.map(turn => turn.answer), turns.map(turn => turn.answer));
+  assert.deepEqual((await history({ ...params, resultSources: true })).items, []);
 });
 
 function legacyTurn(id, minute = "00") {

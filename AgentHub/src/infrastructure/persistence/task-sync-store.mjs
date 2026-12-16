@@ -39,6 +39,7 @@ const SEARCH_BACKFILL_VERSION = "5";
 const TERMINAL_HISTORY_BACKFILL_VERSION = "4";
 const TERMINAL_USER_RECOVERY_VERSION = 3;
 const DEFAULT_HISTORY_LIMIT = 50;
+const STORED_HISTORY_ANSWER_CHARS = 40_000;
 const DEFAULT_RUNNING_FRESHNESS_MS = 10 * 60 * 1000;
 const DEFAULT_TASK_LIMIT = 1_000;
 const TERMINAL_IDENTITY_RECOVERY_LIMIT = 200;
@@ -239,7 +240,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         prompt: cleanText(item?.prompt, 12_000),
         ...(promptAuthor ? { promptAuthor } : {}),
         ...(promptOrigin ? { promptOrigin } : {}),
-        answer: cleanText(item?.answer, 40_000),
+        answer: cleanText(item?.answer, STORED_HISTORY_ANSWER_CHARS),
         status: cleanText(item?.status, 40),
         active: item?.active === true,
         completed: item?.completed === true,
@@ -270,7 +271,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         .slice(-100)
         .flatMap((message) => {
           const role = cleanText(message?.role, 20);
-          const text = cleanText(message?.text, role === "agent" ? 40_000 : 12_000);
+          const text = cleanText(message?.text, role === "agent" ? STORED_HISTORY_ANSWER_CHARS : 12_000);
           if (!["user", "agent"].includes(role)) return [];
           const attachments = cleanAttachments(message?.attachments);
           if (!text && (role !== "user" || !attachments.length)) return [];
@@ -1911,7 +1912,7 @@ export class LocalTaskSyncStore {
       return {
         ...turn,
         prompt: cleanText(record.prompt, 12_000) || turn.prompt,
-        answer: turn.answer || cleanText(record.body ?? record.text, 40_000),
+        answer: turn.answer || cleanText(record.body ?? record.text, STORED_HISTORY_ANSWER_CHARS),
         status: (turn.terminalRevision || turn.completedAtRevision) && turn.completed ? turn.status : cleanText(record.status, 40),
         active: false,
         completed: true,
@@ -3043,10 +3044,11 @@ export class LocalTaskSyncStore {
     };
   }
 
-  searchMessage({ provider, threadId, turnId, itemId, durableIdentity = null } = {}) {
+  searchMessage({ provider, threadId, turnId, itemId, durableIdentity = null, historyOnly = false } = {}) {
     const row = this.#database.prepare(`
       SELECT * FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
+      ${historyOnly ? "AND source = 'history'" : ""}
       ORDER BY source = 'history' DESC LIMIT 1
     `).get(
       cleanText(provider, 20).toLowerCase(),
@@ -3437,7 +3439,8 @@ export class LocalTaskSyncStore {
       JOIN task_message_search_documents documents ON documents.id = task_message_search_fts.rowid
       JOIN selected_threads USING (provider, thread_id)
       WHERE task_message_search_fts MATCH 'message_text : "hub-result"'
-        AND documents.role = 'agent' AND instr(documents.message_text, '"hub-result"') > 0
+        AND documents.source = 'history' AND documents.role = 'agent'
+        AND instr(documents.message_text, '"hub-result"') > 0
     ), result_turns AS MATERIALIZED (
       SELECT visible.* FROM visible_turns visible
       JOIN task_read_model_turns turns USING (provider, thread_id, position)
@@ -3482,21 +3485,28 @@ export class LocalTaskSyncStore {
     const read = this.#database.prepare(`
       SELECT item_id, message_text FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND role = 'agent'
-        AND instr(message_text, '"hub-result"') > 0
-      ORDER BY source = 'history' DESC
+        AND source = 'history'
     `);
     for (const { provider, threadId, turn } of items) {
+      const agentMessages = turn.messages.filter(message => message.role === "agent");
+      if (turn.answer.length !== STORED_HISTORY_ANSWER_CHARS
+        && !agentMessages.some(message => message.text.length === STORED_HISTORY_ANSWER_CHARS)) continue;
       const sources = new Map();
       for (const row of read.all(provider, threadId, turn.id)) {
         if (!sources.has(row.item_id)) sources.set(row.item_id, row.message_text);
+        else if (sources.get(row.item_id) !== row.message_text) sources.set(row.item_id, null);
       }
       const completeText = (prefix, itemId) => {
         const text = sources.get(itemId);
-        return prefix && text?.startsWith(prefix) ? text : prefix;
+        // The history writer indexes the full answer and stores this exact
+        // projection in the same transaction. A journal copy can be older.
+        return prefix.length === STORED_HISTORY_ANSWER_CHARS
+          && text?.length > STORED_HISTORY_ANSWER_CHARS && text.includes('"hub-result"')
+          && cleanText(text, STORED_HISTORY_ANSWER_CHARS) === prefix ? text : prefix;
       };
       turn.answer = completeText(turn.answer, `${turn.id}:answer`);
-      for (const message of turn.messages) {
-        if (message.role === "agent") message.text = completeText(message.text, message.itemId);
+      for (const message of agentMessages) {
+        message.text = completeText(message.text, message.itemId);
       }
     }
   }

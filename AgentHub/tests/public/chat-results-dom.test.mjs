@@ -182,6 +182,20 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   const results = page => page.getByRole("region", { name: "Результаты", exact: true });
   const links = page => results(page).locator("[data-chat-result] a[data-hub-result]");
   const headings = page => results(page).locator(".chat-results-day");
+  const checkPanelTop = async page => {
+    const top = await results(page).evaluate(panel => {
+      const header = panel.ownerDocument.querySelector("[data-stream-chat-header]");
+      const style = getComputedStyle(panel);
+      return {
+        corners: [style.borderTopLeftRadius, style.borderTopRightRadius],
+        border: style.borderTopWidth,
+        gap: panel.getBoundingClientRect().top - header.getBoundingClientRect().bottom,
+      };
+    });
+    assert.deepEqual(top.corners, ["0px", "0px"]);
+    assert.equal(top.border, "0px");
+    assert.ok(Math.abs(top.gap) < 2);
+  };
   const count = (page, expected) => page.waitForFunction(expected => (
     document.querySelectorAll("[data-chat-result]").length === expected
   ), expected);
@@ -203,6 +217,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.equal(await page.locator('[data-chat-log] [data-item-id="answer-3"]').count(), 0);
       await toggle.click();
       await count(page, 7);
+      await checkPanelTop(page);
       assert.deepEqual(await links(page).allTextContents(), names(10, 17));
       assert.deepEqual(await headings(page).allTextContents(), ["14.12.2026", "15.12.2026"]);
       assert.equal(await headings(page).first().evaluate(node => getComputedStyle(node).textAlign), "center");
@@ -282,6 +297,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       clipPage = true;
       await page.getByRole("button", { name: "Результаты", exact: true }).click();
       await count(page, 7);
+      await checkPanelTop(page);
       assert.deepEqual(await links(page).allTextContents(), names(10, 17));
       assert.deepEqual(pageCalls.filter(call => call.before === 16).map(call => call.limit), [30, 30, 2]);
       const panel = await results(page).boundingBox();
