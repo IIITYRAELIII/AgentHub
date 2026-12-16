@@ -1821,6 +1821,7 @@ function historicalMessagesForDisplay(item) {
       role: "agent",
       text: fallbackAnswer,
       traceOnly: !fallbackAnswer.trim(),
+      ...(item.resultAnswerText ? { resultText: item.resultAnswerText } : {}),
       ...(fallbackAnswer.trim() && item.transportOriginalAnswerSha256
         ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}),
     });
@@ -2053,6 +2054,7 @@ function createHistoryMessageProjection({
       ...(message.model ? { model: message.model } : {}),
       author: conversationMessageAuthor(message, itemProvider),
       text: message.text,
+      ...(message.resultText ? { resultText: message.resultText } : {}),
       ...(message.transportOriginalTextSha256
         ? { transportOriginalTextSha256: message.transportOriginalTextSha256 } : {}),
       ...(message.role === "user" ? {

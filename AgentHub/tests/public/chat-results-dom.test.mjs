@@ -1,0 +1,337 @@
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
+import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
+import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
+import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
+
+const marker = '"hub-result"';
+const fileName = "Report (review).txt";
+const fileLabel = "Report with a deliberately long file name for the compact results column (review).txt";
+const label = index => index === 16 ? fileLabel : "Результат " + index;
+
+function fixtureTurn(index) {
+  const threadId = index < 8 ? "thread-retained" : "thread-a";
+  const day = index < 12 ? 14 : 15;
+  const time = new Date(Date.UTC(2026, 11, day, 12, index)).toISOString();
+  const completedAt = new Date(Date.UTC(2026, 11, day, 13, index)).toISOString();
+  const file = index === 16
+    ? `[${fileLabel}](<./${fileName}:2> ${marker})`
+    : `[${label(index)}](https://example.com/${index} ${marker})`;
+  const literal = `[Литерал](https://example.com/literal ${marker})`;
+  const other = index === 16 ? [
+    '[Обычная](https://example.com/ordinary "Hub-result")',
+    '\x60' + literal + '\x60',
+    '\\' + literal,
+    "!" + literal,
+    "~~~text\n" + literal + "\n~~~",
+  ] : index === 5 ? [`**[Результат 6](https://example.com/6 ${marker})**`] : [];
+  return {
+    id: "turn-" + index, provider: "codex", threadId, time, completedAt,
+    completed: true, status: "completed", terminalRevision: 1,
+    messages: [
+      { itemId: "prompt-" + index, role: "user", text: index === 16 ? literal : "Запрос " + index },
+      { itemId: "answer-" + index, role: "agent", phase: "final_answer",
+        time, text: index <= 16 && index !== 6 ? [file, ...other].join("\n\n") : "Ответ без результата " + index },
+    ],
+  };
+}
+
+test("chat results page through the Stream, reuse file preview and focus the exact retained message", { timeout: 45_000 }, async t => {
+  const workspace = await realpath(await mkdtemp(path.join(tmpdir(), "hub-chat-results-")));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  await writeFile(path.join(workspace, fileName), "first line\nexact source line\nlast line");
+  const catalog = snapshot();
+  const [head, other] = catalog.tasks;
+  Object.assign(head, { projectRoot: workspace, sessionCwd: workspace, threadPosition: 2 });
+  const retained = { ...head, threadId: "thread-retained", threadPosition: 1, selected: false };
+  catalog.tasks.push(retained);
+  catalog.workspaces[0].streams[0].threads.unshift({ id: retained.threadId, provider: retained.provider });
+  const turns = Array.from({ length: 24 }, (_, index) => fixtureTurn(index));
+  const durableTurns = structuredClone(turns);
+  const longPrefix = "Retained paragraph.\n\n".repeat(10_020);
+  durableTurns[16].messages[1].text = longPrefix + durableTurns[16].messages[1].text;
+  durableTurns[15].answer = longPrefix + durableTurns[15].messages.pop().text;
+  const durableHistory = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => head.provider, threadId: () => head.threadId, chatId: () => null },
+    catalog: { entries: () => [head, retained], threadsForStream: () => [retained, head] },
+    historyReader: {
+      read: async binding => ({ history: structuredClone(durableTurns.filter(turn => turn.threadId === binding.threadId)) }),
+      readTurn: async ({ threadId, turnId }) => durableTurns.find(turn => turn.threadId === threadId && turn.id === turnId),
+    },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive() {}, mergeCompleted() {} },
+    responseBudget: { fit: fitTaskHistoryPayload },
+  });
+  const sourceReads = [];
+  let useDurableHistory = false;
+  const pageCalls = [];
+  const openCalls = [];
+  const olderStarted = Promise.withResolvers();
+  const allowOlder = Promise.withResolvers();
+  const headStarted = Promise.withResolvers();
+  const allowHead = Promise.withResolvers();
+  let holdOlder = false;
+  let holdHead = false;
+  let clipPage = false;
+  const taskHistory = async (params) => {
+    const binding = params.streamId === other.streamId ? other : head;
+    const items = binding === head ? turns : [];
+    const end = Math.min(params.before ?? items.length, items.length);
+    const resultsRead = params.includeActive === false;
+    const start = Math.max(0, end - Math.min(params.limit ?? 10, resultsRead ? 4 : 10));
+    if (resultsRead) {
+      pageCalls.push({ threadId: params.threadId, streamId: params.streamId, before: params.before, limit: params.limit });
+      if (holdOlder && params.before === 8) {
+        olderStarted.resolve();
+        await allowOlder.promise;
+      }
+      if (holdHead && binding === head) {
+        headStarted.resolve();
+        await allowHead.promise;
+      }
+    }
+    const focusedItem = params.focusTurnId ? items.find(turn => turn.id === params.focusTurnId) : null;
+    const transportTruncated = clipPage && resultsRead && end === 16 && params.limit === 30;
+    const pageItems = items.slice(start, end);
+    if (transportTruncated) {
+      pageItems[pageItems.length - 1] = { ...pageItems.at(-1), messages: [] };
+    }
+    return { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId,
+      items: pageItems, ...(focusedItem ? { focusedItem } : {}), transportTruncated,
+      start, end, total: items.length, messageTotal: items.length * 2, nextBefore: start || null,
+      version: `${binding.streamId}:${start}-${end}` };
+  };
+  const findTurn = ({ threadId, turnId }) => turns.find(turn => turn.threadId === threadId && turn.id === turnId);
+  const service = new DesktopTaskService({
+    catalog: () => catalog.tasks, refreshCatalog: async () => catalog.tasks,
+    currentThread: id => id === head.streamId ? head : other,
+    threadsForStream: id => id === head.streamId ? [retained, head] : [other],
+    activateBinding: async () => ({ changed: true }), snapshot: async () => catalog,
+    commandTaskTarget: value => value, samePath: (left, right) => left === right, chatId: () => null,
+    readTurn: async identity => {
+      const turn = findTurn(identity);
+      return turn && { taskThreadId: turn.threadId, projectRoot: workspace, body: turn.messages[1].text,
+        status: turn.status, completedAt: turn.completedAt, terminalRevision: 1 };
+    },
+    searchMessage: async identity => {
+      const message = findTurn(identity)?.messages.find(item => item.itemId === identity.itemId);
+      return message && { ...message, ...identity, turnThreadId: identity.threadId, occurredAt: message.time,
+        attachmentNames: [] };
+    },
+    dispatchCommand: (_kind, params) => service.select(params),
+    taskHistory,
+  });
+  const secret = "q".repeat(43);
+  const server = new MiniAppServer({
+    host: "127.0.0.1", port: 0, localAccessSecret: secret, workspaceFileRoots: [workspace],
+    journalDatabase: { subscribe: () => () => {} },
+    health: { snapshot: () => ({ live: true, ready: true, status: "ready" }) },
+    controlHandler: async ({ action, params }) => {
+      if (action === "snapshot") return catalog;
+      if (action === "runtime-health") return { ok: true, ready: true };
+      if (action === "task-history") {
+        if (useDurableHistory && params.streamId === head.streamId) {
+          if (params.resultSource) {
+            sourceReads.push(params.resultSource);
+            return durableHistory({ ...params, maxResponseBytes: 64 * 1024 });
+          }
+          return durableHistory(params);
+        }
+        return taskHistory(params);
+      }
+      if (action === "open-task") return service.openTask(params);
+      if (action === "select-task") return service.select(params);
+      if (action === "open-turn") {
+        openCalls.push(params);
+        return service.openTurn(params);
+      }
+      return {};
+    },
+  });
+  const { url } = await server.start();
+  t.after(() => {
+    allowOlder.resolve();
+    allowHead.resolve();
+    return server.close();
+  });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const openChat = async (viewport, theme) => {
+    const context = await browser.newContext({
+      viewport, timezoneId: "UTC", isMobile: viewport.width < 600, hasTouch: viewport.width < 600,
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    assert.equal((await context.request.post(url + "api/local-session", {
+      headers: { Authorization: "local " + secret }, data: {},
+    })).status(), 200);
+    await page.goto(url + "#/chat/stream/stream-a");
+    await page.locator('[data-chat-log] [data-item-id="answer-16"]').waitFor();
+    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    return { context, page, errors };
+  };
+  const names = (start, end) => Array.from({ length: end - start }, (_, index) => label(start + index));
+  const results = page => page.getByRole("region", { name: "Результаты", exact: true });
+  const links = page => results(page).locator("[data-chat-result] a[data-hub-result]");
+  const headings = page => results(page).locator(".chat-results-day");
+  const count = (page, expected) => page.waitForFunction(expected => (
+    document.querySelectorAll("[data-chat-result]").length === expected
+  ), expected);
+
+  await t.test("wide chat, file parity, pagination and exact retained focus", async () => {
+    const { page, context, errors } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
+    try {
+      const source = page.locator('[data-chat-log] [data-item-id="answer-16"]');
+      const inChat = source.getByRole("link", { name: fileLabel });
+      const scroll = page.locator("[data-chat-scroll]");
+      const closed = await scroll.boundingBox();
+      const toggle = page.getByRole("button", { name: "Результаты", exact: true });
+      const toggleBounds = await toggle.boundingBox();
+      assert.ok(Math.abs(toggleBounds.y - closed.y) < 2);
+      assert.ok(closed.x + closed.width - toggleBounds.x - toggleBounds.width < 20);
+      assert.equal(await inChat.locator("strong").textContent(), fileLabel);
+      assert.equal(await source.getByRole("link", { name: "Обычная" }).locator("strong").count(), 0);
+      assert.deepEqual(pageCalls, []);
+      assert.equal(await page.locator('[data-chat-log] [data-item-id="answer-3"]').count(), 0);
+      await toggle.click();
+      await count(page, 7);
+      assert.deepEqual(await links(page).allTextContents(), names(10, 17));
+      assert.deepEqual(await headings(page).allTextContents(), ["14.12.2026", "15.12.2026"]);
+      assert.equal(await headings(page).first().evaluate(node => getComputedStyle(node).textAlign), "center");
+      assert.equal(await headings(page).nth(1).evaluate(node => node.nextElementSibling.querySelector("strong").textContent), label(12));
+      assert.deepEqual(pageCalls.map(call => call.before), [undefined, 20, 16, 12]);
+      assert.ok(pageCalls.every(call => call.threadId === head.threadId && call.streamId === head.streamId));
+      const opened = await scroll.boundingBox();
+      const panel = await results(page).boundingBox();
+      assert.ok(panel.x >= opened.x + opened.width && closed.width > opened.width);
+      assert.ok(panel.width <= 18 * 16);
+      const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
+      assert.ok(collapseBounds.y >= panel.y + panel.height);
+      const listed = results(page).getByRole("link", { name: fileLabel, exact: true });
+      const geometry = await listed.evaluate(link => ({
+        truncated: link.scrollWidth > link.clientWidth && getComputedStyle(link).textOverflow === "ellipsis",
+        timestamp: link.previousElementSibling.textContent,
+      }));
+      assert.deepEqual(geometry, { truncated: true, timestamp: "12:16" });
+      assert.equal(await listed.getAttribute("title"), fileLabel);
+      assert.equal(await listed.getAttribute("data-agent-hub-local-link"), await inChat.getAttribute("data-agent-hub-local-link"));
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "desktop.png") });
+      }
+      for (const link of [listed, inChat]) {
+        const response = page.waitForResponse(response => new URL(response.url()).pathname === "/api/workspace-file");
+        await link.click();
+        const preview = await response;
+        assert.equal(preview.status(), 200);
+        assert.equal(new URL(preview.url()).searchParams.get("path"), path.join(workspace, fileName).replaceAll("\\", "/"));
+        const highlight = page.locator("[data-attachment-viewer-document] mark");
+        await highlight.waitFor();
+        assert.equal(await highlight.textContent(), "exact source line");
+        await page.locator("[data-attachment-viewer-close]").first().click();
+      }
+      const more = results(page).getByRole("button", { name: "Ещё...", exact: true });
+      assert.ok(await more.evaluate(button => button === button.parentElement.firstElementChild));
+      holdOlder = true;
+      await more.click();
+      await olderStarted.promise;
+      assert.equal(await more.isDisabled(), true);
+      await more.evaluate(button => button.click());
+      assert.equal(pageCalls.filter(call => call.before === 8).length, 1);
+      allowOlder.resolve();
+      await count(page, 14);
+      assert.deepEqual(await links(page).allTextContents(), names(3, 17));
+      assert.deepEqual(await headings(page).allTextContents(), ["14.12.2026", "15.12.2026"]);
+      await more.click();
+      await count(page, 17);
+      assert.equal(await more.isVisible(), false);
+      assert.deepEqual(await links(page).allTextContents(), names(0, 17));
+      const neighboringResults = results(page).locator("[data-chat-result-source]");
+      assert.equal(await neighboringResults.nth(5).getAttribute("href"), await neighboringResults.nth(6).getAttribute("href"));
+      assert.deepEqual(pageCalls.map(call => call.before), [undefined, 20, 16, 12, 8, 4]);
+      const old = results(page).locator("[data-chat-result]").nth(3).locator("[data-chat-result-source]");
+      assert.equal(await old.locator("time").getAttribute("datetime"), turns[3].time);
+      await old.click();
+      const focused = page.locator('[data-chat-log] [data-item-id="answer-3"]:focus');
+      await focused.waitFor();
+      assert.match(new URL(page.url()).hash, /thread-retained\/turn\/thread-retained\/turn-3\/message\/agent\/answer-3$/u);
+      assert.deepEqual(openCalls.map(({ taskThreadId, turnId, itemId }) => ({ taskThreadId, turnId, itemId })), [
+        { taskThreadId: "thread-retained", turnId: "turn-3", itemId: "answer-3" },
+      ]);
+      assert.equal(await results(page).isVisible(), false);
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  await t.test("narrow chat, collapse, and changing Stream", async () => {
+    const { page, context, errors } = await openChat({ width: 390, height: 844 }, "graphite");
+    try {
+      clipPage = true;
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await count(page, 7);
+      assert.deepEqual(await links(page).allTextContents(), names(10, 17));
+      assert.deepEqual(pageCalls.filter(call => call.before === 16).map(call => call.limit), [30, 30, 2]);
+      const panel = await results(page).boundingBox();
+      const scroll = await page.locator("[data-chat-scroll]").boundingBox();
+      assert.ok(panel.y + panel.height <= scroll.y && panel.x + panel.width <= 390);
+      const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
+      assert.ok(collapseBounds.y >= panel.y + panel.height && collapseBounds.y + collapseBounds.height <= scroll.y);
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "narrow.png") });
+      }
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+      assert.equal(await results(page).isVisible(), false);
+      holdHead = true;
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await headStarted.promise;
+      await page.evaluate(() => window.AgentHub.selectTask("stream-b"));
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await results(page).getByText("Результатов пока нет.").waitFor();
+      allowHead.resolve();
+      assert.equal(await links(page).count(), 0);
+      assert.equal(pageCalls.at(-1).streamId, "stream-b");
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  await t.test("results after the history text limit keep their order and original message IDs", async () => {
+    useDurableHistory = true;
+    const ordinary = await durableHistory({ ...head, limit: 10 });
+    const ordinarySource = ordinary.items.find(turn => turn.id === "turn-16").messages.find(item => item.itemId === "answer-16");
+    assert.equal(ordinarySource.text.length, 200_000);
+    assert.equal(ordinarySource.text.includes(marker), false);
+    assert.equal(ordinarySource.resultText, undefined);
+    const { page, context, errors } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
+    try {
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await count(page, 7);
+      assert.deepEqual(await links(page).allTextContents(), names(10, 17));
+      const sourceLinks = results(page).locator("[data-chat-result-source]");
+      assert.match(await sourceLinks.nth(5).getAttribute("href"), /\/turn-15\/message\/agent\/turn-15%3Aanswer$/u);
+      assert.match(await sourceLinks.nth(6).getAttribute("href"), /\/turn-16\/message\/agent\/answer-16$/u);
+      for (const itemId of ["answer-16", "turn-15:answer"]) {
+        const reads = sourceReads.filter(read => read.itemId === itemId);
+        assert.equal(reads[0].offset, 0);
+        assert.ok(reads.at(-1).offset > 0);
+        assert.equal(new Set(reads.map(read => read.sha256)).size, 1);
+      }
+      await results(page).getByRole("button", { name: "Ещё...", exact: true }).click();
+      await count(page, 14);
+      assert.deepEqual(await links(page).allTextContents(), names(3, 17));
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+});

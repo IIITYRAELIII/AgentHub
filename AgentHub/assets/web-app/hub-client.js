@@ -5594,6 +5594,58 @@ agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, it
     }).catch(reject);
 });
 
+async function readResultText(streamId, message, signal) {
+  const { provider, threadId, turnId, itemId, resultText: { length, sha256 } } = message;
+  const parts = [];
+  let offset = 0;
+  while (offset < length) {
+    const chunk = await control("task-history", {
+      streamId, provider, threadId, resultSource: { turnId, itemId, sha256, offset },
+    }, { signal });
+    const end = typeof chunk?.text === "string" ? offset + chunk.text.length : offset;
+    if (chunk?.streamId !== streamId || chunk.provider !== provider || chunk.threadId !== threadId
+      || chunk.turnId !== turnId || chunk.itemId !== itemId || chunk.sha256 !== sha256 || chunk.offset !== offset
+      || end <= offset || end > length || chunk.nextOffset !== (end < length ? end : null)) {
+      throw new Error("Agent Hub вернул другой исходный ответ.");
+    }
+    parts.push(chunk.text);
+    offset = end;
+  }
+  return parts.join("");
+}
+
+agentHub.on("history:results-page", ({ identity, before, signal, resolve, reject }) => {
+  void (async () => {
+    let limit = 30;
+    for (;;) {
+      const history = verifiedTaskHistory(await control("task-history", {
+        ...identity, before, limit, includeActive: false, resultSources: true,
+      }, { signal }), identity);
+      if (history.provider !== identity.provider || history.threadId !== identity.threadId
+        || !Number.isSafeInteger(history.start) || !Number.isSafeInteger(history.end)
+        || history.start < 0 || history.end < history.start
+        || (before != null && (history.end !== before || history.start >= before))
+        || history.nextBefore !== (history.start || null)) {
+        throw new Error("Agent Hub вернул не ту страницу истории.");
+      }
+      if (!history.transportTruncated || limit === 1 || history.items.length < 2) {
+        const messages = historyMessages(history);
+        for (const message of messages) {
+          if (message.resultText && (history.transportTruncated || message.text.length !== message.resultText.length)) {
+            message.text = await readResultText(history.streamId, message, signal);
+          }
+        }
+        resolve({ messages, nextBefore: history.nextBefore });
+        return;
+      }
+      // Keep the page end fixed and read a smaller window if the transport
+      // shortened messages that could have contained a result link.
+      before = history.end;
+      limit = Math.max(1, Math.floor(Math.min(limit, history.items.length) / 2));
+    }
+  })().catch(reject);
+});
+
 agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
   const identity = historyRequestIdentity(id);
   let page = historyPageByTask.get(id);

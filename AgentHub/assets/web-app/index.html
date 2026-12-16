@@ -501,6 +501,15 @@
           </div>
           <div class="queue" data-queue hidden aria-label="Очередь сообщений"></div>
         </div>
+        <div class="chat-results" data-chat-results hidden>
+          <section id="chat-results-panel" class="chat-results-panel" aria-label="Результаты" hidden>
+            <button type="button" class="chat-results-more" data-chat-results-more hidden>Ещё...</button>
+            <p class="chat-results-status" data-chat-results-status role="status" hidden></p>
+            <ul class="chat-results-list" data-chat-results-list></ul>
+          </section>
+          <button type="button" class="chat-results-toggle" data-chat-results-toggle
+            aria-expanded="false" aria-controls="chat-results-panel">Результаты</button>
+        </div>
         <div class="chat-navigation-stack" data-chat-navigation-stack>
           <div class="chat-answer-list" data-chat-answer-list></div>
         <button type="button" class="chat-scroll-down" data-chat-scroll-down hidden
