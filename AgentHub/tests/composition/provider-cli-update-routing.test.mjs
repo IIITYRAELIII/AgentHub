@@ -4,58 +4,107 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { createDesktopRunRouterWiring } from "../../src/composition/desktop-run-router-wiring-composition.mjs";
+import { DeferredComposerTransferRegistry } from "../../src/application/deferred-composer-transfer-registry.mjs";
+import { DeferredInputStore } from "../../src/application/deferred-input-store.mjs";
+import { TaskRunRegistry } from "../../src/domain/task-runs.mjs";
 import { createProviderExecutableUpdateComposition } from "../../src/composition/provider-executable-update-composition.mjs";
+import { SqliteDurableCommandReceipts } from "../../src/infrastructure/persistence/sqlite-durable-command-receipts.mjs";
 import { DesktopControlServer, callDesktopControl } from "../../src/infrastructure/process/desktop-control.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
+import { importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
 
-test("signed Desktop and owner Web reach all CLI update handlers in the runtime router", async t => {
+test("signed Desktop and owner Web reach all CLI update handlers from the runtime shell", { timeout: 20_000 }, async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-cli-update-router-"));
+  let server, web;
+  const receiptStores = new Set();
+  const execute = SqliteDurableCommandReceipts.prototype.execute;
+  t.mock.method(SqliteDurableCommandReceipts.prototype, "execute", function (...args) {
+    receiptStores.add(this);
+    return execute.apply(this, args);
+  });
+  t.after(async () => {
+    await web?.close();
+    await server?.close();
+    for (const store of receiptStores) await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
   const calls = [];
   const release = { version: "2.0.0" };
-  let activeVersion = "1.0.0";
-  const applied = Promise.withResolvers();
-  const owners = Object.fromEntries(["codex", "claude", "opencode"].map(provider => [provider, {
-    status: () => ({ activeVersion, previousVersion: null }),
-    check: async () => { calls.push(["check", provider]); return release; },
-    prepare: async candidate => {
-      assert.equal(candidate, release);
-      calls.push(["prepare", provider]);
-      return { version: candidate.version };
-    },
-    apply: async ({ version }) => {
-      activeVersion = version;
-      calls.push(["apply", provider]);
-      applied.resolve();
-      return true;
-    },
-  }]));
+  const providers = ["codex", "claude", "opencode"];
+  const applied = new Map();
+  const owners = Object.fromEntries(providers.map(provider => {
+    let activeVersion = "1.0.0";
+    let previousVersion = null;
+    return [provider, {
+      status: () => ({ activeVersion, previousVersion }),
+      check: async () => { calls.push(["check", provider]); return release; },
+      prepare: async (candidate, { previous }) => {
+        calls.push([previous ? "prepare-previous" : "prepare", provider]);
+        if (previous) return { version: previousVersion };
+        assert.equal(candidate, release);
+        return { version: candidate.version };
+      },
+      apply: async ({ version }) => {
+        previousVersion = activeVersion;
+        activeVersion = version;
+        calls.push(["apply", provider, version]);
+        applied.get(provider).resolve();
+        return true;
+      },
+    }];
+  }));
   const updates = createProviderExecutableUpdateComposition({
     owners, isReady: () => true, isStopping: () => false, activeRuns: () => [],
   });
-  const port = new Proxy(() => {}, { get: () => port });
-  const services = new Proxy({ attachmentDirectory: directory, commandTrace: null },
-    { get: (target, key) => key in target ? target[key] : port });
-  const router = createDesktopRunRouterWiring({
-    config: { dataDir: directory },
-    constants: { taskExecutionOwners: { HUB: "hub" } },
-    state: port,
-    services,
-    desktop: new Proxy({
-      applicationCommands: {
-        dispatch: () => assert.fail("CLI operations have a separate owner"),
-        settingTarget: () => assert.fail("CLI operations are not settings"),
+  const unused = () => assert.fail("CLI operations do not use other desktop services");
+  const { createDesktopShellComposition } = await importCompositionWithPorts(
+    new URL("../../src/composition/desktop-shell-composition.mjs", import.meta.url),
+    {
+      "./desktop-command-wiring-composition.mjs": {
+        createDesktopCommandWiring: () => ({
+          desktopSnapshotActions: { openTask: unused, openTurn: unused, taskDiff: unused },
+          dispatchApplicationCommand: unused,
+          selectTaskFromBinding: unused,
+          applicationCommands: { dispatch: unused, settingTarget: unused },
+        }),
       },
-      providerCliUpdateStatus: ({ provider }) => updates.status(provider),
-      providerCliUpdate: ({ provider, operation, version }) => updates.start(provider, operation, version),
-    }, { get: (target, key) => target[key] ?? port }),
+    },
+  );
+  let router;
+  createDesktopShellComposition({
+    config: { projectRoot: directory, dataDir: directory, allowedUserIds: new Set(), components: {} },
+    diagnostics: { reportClientError: unused },
+    limits: { projects: [], taskExecutionOwners: { HUB: "hub" } }, models: {},
+    state: { hostState: {}, selectedTask: () => ({}), selectedTaskTitle: () => "", saveState: unused },
+    catalog: { refreshTaskCatalog: unused },
+    runtime: {
+      providerExecutableUpdates: updates, attachmentDirectory: directory,
+      workspaceCatalogStore: {
+        stream() {}, workspace() {}, activeThread() {}, threadsForStream: () => [], hierarchy: () => [],
+      },
+      messagePins: { list: () => [], pin() {}, unpin() {} },
+      taskBoard: { task() {}, admitPreparedStart() {}, markStarted() {} },
+      composerTransfers: new DeferredComposerTransferRegistry(),
+      deferredInputs: new DeferredInputStore(), taskRuns: new TaskRunRegistry(),
+      approvalController: {}, taskReadStateStore: { markRead() {} },
+      savedLastTaskMessageRecord: () => null,
+      taskExternalActivity: unused, launchTurn: unused, startTurn: unused,
+      updateDeferredDesktopReceipt: unused, cleanupDeferredFiles: unused, updateDeferredMessage: unused,
+      scheduleNextDeferredInput: unused, scheduleQueuedInput: unused,
+    },
+    provider: { agentProviders: { call: unused } },
+    clients: { desktopAttachmentDescriptors: unused, desktopOpenAttachment: unused, desktopSubmitBugReport: unused },
+    presentation: {},
+    repositories: { resolveTaskGitRepoRoots: unused, findRepositoryWriteConflict: unused },
+    serverControlController: {},
+    desktopCommandsPort: { api: {}, bind(value) { router = value; } },
   });
   const secret = "h".repeat(43);
   const ownerToken = "o".repeat(43), visitorToken = "v".repeat(43);
-  const server = new DesktopControlServer({
+  server = new DesktopControlServer({
     runtimeRoot: directory, handler: router.handleDesktopControl, protectSecret: async () => {},
   });
-  const web = new MiniAppServer({
+  web = new MiniAppServer({
     host: "127.0.0.1", port: 0, localAccessSecret: secret, ownerUserId: "owner",
     journalDatabaseFile: path.join(directory, "journal.sqlite"),
     deviceStore: {
@@ -65,11 +114,6 @@ test("signed Desktop and owner Web reach all CLI update handlers in the runtime 
     },
     controlHandler: router.handleDesktopControl,
   });
-  t.after(async () => {
-    await web.close();
-    await server.close();
-    await rm(directory, { recursive: true, force: true });
-  });
   await server.start();
   const { url } = await web.start();
   const send = (token, action, params) => fetch(new URL("api/control", url), {
@@ -77,8 +121,9 @@ test("signed Desktop and owner Web reach all CLI update handlers in the runtime 
     headers: { "Content-Type": "application/json", Cookie: `agent_hub_device=${token}` },
     body: JSON.stringify({ action, params }),
   });
-  for (const provider of Object.keys(owners)) {
-    const status = await callDesktopControl("provider-cli-update-status", { provider }, { runtimeRoot: directory });
+  const desktop = (action, params) => callDesktopControl(action, params, { runtimeRoot: directory });
+  for (const provider of providers) {
+    const status = await desktop("provider-cli-update-status", { provider });
     assert.deepEqual([status.supported, status.phase, status.activeVersion], [true, "idle", "1.0.0"]);
     const response = await send(ownerToken, "provider-cli-update-status", { provider });
     assert.equal(response.status, 200);
@@ -90,15 +135,27 @@ test("signed Desktop and owner Web reach all CLI update handlers in the runtime 
     assert.equal(response.status, 400);
   }
   assert.deepEqual(calls, []);
-  assert.equal((await send(ownerToken, "provider-cli-update", { provider: "codex", operation: "check" })).status, 200);
-  const checked = await callDesktopControl("provider-cli-update-status", { provider: "codex" }, { runtimeRoot: directory });
-  assert.deepEqual([checked.phase, checked.version], ["available", release.version]);
-  assert.deepEqual(calls, [["check", "codex"]]);
-  assert.equal((await send(ownerToken, "provider-cli-update", {
-    provider: "codex", operation: "install", version: release.version,
-  })).status, 200);
-  await applied.promise;
-  const installed = await callDesktopControl("provider-cli-update-status", { provider: "codex" }, { runtimeRoot: directory });
-  assert.equal(installed.activeVersion, release.version);
-  assert.deepEqual(calls, [["check", "codex"], ["prepare", "codex"], ["apply", "codex"]]);
+  for (const provider of providers) {
+    await desktop("provider-cli-update", { provider, operation: "check" });
+    const checked = await desktop("provider-cli-update-status", { provider });
+    assert.deepEqual([checked.phase, checked.version], ["available", release.version]);
+    for (const operation of ["install", "previous"]) {
+      const done = Promise.withResolvers();
+      applied.set(provider, done);
+      if (operation === "install") {
+        assert.equal((await send(ownerToken, "provider-cli-update", {
+          provider, operation, version: release.version,
+        })).status, 200);
+      } else {
+        await desktop("provider-cli-update", { provider, operation });
+      }
+      await done.promise;
+      const appliedStatus = await desktop("provider-cli-update-status", { provider });
+      assert.equal(appliedStatus.activeVersion, operation === "install" ? release.version : "1.0.0");
+    }
+  }
+  assert.deepEqual(calls, providers.flatMap(provider => [
+    ["check", provider], ["prepare", provider], ["apply", provider, "2.0.0"],
+    ["prepare-previous", provider], ["apply", provider, "1.0.0"],
+  ]));
 });
