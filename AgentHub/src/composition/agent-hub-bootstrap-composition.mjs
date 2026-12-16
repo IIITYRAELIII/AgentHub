@@ -2,6 +2,7 @@ import process from "node:process";
 import { DesktopControlServer } from "../../desktop-control.mjs";
 import { createRuntimeLifecycleComposition } from "./runtime-lifecycle-composition.mjs";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
+import { retireLegacyCodexUpdater } from "../runtime/legacy-codex-updater-migration.mjs";
 
 export function createAgentHubBootstrapComposition({
   config,
@@ -39,6 +40,8 @@ export function createAgentHubBootstrapComposition({
   commandTrace = null,
   startupTraceId,
   createDesktopControlServer = (options) => new DesktopControlServer(options),
+  installedRuntimeRoot = process.env.AGENT_HUB_RELEASE_ID ? process.env.AGENT_HUB_RUNTIME_ROOT : undefined,
+  retireLegacyUpdater = retireLegacyCodexUpdater,
 }) {
   let desktopControlServer = null;
   const lifecycle = createRuntimeLifecycleComposition({
@@ -93,8 +96,16 @@ export function createAgentHubBootstrapComposition({
     startupTraceId,
   });
 
+  let installedStartup;
   return {
     ...lifecycle,
+    startAgentHub() {
+      if (!installedRuntimeRoot) return lifecycle.startAgentHub();
+      // An older local management window may have applied these files with its
+      // own runtime-manager. Complete the same migration before starting providers.
+      installedStartup ??= retireLegacyUpdater(installedRuntimeRoot).then(() => lifecycle.startAgentHub());
+      return installedStartup;
+    },
     desktopControlServer: () => desktopControlServer,
   };
 }

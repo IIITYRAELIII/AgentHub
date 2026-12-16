@@ -49,6 +49,8 @@ test("Agent Hub bootstrap starts and stops every boundary without a real process
   const bootstrap = createAgentHubBootstrapComposition({
     config: { telegramEnabled: true },
     runtimeCommandRoot: "test-runtime",
+    installedRuntimeRoot: "test-runtime",
+    retireLegacyUpdater: async root => events.push(["legacy-updater:retired", root]),
     handleDesktopControl: noOp,
     runtimeCommandServer: {
       start: async () => events.push("runtime-command:start"),
@@ -101,6 +103,8 @@ test("Agent Hub bootstrap starts and stops every boundary without a real process
   assert.equal(await bootstrap.startAgentHub(), "polling");
   assert.equal(await bootstrap.startAgentHub(), "polling");
   assert.equal(events.filter((item) => item === "desktop:start").length, 1);
+  assert.equal(events.filter((item) => item[0] === "legacy-updater:retired").length, 1);
+  assert.deepEqual(events[0], ["legacy-updater:retired", "test-runtime"]);
   assert.equal(events.filter((item) => item === "runtime-command:start").length, 1);
   assert.equal(events.filter((item) => item === "mcp:start").length, 1);
   await setImmediate();
