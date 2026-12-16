@@ -18,6 +18,8 @@ import {
 
 const SCHEMA_VERSION = 1;
 
+class CodexRollbackSelectionWriteError extends Error {}
+
 function identity(candidate) {
   if (!candidate) return null;
   return {
@@ -340,7 +342,10 @@ export class CodexExecutableUpdateService {
       this.#state.lastError = null;
       try { await measure("stateWriteMs", () => this.#save()); }
       catch (error) {
-        if (status !== "rollback-starting" || !await this.#isDurableLastKnownGood(candidate)) throw error;
+        if (status !== "rollback-starting") throw error;
+        if (!await this.#isDurableLastKnownGood(candidate)) {
+          throw new CodexRollbackSelectionWriteError(error.message, { cause: error });
+        }
         this.#rollbackFromDurableVersion = true;
         this.logger.warn?.("Codex restored from durable last-known-good while state writes were unavailable");
       }
@@ -461,10 +466,19 @@ export class CodexExecutableUpdateService {
       const rollback = this.#rollbackIdentity;
       this.#rollbackIdentity = null;
       if (this.#matchesPin(rollback)) {
-        const command = await this.#selectRecorded(rollback, {
-          status: "rollback-starting", reason: "candidate-startup-failed", measure,
-        });
-        if (command) return command;
+        const options = { status: "rollback-starting", reason: "candidate-startup-failed", measure };
+        try {
+          const command = await this.#selectRecorded(rollback, options);
+          if (command) return command;
+        } catch (error) {
+          if (!(error instanceof CodexRollbackSelectionWriteError)) throw error;
+          const previous = this.#state.lastKnownGood;
+          if (!validIdentity(previous) || sameIdentity(rollback, previous) || !this.#matchesPin(previous)
+            || !await this.#isDurableLastKnownGood(previous)) throw error;
+          const command = await this.#selectRecorded(previous, options);
+          if (command) return command;
+          throw error;
+        }
       }
     }
     if (manualCandidate) {
@@ -859,7 +873,12 @@ export class CodexExecutableUpdateService {
     try { await this.#save({ state: next, checkCommit }); }
     catch (error) {
       checkCommit?.();
-      if (!rolledBack || !await this.#isDurableLastKnownGood(this.#selection)) throw error;
+      if (!rolledBack) throw error;
+      const durable = await this.#readPersistedState({ allowMissing: false }).catch(() => null);
+      const recordedRollback = durable?.status === "rollback-starting"
+        && sameIdentity(durable.selected, this.#selection)
+        && sameIdentity(durable.lastKnownGood, previousState.lastKnownGood);
+      if (!recordedRollback && !sameIdentity(this.#selection, durable?.lastKnownGood)) throw error;
       checkCommit?.();
       next.lastError = "Codex rollback diagnostics could not be persisted";
     }

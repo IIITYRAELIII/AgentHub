@@ -86,7 +86,8 @@ test("manual Codex keeps two exact bundles, reads old state and selects a backup
   assert.equal((await restarted.manualStatus()).activeVersion, "0.170.3");
 });
 
-for (const phase of ["preflight", "initialize", "receipt flush", "receipt rename"]) {
+for (const phase of ["preflight", "initialize", "receipt flush", "receipt rename",
+  "rollback selection rename", "rollback completion rename", "candidate receipt only"]) {
   test(`manual Codex preserves last-known-good when activation fails at ${phase}`, async t => {
     const { data, stateFile, options, current, find } = await fixture(t);
     const entered = Promise.withResolvers();
@@ -94,13 +95,23 @@ for (const phase of ["preflight", "initialize", "receipt flush", "receipt rename
     const controller = new AbortController();
     let stopping = false;
     let denyRename = false;
+    const failsAtRename = phase.includes("rename") || phase === "candidate receipt only";
+    const attemptedWrites = [];
     const version = "0.170.2";
     let next;
     const updater = new CodexExecutableUpdateService({
       ...options, logger: { warn() {} },
-      ...(phase === "receipt rename" && {
+      ...(failsAtRename && {
         renameImpl: async (temporary, canonical) => {
-          if (denyRename) throw Object.assign(new Error("fixture denied the receipt rename"), { code: "EPERM" });
+          if (denyRename) {
+            const receipt = JSON.parse(await readFile(temporary, "utf8"));
+            const candidatePublication = receipt.status === "ready" && receipt.active.version === version;
+            const allowed = phase === "rollback selection rename" && receipt.status === "startup-failed-rollback-pending"
+              || phase === "rollback completion rename" && !candidatePublication && receipt.status !== "rolled-back"
+              || phase === "candidate receipt only" && !candidatePublication;
+            attemptedWrites.push([receipt.status, receipt.selected.path, allowed]);
+            if (!allowed) throw Object.assign(new Error("fixture denied the receipt rename"), { code: "EPERM" });
+          }
           return rename(temporary, canonical);
         },
       }),
@@ -143,7 +154,7 @@ for (const phase of ["preflight", "initialize", "receipt flush", "receipt rename
     });
     const onCandidate = () => next && updater.diagnostics().selected?.path === next.candidate.path;
     runtime.transport.initialize = async () => {
-      if (onCandidate() && ["initialize", "receipt rename"].includes(phase)) {
+      if (onCandidate() && (phase === "initialize" || failsAtRename)) {
         entered.resolve();
         await release.promise;
       }
@@ -155,7 +166,7 @@ for (const phase of ["preflight", "initialize", "receipt flush", "receipt rename
     next = await updater.prepareManualCandidate({ release: { version }, signal: controller.signal, provision: () => find(version) });
     const apply = runtime.applyPreparedUpdate({ candidate: next.candidate, signal: controller.signal });
     await entered.promise;
-    if (phase === "receipt rename") denyRename = true;
+    if (failsAtRename) denyRename = true;
     else { stopping = true; controller.abort(); }
     release.resolve();
     const outcome = await apply.then(value => ({ value }), error => ({ error }));
@@ -163,9 +174,17 @@ for (const phase of ["preflight", "initialize", "receipt flush", "receipt rename
     assert.equal(durable.active.version, current.version);
     assert.equal(durable.lastKnownGood.version, current.version);
     assert.equal(updater.diagnostics().active.version, current.version);
-    if (phase === "receipt rename") {
+    if (failsAtRename) {
       assert.deepEqual(outcome, { value: false });
-      assert.deepEqual(spawned, [current.path, next.candidate.path, current.path]);
+      const launchBackup = ["rollback completion rename", "candidate receipt only"].includes(phase);
+      assert.deepEqual(spawned, [current.path, next.candidate.path, launchBackup ? next.current.path : current.path]);
+      if (phase === "rollback selection rename") {
+        assert.deepEqual(attemptedWrites, [
+          ["ready", next.candidate.path, false], ["startup-failed-rollback-pending", next.candidate.path, true],
+          ["rollback-starting", next.current.path, false], ["rollback-starting", current.path, false],
+          ["rolled-back", current.path, false],
+        ]);
+      }
       assert.equal(runtime.running, true);
       assert.equal(updater.diagnostics().status, "rolled-back");
     } else {
@@ -175,7 +194,7 @@ for (const phase of ["preflight", "initialize", "receipt flush", "receipt rename
     }
     assert.deepEqual(stopped, phase === "preflight" ? [100] : [100, 101]);
     const reopened = new CodexExecutableUpdateService(options);
-    assert.equal(await reopened.selectForStart(), current.path);
+    assert.equal(await reopened.selectForStart(), phase === "candidate receipt only" ? next.current.path : current.path);
     await reopened.releaseUnboundSelection();
   });
 }
