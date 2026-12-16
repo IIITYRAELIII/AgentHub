@@ -402,7 +402,7 @@
   function inlineMarkdownTokens(value, end = Infinity) {
     const text = String(value ?? "");
     // Code delimiters must be whole backtick runs of the same length.
-    const pattern = /:codex-file-citation\{[^}\n]+\}|(?<!\x60)(\x60+)(?!\x60)[^\n]*?(?<!\x60)\1(?!\x60)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(<[^>\n]+>\)|\[[^\]\n]+\]\([^)\n]+\)/gu;
+    const pattern = /:codex-file-citation\{[^}\n]+\}|(?<!\x60)(\x60+)(?!\x60)[^\n]*?(?<!\x60)\1(?!\x60)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(<[^>\n]+>(?:[^\S\n]+"hub-result")?\)|\[[^\]\n]+\]\([^)\n]+\)/gu;
     if (end >= text.length) {
       return Array.from(text.matchAll(pattern), match => ({ index: match.index, token: match[0] }));
     }

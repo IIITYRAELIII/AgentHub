@@ -231,6 +231,14 @@ window.AgentHubWorkspaceTaskWorkflow?.renderTooltip(workspaceCardTaskWorkflowToo
 window.AgentHubWorkspaceTaskWorkflow?.renderAutoReviewTooltip(document.querySelector("[data-workspace-auto-review-tooltip]"));
 
 const chatPane = document.querySelector("[data-chat-pane]");
+const chatResultsControl = document.querySelector("[data-chat-results]");
+const chatResultsToggle = document.querySelector("[data-chat-results-toggle]");
+const chatResultsPanel = document.getElementById("chat-results-panel");
+const chatResultsMore = document.querySelector("[data-chat-results-more]");
+const chatResultsStatus = document.querySelector("[data-chat-results-status]");
+const chatResultsList = document.querySelector("[data-chat-results-list]");
+const CHAT_RESULT_PAGE_SIZE = 7;
+let chatResults = null;
 const streamTabs = document.querySelector("[data-stream-tabs]");
 const streamChatColumns = document.querySelector("[data-stream-chat-columns]");
 const streamChatHeader = document.querySelector("[data-stream-chat-header]");
@@ -6938,6 +6946,8 @@ function renderChat({ preserveStreamTabs = false } = {}) {
 function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
   const historyBinding = chatBinding(task);
+  if (chatResultsControl) chatResultsControl.hidden = !task?.threadId;
+  if (chatResults && chatResults.binding !== historyBinding) closeChatResults();
   chatScrollControllers.get(chatScroll)?.setWorking(task?.running === true);
   renderAnswerQueue(document.querySelector("[data-chat-answer-list]"), task);
   const hasTask = Boolean(task);
@@ -8412,6 +8422,107 @@ function currentFileLinkContext(task = currentTask()) {
   };
 }
 
+function closeChatResults() {
+  chatResults?.controller.abort();
+  chatResults = null;
+  chatPane.removeAttribute("data-chat-results-open");
+  chatResultsPanel.hidden = true;
+  chatResultsToggle.setAttribute("aria-expanded", "false");
+  chatResultsToggle.textContent = "Результаты";
+  chatResultsList.replaceChildren();
+}
+
+function chatResultRows(messages, task, seenMessages) {
+  const rows = [];
+  for (const message of messages) {
+    if (message.role !== "agent" || !message.provider || !message.threadId || !message.turnId
+      || !message.itemId || !message.text?.includes('"hub-result"')) continue;
+    const source = {
+      provider: message.provider, taskThreadId: message.threadId,
+      turnThreadId: message.threadId,
+      turnId: message.turnId, itemId: message.itemId, role: message.role,
+    };
+    const href = navigationTabs.chatTurnRoute(source);
+    if (seenMessages.has(href)) continue;
+    seenMessages.add(href);
+    const body = el("div");
+    renderMessageBody(body, message, task, { visualizations: false });
+    const time = message.time ? new Date(message.time) : null;
+    const timestamp = time && Number.isFinite(time.getTime()) ? time.toISOString() : null;
+    for (const link of body.querySelectorAll("a[data-hub-result]")) {
+      link.title = link.textContent;
+      const date = el("a", { href, "data-agent-hub-turn-link": "", "data-chat-result-source": "" }, [
+        timestamp ? el("time", { datetime: timestamp, text: MessageView.messageTimestampLabel(time, NaN) })
+          : "Время неизвестно",
+      ]);
+      rows.push(el("li", { "data-chat-result": "" }, [date, link]));
+    }
+  }
+  return rows;
+}
+
+function renderChatResults(results) {
+  chatResultsMore.hidden = !results.error && !(results.count && results.rows.length > results.count);
+  chatResultsMore.disabled = results.loading;
+  chatResultsMore.textContent = results.error ? "Повторить" : "Ещё...";
+  const status = results.loading ? "Загрузка результатов…"
+    : results.error ? "Не удалось загрузить результаты."
+      : results.rows.length ? "" : "Результатов пока нет.";
+  chatResultsStatus.textContent = status;
+  chatResultsStatus.hidden = !status;
+  chatResultsList.replaceChildren(...results.rows.slice(0, results.count).reverse());
+}
+
+async function loadChatResults(results, count) {
+  if (results.loading) return;
+  results.loading = true;
+  results.error = false;
+  results.requestedCount = count;
+  renderChatResults(results);
+  const task = currentTask();
+  const current = () => chatResults === results && chatBinding(currentTask()) === results.binding;
+  try {
+    while (results.rows.length <= count && results.before !== null && current()) {
+      const page = await new Promise((resolve, reject) => emit("history:results-page", {
+        identity: { provider: task.provider, threadId: task.threadId, streamId: task.streamId },
+        before: results.before, signal: results.controller.signal, resolve, reject,
+      }));
+      if (!current()) return;
+      results.rows.push(...chatResultRows(page.messages, task, results.seenMessages).reverse());
+      results.before = page.nextBefore;
+    }
+    results.count = count;
+  } catch {
+    results.error = true;
+  } finally {
+    results.loading = false;
+    if (current()) renderChatResults(results);
+  }
+}
+
+chatResultsToggle?.addEventListener("click", () => {
+  if (chatResults) {
+    closeChatResults();
+    return;
+  }
+  const task = currentTask();
+  if (!task?.threadId) return;
+  chatResults = {
+    binding: chatBinding(task), controller: new AbortController(), rows: [], seenMessages: new Set(), count: 0,
+  };
+  chatPane.setAttribute("data-chat-results-open", "");
+  chatResultsPanel.hidden = false;
+  chatResultsToggle.setAttribute("aria-expanded", "true");
+  chatResultsToggle.textContent = "Свернуть";
+  void loadChatResults(chatResults, CHAT_RESULT_PAGE_SIZE);
+});
+
+chatResultsMore?.addEventListener("click", () => {
+  if (!chatResults) return;
+  const count = chatResults.error ? chatResults.requestedCount : chatResults.count + CHAT_RESULT_PAGE_SIZE;
+  void loadChatResults(chatResults, count);
+});
+
 function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
   const resolved = resourceInteractions.resolveFileReference(raw, fileContext, options);
   if (!resolved?.localPath) return null;
@@ -8497,14 +8608,16 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
-function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true } = {}) {
+function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true, literal = false } = {}) {
   const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
   const destination = parts?.[2] ?? "";
   const title = destination.endsWith('"')
     ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
     : null;
+  const linkTitle = title?.[2].replace(/\\(["\\])/gu, "$1") || null;
+  const result = linkTitle === "hub-result";
   const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
-  const targetLink = parts && resolveLink(linkDestination);
+  const targetLink = parts && !(result && literal) && resolveLink(linkDestination);
   if (!targetLink) {
     target.append(document.createTextNode(token));
     return;
@@ -8514,9 +8627,12 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
     href: targetLink.href,
     target: sameTab || targetLink.turnLink ? null : "_blank",
     rel: sameTab || targetLink.turnLink ? null : "noopener noreferrer",
-    text: parts[1],
-    title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
+    title: linkTitle,
   });
+  if (result) {
+    link.dataset.hubResult = "";
+    link.append(el("strong", { text: parts[1] }));
+  } else link.textContent = parts[1];
   if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
   if (targetLink.turnLink) link.dataset.agentHubTurnLink = "";
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
@@ -8581,7 +8697,11 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
       appendInlineMarkdown(emphasis, token.slice(1, -1), fileContext);
       target.append(emphasis);
     } else {
-      appendMarkdownLinkToken(target, token, value => markdownLink(value, fileContext));
+      const prefix = token.includes('"hub-result"') ? text.slice(0, match.index) : "";
+      const escaped = (prefix.match(/\\+$/u)?.[0].length ?? 0) % 2 === 1;
+      appendMarkdownLinkToken(target, token, value => markdownLink(value, fileContext), {
+        literal: escaped || prefix.endsWith("!"),
+      });
     }
     cursor = match.index + token.length;
   }
@@ -9659,25 +9779,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     class: "msg-body",
     ...(role === "user" ? { "data-user-message-disclosure": "" } : {}),
   });
-  const renderBody = (target) => {
-    target.replaceChildren();
-    // Markdown собирается только безопасными DOM-узлами; сырой HTML не исполняется.
-    if (renderResponseAnnotations(target, message)) return;
-    if (role === "agent" && (message.provider || task?.provider) === "codex"
-      && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
-      visualizationResponseOwners.set(target, {
-        ...message, provider: message.provider || task?.provider, streamId: message.streamId || task?.streamId,
-      });
-    }
-    const text = role === "system"
-      ? MessageView.normalizeSystemEventText(message.text ?? "")
-      : message.text ?? "";
-    const fileContext = { ...currentFileLinkContext(task), attachments: message.attachments };
-    if (role === "agent" && Array.isArray(message.responseCitationPresentations)
-      && message.responseCitationPresentations.length) {
-      renderAgentResponseBody(target, message, text, fileContext);
-    } else renderMarkdown(target, text, fileContext, role);
-  };
+  const renderBody = (target) => renderMessageBody(target, message, task, { role });
   const deferredPreview = MessageView.deferredUserMessagePreview(message);
   if (deferredPreview != null) {
     body.dataset.deferredMessageBody = "";
@@ -9817,11 +9919,12 @@ document.addEventListener("click", (event) => {
     if (turn) {
       event.preventDefault();
       if (link.closest("[data-attachment-viewer-document]")) closeAttachmentViewer();
+      if (link.hasAttribute("data-chat-result-source")) closeChatResults();
       emit("turn:open", turn);
       return;
     }
   }
-  const messageBody = ordinaryClick && link.closest("[data-chat-pane] .msg-body");
+  const messageBody = ordinaryClick && link.closest("[data-chat-pane] :is(.msg-body, [data-chat-result])");
   if (messageBody || (ordinaryClick && localPath && link.closest("[data-chat-pane] .turn-trace-reasoning"))) {
     const preview = resourceInteractions.imageLinkPreview({
       href: link.href,
@@ -9865,6 +9968,24 @@ document.addEventListener("click", (event) => {
     name: link.textContent,
   }));
 });
+
+function renderMessageBody(target, message, task, { role = message.role, visualizations = true } = {}) {
+  target.replaceChildren();
+  if (renderResponseAnnotations(target, message)) return;
+  if (visualizations && role === "agent" && (message.provider || task?.provider) === "codex"
+    && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
+    visualizationResponseOwners.set(target, {
+      ...message, provider: message.provider || task?.provider, streamId: message.streamId || task?.streamId,
+    });
+  }
+  const text = role === "system"
+    ? MessageView.normalizeSystemEventText(message.text ?? "")
+    : message.text ?? "";
+  const fileContext = { ...currentFileLinkContext(task), attachments: message.attachments };
+  if (role === "agent" && message.responseCitationPresentations?.length) {
+    renderAgentResponseBody(target, message, text, fileContext);
+  } else renderMarkdown(target, text, fileContext, role);
+}
 
 function renderResponseAnnotations(body, message) {
   if (message?.role !== "user" || !Array.isArray(message.responseAnnotations)
