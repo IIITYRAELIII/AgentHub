@@ -180,13 +180,22 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   .context-rules-preview .context-rules-inline button { justify-self: start; }
 }
 
-.settings-inherited-rules:not([hidden]) {
-  display: grid;
-  gap: 0.5rem;
-}
-.settings-inherited-rules h3, .settings-inherited-rules p {
-  color: var(--text-soft);
-  font-size: 0.82rem;
+.settings-rule-fields {
+  border: 0;
+  border-top: 1px solid var(--line);
   margin: 0;
+  min-width: 0;
+  padding: 0.55rem 0 0;
 }
-.settings-inherited-rules .switch-text { overflow-wrap: anywhere; }
+.settings-rule-fields legend { color: var(--text); font-weight: 600; padding-inline-end: 0.5rem; }
+.settings-rule-fields p { color: var(--text-soft); margin: 0.7rem 0 0.35rem; }
+.settings-rule-links, .settings-card-rule-links:not([hidden]) {
+  display: grid;
+  gap: 0.15rem;
+}
+.settings-rule-links .setting-switch {
+  display: flex;
+  min-height: 2rem;
+  overflow-wrap: anywhere;
+}
+.settings-rule-links .workspace-task-workflow-setting:not([hidden]) { min-height: 2rem; }

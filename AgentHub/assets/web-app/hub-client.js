@@ -6177,9 +6177,16 @@ agentHub.on("workspace:create", ({
   applySnapshot(snapshot);
   resolve?.();
 }, reject));
+async function saveCardRuleLinks(scopeType, scopeId, links = [], linkCommitted) {
+  for (const { ruleId, enabled } of links) {
+    await control("save-context-rules", { kind: "link", scopeType, scopeId, ruleId, enabled });
+    linkCommitted?.(ruleId, enabled);
+  }
+}
+
 agentHub.on("workspace:update", ({
   workspaceId, name, folderName, folderTarget, sourceFolderId, folderChangedByUser, comment, workingDirectory, taskPrefix, rules, releaseWorkflowEnabled, autoReviewEnabled,
-  changed, committed, resolve, reject, clientTraceId,
+  changed, ruleLinks, linkCommitted, committed, resolve, reject, clientTraceId,
 }) => runAction(async () => {
   if (!lastSnapshot?.boardLayout) {
     throw new Error("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
@@ -6216,6 +6223,7 @@ agentHub.on("workspace:update", ({
     applySnapshot(await control("update-workspace-rules", { workspaceId, content: String(rules ?? "") }));
     committed?.("rules");
   }
+  await saveCardRuleLinks("workspace", workspaceId, ruleLinks, linkCommitted);
   if (folderChanged && (!folderName || moveTarget)) {
     const receipt = await agentHub.workspaceFolders.submit("move", {
       workspaceId, sourceFolderId,
@@ -6628,7 +6636,7 @@ agentHub.on("stream:create-card", ({
   }, reject, clientTraceId);
 });
 agentHub.on("stream:save-card", ({
-  streamId, name, settings, rules, committed, resolve, reject, clientTraceId,
+  streamId, name, settings, rules, ruleLinks, linkCommitted, committed, resolve, reject, clientTraceId,
 }) => runAction(async () => {
   if (settings) {
     applySnapshot(await control("update-stream-settings", { streamId, settings, mergeSettings: true }));
@@ -6642,6 +6650,7 @@ agentHub.on("stream:save-card", ({
     await commitCatalogChange("rename-stream", { streamId, name, clientTraceId });
     committed?.("name");
   }
+  await saveCardRuleLinks("stream", streamId, ruleLinks, linkCommitted);
   resolve?.();
 }, reject));
 
@@ -8435,13 +8444,13 @@ agentHub.on("server:config-update", ({ key, value, changes }) => runAction(async
   // leaving the switch visually changed after the error toast.
   if (result == null) agentHub.setServerStatus(lastSnapshot?.server ?? null);
 }));
-const inheritedRuleLists = {
-  workspace: window.AgentHubContextRules.createInheritedRuleList(
-    document.querySelector("[data-workspace-inherited-rules]"), control, hubErrorMessage),
-  stream: window.AgentHubContextRules.createInheritedRuleList(
-    document.querySelector("[data-stream-inherited-rules]"), control, hubErrorMessage),
+const cardRuleLists = {
+  workspace: window.AgentHubContextRules.createCardRuleList(
+    document.querySelector("[data-workspace-rule-links]"), control, hubErrorMessage),
+  stream: window.AgentHubContextRules.createCardRuleList(
+    document.querySelector("[data-stream-rule-links]"), control, hubErrorMessage),
 };
-agentHub.on("context-card:open", detail => void inheritedRuleLists[detail.scopeType]?.(detail));
+agentHub.on("context-card:open", detail => void cardRuleLists[detail.scopeType]?.(detail));
 
 const contextRulesView = document.querySelector("[data-context-rules-view]");
 const contextRules = contextRulesView && window.AgentHubContextRules.create(contextRulesView, async (action, params) => {

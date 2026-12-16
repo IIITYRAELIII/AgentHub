@@ -8265,7 +8265,6 @@ html[data-surface="mobile"]
   margin-top: 0.45rem;
 }
 
-.stream-agent-rules,
 .stream-card-actions-section {
   padding-top: 0.9rem;
 }
@@ -8311,11 +8310,6 @@ html[data-surface="mobile"]
 .stream-card-move-option:focus-visible {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   outline: none;
-}
-
-.settings-card.agent-rules-card {
-  gap: 0;
-  padding-bottom: 0.5rem;
 }
 
 .stream-agent-rules textarea {

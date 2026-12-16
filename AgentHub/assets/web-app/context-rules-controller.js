@@ -516,43 +516,49 @@
     return label;
   }
 
-  function createInheritedRuleList(host, request, errorMessage) {
+  function createCardRuleList(host, request, errorMessage) {
     const doc = host.ownerDocument;
     const dialog = host.closest("dialog");
     let visit = 0;
-    return async ({ scopeType, scopeId }) => {
+    return async ({ scopeType, scopeId, ruleLinks }) => {
       const current = ++visit;
       host.replaceChildren();
       host.hidden = true;
       if (!scopeId) return;
       try {
-        const result = await request("read-context-rules", { scopeType, scopeId });
+        const result = await request("read-context-rules", { scopeType, scopeId, includeLibrary: true });
         if (current !== visit || !dialog.open) return;
-        const rules = new Map();
+        const inherited = new Map();
         for (const source of result.inherited) {
-          for (const rule of source.links) rules.set(rule.id, { rule, source });
+          for (const rule of source.links) inherited.set(rule.id, { ...rule, source: source.name });
         }
-        if (!rules.size) return;
-        const title = doc.createElement("h3");
-        title.textContent = "Унаследованные правила";
-        host.append(title);
-        for (const { rule, source } of rules.values()) {
-          const entry = ruleSwitch(doc, rule.name, true, true);
-          entry.title = source.name;
-          entry.querySelector("input").setAttribute("aria-description", source.name);
-          host.append(entry);
+        const direct = new Set(result.target.links.map(rule => rule.id));
+        const library = new Map(result.rules.map(rule => [rule.id, rule]));
+        for (const [id, rule] of inherited) library.set(id, rule);
+        for (const rule of library.values()) {
+          if (rule.source) {
+            const entry = ruleSwitch(doc, rule.name, true, true);
+            entry.title = rule.source;
+            entry.querySelector("input").setAttribute("aria-description", "Унаследовано: " + rule.source);
+            host.append(entry);
+          } else {
+            const initial = direct.has(rule.id);
+            const draft = { initial, enabled: initial };
+            ruleLinks.set(rule.id, draft);
+            host.append(ruleSwitch(doc, rule.name, initial, false, input => { draft.enabled = input.checked; }));
+          }
         }
-        host.hidden = false;
+        host.hidden = !library.size;
       } catch (error) {
         if (current !== visit || !dialog.open) return;
         const status = doc.createElement("p");
         status.setAttribute("role", "status");
-        status.textContent = "Не удалось загрузить унаследованные правила. " + errorMessage(error);
+        status.textContent = "Не удалось загрузить общие правила. " + errorMessage(error);
         host.replaceChildren(status);
         host.hidden = false;
       }
     };
   }
 
-  window.AgentHubContextRules = { create, createInheritedRuleList };
+  window.AgentHubContextRules = { create, createCardRuleList };
 })();

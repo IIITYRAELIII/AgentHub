@@ -119,7 +119,7 @@ function openManagedRoleCard() {
   document.querySelector("[data-dialog-settings-toggle]").click();
 }
 
-test("переключатели карточки Stream стоят на одной вертикали", async () => {
+test("переключатели блока правил Stream стоят на одной вертикали", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
   try {
@@ -127,7 +127,7 @@ test("переключатели карточки Stream стоят на одн�
     await openFixture(page);
     await page.evaluate(openStreamCard);
     const edges = await page.evaluate(() => {
-      const card = document.querySelector("[data-dialog-settings] .settings-card");
+      const card = document.querySelector("[data-dialog-settings] .settings-rule-links");
       return [...card.querySelectorAll(".switch-track")]
         .map((track) => Math.round(track.getBoundingClientRect().right));
     });
