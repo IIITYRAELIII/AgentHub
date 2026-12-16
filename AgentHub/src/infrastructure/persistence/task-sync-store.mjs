@@ -41,6 +41,7 @@ const SEARCH_BACKFILL_VERSION = "5";
 const TERMINAL_HISTORY_BACKFILL_VERSION = "4";
 const TERMINAL_USER_RECOVERY_VERSION = 3;
 const DEFAULT_HISTORY_LIMIT = 50;
+const STORED_HISTORY_ANSWER_CHARS = 40_000;
 const DEFAULT_RUNNING_FRESHNESS_MS = 10 * 60 * 1000;
 const DEFAULT_TASK_LIMIT = 1_000;
 const TERMINAL_IDENTITY_RECOVERY_LIMIT = 200;
@@ -241,7 +242,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         prompt: cleanText(item?.prompt, 12_000),
         ...(promptAuthor ? { promptAuthor } : {}),
         ...(promptOrigin ? { promptOrigin } : {}),
-        answer: cleanText(item?.answer, 40_000),
+        answer: cleanText(item?.answer, STORED_HISTORY_ANSWER_CHARS),
         status: cleanText(item?.status, 40),
         active: item?.active === true,
         completed: item?.completed === true,
@@ -272,7 +273,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         .slice(-100)
         .flatMap((message) => {
           const role = cleanText(message?.role, 20);
-          const text = cleanText(message?.text, role === "agent" ? 40_000 : 12_000);
+          const text = cleanText(message?.text, role === "agent" ? STORED_HISTORY_ANSWER_CHARS : 12_000);
           if (!["user", "agent"].includes(role)) return [];
           const attachments = cleanAttachments(message?.attachments);
           if (!text && (role !== "user" || !attachments.length)) return [];
@@ -2034,7 +2035,7 @@ export class LocalTaskSyncStore {
       return {
         ...turn,
         prompt: cleanText(record.prompt, 12_000) || turn.prompt,
-        answer: turn.answer || cleanText(record.body ?? record.text, 40_000),
+        answer: turn.answer || cleanText(record.body ?? record.text, STORED_HISTORY_ANSWER_CHARS),
         status: (turn.terminalRevision || turn.completedAtRevision) && turn.completed ? turn.status : cleanText(record.status, 40),
         active: false,
         completed: true,
@@ -2080,7 +2081,7 @@ export class LocalTaskSyncStore {
       if (metadataChanged) this.#writeTask(next);
       if (historyChanged) {
         this.#writeHistory(next, repairedHistory);
-        this.#writeSearchHistory(next, repairedHistory);
+        this.#reindexStoredHistory(next, repairedHistory, existing.history);
       }
     }
   }
@@ -2207,7 +2208,7 @@ export class LocalTaskSyncStore {
           const key = `${provider}\0${threadId}`;
           let update = pageRepairs.get(key);
           if (!update) {
-            update = { task, positions: [], turnPositions: [], turns: [],
+            update = { task, positions: [], turnPositions: [], turns: [], previousTurns: [],
               hadTotals: hasHistoryTotals(this.#database, task) };
             pageRepairs.set(key, update);
           }
@@ -2217,6 +2218,7 @@ export class LocalTaskSyncStore {
           if (cleaned) {
             update.turnPositions.push(position);
             update.turns.push(cleaned);
+            update.previousTurns.push(turn);
           }
           recovered += 1;
           continue;
@@ -2237,13 +2239,13 @@ export class LocalTaskSyncStore {
         recovered += 1;
       }
       const writePageRepairs = (stage, write) => timing ? timing.sync(stage, write) : write();
-      for (const { task, positions, turnPositions, turns, hadTotals } of pageRepairs.values()) {
+      for (const { task, positions, turnPositions, turns, previousTurns, hadTotals } of pageRepairs.values()) {
         writePageRepairs("history-terminal-repair-rows", () =>
           this.#writeHistory(task, turns, turnPositions, { rebuildOrder: false, removePositions: positions }));
         // Invalidate the whole-Thread fingerprint once, leaving documents for
         // the Journal and other turns intact.
         writePageRepairs("history-terminal-repair-search", () =>
-          this.#writeSearchHistory(task, turns, ""));
+          this.#reindexStoredHistory(task, turns, previousTurns, ""));
         writePageRepairs("history-terminal-repair-order", () =>
           rebuildHistoryOrder(this.#database, task, hadTotals ? positions : null));
       }
@@ -2256,7 +2258,7 @@ export class LocalTaskSyncStore {
         const next = { ...task, history: cleaned };
         this.#writeTask(next);
         this.#writeHistory(next, cleaned);
-        this.#writeSearchHistory(next, cleaned);
+        this.#reindexStoredHistory(next, cleaned, task.history);
       }
       return recovered;
     } finally {
@@ -2500,8 +2502,20 @@ export class LocalTaskSyncStore {
       if (JSON.stringify(existing.history) === JSON.stringify(repairedHistory)) continue;
       const next = { ...existing, history: repairedHistory };
       this.#writeHistory(next, repairedHistory);
-      this.#writeSearchHistory(next, repairedHistory);
+      this.#reindexStoredHistory(next, repairedHistory, existing.history);
     }
+  }
+
+  #reindexStoredHistory(task, history, previousHistory = history, fingerprint) {
+    const items = history.map(turn => ({
+      provider: task.provider,
+      threadId: task.threadId,
+      turn: { ...turn, messages: turn.messages.map(message => ({ ...message })) },
+    }));
+    // Repairs rebuild the index from capped rows. Keep the existing full
+    // history document only where the repaired body is exactly the old body.
+    this.#restoreIndexedResultText(items, new Map(previousHistory.map(turn => [turn.id, turn])));
+    this.#writeSearchHistory(task, items.map(item => item.turn), fingerprint);
   }
 
   #writeSearchHistory(task, history, fingerprint = searchHistoryFingerprint(history)) {
@@ -2591,10 +2605,8 @@ export class LocalTaskSyncStore {
     for (const task of this.#database.prepare(
       "SELECT provider, thread_id FROM task_read_model_tasks",
     ).all()) {
-      this.#writeSearchHistory({ provider: task.provider, threadId: task.thread_id }, this.#readHistory({
-        provider: task.provider,
-        threadId: task.thread_id,
-      }));
+      const binding = { provider: task.provider, threadId: task.thread_id };
+      this.#reindexStoredHistory(binding, this.#readHistory(binding));
     }
   }
 
@@ -3191,10 +3203,11 @@ export class LocalTaskSyncStore {
     };
   }
 
-  searchMessage({ provider, threadId, turnId, itemId, durableIdentity = null } = {}) {
+  searchMessage({ provider, threadId, turnId, itemId, durableIdentity = null, historyOnly = false } = {}) {
     const row = this.#database.prepare(`
       SELECT * FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
+      ${historyOnly ? "AND source = 'history'" : ""}
       ORDER BY source = 'history' DESC LIMIT 1
     `).get(
       cleanText(provider, 20).toLowerCase(),
@@ -3594,6 +3607,7 @@ export class LocalTaskSyncStore {
     before,
     limit = 10,
     timing,
+    resultCandidates = false,
     ...visibility
   } = {}) {
     const measure = (stage, operation) => timing ? timing.sync(stage, operation) : operation();
@@ -3605,7 +3619,7 @@ export class LocalTaskSyncStore {
     const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 10), 30));
     const requestedEnd = Number(before);
     const beforePosition = Number.isSafeInteger(requestedEnd) ? Math.max(0, requestedEnd) : null;
-    if (visibility.hiddenTurnIdPrefixes?.length === 1
+    if (!resultCandidates && visibility.hiddenTurnIdPrefixes?.length === 1
       && visibility.hiddenTurnIdPrefixes[0] === CHAT_HISTORY_VISIBILITY.hiddenTurnIdPrefixes[0]
       && visibility.hiddenProvider === CHAT_HISTORY_VISIBILITY.hiddenProvider
       && visibility.emptyCompletionText === CHAT_HISTORY_VISIBILITY.emptyCompletionText
@@ -3623,14 +3637,35 @@ export class LocalTaskSyncStore {
       }
     }
     const query = historyPageQuery(normalizedReferences, visibility);
+    const resultTurns = resultCandidates ? `, indexed_result_turns AS MATERIALIZED (
+      SELECT DISTINCT documents.provider, documents.thread_id, documents.turn_id
+      FROM task_message_search_fts
+      JOIN task_message_search_documents documents ON documents.id = task_message_search_fts.rowid
+      JOIN selected_threads USING (provider, thread_id)
+      WHERE task_message_search_fts MATCH 'message_text : "hub-result"'
+        AND documents.source = 'history' AND documents.role = 'agent'
+        AND instr(documents.message_text, '"hub-result"') > 0
+    ), result_turns AS MATERIALIZED (
+      SELECT visible.* FROM visible_turns visible
+      JOIN task_read_model_turns turns USING (provider, thread_id, position)
+      LEFT JOIN indexed_result_turns sources
+        ON sources.provider = visible.provider AND sources.thread_id = visible.thread_id AND sources.turn_id = turns.id
+      WHERE sources.turn_id IS NOT NULL OR instr(turns.answer, '"hub-result"') > 0 OR EXISTS (
+        SELECT 1 FROM task_read_model_messages message
+        WHERE message.provider = visible.provider AND message.thread_id = visible.thread_id
+          AND message.turn_position = visible.position AND message.role = 'agent'
+          AND instr(message.text, '"hub-result"') > 0
+      )
+    )` : "";
     // Share the narrow per-turn counts and chronology between totals and page selection.
-    const rows = measure("history-fallback-query", () => this.#database.prepare(`${query.cte}, totals AS (
-      SELECT COUNT(*) AS total, COALESCE(SUM(message_count), 0) AS message_total FROM base_turns
+    const rows = measure("history-fallback-query", () => this.#database.prepare(`${query.cte}${resultTurns}, totals AS (
+      SELECT COUNT(*) AS total, COALESCE(SUM(message_count), 0) AS message_total
+      FROM ${resultCandidates ? "result_turns" : "base_turns"}
     ), bounds AS (
       SELECT total, message_total, MIN(COALESCE(?, total), total) AS page_end FROM totals
     ), selected_page AS (
       SELECT provider, thread_id, position, chronology_anchor, source_order
-      FROM visible_turns
+      FROM ${resultCandidates ? "result_turns" : "visible_turns"}
       ORDER BY chronology_anchor, source_order, position
       LIMIT (SELECT MIN(page_end, ?) FROM bounds)
       OFFSET (SELECT MAX(0, page_end - ?) FROM bounds)
@@ -3645,7 +3680,44 @@ export class LocalTaskSyncStore {
     const { total, message_total: messageTotal, page_end: end } = rows[0];
     const start = Math.max(0, end - safeLimit);
     if (start === end) return { total, messageTotal, start, end, items: [] };
-    return { total, messageTotal, start, end, items: pageItems(rows) };
+    const items = pageItems(rows);
+    if (resultCandidates) measure("history-result-text", () => this.#restoreIndexedResultText(items));
+    return { total, messageTotal, start, end, items };
+  }
+
+  #restoreIndexedResultText(items, previousHistory) {
+    const read = this.#database.prepare(`
+      SELECT item_id, message_text FROM task_message_search_documents
+      WHERE provider = ? AND thread_id = ? AND turn_id = ? AND role = 'agent'
+        AND source = 'history'
+    `);
+    for (const { provider, threadId, turn } of items) {
+      const previous = previousHistory?.get(turn.id);
+      if (previousHistory && !previous) continue;
+      const agentMessages = turn.messages.filter(message => message.role === "agent");
+      if (turn.answer.length !== STORED_HISTORY_ANSWER_CHARS
+        && !agentMessages.some(message => message.text.length === STORED_HISTORY_ANSWER_CHARS)) continue;
+      const sources = new Map();
+      for (const row of read.all(provider, threadId, turn.id)) {
+        if (!sources.has(row.item_id)) sources.set(row.item_id, row.message_text);
+        else if (sources.get(row.item_id) !== row.message_text) sources.set(row.item_id, null);
+      }
+      const completeText = (prefix, itemId, previousText) => {
+        if (previousHistory && prefix !== previousText) return prefix;
+        const text = sources.get(itemId);
+        // The history writer indexes the full answer and stores this exact
+        // projection in the same transaction. A journal copy can be older.
+        return prefix.length === STORED_HISTORY_ANSWER_CHARS
+          && text?.length > STORED_HISTORY_ANSWER_CHARS && text.includes('"hub-result"')
+          && cleanText(text, STORED_HISTORY_ANSWER_CHARS) === prefix ? text : prefix;
+      };
+      turn.answer = completeText(turn.answer, `${turn.id}:answer`, previous?.answer);
+      const previousMessages = previous && new Map(previous.messages.filter(message => message.role === "agent")
+        .map(message => [message.itemId, message.text]));
+      for (const message of agentMessages) {
+        message.text = completeText(message.text, message.itemId, previousMessages?.get(message.itemId));
+      }
+    }
   }
 
   #pageItems(rows) {

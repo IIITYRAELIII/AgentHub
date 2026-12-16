@@ -21,6 +21,163 @@ import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs"
 
 const task = { provider: "codex", threadId: "old-page-thread", title: "Old history" };
 
+test("result history pages hydrate only marked answer candidates across retained Threads", async t => {
+  const current = { ...task, threadId: "current-result-thread", streamId: "result-stream" };
+  const outside = { ...task, threadId: "other-result-stream" };
+  const marker = '[Отчёт](/D:/report.txt "hub-result")';
+  const older = legacyTurn("old-result", "01");
+  older.messages[2].text = "x".repeat(210_000) + "\n" + marker;
+  const fallback = legacyTurn("answer-result", "04");
+  fallback.messages.pop();
+  fallback.answer = marker;
+  const newest = legacyTurn("new-result", "05");
+  newest.messages[2].text = marker;
+  const userOnly = legacyTurn("user-marker", "06");
+  userOnly.messages[0].text = marker;
+  const unrelated = legacyTurn("other-stream-result", "07");
+  unrelated.messages[2].text = marker;
+  const noise = Array.from({ length: 180 }, (_, index) => legacyTurn(`ordinary-${index}`, "08"));
+  const f = await fixture(t, [[task, [older]], [current, [fallback, newest, userOnly, ...noise]], [outside, [unrelated]]], [],
+    { historyLimit: 240 });
+  const readTimes = [];
+  const timing = { sync(stage, run) {
+    const started = performance.now();
+    const value = run();
+    readTimes.push([stage, performance.now() - started]);
+    return value;
+  } };
+  const service = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => current.provider, threadId: () => current.threadId, chatId: () => null },
+    catalog: { entries: () => [current, task], threadsForStream: () => [task, current] },
+    historyReader: {
+      readPage: (references, options) => f.store.readHistoryPage(references, options),
+      indexedResultSource: createDesktopHistoryProjection({ taskSyncStore: f.store }).readIndexedResultSource,
+    },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive() {}, mergeCompleted() {} },
+    responseBudget: { fit: payload => payload },
+  });
+  const request = { provider: current.provider, threadId: current.threadId, streamId: "result-stream", limit: 2,
+    resultSources: true, includeActive: false };
+  const context = { historyTiming: { sync: timing.sync, async measure(stage, run) { return timing.sync(stage, run); } } };
+  const indexed = f.store.historyPage([task, current], { ...CHAT_HISTORY_VISIBILITY, resultCandidates: true, limit: 2 });
+  assert.equal(indexed.total, 3, JSON.stringify(f.store.historyPage([task, current], { limit: 2 }).items.map(value => value.turn.id)));
+  const latest = await service(request, context);
+  assert.equal(latest.total, 3);
+  assert.deepEqual(latest.items.map(item => item.id), ["answer-result", "new-result"]);
+  const previous = await service({ ...request, before: latest.nextBefore }, context);
+  assert.deepEqual(previous.items.map(item => item.id), ["old-result"]);
+  assert.equal(previous.items[0].messages.find(message => message.role === "agent").resultText.length, older.messages[2].text.length);
+  assert.equal(previous.nextBefore, null);
+  const source = previous.items[0].messages.find(message => message.role === "agent");
+  const chunk = await service({ ...request, threadId: task.threadId, resultSource: {
+    turnId: older.id, itemId: source.itemId, sha256: source.resultText.sha256, offset: 209_998,
+  } }, context);
+  assert.equal(chunk.text, older.messages[2].text.slice(209_998));
+  t.diagnostic(readTimes.filter(([stage]) => ["history-fallback-query", "history-hydrate-rows"].includes(stage))
+    .map(([stage, ms]) => `${stage} ${ms.toFixed(2)} ms`).join(", "));
+});
+
+test("result history excludes older journal links when the current answer has no link", async t => {
+  const short = legacyTurn("revised-report", "01");
+  short.messages.pop();
+  short.answer = "Готово.";
+  const exactLimit = legacyTurn("revised-long-report", "02");
+  exactLimit.messages.pop();
+  exactLimit.answer = "x".repeat(40_000);
+  const turns = [short, exactLimit];
+  const f = await fixture(t, [[task, turns]], []);
+  const journal = new JournalDatabase(f.options.databaseFile);
+  const oldLink = '\n\n[Старый файл](/D:/old.txt "hub-result")';
+  try {
+    await journal.upsertRecords(turns.map(turn => ({
+      ...task, taskThreadId: task.threadId, turnId: turn.id, projectRoot: "D:/repo",
+      status: "completed", startedAt: turn.startedAt, completedAt: turn.startedAt, body: turn.answer + oldLink,
+    })));
+  } finally {
+    await journal.close();
+  }
+  await f.reopen();
+  const db = new DatabaseSync(f.options.databaseFile, { readOnly: true });
+  try {
+    const rows = db.prepare(`
+      SELECT source, message_text FROM task_message_search_documents
+      WHERE turn_id = ? AND role = 'agent' ORDER BY source
+    `);
+    for (const turn of turns) {
+      assert.deepEqual(rows.all(turn.id).map(row => [row.source, row.message_text]), [
+        ["history", turn.answer], ["journal", turn.answer + oldLink],
+      ]);
+    }
+  } finally {
+    db.close();
+  }
+  const binding = { ...task, streamId: "result-stream" };
+  const projection = createDesktopHistoryProjection({ taskSyncStore: f.store });
+  const history = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => null },
+    catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+    historyReader: {
+      readPage: (references, options) => f.store.readHistoryPage(references, options),
+      indexedResultSource: projection.readIndexedResultSource,
+    },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive() {}, mergeCompleted() {} },
+    responseBudget: { fit: payload => payload },
+  });
+  const params = { ...binding, includeActive: false };
+  assert.deepEqual((await history(params)).items.map(turn => turn.answer), turns.map(turn => turn.answer));
+  assert.deepEqual((await history({ ...params, resultSources: true })).items, []);
+});
+
+test("reopening a stored archive preserves a full result until its actual answer changes", async t => {
+  const current = legacyTurn("archive-result");
+  current.messages.pop();
+  current.answer = "x".repeat(41_016) + '\n\n[Новый файл](/D:/new.txt "hub-result")';
+  const f = await fixture(t, [[task, [current]]], []);
+  const journal = new JournalDatabase(f.options.databaseFile);
+  try {
+    await journal.upsertRecords([{
+      ...task, taskThreadId: task.threadId, turnId: current.id, projectRoot: "D:/repo",
+      status: "completed", startedAt: current.startedAt, completedAt: current.startedAt, body: current.answer,
+    }]);
+  } finally {
+    await journal.close();
+  }
+  const binding = { ...task, streamId: "result-stream" };
+  const openHistory = () => {
+    const projection = createDesktopHistoryProjection({ taskSyncStore: f.store });
+    return createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => null },
+      catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+      historyReader: {
+        readPage: projection.readHistoryPage, readTurn: projection.readExactHistoryTurn,
+        indexedResultSource: projection.readIndexedResultSource,
+      },
+      runs: { forTask: () => null },
+      historyMerger: { mergeActive() {}, mergeCompleted() {} },
+      responseBudget: { fit: payload => payload },
+    });
+  };
+  await f.reopen();
+  const params = { ...binding, includeActive: false };
+  const repaired = await openHistory()(params);
+  const cappedAnswer = current.answer.slice(0, 40_000);
+  assert.equal(repaired.items[0].completedAt, current.startedAt, "the archive repair must run");
+  assert.equal(repaired.items[0].answer, cappedAnswer);
+  const results = await openHistory()({ ...params, resultSources: true });
+  assert.equal(results.items.length, 1);
+  assert.equal(results.items[0].answer, current.answer);
+  const source = { turnId: current.id, itemId: `${current.id}:answer`, offset: 40_000,
+    sha256: results.items[0].resultAnswerText.sha256 };
+  assert.equal((await openHistory()({ ...params, resultSource: source })).text, current.answer.slice(40_000));
+
+  await f.store.recordHistory(task, [{ ...current, answer: cappedAnswer }]);
+  await f.reopen();
+  assert.deepEqual((await openHistory()({ ...params, resultSources: true })).items, []);
+  await assert.rejects(() => openHistory()({ ...params, resultSource: source }), /Исходный ответ изменился/u);
+});
+
 function legacyTurn(id, minute = "00") {
   return {
     id,

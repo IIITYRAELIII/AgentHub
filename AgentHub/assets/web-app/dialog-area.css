@@ -957,10 +957,15 @@ html[data-view="chat"][data-surface][data-theme] {
   text-decoration: underline;
 }
 
+.chat-pane[data-chat-results-open] > .chat-results {
+  text-align: center;
+}
+
 .chat-results-panel {
   background: var(--dialog-raised);
   border: 1px solid var(--dialog-hairline);
-  border-radius: 8px;
+  border-block-start: 0;
+  border-radius: 0 0 8px 8px;
   box-shadow: var(--dialog-shadow-popover);
   color: var(--dialog-text);
   font-size: 0.8125rem;

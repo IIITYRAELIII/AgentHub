@@ -5594,13 +5594,15 @@ agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, it
     }).catch(reject);
 });
 
-async function readResultText(streamId, message, signal) {
+async function readResultText(streamId, message, signal, resultsTraceId) {
   const { provider, threadId, turnId, itemId, resultText: { length, sha256 } } = message;
   const parts = [];
   let offset = 0;
   while (offset < length) {
+    const clientTraceId = commandTrace.newId();
+    commandTrace.record("ui-control", "chat-result-source-request", 0, resultsTraceId, { requestTraceId: clientTraceId });
     const chunk = await control("task-history", {
-      streamId, provider, threadId, resultSource: { turnId, itemId, sha256, offset },
+      streamId, provider, threadId, clientTraceId, resultSource: { turnId, itemId, sha256, offset },
     }, { signal });
     const end = typeof chunk?.text === "string" ? offset + chunk.text.length : offset;
     if (chunk?.streamId !== streamId || chunk.provider !== provider || chunk.threadId !== threadId
@@ -5614,12 +5616,14 @@ async function readResultText(streamId, message, signal) {
   return parts.join("");
 }
 
-agentHub.on("history:results-page", ({ identity, before, signal, resolve, reject }) => {
+agentHub.on("history:results-page", ({ identity, before, signal, resolve, reject, resultsTraceId }) => {
   void (async () => {
     let limit = 30;
     for (;;) {
+      const clientTraceId = commandTrace.newId();
+      commandTrace.record("ui-control", "chat-result-page-request", 0, resultsTraceId, { requestTraceId: clientTraceId });
       const history = verifiedTaskHistory(await control("task-history", {
-        ...identity, before, limit, includeActive: false, resultSources: true,
+        ...identity, before, limit, clientTraceId, includeActive: false, resultSources: true,
       }, { signal }), identity);
       if (history.provider !== identity.provider || history.threadId !== identity.threadId
         || !Number.isSafeInteger(history.start) || !Number.isSafeInteger(history.end)
@@ -5632,7 +5636,7 @@ agentHub.on("history:results-page", ({ identity, before, signal, resolve, reject
         const messages = historyMessages(history);
         for (const message of messages) {
           if (message.resultText && (history.transportTruncated || message.text.length !== message.resultText.length)) {
-            message.text = await readResultText(history.streamId, message, signal);
+            message.text = await readResultText(history.streamId, message, signal, resultsTraceId);
           }
         }
         resolve({ messages, nextBefore: history.nextBefore });
