@@ -2493,6 +2493,7 @@ export class TaskIntegrationGitService {
             tasks, runtimeRoot: defaultRuntimeRoot({ environment: this.#environment }), environment: this.#environment });
           await validateBeforeCommit();
           const result = { ...source, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId),
+            advisoryBaselineCommit: journal.before?.branch ?? provenance?.publishedBaseCommit ?? published,
             reused: true, forwardAdoptedOriginal: true };
           if (journal.phase !== "completed") await writeJsonAtomic(journalFile, { ...journal, phase: "completed" });
           await commitPrepared(result);
@@ -2680,7 +2681,8 @@ export class TaskIntegrationGitService {
           await assertAwaitRetainedContent({ git: historyGit, tasks, awaitAppend: manifest.awaitAppend,
             head: retained.preReleaseHead, tree: retained.tree });
           await validateBeforeCommit?.();
-          const result = { ...retained, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId), reused: true };
+          const result = { ...retained, manifest, frozenTasks: tasks, mergedTaskIds: tasks.map(task => task.taskId),
+            reused: true, advisoryBaselineCommit: retained.preReleaseHead };
           if (commitPrepared) await commitPrepared(result);
           return result;
         }
@@ -3289,6 +3291,7 @@ export class TaskIntegrationGitService {
       const result = {
         repositoryRoot: initial.root, releaseRoot: clone.releaseRoot, branch: RELEASE_BRANCH,
         baseCommit, preReleaseHead: composition.head, tree: composition.tree,
+        advisoryBaselineCommit: reused ? composition.head : journal.before.branch ?? provenance?.publishedBaseCommit ?? published,
         manifestHash, manifestFile, planRevision: revision, manifest, frozenTasks: tasks,
         mergedTaskIds: tasks.map((task) => task.taskId), reused,
         independentGitCommonDir: !samePath(clone.releaseGitCommonDir, initial.commonDir),

@@ -5980,7 +5980,7 @@ export class TaskGitWorkspaceService {
       } catch (error) {
         throw Object.assign(new Error(`Native Integrate original Git effect requires readback: ${error.message}`), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
       }
-      return { integrated: true, alreadyIntegrated: record.before === record.target,
+      return { integrated: true, alreadyIntegrated: record.before === record.target, advisoryBaselineCommit: record.before,
         nativeOperationId: operationId, dev: { ...dev, headCommit: record.target } };
     });
   }
@@ -6411,7 +6411,7 @@ export class TaskGitWorkspaceService {
           resultSnapshot: { repoRoot: workspace.repositoryRoot, tree: expectedCommit },
         },
         integration: {
-          dev, integrated: true, alreadyIntegrated: true, resultProved: true,
+          dev, integrated: true, alreadyIntegrated: true, resultProved: true, advisoryBaselineCommit: dev.headCommit,
           outcome: "integrated", reusedResult: true,
         },
       };

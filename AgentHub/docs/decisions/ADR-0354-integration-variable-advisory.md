@@ -16,10 +16,26 @@ The existing leases and terminal guards run after diagnostics. Native UNKNOWN
 recovery enters the same ordinary owner; committed outcome readback keeps its
 original advisory. No release validation hook or second receipt owner is added.
 
-The adapter reads every regular `.js`, `.mjs`, `.cjs` blob in the exact immutable
-final commit/tree using raw Git plumbing, not dirty checkout bytes or only merge
-conflict hunks. Files changed from the owner's exact baseline are analyzed first
-so unrelated existing findings cannot consume the finite warning budget first.
+The adapter compares the native owner's exact before and after commit trees.
+Integrate uses dev before the original effect. Accept uses the previous
+PreRelease ref from the promotion journal, including rebuilds. The first
+preparation compares with the selected published target. A proved no-op uses the
+same commit on both sides. Missing comparison authority is reported as unavailable.
+
+Raw Git plumbing selects regular `.js`, `.mjs`, and `.cjs` destinations whose
+blob changed. New files have an empty baseline. Removed files, identical blobs
+and mode-only changes cannot introduce an unresolved use. Git detects renames
+across extensions before the destination filter. Hunk reads use only admitted
+pairs, with literal path batches for edits and exact blob diffs for renamed
+files. A failed batch leaves its pairs unverified. The adapter parses each selected blob
+in full so deleting a declaration can expose a reference on an untouched line.
+Git hunk coordinates identify unchanged lines before text-based matching. An
+unchanged use that previously resolved still warns if its binding was lost, even
+if a deleted line in a different scope had the same text. For unaligned lines,
+matching uses text and position before subtracting remaining occurrences of the
+same name conservatively.
+Equally many removed and added references of the same name on edited lines may
+be indistinguishable. A file with either side incomplete contributes no warning.
 Espree 10.4.0 and ESLint Scope 8.4.0 analyze lexical references in
 a disposable worker. Globals 16.4.0 supplies a fixed ECMAScript/Node/browser/worker
 union. No analyzed code, imported module, project configuration or plugin runs.
@@ -39,15 +55,17 @@ diagnostic failures preserve the integration result and all acceptance fences.
 
 ## Bounds and privacy
 
-Per composition: at most 4096 files/32 MiB total/2 MiB per file; each raw Git
-command has a 5-second diagnostic bound and parsing has a 5-second bound in a
-256-MiB worker, with a 15-second total diagnostic budget. At most eight
+Per composition: at most 4096 changed files, 32 MiB total across both sides and
+2 MiB per blob. Each raw Git command has a 5-second diagnostic bound. Parsing
+and comparison have 30 seconds in a 256-MiB worker. The 65-second budget per
+composition also covers five Git reads and one 5-second window for the bounded
+hunk batches. At most eight
 compositions, 32 references and 16 diagnostic issue
 entries are returned, with truthful totals/omissions. Unsupported, oversize or
 unreadable data yields partial/unavailable coverage, never a clean bill of health.
-The parser checkpoints each 16 completed files; interruption retains only proved
-completed-file results and marks the unprocessed remainder omitted. Warning totals
-refer to processed files, not an unexamined remainder. No timer forces acceptance.
+The parser checkpoints each 16 processed pairs. Interruption retains proved
+comparisons and marks the unprocessed remainder omitted. Warning totals cover
+only successful comparisons. No timer forces acceptance.
 The lifecycle adapter also limits the complete diagnostic to 24000 UTF-8 bytes;
 an oversized or unserializable diagnostic is explicitly unavailable.
 Worker termination is awaited; raw Git subprocess callbacks drain process close.

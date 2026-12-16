@@ -118,6 +118,8 @@ async function acceptAndPrepare(fixture, task, operationId) {
 
 test("native Integrate and Accept retain an undeclared-variable advisory in their receipts", async t => {
   const f = await fixture(t, { variableAdvisory: integrationVariableAdvisory });
+  await f.testedTask("Unrelated dev change", "older.mjs", "oldDevWarning;\n");
+  const devBefore = (await f.taskGitWorkspaces.prepareDev(f.primary)).headCommit;
   const task = await f.testedTask("Result with missing declaration", "result.mjs",
     "export const elapsed = () => performance.now() - preparationLockStarted;\n");
   const testReceipt = f.taskBoard.lifecycleOutcome(`test-${task.id}`).result.evidence.response;
@@ -131,16 +133,18 @@ test("native Integrate and Accept retain an undeclared-variable advisory in thei
   assert.deepEqual(acceptReceipt.integrationAdvisory, response.integrationAdvisory);
   assert.equal(acceptReceipt.integrationAdvisory.diagnostic.compositions[0].tree, candidate.tree);
 
-  for (const [advisory, stage, commit] of [
-    [testReceipt.integrationAdvisory, "dev/Test", testReceipt.gitIntegration.devHeadCommit],
-    [acceptReceipt.integrationAdvisory, "PreRelease/Await", candidate.preReleaseHead],
+  for (const [advisory, stage, commit, baselineCommit] of [
+    [testReceipt.integrationAdvisory, "dev/Test", testReceipt.gitIntegration.devHeadCommit, devBefore],
+    [acceptReceipt.integrationAdvisory, "PreRelease/Await", candidate.preReleaseHead, f.publication.repositories[0].revision],
   ]) {
     assert.equal(advisory.advisoryOnly, true);
     assert.equal(advisory.taskId, task.id);
     assert.equal(advisory.stage, stage);
     const [composition] = advisory.diagnostic.compositions;
     assert.equal(composition.commit, commit);
+    assert.equal(composition.baselineCommit, baselineCommit);
     assert.equal(composition.status, "warnings");
+    assert.equal(composition.totalFiles, 1);
     assert.deepEqual(composition.warnings.map(({ name, file, line }) => [name, file, line]),
       [["preparationLockStarted", "result.mjs", 1]]);
   }
@@ -662,7 +666,7 @@ async function activateCommonPreRelease(f, requestId) {
 }
 
 test("ordinary Accept rebuilds a shared PreRelease after an accepted Task returns", async t => {
-  const f = await fixture(t, { maintenance: true });
+  const f = await fixture(t, { maintenance: true, variableAdvisory: integrationVariableAdvisory });
   await writeFile(path.join(f.primary, "CHANGELOG.md"), "Published release notes\n");
   await commit(f.primary, "Publish release notes");
   await git(f.primary, "push", "origin", "main");
@@ -678,7 +682,7 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
     taskId: task.id, status: "awaiting_implementation", operationId,
   });
 
-  const early = await f.testedTask("Early retained", "early.txt", "early retained\n");
+  const early = await f.testedTask("Early retained", "early.mjs", "oldRetainedWarning;\n");
   await accept(early, "accept-early");
   const legacy = await owner.frozenCandidate(f.primary);
   const dev = await f.taskGitWorkspaces.prepareDev(f.primary);
@@ -711,7 +715,7 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
   const retained = await f.testedTask("Retained from reviewed main", "retained.txt", "retained\n");
   const withdrawn = await f.testedTask("Returned for correction", "withdrawn.txt", "withdrawn\n");
   await git(incomingRoot, "merge", "--ff-only", reviewedMain);
-  await writeFile(path.join(incomingRoot, "incoming.txt"), "incoming\n");
+  await writeFile(path.join(incomingRoot, "incoming.mjs"), "newIncomingWarning;\n");
   await commit(incomingRoot, "Exact result from an older Claim");
   const incomingResultCommit = await git(incomingRoot, "rev-parse", "HEAD");
   const incomingIntegrateId = "test-" + incoming.id;
@@ -797,8 +801,15 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
     }
   }
 
-  assert.equal((await accept(incoming, "rebuild-accept")).task.workflowStatus, "awaiting_implementation");
+  const accepted = await accept(incoming, "rebuild-accept");
+  assert.equal(accepted.task.workflowStatus, "awaiting_implementation");
   const candidate = await owner.frozenCandidate(f.primary);
+  const [advisory] = accepted.integrationAdvisory.diagnostic.compositions;
+  assert.equal(advisory.baselineCommit, previous.preReleaseHead);
+  assert.equal(advisory.commit, candidate.preReleaseHead);
+  assert.equal(advisory.tree, candidate.tree);
+  assert.equal(advisory.totalFiles, 1);
+  assert.deepEqual(advisory.warnings.map(({ file, name }) => [file, name]), [["incoming.mjs", "newIncomingWarning"]]);
   const manifest = JSON.parse(await readFile(candidate.manifestFile, "utf8"));
   assert.equal(manifest.baseCommit, published);
   assert.equal(manifest.baseProvenance.publishedBaseCommit, published);
@@ -811,9 +822,9 @@ test("ordinary Accept rebuilds a shared PreRelease after an accepted Task return
     [early.id, resultFor(early)], [retained.id, retainedResult], [incoming.id, incomingResult],
   ]));
   assert.equal(f.taskBoard.task(withdrawn.id).workflowStatus, "in_progress");
-  assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:early.txt"), "early retained");
+  assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:early.mjs"), "oldRetainedWarning;");
   assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:retained.txt"), "retained");
-  assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:incoming.txt"), "incoming");
+  assert.equal(await git(candidate.releaseRoot, "show", "PreRelease:incoming.mjs"), "newIncomingWarning;");
   await assert.rejects(git(candidate.releaseRoot, "show", "PreRelease:withdrawn.txt"));
   const validation = await owner.validateCandidate({ projectRoot: f.primary, workspaceId: f.workspace.id,
     planRevision: manifest.planRevision, frozenTasks: manifest.tasks, approvedBaseCommit: published,
