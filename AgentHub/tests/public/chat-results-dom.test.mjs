@@ -16,8 +16,9 @@ const label = index => index === 16 ? fileLabel : "Результат " + index;
 
 function fixtureTurn(index) {
   const threadId = index < 8 ? "thread-retained" : "thread-a";
-  const time = new Date(Date.UTC(2026, 11, 15, 12, index)).toISOString();
-  const completedAt = new Date(Date.UTC(2026, 11, 15, 13, index)).toISOString();
+  const day = index < 12 ? 14 : 15;
+  const time = new Date(Date.UTC(2026, 11, day, 12, index)).toISOString();
+  const completedAt = new Date(Date.UTC(2026, 11, day, 13, index)).toISOString();
   const file = index === 16
     ? `[${fileLabel}](<./${fileName}:2> ${marker})`
     : `[${label(index)}](https://example.com/${index} ${marker})`;
@@ -180,6 +181,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   const names = (start, end) => Array.from({ length: end - start }, (_, index) => label(start + index));
   const results = page => page.getByRole("region", { name: "Результаты", exact: true });
   const links = page => results(page).locator("[data-chat-result] a[data-hub-result]");
+  const headings = page => results(page).locator(".chat-results-day");
   const count = (page, expected) => page.waitForFunction(expected => (
     document.querySelectorAll("[data-chat-result]").length === expected
   ), expected);
@@ -202,6 +204,9 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       await toggle.click();
       await count(page, 7);
       assert.deepEqual(await links(page).allTextContents(), names(10, 17));
+      assert.deepEqual(await headings(page).allTextContents(), ["14.12.2026", "15.12.2026"]);
+      assert.equal(await headings(page).first().evaluate(node => getComputedStyle(node).textAlign), "center");
+      assert.equal(await headings(page).nth(1).evaluate(node => node.nextElementSibling.querySelector("strong").textContent), label(12));
       assert.deepEqual(pageCalls.map(call => call.before), [undefined, 20, 16, 12]);
       assert.ok(pageCalls.every(call => call.threadId === head.threadId && call.streamId === head.streamId));
       const opened = await scroll.boundingBox();
@@ -215,7 +220,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
         truncated: link.scrollWidth > link.clientWidth && getComputedStyle(link).textOverflow === "ellipsis",
         timestamp: link.previousElementSibling.textContent,
       }));
-      assert.deepEqual(geometry, { truncated: true, timestamp: "15.12.2026 12:16" });
+      assert.deepEqual(geometry, { truncated: true, timestamp: "12:16" });
       assert.equal(await listed.getAttribute("title"), fileLabel);
       assert.equal(await listed.getAttribute("data-agent-hub-local-link"), await inChat.getAttribute("data-agent-hub-local-link"));
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
@@ -243,6 +248,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       allowOlder.resolve();
       await count(page, 14);
       assert.deepEqual(await links(page).allTextContents(), names(3, 17));
+      assert.deepEqual(await headings(page).allTextContents(), ["14.12.2026", "15.12.2026"]);
       await more.click();
       await count(page, 17);
       assert.equal(await more.isVisible(), false);

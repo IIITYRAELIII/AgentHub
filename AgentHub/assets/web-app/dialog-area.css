@@ -975,7 +975,13 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 0;
 }
 
-.chat-results-list li {
+.chat-results-day {
+  color: var(--dialog-text-2);
+  padding-block: 3px;
+  text-align: center;
+}
+
+.chat-results-list [data-chat-result] {
   align-items: baseline;
   display: grid;
   gap: 8px 12px;
@@ -1008,7 +1014,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
   .chat-results-panel {
     inline-size: 100%;
-    max-block-size: min(32dvh, 15rem);
+    max-block-size: min(36dvh, 18rem);
   }
 
   .chat-pane[data-chat-results-open] > .chat-scroll {

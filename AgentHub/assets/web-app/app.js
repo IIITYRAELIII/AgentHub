@@ -8432,6 +8432,9 @@ function closeChatResults() {
   chatResultsList.replaceChildren();
 }
 
+const chatResultDateFormat = new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" });
+const chatResultTimeFormat = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit" });
+
 function chatResultRows(messages, task, seenMessages) {
   const rows = [];
   for (const message of messages) {
@@ -8449,13 +8452,15 @@ function chatResultRows(messages, task, seenMessages) {
     renderMessageBody(body, message, task, { visualizations: false });
     const time = message.time ? new Date(message.time) : null;
     const timestamp = time && Number.isFinite(time.getTime()) ? time.toISOString() : null;
+    const day = timestamp ? chatResultDateFormat.format(time) : "Дата неизвестна";
+    const clock = timestamp ? chatResultTimeFormat.format(time) : "—";
     for (const link of body.querySelectorAll("a[data-hub-result]")) {
       link.title = link.textContent;
-      const date = el("a", { href, "data-agent-hub-turn-link": "", "data-chat-result-source": "" }, [
-        timestamp ? el("time", { datetime: timestamp, text: MessageView.messageTimestampLabel(time, NaN) })
-          : "Время неизвестно",
+      const sourceLink = el("a", { href, "data-agent-hub-turn-link": "", "data-chat-result-source": "",
+        "aria-label": timestamp ? `${day} ${clock}` : "Время неизвестно" }, [
+        timestamp ? el("time", { datetime: timestamp, text: clock }) : clock,
       ]);
-      rows.push(el("li", { "data-chat-result": "" }, [date, link]));
+      rows.push(el("li", { "data-chat-result": "", "data-chat-result-day": day }, [sourceLink, link]));
     }
   }
   return rows;
@@ -8470,7 +8475,17 @@ function renderChatResults(results) {
       : results.rows.length ? "" : "Результатов пока нет.";
   chatResultsStatus.textContent = status;
   chatResultsStatus.hidden = !status;
-  chatResultsList.replaceChildren(...results.rows.slice(0, results.count).reverse());
+  const groupedRows = [];
+  let previousDay;
+  for (const row of results.rows.slice(0, results.count).reverse()) {
+    const day = row.dataset.chatResultDay;
+    if (day !== previousDay) {
+      groupedRows.push(el("li", { class: "chat-results-day", text: day }));
+      previousDay = day;
+    }
+    groupedRows.push(row);
+  }
+  chatResultsList.replaceChildren(...groupedRows);
 }
 
 async function loadChatResults(results, count) {
