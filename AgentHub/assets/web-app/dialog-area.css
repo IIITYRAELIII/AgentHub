@@ -970,8 +970,9 @@ html[data-view="chat"][data-surface][data-theme] {
   text-decoration: underline;
 }
 
-.chat-pane[data-chat-results-open] > .chat-results {
-  text-align: center;
+.chat-pane[data-chat-results-open] > .chat-results > .chat-results-toggle {
+  display: block;
+  margin-inline: auto;
 }
 
 .chat-results-panel {
