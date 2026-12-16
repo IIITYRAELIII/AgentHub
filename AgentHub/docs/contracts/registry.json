@@ -590,6 +590,12 @@
       "title": "Task Git integration",
       "document": "REL-001-task-backed-release.md",
       "paths": [
+        "src/infrastructure/filesystem/integration-variable-advisory.mjs",
+        "src/infrastructure/process/integration-variable-*.mjs",
+        "tests/application/integration-variable-advisory.test.mjs",
+        "tests/application/task-await-prerelease-integration.test.mjs",
+        "tests/infrastructure/filesystem/integration-variable-advisory.test.mjs",
+        "docs/decisions/ADR-0354-integration-variable-advisory.md",
         "docs/decisions/ADR-HUB-723-codex-cwd-after-close.md",
         "src/application/codex-launch-directory.mjs",
         "docs/decisions/ADR-HUB-616-settings-and-github-feedback.md",
@@ -901,6 +907,10 @@
       "title": "Bounded Agent Hub tool bridge",
       "document": "MCP-001-bounded-hub-tool-bridge.md",
       "paths": [
+        "src/infrastructure/filesystem/integration-variable-advisory.mjs",
+        "src/infrastructure/process/integration-variable-*.mjs",
+        "tests/application/integration-variable-advisory.test.mjs",
+        "tests/application/task-await-prerelease-integration.test.mjs",
         "docs/decisions/ADR-HUB-571-multiple-native-absorptions.md",
         "docs/decisions/ADR-HUB-597-rejected-task-start-recovery.md",
         "src/domain/rejected-task-start.mjs",
