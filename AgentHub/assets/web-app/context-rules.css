@@ -166,7 +166,8 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.context-rules-view .context-rules-list .setting-switch { display: flex; }
+.context-rules-view .context-rules-list .setting-switch { display: flex; min-height: 2rem; }
+.context-rule-policy .setting-switch { flex: 1; overflow-wrap: anywhere; }
 .context-policy-switches .switch-track { flex: 0 0 var(--switch-track-width); }
 .context-rule-confirm { color: var(--text); width: min(32rem, calc(100% - 2rem)); max-height: 80dvh; }
 .context-rule-confirm::backdrop { background: rgb(0 0 0 / 55%); }

@@ -2025,15 +2025,8 @@
               <button class="chip-button" type="submit" disabled>Сохранить</button>
               <button class="chip-button ghost" type="button" data-context-discard>Перечитать</button>
             </form>
-            <div class="context-policy-switches" data-context-policies></div>
-            <h3>Подключённые правила</h3>
-            <ul class="context-rules-list" data-context-links></ul>
-            <form class="context-rules-inline" data-context-link>
-              <label>Правило для подключения
-                <select name="ruleId" aria-label="Правило для подключения"></select>
-              </label>
-              <button class="chip-button" type="submit">Подключить</button>
-            </form>
+            <h3 id="context-links-title">Подключённые правила</h3>
+            <ul class="context-rules-list" data-context-links aria-labelledby="context-links-title"></ul>
             <div data-context-inherited></div>
           </section>
         </div>

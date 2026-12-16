@@ -17,8 +17,6 @@
     const ownForm = get("[data-context-own]");
     const ownContent = ownForm.elements.content;
     const links = get("[data-context-links]");
-    const policies = get("[data-context-policies]");
-    const linkForm = get("[data-context-link]");
     const library = get("[data-context-library]");
     const sharedCard = get("[data-context-shared-card]");
     const sharedForm = get("[data-context-shared]");
@@ -183,37 +181,33 @@
       sharedForm.querySelector('[type="submit"]').disabled = saving || !shared;
       restoreRule.disabled = saving;
       for (const input of [workspaceOnly, streamOnly]) input.disabled = saving || shared?.scopeLocked === true;
-      for (const input of policies.querySelectorAll("input")) input.disabled = saving || input.dataset.locked === "true";
-      linkForm.querySelector('[type="submit"]').disabled = saving || !linkForm.elements.ruleId.value;
-      for (const remove of links.querySelectorAll("[data-context-detach]")) remove.disabled = saving;
+      for (const input of links.querySelectorAll("input")) input.disabled = saving || input.dataset.locked === "true";
     }
 
     function ruleName(rule) {
       return button(rule.name, () => void openShared(rule.id), "context-rules-rule-name");
     }
 
-    function renderLinkedRules(parent, rules, detachable) {
-      parent.replaceChildren(...rules.map(rule => {
-        const item = node("li");
-        item.append(ruleName(rule));
-        const toggle = ruleSwitch(doc, rule.name, true, !detachable, input => {
-          void saveLink(rule.id, input.checked).finally(() => { input.checked = true; });
-        }, false);
-        if (detachable) toggle.querySelector("input").setAttribute("data-context-detach", "");
-        else toggle.title = "Унаследовано";
-        item.append(toggle);
-        return item;
-      }));
-      if (!rules.length) parent.append(node("li", "Подключённых правил нет."));
-    }
-
-    function renderPolicies(target) {
-      policies.replaceChildren(...(target.policies ?? []).map(rule => {
-        const label = ruleSwitch(doc, rule.name, rule.enabled, rule.locked,
-          toggle => void saveLink(rule.id, toggle.checked));
-        if (rule.inherited) label.title = "Унаследовано";
-        return label;
-      }));
+    function renderTargetRules(result) {
+      const policies = result.target.policies.map(rule => {
+        const row = node("li");
+        row.className = "context-rule-policy";
+        const toggle = ruleSwitch(doc, rule.name, rule.enabled, rule.locked,
+          input => void saveLink(rule.id, input, rule.enabled));
+        if (rule.inherited) toggle.title = "Унаследовано";
+        row.append(toggle);
+        return row;
+      });
+      const shared = targetSharedRules(result).map(rule => {
+        const row = node("li");
+        const toggle = ruleSwitch(doc, rule.name, rule.enabled, Boolean(rule.source),
+          rule.source ? null : input => void saveLink(rule.id, input, rule.enabled), false);
+        if (rule.source) describeInheritedRule(toggle, rule.source);
+        row.append(ruleName(rule), toggle);
+        return row;
+      });
+      links.replaceChildren(...policies, ...shared);
+      if (!policies.length && !shared.length) links.append(node("li", "Доступных правил нет."));
     }
 
     async function openTarget(scope, { discard = false, preserveStatus = false } = {}) {
@@ -225,7 +219,7 @@
       if (!preserveStatus) status.textContent = "Загрузка правил…";
       renderTargets();
       try {
-        const result = await request("read-context-rules", { scopeType: scope.scopeType, scopeId: scope.id });
+        const result = await request("read-context-rules", { scopeType: scope.scopeType, scopeId: scope.id, includeLibrary: true });
         if (visit !== targetVisit) return;
         target = result.target;
         const stored = target.own;
@@ -237,30 +231,17 @@
         get("[data-context-target-title]").textContent = `${scopeLabels[target.scopeType]} · ${target.name}`;
         previewTarget.hidden = target.scopeType !== "stream";
         ownContent.value = draft.value;
-        const ancestorLinks = new Set(result.inherited.flatMap(parent => parent.links.map(rule => rule.id)));
-        renderLinkedRules(links, target.links.filter(rule => !ancestorLinks.has(rule.id)), true);
-        renderPolicies(target);
-        const attached = new Set(target.links.map(rule => rule.id));
-        const available = catalog.rules.filter(rule => !rule.predefined && !attached.has(rule.id) && !ancestorLinks.has(rule.id)
-          && (!rule.scope || rule.scope === "all" || (rule.scope === "stream") === (target.scopeType === "stream")));
-        linkForm.elements.ruleId.replaceChildren(option("", "Выбери правило"), ...available.map(rule => option(rule.id, rule.name)));
-        linkForm.hidden = !available.length;
+        renderTargetRules(result);
         const inherited = get("[data-context-inherited]");
+        const parentTexts = result.inherited.filter(parent => parent.own?.content);
         inherited.replaceChildren();
-        if (result.inherited.length) inherited.append(node("h3", "Унаследованные правила"));
-        for (const parent of result.inherited) {
+        if (parentTexts.length) inherited.append(node("h3", "Унаследованные правила"));
+        for (const parent of parentTexts) {
           const details = node("details");
           details.className = "context-rules-inherited";
-          details.append(node("summary", `${scopeLabels[parent.scopeType]} · ${parent.name}`));
-          if (parent.own?.content) {
-            const text = node("pre", parent.own.content);
-            text.className = "context-rules-output";
-            details.append(text);
-          }
-          const parentLinks = node("ul");
-          parentLinks.className = "context-rules-list";
-          renderLinkedRules(parentLinks, parent.links, false);
-          details.append(parentLinks);
+          const text = node("pre", parent.own.content);
+          text.className = "context-rules-output";
+          details.append(node("summary", `${scopeLabels[parent.scopeType]} · ${parent.name}`), text);
           inherited.append(details);
         }
         targetCard.hidden = false;
@@ -343,15 +324,15 @@
         saving = false;
         syncButtons();
       }
+      return committed;
     }
 
-    async function saveLink(ruleId, enabled) {
+    async function saveLink(ruleId, input, previousEnabled) {
       const scope = target;
-      await save({ kind: "link", scopeType: scope.scopeType, scopeId: scope.id, ruleId, enabled }, async () => {
-        if (scopeKey(target) === scopeKey(scope)) await openTarget(scope, { preserveStatus: true });
+      const saved = await save({ kind: "link", scopeType: scope.scopeType, scopeId: scope.id, ruleId, enabled: input.checked }, async () => {
+        if (target) await openTarget(target, { preserveStatus: true });
       });
-      if (scopeKey(target) === scopeKey(scope)) renderPolicies(target);
-      syncButtons();
+      if (!saved) input.checked = previousEnabled;
     }
 
     async function refreshPreview() {
@@ -398,11 +379,6 @@
           draft.revision = result.revision;
           draft.content = content;
         });
-    });
-    linkForm.elements.ruleId.addEventListener("change", syncButtons);
-    linkForm.addEventListener("submit", event => {
-      event.preventDefault();
-      if (linkForm.elements.ruleId.value) void saveLink(linkForm.elements.ruleId.value, true);
     });
     get("[data-context-new-rule]").addEventListener("click", () => {
       sharedVisit++;
@@ -516,6 +492,20 @@
     return label;
   }
 
+  function targetSharedRules({ target, inherited, rules }) {
+    const direct = new Set(target.links.map(rule => rule.id));
+    const library = new Map(rules.map(rule => [rule.id, { ...rule, enabled: direct.has(rule.id) }]));
+    for (const parent of inherited) {
+      for (const rule of parent.links) library.set(rule.id, { ...rule, enabled: true, source: parent.name });
+    }
+    return [...library.values()];
+  }
+
+  function describeInheritedRule(entry, source) {
+    entry.title = source;
+    entry.querySelector("input").setAttribute("aria-description", "Унаследовано: " + source);
+  }
+
   function createCardRuleList(host, request, errorMessage) {
     const doc = host.ownerDocument;
     const dialog = host.closest("dialog");
@@ -528,27 +518,19 @@
       try {
         const result = await request("read-context-rules", { scopeType, scopeId, includeLibrary: true });
         if (current !== visit || !dialog.open) return;
-        const inherited = new Map();
-        for (const source of result.inherited) {
-          for (const rule of source.links) inherited.set(rule.id, { ...rule, source: source.name });
-        }
-        const direct = new Set(result.target.links.map(rule => rule.id));
-        const library = new Map(result.rules.map(rule => [rule.id, rule]));
-        for (const [id, rule] of inherited) library.set(id, rule);
-        for (const rule of library.values()) {
+        const rules = targetSharedRules(result);
+        for (const rule of rules) {
           if (rule.source) {
             const entry = ruleSwitch(doc, rule.name, true, true);
-            entry.title = rule.source;
-            entry.querySelector("input").setAttribute("aria-description", "Унаследовано: " + rule.source);
+            describeInheritedRule(entry, rule.source);
             host.append(entry);
           } else {
-            const initial = direct.has(rule.id);
-            const draft = { initial, enabled: initial };
+            const draft = { initial: rule.enabled, enabled: rule.enabled };
             ruleLinks.set(rule.id, draft);
-            host.append(ruleSwitch(doc, rule.name, initial, false, input => { draft.enabled = input.checked; }));
+            host.append(ruleSwitch(doc, rule.name, rule.enabled, false, input => { draft.enabled = input.checked; }));
           }
         }
-        host.hidden = !library.size;
+        host.hidden = !rules.length;
       } catch (error) {
         if (current !== visit || !dialog.open) return;
         const status = doc.createElement("p");
