@@ -24,8 +24,10 @@ same commit on both sides. Missing comparison authority is reported as unavailab
 
 Raw Git plumbing selects regular `.js`, `.mjs`, and `.cjs` destinations whose
 blob changed. New files have an empty baseline. Removed files, identical blobs
-and mode-only changes cannot introduce an unresolved use. Git's rename detection
-supplies the before path for renamed files. The adapter parses each selected blob
+and mode-only changes cannot introduce an unresolved use. Git detects renames
+across extensions before the destination filter. Hunk reads use only admitted
+pairs, with literal path batches for edits and exact blob diffs for renamed
+files. A failed batch leaves its pairs unverified. The adapter parses each selected blob
 in full so deleting a declaration can expose a reference on an untouched line.
 Git hunk coordinates identify unchanged lines before text-based matching. An
 unchanged use that previously resolved still warns if its binding was lost, even
@@ -56,7 +58,8 @@ diagnostic failures preserve the integration result and all acceptance fences.
 Per composition: at most 4096 changed files, 32 MiB total across both sides and
 2 MiB per blob. Each raw Git command has a 5-second diagnostic bound. Parsing
 and comparison have 30 seconds in a 256-MiB worker. The 65-second budget per
-composition also covers up to six Git reads. At most eight
+composition also covers five Git reads and one 5-second window for the bounded
+hunk batches. At most eight
 compositions, 32 references and 16 diagnostic issue
 entries are returned, with truthful totals/omissions. Unsupported, oversize or
 unreadable data yields partial/unavailable coverage, never a clean bill of health.

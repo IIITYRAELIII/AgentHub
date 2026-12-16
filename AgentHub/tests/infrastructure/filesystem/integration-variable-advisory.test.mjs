@@ -136,6 +136,46 @@ test("oversize files and interrupted diagnostics remain explicitly incomplete", 
   assert.equal(interrupted.compositions[0].status, "unavailable");
 });
 
+test("an oversized changed pair does not suppress a selected comparison", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-variable-pair-isolation-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await git(root, "init", "--initial-branch=main");
+  const usage = path.join(root, "usage[0].mjs"), vendor = path.join(root, "vendor.mjs");
+  await writeFile(usage, "export const value = 1;\n");
+  await writeFile(vendor, "//" + "a".repeat(18 * 1024 * 1024) + "\n");
+  const baselineCommit = await commit(root);
+  await writeFile(usage, "export const value = missingService;\n");
+  await writeFile(vendor, "//" + "z".repeat(18 * 1024 * 1024) + "\n");
+  const head = await commit(root);
+  const [result] = (await integrationVariableAdvisory({
+    compositions: [{ repositoryRoot: root, commit: head, baselineCommit }],
+  })).compositions;
+  assert.equal(result.status, "partial");
+  assert.equal(result.totalFiles, 2);
+  assert.equal(result.omittedFiles, 1);
+  assert.equal(result.checkedFiles, 1);
+  assert.deepEqual(result.issues, [{ code: "JS_FILE_NOT_ANALYZED", file: "vendor.mjs", line: null }]);
+  assert.deepEqual(result.warnings.map(({ file, name }) => [file, name]), [["usage[0].mjs", "missingService"]]);
+});
+
+test("an identical move into JavaScript scope is distinct from a genuine addition", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-variable-rename-into-js-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await git(root, "init", "--initial-branch=main");
+  await writeFile(path.join(root, "before.ts"), "console.log(oldService);\n");
+  const baselineCommit = await commit(root);
+  await git(root, "mv", "before.ts", "after.js");
+  await writeFile(path.join(root, "new.js"), "console.log(newService);\n");
+  const head = await commit(root);
+  const [result] = (await integrationVariableAdvisory({
+    compositions: [{ repositoryRoot: root, commit: head, baselineCommit }],
+  })).compositions;
+  assert.equal(result.status, "warnings");
+  assert.equal(result.totalFiles, 1);
+  assert.equal(result.warningCount, 1);
+  assert.deepEqual(result.warnings.map(({ file, name }) => [file, name]), [["new.js", "newService"]]);
+});
+
 test("delta ignores shifted and renamed warnings and retains new occurrences at their final locations", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-variable-priority-"));
   t.after(() => rm(root, { recursive: true, force: true }));

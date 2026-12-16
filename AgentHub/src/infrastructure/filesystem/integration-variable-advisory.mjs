@@ -5,9 +5,11 @@ const OID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
 const MAX_FILES = 4096, MAX_BYTES = 32 * 1024 * 1024, MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_WARNINGS = 32, MAX_ISSUES = 16;
 const GIT_COMMAND_MS = 5_000, PARSER_MS = 30_000;
-// Up to six bounded Git reads precede each parser worker.
+// Five bounded Git reads and a separately bounded hunk phase precede parsing.
 const COMPOSITION_MS = 65_000;
-const JS_PATHS = ["*.js", "*.mjs", "*.cjs"];
+const HUNK_BATCH_PATH_UNITS = 6_000, HUNK_BATCH_BYTES = 4 * 1024 * 1024;
+const PATCH_OPTIONS = ["--patch", "--full-index", "--text", "--no-ext-diff", "--no-textconv", "--no-color",
+  "--no-indent-heuristic", "--diff-algorithm=myers", "--unified=0", "--inter-hunk-context=0", "--no-renames"];
 const FAILURE_CODES = new Set(["JS_GIT_UNAVAILABLE", "JS_ANALYSIS_LIMIT", "JS_ANALYSIS_INTERRUPTED",
   "JS_ANALYSIS_UNAVAILABLE", "JS_COMPOSITION_IDENTITY_UNAVAILABLE"]);
 
@@ -59,8 +61,9 @@ function regularJavaScript(mode, file) {
 }
 
 async function changedSources(root, baselineTree, tree, signal) {
+  // Filter destinations after rename detection, which needs paths of any type.
   const output = await git(root, ["diff", "--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv",
-    "--find-renames=50%", "-l4096", "--diff-filter=AMRT", "-z", baselineTree, tree, "--", ...JS_PATHS], { signal });
+    "--find-renames=50%", "-l4096", "--diff-filter=AMRT", "-z", baselineTree, tree, "--"], { signal });
   const fields = new TextDecoder("utf-8", { fatal: true }).decode(output).split("\0");
   if (fields.pop() !== "") throw new Error("JS_GIT_UNAVAILABLE");
   const changed = [];
@@ -86,14 +89,39 @@ function blobPair({ before, blob }) {
   return before.blob + ".." + blob;
 }
 
-async function comparisonHunks(root, baselineTree, tree, selected, signal) {
-  const pairs = new Set(selected.filter(item => item.before).map(blobPair));
+function hunkJobs(baselineTree, tree, selected, sizes) {
+  const jobs = [], moves = new Map();
+  let batch = [], pathUnits = 0, bytes = 0;
+  const flush = () => {
+    if (!batch.length) return;
+    jobs.push({
+      pairs: new Set(batch.map(blobPair)),
+      args: ["--literal-pathspecs", "diff", ...PATCH_OPTIONS, baselineTree, tree, "--", ...batch.map(item => item.file)],
+    });
+    batch = []; pathUnits = 0; bytes = 0;
+  };
+  for (const item of selected) {
+    if (!item.before) continue;
+    if (item.before.file !== item.file) {
+      moves.set(blobPair(item), item);
+      continue;
+    }
+    const itemBytes = sizes.get(item.before.blob) + sizes.get(item.blob);
+    // Leave room for Windows argument quoting and patch framing.
+    const itemPathUnits = item.file.length + 3;
+    if (pathUnits + itemPathUnits > HUNK_BATCH_PATH_UNITS || bytes + itemBytes > HUNK_BATCH_BYTES) flush();
+    batch.push(item); pathUnits += itemPathUnits; bytes += itemBytes;
+  }
+  flush();
+  for (const [pair, item] of moves) {
+    jobs.push({ pairs: new Set([pair]), args: ["diff", ...PATCH_OPTIONS, item.before.blob, item.blob, "--"] });
+  }
+  return jobs;
+}
+
+function readHunks(output, pairs) {
   const hunks = new Map();
-  if (!pairs.size) return hunks;
   // Full blob IDs identify the pair without parsing possibly quoted pathnames.
-  const output = await git(root, ["diff", "--patch", "--full-index", "--text", "--no-ext-diff", "--no-textconv",
-    "--no-color", "--no-indent-heuristic", "--diff-algorithm=myers", "--unified=0", "--inter-hunk-context=0",
-    "--find-renames=50%", "-l4096", "--diff-filter=MR", baselineTree, tree, "--", ...JS_PATHS], { signal });
   let current = null;
   for (const line of output.toString("utf8").split("\n")) {
     if (line.startsWith("diff --git ")) {
@@ -110,6 +138,25 @@ async function comparisonHunks(root, baselineTree, tree, selected, signal) {
       current.push({ newStart, newEnd: newStart + newCount, offset: oldStart + oldCount - newStart - newCount });
     }
   }
+  return hunks;
+}
+
+async function comparisonHunks(root, baselineTree, tree, selected, sizes, signal) {
+  const jobs = hunkJobs(baselineTree, tree, selected, sizes);
+  const hunks = new Map();
+  const hunkSignal = AbortSignal.any([signal, AbortSignal.timeout(GIT_COMMAND_MS)]);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, async () => {
+    while (next < jobs.length && !hunkSignal.aborted) {
+      const { args, pairs } = jobs[next++];
+      try {
+        const patch = await git(root, args, { signal: hunkSignal });
+        for (const [pair, ranges] of readHunks(patch, pairs)) hunks.set(pair, ranges);
+      } catch {
+        // The caller records each missing pair as partial and keeps other batches.
+      }
+    }
+  }));
   return hunks;
 }
 
@@ -181,18 +228,21 @@ async function scanComposition({ repositoryRoot, commit, expectedTree, baselineC
     return true;
   });
   const sources = await readBlobSources(repositoryRoot, blobIds(selected), sizes, signal);
-  const hunks = await comparisonHunks(repositoryRoot, baselineTree, tree, selected, signal);
-  const files = selected.flatMap(item => {
-    const { file, blob, before } = item;
+  const readable = selected.filter(({ file, blob, before }) => {
     if (before && sources.get(before.blob) === null) {
       omit(before.file, "JS_UTF8_UNAVAILABLE", "before");
-      return [];
+      return false;
     }
-    const source = sources.get(blob);
-    if (source === null) {
+    if (sources.get(blob) === null) {
       omit(file, "JS_UTF8_UNAVAILABLE", "after");
-      return [];
+      return false;
     }
+    return true;
+  });
+  const hunks = await comparisonHunks(repositoryRoot, baselineTree, tree, readable, sizes, signal);
+  const files = readable.flatMap(item => {
+    const { file, blob, before } = item;
+    const source = sources.get(blob);
     const lineChanges = before ? hunks.get(blobPair(item)) : null;
     if (before && !lineChanges?.length) {
       omit(file, "JS_LINE_COMPARISON_UNAVAILABLE");
