@@ -17,10 +17,14 @@
     const ownForm = get("[data-context-own]");
     const ownContent = ownForm.elements.content;
     const links = get("[data-context-links]");
+    const policies = get("[data-context-policies]");
     const linkForm = get("[data-context-link]");
     const library = get("[data-context-library]");
     const sharedCard = get("[data-context-shared-card]");
     const sharedForm = get("[data-context-shared]");
+    const restoreRule = sharedForm.querySelector("[data-context-restore]");
+    const scopeConfirm = get("[data-context-scope-confirm]");
+    const { workspaceOnly, streamOnly } = sharedForm.elements;
     const librarySection = get("[data-context-library-section]");
     const previewWorkspace = get("[data-context-preview-workspace]");
     const previewStream = get("[data-context-preview-stream]");
@@ -177,6 +181,9 @@
       const own = target && ownDrafts.get(scopeKey(target));
       ownForm.querySelector('[type="submit"]').disabled = saving || !own || own.value === inputText(own.content);
       sharedForm.querySelector('[type="submit"]').disabled = saving || !shared;
+      restoreRule.disabled = saving;
+      for (const input of [workspaceOnly, streamOnly]) input.disabled = saving || shared?.scopeLocked === true;
+      for (const input of policies.querySelectorAll("input")) input.disabled = saving || input.dataset.locked === "true";
       linkForm.querySelector('[type="submit"]').disabled = saving || !linkForm.elements.ruleId.value;
       for (const remove of links.querySelectorAll("[data-context-detach]")) remove.disabled = saving;
     }
@@ -189,15 +196,48 @@
       parent.replaceChildren(...rules.map(rule => {
         const item = node("li");
         item.append(ruleName(rule));
-        if (detachable) {
-          const remove = button("Отключить", () => void saveLink(rule.id, false), "chip-button ghost");
-          remove.setAttribute("aria-label", `Отключить правило ${rule.name}`);
-          remove.setAttribute("data-context-detach", "");
-          item.append(remove);
-        }
+        const toggle = ruleSwitch(rule.name, true, !detachable, input => {
+          void saveLink(rule.id, input.checked).finally(() => { input.checked = true; });
+        }, false);
+        if (detachable) toggle.querySelector("input").setAttribute("data-context-detach", "");
+        else toggle.title = "Унаследовано";
+        item.append(toggle);
         return item;
       }));
       if (!rules.length) parent.append(node("li", "Подключённых правил нет."));
+    }
+
+    function ruleSwitch(name, enabled, locked, change, showName = true) {
+      const label = node("label");
+      label.className = "setting-switch";
+      const toggle = node("input");
+      toggle.type = "checkbox";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-label", name);
+      toggle.checked = enabled;
+      toggle.disabled = locked;
+      toggle.dataset.locked = String(locked);
+      toggle.addEventListener("change", () => change(toggle));
+      label.append(toggle);
+      if (showName) {
+        const text = node("span", name);
+        text.className = "switch-text";
+        label.append(text);
+      }
+      const track = node("span");
+      track.className = "switch-track";
+      track.setAttribute("aria-hidden", "true");
+      label.append(track);
+      return label;
+    }
+
+    function renderPolicies(target) {
+      policies.replaceChildren(...(target.policies ?? []).map(rule => {
+        const label = ruleSwitch(rule.name, rule.enabled, rule.locked,
+          toggle => void saveLink(rule.id, toggle.checked));
+        if (rule.inherited) label.title = "Унаследовано";
+        return label;
+      }));
     }
 
     async function openTarget(scope, { discard = false, preserveStatus = false } = {}) {
@@ -221,9 +261,12 @@
         get("[data-context-target-title]").textContent = `${scopeLabels[target.scopeType]} · ${target.name}`;
         previewTarget.hidden = target.scopeType !== "stream";
         ownContent.value = draft.value;
-        renderLinkedRules(links, target.links, true);
+        const ancestorLinks = new Set(result.inherited.flatMap(parent => parent.links.map(rule => rule.id)));
+        renderLinkedRules(links, target.links.filter(rule => !ancestorLinks.has(rule.id)), true);
+        renderPolicies(target);
         const attached = new Set(target.links.map(rule => rule.id));
-        const available = catalog.rules.filter(rule => !attached.has(rule.id));
+        const available = catalog.rules.filter(rule => !rule.predefined && !attached.has(rule.id) && !ancestorLinks.has(rule.id)
+          && (!rule.scope || rule.scope === "all" || (rule.scope === "stream") === (target.scopeType === "stream")));
         linkForm.elements.ruleId.replaceChildren(option("", "Выбери правило"), ...available.map(rule => option(rule.id, rule.name)));
         linkForm.hidden = !available.length;
         const inherited = get("[data-context-inherited]");
@@ -264,11 +307,12 @@
       renderLibrary();
       try {
         const savedDraft = sharedDrafts.get(id);
-        const draft = savedDraft && (savedDraft.name !== savedDraft.savedName || savedDraft.value !== inputText(savedDraft.content))
+        const draft = savedDraft && (savedDraft.name !== savedDraft.savedName || savedDraft.value !== inputText(savedDraft.content)
+          || savedDraft.scope !== savedDraft.savedScope)
           ? savedDraft : null;
         const stored = draft ? null : await request("read-context-rules", { ruleId: id });
         if (visit !== sharedVisit) return;
-        showShared(draft ?? { ...stored, savedName: stored.name, value: inputText(stored.content) });
+        showShared(draft ?? { ...stored, savedName: stored.name, value: inputText(stored.content), savedScope: stored.scope });
       } catch (error) {
         if (visit === sharedVisit) status.textContent = errorMessage(error);
       }
@@ -279,21 +323,40 @@
       sharedDrafts.set(draft.id, draft);
       sharedForm.elements.name.value = draft.name;
       sharedForm.elements.content.value = draft.value;
+      workspaceOnly.checked = draft.scope === "workspace";
+      streamOnly.checked = draft.scope === "stream";
       sharedForm.querySelector("[data-context-discard]").hidden = draft.revision === 0;
+      restoreRule.hidden = !draft.predefined;
       get("[data-context-shared-title]").textContent = draft.revision ? "Правило" : "Новое правило";
       sharedCard.hidden = false;
       renderLibrary();
       syncButtons();
     }
 
-    async function save(params, onSaved) {
+    function confirmScopeChange(paths) {
+      scopeConfirm.querySelector("[data-context-scope-conflicts]").replaceChildren(...paths.map(path =>
+        node("li", `${scopeLabels[path.at(-1).scopeType]} · ${path.map(item => item.name).join(" / ")}`)));
+      scopeConfirm.returnValue = "";
+      scopeConfirm.showModal();
+      return new Promise(resolve => scopeConfirm.addEventListener("close", () => resolve(scopeConfirm.returnValue === "detach"), { once: true }));
+    }
+
+    async function save(params, onSaved, onCancel) {
       if (saving) return;
       saving = true;
       syncButtons();
       status.textContent = "Сохранение…";
       let committed = false;
       try {
-        const result = await request("save-context-rules", params);
+        let result = await request("save-context-rules", params);
+        while (result.conflicts?.length) {
+          if (!await confirmScopeChange(result.conflicts)) {
+            onCancel?.();
+            status.textContent = "";
+            return;
+          }
+          result = await request("save-context-rules", { ...params, confirmation: result.confirmation });
+        }
         committed = true;
         await onSaved(result);
         if (section === "preview") await refreshPreview();
@@ -311,6 +374,8 @@
       await save({ kind: "link", scopeType: scope.scopeType, scopeId: scope.id, ruleId, enabled }, async () => {
         if (scopeKey(target) === scopeKey(scope)) await openTarget(scope, { preserveStatus: true });
       });
+      if (scopeKey(target) === scopeKey(scope)) renderPolicies(target);
+      syncButtons();
     }
 
     async function refreshPreview() {
@@ -365,7 +430,7 @@
     });
     get("[data-context-new-rule]").addEventListener("click", () => {
       sharedVisit++;
-      showShared({ id: crypto.randomUUID(), revision: 0, name: "", content: "", value: "" });
+      showShared({ id: crypto.randomUUID(), revision: 0, name: "", content: "", value: "", scope: "all", savedScope: "all" });
       sharedForm.elements.name.focus();
     });
     sharedForm.addEventListener("input", () => {
@@ -373,15 +438,26 @@
       shared.value = sharedForm.elements.content.value;
     });
     sharedForm.querySelector("[data-context-discard]").addEventListener("click", () => void openShared(shared.id, { discard: true }));
-    sharedForm.addEventListener("submit", event => {
-      event.preventDefault();
+    for (const [input, other, scope] of [[workspaceOnly, streamOnly, "workspace"], [streamOnly, workspaceOnly, "stream"]]) {
+      input.addEventListener("change", () => {
+        if (input.checked) other.checked = false;
+        shared.scope = input.checked ? scope : "all";
+      });
+    }
+    function saveShared(restore = false) {
       const draft = shared;
       const name = draft.name.trim();
       const content = draft.value === inputText(draft.content) ? draft.content : draft.value;
-      void save({ kind: "shared", ruleId: draft.id, name, content, expectedRevision: draft.revision }, async result => {
+      const scope = draft.scope;
+      void save({ kind: "shared", ruleId: draft.id, name, content, scope, restore, expectedRevision: draft.revision }, async result => {
+        if (restore) {
+          sharedDrafts.delete(draft.id);
+          if (shared === draft) await openShared(draft.id, { discard: true });
+        }
         draft.revision = result.revision;
         draft.content = content;
         draft.savedName = name;
+        draft.savedScope = scope;
         if (shared === draft) {
           if (draft.name.trim() === name) draft.name = sharedForm.elements.name.value = name;
           get("[data-context-shared-title]").textContent = "Правило";
@@ -389,8 +465,18 @@
         }
         await loadCatalog();
         if (target) await openTarget(target, { preserveStatus: true });
+      }, () => {
+        if (shared !== draft) return;
+        draft.scope = draft.savedScope;
+        workspaceOnly.checked = draft.scope === "workspace";
+        streamOnly.checked = draft.scope === "stream";
       });
+    }
+    sharedForm.addEventListener("submit", event => {
+      event.preventDefault();
+      saveShared();
     });
+    restoreRule.addEventListener("click", () => saveShared(true));
     previewWorkspace.addEventListener("change", () => {
       renderPreviewStreams();
       if (section === "preview") void refreshPreview();

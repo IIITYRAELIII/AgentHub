@@ -124,6 +124,7 @@ test("Workspace settings provide an inherited working directory", async () => {
     "updateWorkspaceSettings",
     "workspace-1",
     settings,
+    { mergeSettings: false },
   ]);
 });
 

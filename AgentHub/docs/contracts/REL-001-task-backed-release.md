@@ -348,9 +348,11 @@ The persisted settings keys `releaseWorkflowEnabled` and `releaseManager` keep
 their Task branch opt-in and acceptance/cleanup authority. The visible labels are
 "Релизный процесс" and "Релиз-менеджер". Their built-in instructions describe the
 user-agreed manual process, not an API or worker capability (ADR-HUB-463-policy).
-Literal true enables each corresponding policy independently; Auto-review and
-Team Lead composition retain their own settings. Generated blocks precede raw
-rules and are never persisted back into authored Workspace/Stream content.
+Literal true enables each corresponding policy independently. A Folder
+connection can also enable release workflow for its Workspaces. The Task
+lifecycle and its SQL checks use the same effective release workflow setting.
+The policy name and text are editable through the predefined rule. Provider
+instructions place the effective policy before authored content at its scope.
 Stored authored copies remain ordinary user content and are never recognized,
 rewritten or deleted. Thread rotation and catalog reopen preserve this boundary.
 

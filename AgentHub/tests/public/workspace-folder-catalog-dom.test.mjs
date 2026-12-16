@@ -186,7 +186,7 @@ for (const mobile of [false, true]) {
     await openEditor();
     const dialog = page.getByRole("dialog", { name: "Редактирование папки" });
     await dialog.getByLabel("Собственные правила").fill("Правило папки");
-    await dialog.getByRole("checkbox", { name: "Формат" }).check();
+    await dialog.getByText("Формат", { exact: true }).click();
     await dialog.getByLabel("Комментарий").fill("Комментарий");
     const save = dialog.getByRole("button", { name: "Сохранить", exact: true });
     assert.ok(await dialog.evaluate(element => {
@@ -200,9 +200,9 @@ for (const mobile of [false, true]) {
     assert.equal(server.raw.workspaceFolderCatalog().folders.find(folder => folder.name === "Клиенты").comment, "Комментарий");
     assert.equal(server.calls.filter(call => call.action === "mutate-workspace-folder" && call.params.action === "update").length, 1);
     await openEditor();
-    await dialog.getByRole("checkbox", { name: "Формат", checked: true }).waitFor();
+    await dialog.getByRole("switch", { name: "Формат", checked: true }).waitFor();
     assert.equal(await dialog.getByLabel("Собственные правила").inputValue(), "Правило папки");
-    await dialog.getByRole("checkbox", { name: "Формат" }).uncheck();
+    await dialog.getByText("Формат", { exact: true }).click();
     await save.click();
     await dialog.waitFor({ state: "detached" });
     assert.equal(server.raw.developerRulesForStream("stream-member").folder.content, "Правило папки");
@@ -237,7 +237,7 @@ test("folder rule readback keeps text and connection edits made while the reply 
   await page.evaluate(id => window.AgentHub.workspaceFolders.openFolderEditor(id), folder.id);
   const editor = page.getByRole("dialog", { name: "Редактирование папки" });
   const input = editor.getByLabel("Собственные правила");
-  const link = editor.getByRole("checkbox", { name: "Формат" });
+  const link = editor.getByRole("switch", { name: "Формат" });
   await input.fill("Текст первого сохранения");
   await editor.getByLabel("Комментарий").fill("Мой комментарий");
   server.raw.updateContextOwnRules({ ...scope, expectedRevision: 1, content: "Правила из другого окна" });
@@ -247,7 +247,7 @@ test("folder rule readback keeps text and connection edits made while the reply 
   assert.equal(server.raw.workspaceFolderCatalog().folders.find(item => item.id === folder.id).comment, "");
   assert.equal(server.raw.contextRuleTarget(scope).target.own.content, "Правила из другого окна");
   await input.fill("Последний черновик");
-  await link.check();
+  await editor.getByText("Формат", { exact: true }).click();
   reply.release();
   const save = editor.getByRole("button", { name: "Сохранить изменения", exact: true });
   await save.waitFor();

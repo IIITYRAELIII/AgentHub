@@ -5783,13 +5783,11 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   color: var(--danger);
 }
 
-/* Та же раскладка, что у переключателей ролей Stream: подпись слева,
-   пояснение следом, тумблер прижат к правому краю карточки. */
 .workspace-task-workflow-setting {
   align-items: center;
   display: grid;
   gap: 0.55rem;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   position: relative;
 }
 
@@ -5804,19 +5802,14 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   grid-area: 1 / 1;
 }
 
-.workspace-task-workflow-help-popover {
-  grid-area: 1 / 2;
-}
-
 .workspace-task-workflow-switch .switch-track,
 .workspace-auto-review-switch .switch-track {
-  grid-area: 1 / 3;
+  grid-area: 1 / 2;
   justify-self: end;
 }
 
-.workspace-task-workflow-help-popover {
-  position: static;
-}
+.workspace-task-workflow-setting[hidden],
+.setting-switch[data-dialog-auto-review-field][hidden] { display: none; }
 
 .github-account-heading {
   align-items: center;
@@ -11703,6 +11696,16 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
 .setting-switch input:checked ~ .switch-track::after {
   background: var(--accent);
   transform: translateX(1.05rem);
+}
+
+.setting-switch input[role="switch"]:disabled ~ .switch-track {
+  background: var(--surface-3);
+  border-color: var(--line);
+  opacity: 0.6;
+}
+
+.setting-switch input[role="switch"]:disabled ~ .switch-track::after {
+  background: var(--text-muted);
 }
 
 .setting-switch input:focus-visible ~ .switch-track {

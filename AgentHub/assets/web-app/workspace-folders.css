@@ -41,14 +41,6 @@
   min-height: 2rem;
   overflow-wrap: anywhere;
 }
-.workspace-card-fields .folder-rule-choice input {
-  accent-color: var(--accent);
-  flex: 0 0 1rem;
-  height: 1rem;
-  margin: 0;
-  min-height: 0;
-  width: 1rem;
-}
 .folder-catalog-dialog > section > .folder-catalog-alert { color: var(--text); font-size: 0.85rem; }
 .folder-catalog-dialog #folder-catalog-helper { color: var(--text-soft); }
 .folder-catalog-dialog [hidden] { display: none; }

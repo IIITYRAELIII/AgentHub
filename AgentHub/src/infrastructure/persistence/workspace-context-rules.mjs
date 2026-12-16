@@ -1,4 +1,29 @@
+import { commandFingerprint } from "../../domain/command-fingerprint.mjs";
+import { CONTEXT_POLICY_RULES, contextRuleAllowsScope } from "../../domain/workspace-task-workflow.mjs";
+
 export const DEVELOPER_RULES_MAX_BYTES = 32 * 1024;
+
+const policyById = new Map(CONTEXT_POLICY_RULES.map(policy => [policy.id, policy]));
+const policyPlaceholders = CONTEXT_POLICY_RULES.map(() => "?").join(", ");
+
+export function folderContextPolicyEnabled(database, folderName, ruleId) {
+  return Boolean(folderName && database.prepare(`
+    SELECT 1 FROM hub_workspace_folders AS folder
+    JOIN hub_context_rule_links AS link ON link.scope_id=folder.id AND link.scope_type='folder'
+    WHERE folder.name=? AND folder.deleted_at_ms IS NULL AND link.rule_id=?
+  `).get(folderName, ruleId));
+}
+
+export function workspaceReleaseWorkflowEnabled(database, settings) {
+  return settings?.releaseWorkflowEnabled === true
+    || folderContextPolicyEnabled(database, settings?.catalogFolder, "builtin-release-workflow");
+}
+
+function projectRule(rule) {
+  if (!rule) return rule;
+  const policy = policyById.get(rule.id);
+  return { ...rule, predefined: Boolean(policy), scopeLocked: policy?.scopeLocked === true };
+}
 
 export class FolderRulesConflict extends Error {
   constructor(code, message) {
@@ -55,6 +80,13 @@ export function configureWorkspaceContextRules(database) {
       DELETE FROM hub_context_folder_rules WHERE folder_id=OLD.id;
     END;
   `);
+  if (!database.prepare("PRAGMA table_info(hub_context_shared_rules)").all().some(column => column.name === "scope")) {
+    database.exec("ALTER TABLE hub_context_shared_rules ADD COLUMN scope TEXT NOT NULL DEFAULT 'all' CHECK (scope IN ('all', 'workspace', 'stream'))");
+  }
+  const provision = database.prepare(`
+    INSERT OR IGNORE INTO hub_context_shared_rules(id, revision, name, content, scope) VALUES (?, 1, ?, ?, ?)
+  `);
+  for (const policy of CONTEXT_POLICY_RULES) provision.run(policy.id, policy.name, policy.content, policy.scope);
 }
 
 // Uses the Workspace catalog connection and transaction owner.
@@ -97,7 +129,8 @@ export class WorkspaceContextRules {
       if (!Array.isArray(draft.links)) throw invalid();
       for (const link of draft.links) {
         if (typeof link?.enabled !== "boolean" || typeof link.ruleId !== "string" || !link.ruleId) throw invalid();
-        if (link.enabled && !this.sharedRule(link.ruleId)) {
+        const rule = this.sharedRule(link.ruleId);
+        if (link.enabled && (!rule || !contextRuleAllowsScope(rule.scope, "folder"))) {
           throw new FolderRulesConflict("FOLDER_RULES_STALE", "Общее правило больше недоступно.");
         }
         this.setLink("folder", id, link.ruleId, link.enabled);
@@ -106,26 +139,56 @@ export class WorkspaceContextRules {
   }
 
   sharedRules() {
-    return this.database.prepare("SELECT id, name, revision FROM hub_context_shared_rules ORDER BY name, id").all();
+    const rows = this.database.prepare("SELECT id, name, revision, scope FROM hub_context_shared_rules ORDER BY name, id").all();
+    const builtIns = new Map(rows.filter(row => policyById.has(row.id)).map(row => [row.id, row]));
+    return [...CONTEXT_POLICY_RULES.map(policy => builtIns.get(policy.id)), ...rows.filter(row => !policyById.has(row.id))].map(projectRule);
   }
 
   sharedRule(id) {
-    return this.database.prepare("SELECT id, name, content, revision FROM hub_context_shared_rules WHERE id=?").get(id);
+    return projectRule(this.database.prepare("SELECT id, name, content, revision, scope FROM hub_context_shared_rules WHERE id=?").get(id));
   }
 
-  saveSharedRule(id, { name, content, expectedRevision }) {
-    const title = String(name ?? "").trim();
-    if (!title || title.length > 160) throw new Error("Укажи название правила до 160 символов.");
-    const value = developerRuleContent(content);
-    if (!value.trim()) throw new Error("Введи текст правила.");
+  predefinedRules({ includeContent = false } = {}) {
+    return new Map(this.database.prepare(`
+      SELECT id, name, revision, scope${includeContent ? ", content" : ""}
+      FROM hub_context_shared_rules WHERE id IN (${policyPlaceholders})
+    `).all(...policyById.keys()).map(rule => [rule.id, projectRule(rule)]));
+  }
+
+  saveSharedRule(id, { name, content, scope, restore, expectedRevision, confirmation }, directPolicies = []) {
     const current = this.sharedRule(id);
+    const policy = policyById.get(id);
     requireRuleRevision(current, expectedRevision);
-    if (current?.name === title && current.content === value) return { id, revision: current.revision };
+    if (restore && !policy) throw new Error("Стандартное правило не найдено.");
+    const title = String(restore ? policy.name : name ?? "").trim();
+    if (!title || title.length > 160) throw new Error("Укажи название правила до 160 символов.");
+    const value = developerRuleContent(restore ? policy.content : content);
+    if (!value.trim()) throw new Error("Введи текст правила.");
+    const nextScope = restore ? policy.scope : scope ?? current?.scope ?? "all";
+    if (!["all", "workspace", "stream"].includes(nextScope) || (policy?.scopeLocked && nextScope !== policy.scope)) {
+      throw new Error("Эту область подключения нельзя выбрать.");
+    }
+    const links = current?.scope === nextScope || nextScope === "all" ? [] : [
+      ...this.database.prepare(`
+        SELECT scope_type AS scopeType, scope_id AS id FROM hub_context_rule_links
+        WHERE rule_id=? ORDER BY scope_type, scope_id
+      `).all(id),
+      ...directPolicies,
+    ].filter(link => !contextRuleAllowsScope(nextScope, link.scopeType));
+    if (links.length) {
+      const token = commandFingerprint({ id, expectedRevision, title, value, nextScope, links });
+      if (confirmation !== token) return { conflicts: links, confirmation: token };
+      for (const link of links) {
+        if (link.scopeType !== "folder" && policy) this.setPolicySetting(link.scopeType, link.id, policy.setting, false);
+        else this.setLink(link.scopeType, link.id, id, false);
+      }
+    }
+    if (current?.name === title && current.content === value && current.scope === nextScope) return { id, revision: current.revision };
     const revision = (current?.revision ?? 0) + 1;
     this.database.prepare(`
-      INSERT INTO hub_context_shared_rules(id, name, content, revision) VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET name=excluded.name, content=excluded.content, revision=excluded.revision
-    `).run(id, title, value, revision);
+      INSERT INTO hub_context_shared_rules(id, name, content, revision, scope) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name, content=excluded.content, revision=excluded.revision, scope=excluded.scope
+    `).run(id, title, value, revision, nextScope);
     return { id, revision };
   }
 
@@ -137,10 +200,19 @@ export class WorkspaceContextRules {
     `).all(scopeType, scopeId);
   }
 
+  setPolicySetting(scopeType, id, setting, enabled) {
+    const table = scopeType === "workspace" ? "hub_workspaces" : "hub_streams";
+    this.database.prepare(`UPDATE ${table} SET settings_json=json_set(
+      CASE WHEN json_valid(settings_json) THEN settings_json ELSE '{}' END, ?, json(?)) WHERE id=?`)
+      .run(`$.${setting}`, enabled ? "true" : "false", id);
+  }
+
   setLink(scopeType, scopeId, ruleId, enabled) {
     if (typeof enabled !== "boolean") throw new Error("Укажи состояние подключения правила.");
     if (enabled) {
-      if (!this.sharedRule(ruleId)) throw new Error("Правило не найдено.");
+      const rule = this.sharedRule(ruleId);
+      if (!rule) throw new Error("Правило не найдено.");
+      if (!contextRuleAllowsScope(rule.scope, scopeType)) throw new Error("Правило недоступно для этого объекта.");
       this.database.prepare(`
         INSERT INTO hub_context_rule_links(scope_type, scope_id, rule_id) VALUES (?, ?, ?)
         ON CONFLICT(scope_type, scope_id, rule_id) DO NOTHING

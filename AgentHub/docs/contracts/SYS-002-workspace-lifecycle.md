@@ -189,6 +189,15 @@ commands remain valid. Context Management edits those same records with an
 expected revision. Shared rules retain their identities across edits, and
 association changes affect one exact rule and scope.
 
+The four predefined rules have stable identities and precede authored rules
+in the library. Their names and text can be edited or restored. Scope
+restrictions apply to direct connections. Narrowing the scope and detaching
+incompatible direct connections require confirmation of the exact connection
+set and commit in one transaction. Existing inherited connections stay active.
+Folder and Workspace release workflow and auto-review propagate downward.
+An inherited switch is read-only at lower levels. See
+[ADR-HUB-743](../decisions/ADR-HUB-743-context-management.md).
+
 The folder editor can submit its rule draft with the normal checked folder
 update. The owner commits metadata, changed text, exact connection changes and
 the original receipt in one catalog transaction. A stale text revision rolls
@@ -225,13 +234,14 @@ permissions and persistence. See
   disables that action; catalog failure preserves the saved model and permits
   an explicit retry, including when no selectable catalog is available.
 
-- Workspace creation and editing show an independent **Авто-ревью** checkbox
-  immediately after **Релизный процесс**, with a separate help control.
-  `settings.autoReviewEnabled === true` injects the review policy into all
-  Workspace Stream contexts; absent or false leaves it out, independently of
-  release workflow. Settings updates that omit this field preserve its current
-  value. Generated instructions do not become authored Workspace rules.
-  The short Team Lead help describes delegation, not review forwarding.
+- Workspace creation and editing show independent release workflow and
+  auto-review switches. The Stream card shows effective release workflow as
+  read-only and supports directly enabled auto-review when its scope allows it.
+  The Workspace card sends only edited settings. The catalog merges those edits
+  into the current direct settings in the write transaction, so inherited
+  display values and changes from another window stay separate. Settings updates
+  that omit a direct flag preserve it. Built-in instructions
+  remain separate from authored Workspace rules.
 
 - Workspace and Stream cards use native click and double-click events without a
   click-delay timer. Double-click is accepted only for the original connected
