@@ -9,6 +9,24 @@ const standardGlobals = new Set(Object.keys({
   ...globals.es2025, ...globals.node, ...globals.browser, ...globals.worker,
 }));
 
+function parseVariableSource(file, source) {
+  const parse = sourceType => espree.parse(source, { ecmaVersion: 2025, sourceType, range: true, loc: true });
+  if (file.endsWith(".cjs")) return parse("commonjs");
+  try {
+    return parse("module");
+  } catch (moduleError) {
+    // A .js file can also use CommonJS syntax such as a top-level return.
+    if (file.endsWith(".js")) {
+      try {
+        return parse("commonjs");
+      } catch {
+        // Keep the original diagnostic location when neither grammar accepts it.
+      }
+    }
+    throw moduleError;
+  }
+}
+
 function typeofIdentifiers(ast) {
   const identifiers = new WeakSet();
   const pending = [ast];
@@ -38,11 +56,8 @@ export function analyzeVariableSources(files, { warningLimit = 32, issueLimit = 
   for (const { file, source } of files) {
     try {
       let ast, scope;
-      const commonjs = file.endsWith(".cjs");
       try {
-        ast = espree.parse(source, {
-          ecmaVersion: 2025, sourceType: commonjs ? "commonjs" : "module", range: true, loc: true,
-        });
+        ast = parseVariableSource(file, source);
       } catch (error) {
         // Parser messages can contain source tokens. Only fixed codes/locations
         // cross the diagnostic boundary.
@@ -50,6 +65,7 @@ export function analyzeVariableSources(files, { warningLimit = 32, issueLimit = 
         continue;
       }
       try {
+        const commonjs = ast.sourceType === "commonjs";
         scope = analyze(ast, {
           ecmaVersion: 2025, sourceType: commonjs ? "script" : "module", nodejsScope: commonjs,
           ignoreEval: true, childVisitorKeys: espree.VisitorKeys,

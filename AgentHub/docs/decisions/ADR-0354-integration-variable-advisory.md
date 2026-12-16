@@ -23,6 +23,9 @@ so unrelated existing findings cannot consume the finite warning budget first.
 Espree 10.4.0 and ESLint Scope 8.4.0 analyze lexical references in
 a disposable worker. Globals 16.4.0 supplies a fixed ECMAScript/Node/browser/worker
 union. No analyzed code, imported module, project configuration or plugin runs.
+The parser uses module syntax for `.mjs` and CommonJS syntax for `.cjs`. For
+`.js` it tries module syntax first and then CommonJS on a parse failure. This
+allows top-level CommonJS returns while staying independent of package settings.
 Safe `typeof missing` feature detection is ignored. Custom globals, cross-script
 bindings and dynamic evaluation cannot be proved by this analysis; a warning is
 not a verdict to restore code. JSX/TypeScript and newer unsupported syntax are

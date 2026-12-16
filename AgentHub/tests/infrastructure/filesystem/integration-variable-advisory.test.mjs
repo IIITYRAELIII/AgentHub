@@ -92,6 +92,32 @@ test("exact native merge blobs reveal a declaration lost outside the changed use
   assert.equal(JSON.stringify(mismatch).includes(root), false);
 });
 
+test("exact tree reports unresolved references in both CommonJS .js and .cjs blobs", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-variable-commonjs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await git(root, "init", "--initial-branch=main");
+  await writeFile(path.join(root, "package.json"), '{"type":"commonjs"}\n');
+  const commonjs = 'const value = require("not-loaded");\nreturn value + missingAfterRename;\n';
+  await writeFile(path.join(root, "consumer.js"), commonjs);
+  await writeFile(path.join(root, "reference.cjs"), commonjs);
+  await writeFile(path.join(root, "module.mjs"), "export const value = 1;\n");
+  const head = await commit(root);
+  const tree = await git(root, "rev-parse", "HEAD^{tree}");
+
+  const [result] = (await integrationVariableAdvisory({
+    compositions: [{ repositoryRoot: root, commit: head, expectedTree: tree }],
+  })).compositions;
+  assert.equal(result.commit, head);
+  assert.equal(result.tree, tree);
+  assert.deepEqual(result.warnings.map(({ file, name, line }) => [file, name, line]), [
+    ["consumer.js", "missingAfterRename", 2],
+    ["reference.cjs", "missingAfterRename", 2],
+  ]);
+  assert.equal(result.status, "warnings");
+  assert.equal(result.checkedFiles, 3);
+  assert.deepEqual(result.issues, []);
+});
+
 test("oversize files and interrupted diagnostics remain explicitly incomplete", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-variable-limits-"));
   t.after(() => rm(root, { recursive: true, force: true }));
