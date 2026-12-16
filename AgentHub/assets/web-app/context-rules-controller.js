@@ -330,7 +330,7 @@
     async function saveLink(ruleId, input, previousEnabled) {
       const scope = target;
       const saved = await save({ kind: "link", scopeType: scope.scopeType, scopeId: scope.id, ruleId, enabled: input.checked }, async () => {
-        if (scopeKey(target) === scopeKey(scope)) await openTarget(scope, { preserveStatus: true });
+        if (target) await openTarget(target, { preserveStatus: true });
       });
       if (!saved) input.checked = previousEnabled;
     }

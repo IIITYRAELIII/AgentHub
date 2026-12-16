@@ -505,3 +505,42 @@ test("rule cards group controls and save direct links at each available level", 
   assert.equal(store.contextRuleTarget(streamLink).target.links[0].id, ruleId);
   assert.deepEqual(errors, []);
 });
+
+test("switch state follows an ancestor save that finishes after opening a stream", { timeout: 20_000 }, async t => {
+  const { open, store, folder, stream, handlers } = await contextFixture(t);
+  const ruleId = "ancestor-pending-save";
+  store.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Правило папки", content: "Действует в потоке" });
+  const save = handlers["save-context-rules"];
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  handlers["save-context-rules"] = async params => {
+    if (params.kind === "link" && params.scopeType === "folder" && params.ruleId === ruleId) {
+      entered.resolve();
+      await release.promise;
+    }
+    return save(params);
+  };
+  const { page, view, errors } = await open(false);
+  await page.locator('[data-view-button="context"]').click();
+  const tree = view.locator("[data-context-targets]");
+  await tree.getByRole("button", { name: "Клиенты Папка" }).click();
+  const links = view.locator("[data-context-links]");
+  const control = links.getByRole("switch", { name: "Правило папки" });
+  await control.locator("..").locator(".switch-track").click();
+  await entered.promise;
+
+  await view.getByLabel("Найти объект").fill("Обсуждение");
+  await tree.getByRole("button", { name: "Обсуждение Поток" }).click();
+  await view.locator("[data-context-target-title]").getByText("Поток · Обсуждение").waitFor();
+  await control.waitFor();
+  assert.equal(await control.isChecked(), false);
+  release.resolve();
+
+  await view.getByText("Сохранено.", { exact: true }).waitFor();
+  assert.equal(await control.isChecked(), true);
+  assert.equal(await control.isDisabled(), true);
+  assert.deepEqual(store.contextRuleTarget({ scopeType: "stream", scopeId: stream.id }).target.links, []);
+  assert.equal(store.contextRuleTarget({ scopeType: "folder", scopeId: folder.id }).target.links[0].id, ruleId);
+  assert.deepEqual(errors, []);
+});
