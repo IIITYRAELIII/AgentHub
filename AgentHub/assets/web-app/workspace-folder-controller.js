@@ -408,23 +408,26 @@
         if (draft) throw new Error("Правила папки недоступны.");
         return;
       }
-      const { own, links } = result.target;
-      const linked = new Set(links.map(rule => rule.id));
+      const { own, links, policies = [] } = result.target;
+      const linked = new Set([...links, ...policies.filter(rule => rule.direct)].map(rule => rule.id));
       state.input.value = own?.content ?? "";
       state.base = { revision: own?.revision ?? 0, value: state.input.value, linked };
       if (draft?.own) state.input.value = draft.own.content;
       const changes = new Map(draft?.links?.map(link => [link.ruleId, link.enabled]));
       state.checks.clear();
-      state.list.replaceChildren(...result.rules.map(rule => {
-        const check = node("input", "", { type: "checkbox" });
+      const rules = [...policies, ...result.rules];
+      state.list.replaceChildren(...rules.map(rule => {
+        const check = node("input", "", { type: "checkbox", role: "switch" });
         check.checked = changes.get(rule.id) ?? linked.has(rule.id);
+        check.disabled = rule.locked === true;
         state.checks.set(rule.id, check);
-        const label = node("label", "", { class: "folder-rule-choice" });
-        label.append(check, node("span", rule.name));
+        const label = node("label", "", { class: "folder-rule-choice setting-switch" });
+        label.append(check, node("span", rule.name, { class: "switch-text" }),
+          node("span", "", { class: "switch-track", "aria-hidden": "true" }));
         return label;
       }));
-      state.list.hidden = !result.rules.length;
-      state.empty.hidden = result.rules.length > 0;
+      state.list.hidden = !rules.length;
+      state.empty.hidden = rules.length > 0;
       state.restored = null;
       state.fields.hidden = false;
     }

@@ -155,7 +155,7 @@ test("context tab moves the editors and saves shared, inherited and direct rules
   await view.getByLabel("Текст правила").fill("Используй единый формат");
   await view.locator("[data-context-shared]").getByRole("button", { name: "Сохранить" }).click();
   await view.locator("[data-context-library]").getByRole("button", { name: "Формат отчёта" }).waitFor();
-  const ruleId = store.contextRulesCatalog().rules[0].id;
+  const ruleId = store.contextRulesCatalog().rules.find(rule => rule.name === "Формат отчёта").id;
   await view.locator("[data-context-library-section] > summary").click();
   await view.getByRole("button", { name: "Клиенты Папка" }).click();
   const ownRules = view.getByLabel("Собственные правила");
@@ -318,4 +318,59 @@ test("reopening Guide refreshes the switches across windows and keeps a Global d
   await preview.waitFor();
   assert.match(await preview.textContent(), /## Agent browser/u);
   assert.deepEqual([...first.errors, ...second.errors], []);
+});
+
+test("predefined switches inherit and narrowing a rule confirms direct disconnections", { timeout: 30_000 }, async t => {
+  const { open, store, folder, stream } = await contextFixture(t);
+  const ruleId = "format-confirmation";
+  store.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Формат", content: "Один формат" });
+  store.setContextRuleLink({ scopeType: "folder", scopeId: folder.id, ruleId, enabled: true });
+  store.setContextRuleLink({ scopeType: "stream", scopeId: stream.id, ruleId, enabled: true });
+  const { page, view, errors } = await open(false);
+  await page.locator('[data-view-button="context"]').click();
+  const tree = view.locator("[data-context-targets]");
+  await tree.getByRole("button", { name: "Клиенты Папка" }).click();
+  const checks = view.locator("[data-context-policies]");
+  for (const name of ["Релизный процесс", "Авто-ревью"]) {
+    await checks.getByText(name, { exact: true }).click();
+    await view.getByText("Сохранено.", { exact: true }).waitFor();
+  }
+  await tree.getByRole("button", { name: "Внедрение Воркспейс" }).click();
+  await checks.getByRole("switch", { name: "Авто-ревью", checked: true }).waitFor();
+  assert.equal(await checks.getByRole("switch", { name: "Авто-ревью" }).isDisabled(), true);
+  await tree.getByRole("button", { name: "Развернуть Внедрение" }).click();
+  await tree.getByRole("button", { name: "Обсуждение Поток" }).click();
+  for (const name of ["Релизный процесс", "Авто-ревью"]) {
+    const control = checks.getByRole("switch", { name, checked: true, exact: true });
+    await control.waitFor();
+    assert.equal(await control.isDisabled(), true);
+  }
+
+  await view.locator("[data-context-library-section] > summary").click();
+  const library = view.locator("[data-context-library]");
+  assert.deepEqual(await library.getByRole("button").allTextContents(),
+    ["Релизный процесс", "Авто-ревью", "Релиз-менеджер", "Тим-лид", "Формат"]);
+  await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
+  const editor = view.locator("[data-context-shared]");
+  const parentOnly = editor.getByRole("switch", { name: "Только для Workspace/папки" });
+  await parentOnly.waitFor();
+  assert.equal(await parentOnly.isChecked(), true);
+  assert.equal(await parentOnly.isDisabled(), true);
+  await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor();
+  await library.getByRole("button", { name: "Формат", exact: true }).click();
+  await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor({ state: "hidden" });
+  const confirmation = view.getByRole("dialog", { name: "Правило подключено к другим объектам" });
+  for (const choice of ["Отмена", "Отключить правило"]) {
+    await editor.getByText("Только для Workspace/папки", { exact: true }).click();
+    await editor.getByRole("button", { name: "Сохранить", exact: true }).click();
+    await confirmation.getByText("Поток · Клиенты / Внедрение / Обсуждение", { exact: true }).waitFor();
+    assert.equal(await confirmation.getByRole("listitem").count(), 1);
+    await confirmation.getByRole("button", { name: choice, exact: true }).click();
+    await confirmation.waitFor({ state: "hidden" });
+  }
+  await view.getByText("Сохранено.", { exact: true }).waitFor();
+  assert.equal(store.contextSharedRule(ruleId).scope, "workspace");
+  assert.deepEqual(store.contextRuleTarget({ scopeType: "stream", scopeId: stream.id }).target.links, []);
+  assert.equal(store.contextRuleTarget({ scopeType: "folder", scopeId: folder.id }).target.links[0].id, ruleId);
+  assert.deepEqual(errors, []);
 });

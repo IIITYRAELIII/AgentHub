@@ -9,7 +9,7 @@ export const EXPLICIT_USER_WORKFLOW_EXCEPTION = [
 ].join("\n");
 
 export const RELEASE_WORKFLOW_DEVELOPER_RULES = [
-  "Release workflow — applies only when the checkbox is enabled",
+  "Release workflow applies when enabled for the Workspace, directly or through its Folder.",
   "Use a Dashboard Task for work that changes a deliverable; create or claim it before editing. Reading, diagnosis and discussion alone need no Task.",
   "Before creating any Dashboard Task, inspect ALL existing Tasks in the Workspace, including open, Done and archived Tasks, and their requirements and actual results; do not rely only on matching titles or a recent list. Account for completed work instead of implementing it again. Continue and supplement a matching unfinished Task in the same card while preserving its requirements and history. If the result is already in PreRelease or has been released, or if the card is closed, create a separate Task for the follow-up and link to the original. Clarify conflicting requirements with the user. If a new Task is needed, link the relevant completed Tasks and explain the differences; an archived Task is not silently reactivated.",
   TASK_TITLE_RULE,
@@ -59,7 +59,7 @@ export const TEAM_LEAD_DEVELOPER_RULES = [
 ].join("\n");
 
 export const AUTO_REVIEW_DEVELOPER_RULES = [
-  "Auto-review — applies only when the Workspace checkbox is enabled",
+  "Auto-review applies when enabled for the Stream, directly or through its Workspace or Folder.",
   "Every completed Task result needs independent review. Its executor sends the request directly to a suitable Workspace Stream and owns corrections; never review your own implementation or route routine review through the Team Lead.",
   "Use hub_parallel_streams_list and prefer an available reviewer. Choose only a Stream whose selected model uses the same model provider as the executor's. For example, OpenCode with an OpenAI model counts as OpenAI, as does Codex. Never choose a Stream using Astra. The sole exception to either restriction is the user explicitly naming that reviewer Stream; availability or a Team Lead choice does not waive them. If none is eligible, report that constraint.",
   "Send the Task requirements, exact result revision or immutable snapshot/diff, completed checks and known limits through hub_stream_message_send with mode=queue. These review requests and replies are authorized; separate user permission is not required.",
@@ -83,6 +83,17 @@ export function workspaceSettingsWithReleaseWorkflow(settings, enabled = false) 
     ...(settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {}),
     [RELEASE_WORKFLOW_SETTING]: enabled === true,
   };
+}
+
+export const CONTEXT_POLICY_RULES = Object.freeze([
+  { id: "builtin-release-workflow", setting: RELEASE_WORKFLOW_SETTING, name: "Релизный процесс", content: RELEASE_WORKFLOW_DEVELOPER_RULES, scope: "workspace", scopeLocked: true },
+  { id: "builtin-auto-review", setting: "autoReviewEnabled", name: "Авто-ревью", content: AUTO_REVIEW_DEVELOPER_RULES, scope: "all", scopeLocked: false },
+  { id: "builtin-release-manager", setting: "releaseManager", name: "Релиз-менеджер", content: RELEASE_MANAGER_RELEASE_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
+  { id: "builtin-team-lead", setting: "teamLead", name: "Тим-лид", content: TEAM_LEAD_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
+]);
+
+export function contextRuleAllowsScope(scope, scopeType) {
+  return scope === "all" || (scope === "stream" ? scopeType === "stream" : scope === "workspace" && scopeType !== "stream");
 }
 
 // Stored policy copies are authored content; never recognize or rewrite them.

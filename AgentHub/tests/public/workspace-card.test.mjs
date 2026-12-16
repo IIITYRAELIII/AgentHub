@@ -123,15 +123,13 @@ test("workspace card saves through existing workspace and board commands", async
   await page.locator('[data-workspace-card-name]').fill("Renamed workspace");
   await page.locator('[data-workspace-card-comment]').fill("Updated comment");
   await directoryEdit(page, '[data-workspace-card-working-directory]', "D:\\new");
-  await page.locator('[data-workspace-card-order]').fill("2");
+  assert.equal(await page.locator('[data-workspace-card-order]').count(), 0);
   await page.locator('[data-workspace-card-submit]').click();
-  await page.waitForFunction(() => window.__agentHubFixture.log.some((entry) => entry.action === "board-column-move"));
+  await page.waitForFunction(() => window.__agentHubFixture.log.some((entry) => entry.action === "board-column-comment"));
   assert.equal((await bridgeCalls(page, "rename-workspace"))[0].params.name, "Renamed workspace");
   assert.equal((await bridgeCalls(page, "board-column-comment"))[0].params.comment, "Updated comment");
   assert.equal((await bridgeCalls(page, "update-workspace-settings"))[0].params.settings.workingDirectory, "D:\\new");
-  const move = (await bridgeCalls(page, "board-column-move"))[0].params;
-  assert.equal(move.columnId, "workspace:workspace-1");
-  assert.equal(move.beforeColumnId, null);
+  assert.deepEqual(await bridgeCalls(page, "board-column-move"), []);
 }));
 
 

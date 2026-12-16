@@ -246,24 +246,16 @@ test("переключатель веток задач Workspace кликает�
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
     await page.evaluate(() => document.querySelector("[data-workspace-card-modal]").showModal());
-    const release = page.locator("[data-workspace-task-workflow]");
+    const modal = page.locator("[data-workspace-card-modal]");
+    const release = modal.locator("[data-workspace-task-workflow]");
     assert.equal(await release.isChecked(), false);
-    assert.equal(await page.locator(".workspace-task-workflow-switch .switch-text").textContent(), "Релизный процесс");
-    await page.getByLabel("Что включает релизный процесс", { exact: true }).click();
-    const tooltip = page.locator("[data-workspace-task-workflow-tooltip]");
-    assert.equal(await tooltip.isVisible(), true);
-    assert.match(await tooltip.innerText(), /36 символов/u);
-    assert.match(await tooltip.innerText(), /ВСЕ задачи Workspace/u);
-    assert.match(await tooltip.innerText(), /только если этого требуют правила Workspace/u);
-    assert.match(await tooltip.innerText(), /после уже опубликованного выпуска относятся к следующему/u);
-    assert.match(await tooltip.innerText(), /закрыть вручную через Close в любое время/u);
-    assert.match(await tooltip.innerText(), /закрывает вошедшие в релиз задачи после выпуска/u);
-    await page.getByLabel("Что включает релизный процесс", { exact: true }).click();
+    assert.equal(await modal.locator(".workspace-task-workflow-switch .switch-text").textContent(), "Релизный процесс");
+    assert.equal(await page.getByLabel("Что включает релизный процесс", { exact: true }).count(), 0);
 
-    await page.locator(".workspace-task-workflow-switch .switch-track").click();
+    await modal.locator(".workspace-task-workflow-switch .switch-track").click();
     assert.equal(await release.isChecked(), true, "клик по тумблеру не включил ветки задач");
 
-    await page.locator(".workspace-task-workflow-switch .switch-text").click();
+    await modal.locator(".workspace-task-workflow-switch .switch-text").click();
     assert.equal(await release.isChecked(), false, "клик по подписи не выключил ветки задач");
 
     const aligned = await page.evaluate(() => {
@@ -297,6 +289,7 @@ for (const width of [1440, 390]) {
           window.__reviewWorkspace.settings = { ...window.__reviewWorkspace.settings,
             releaseWorkflowEnabled: value.releaseWorkflowEnabled, autoReviewEnabled: value.autoReviewEnabled };
           render();
+          value.resolve();
         });
         render();
         window.AgentHub.setTasks([{
@@ -314,25 +307,19 @@ for (const width of [1440, 390]) {
           await page.locator('[data-mobile-workspaces-open]').click();
         }
         await workspace.locator('[data-mobile-workspace-edit]').click();
+        await page.locator('[data-workspace-menu-action="edit"]').click();
       };
       await openWorkspace();
       const review = page.locator("[data-workspace-auto-review]");
       const release = page.locator("[data-workspace-task-workflow]");
       assert.equal(await review.isChecked(), false);
-      assert.equal(await page.locator("[data-workspace-card-modal]").isVisible(), true);
+      await page.locator("[data-workspace-card-modal]").waitFor();
       assert.equal(await page.locator(".workspace-auto-review-setting").evaluate((node) =>
         Boolean(node.previousElementSibling?.querySelector("[data-workspace-task-workflow]"))), true);
       await page.locator(".workspace-auto-review-switch .switch-track").click();
       assert.equal(await review.isChecked(), true);
       assert.equal(await release.isChecked(), false);
-      await page.locator(".workspace-auto-review-setting summary").click();
-      assert.equal(await page.locator("#workspace-auto-review-tooltip").isVisible(), true);
-      assert.equal(await review.isChecked(), true);
-      const instructions = await page.locator("#workspace-auto-review-tooltip").innerText();
-      assert.match(instructions, /напрямую/u);
-      assert.match(instructions, /того же провайдера.*моделью Astra исключаются/u);
-      assert.match(instructions, /только если пользователь прямо назвал этот поток/u);
-      await page.locator(".workspace-auto-review-setting summary").click();
+      assert.equal(await page.getByLabel("Что включает авто-ревью", { exact: true }).count(), 0);
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
         await mkdir(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, { recursive: true });
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `auto-review-${width}.png`) });
@@ -346,6 +333,26 @@ for (const width of [1440, 390]) {
       await openWorkspace();
       assert.equal(await review.isChecked(), false);
       assert.equal(await release.isChecked(), false);
+      await page.locator("[data-workspace-card-cancel]").click();
+      await page.evaluate(() => {
+        window.__reviewWorkspace.settings = { releaseWorkflowEnabled: true, autoReviewEnabled: true };
+        window.__reviewWorkspace.inheritedContextPolicies = ["releaseWorkflowEnabled", "autoReviewEnabled"];
+        window.AgentHub.setWorkspaces([window.__reviewWorkspace], ["workspace:review-workspace", "notes"]);
+      });
+      await openWorkspace();
+      for (const toggle of [review, release]) {
+        assert.equal(await toggle.isChecked(), true);
+        assert.equal(await toggle.isDisabled(), true);
+      }
+      if (width >= 600) {
+        await page.locator("[data-workspace-card-cancel]").click();
+        await page.locator("[data-dialog-settings-toggle]").click();
+        for (const selector of ["[data-dialog-release-workflow]", "[data-dialog-auto-review]"]) {
+          const toggle = page.locator(selector);
+          assert.equal(await toggle.isChecked(), true);
+          assert.equal(await toggle.isDisabled(), true);
+        }
+      }
       assert.deepEqual(errors, []);
       assert.equal(new URL(page.url()).hostname, "agent-hub.test");
       assert.ok(await page.title());

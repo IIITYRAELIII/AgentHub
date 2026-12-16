@@ -564,10 +564,20 @@
                   <span class="switch-text">Автоподтверждение</span>
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" data-dialog-release-workflow disabled>
+                  <span class="switch-text">Релизный процесс</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch" data-dialog-auto-review-field>
+                  <input type="checkbox" role="switch" data-dialog-auto-review>
+                  <span class="switch-text">Авто-ревью</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
                 <div class="stream-role-setting stream-task-acceptance-setting">
                   <span class="stream-role-setting-heading">
                     <label class="setting-switch">
-                      <input type="checkbox" data-dialog-stream-task-acceptance
+                      <input type="checkbox" role="switch" data-dialog-stream-task-acceptance
                         aria-describedby="stream-task-acceptance-note">
                       <span class="switch-text">Релиз-менеджер</span>
                       <span class="switch-track" aria-hidden="true"></span>
@@ -597,7 +607,7 @@
                 <div class="stream-role-setting stream-team-lead-setting">
                   <span class="stream-role-setting-heading">
                     <label class="setting-switch">
-                      <input type="checkbox" data-dialog-stream-team-lead
+                      <input type="checkbox" role="switch" data-dialog-stream-team-lead
                         aria-describedby="stream-team-lead-note">
                       <span class="switch-text">Тим-лид</span>
                       <span class="switch-track" aria-hidden="true"></span>
@@ -1268,36 +1278,18 @@
         </div>
         <div class="workspace-task-workflow-setting">
           <label class="setting-switch workspace-task-workflow-switch">
-            <input type="checkbox" data-workspace-task-workflow>
+            <input type="checkbox" role="switch" data-workspace-task-workflow>
             <span class="switch-text">Релизный процесс</span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
-          <details class="workspace-task-workflow-help-popover">
-            <summary class="workspace-task-workflow-help"
-              aria-label="Что включает релизный процесс"
-              aria-describedby="workspace-task-workflow-tooltip">?</summary>
-            <div id="workspace-task-workflow-tooltip" class="workspace-task-workflow-tooltip"
-              data-workspace-task-workflow-tooltip role="tooltip"></div>
-          </details>
         </div>
-        <div class="workspace-task-workflow-setting workspace-auto-review-setting">
+        <div class="workspace-task-workflow-setting workspace-auto-review-setting" data-workspace-auto-review-field>
           <label class="setting-switch workspace-auto-review-switch">
-            <input type="checkbox" data-workspace-auto-review>
+            <input type="checkbox" role="switch" data-workspace-auto-review>
             <span class="switch-text">Авто-ревью</span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
-          <details class="workspace-task-workflow-help-popover">
-            <summary class="workspace-task-workflow-help"
-              aria-label="Что включает авто-ревью"
-              aria-describedby="workspace-auto-review-tooltip">?</summary>
-            <div id="workspace-auto-review-tooltip" class="workspace-task-workflow-tooltip"
-              data-workspace-auto-review-tooltip role="tooltip"></div>
-          </details>
         </div>
-        <label>
-          <span>Порядковый номер в Дашборде</span>
-          <input type="number" min="1" step="1" data-workspace-card-order required>
-        </label>
         <section class="settings-section workspace-card-actions-section">
           <h3 class="settings-section-title">Действия</h3>
           <div class="settings-card workspace-card-actions">
@@ -2052,6 +2044,7 @@
               <button class="chip-button" type="submit" disabled>Сохранить</button>
               <button class="chip-button ghost" type="button" data-context-discard>Перечитать</button>
             </form>
+            <div class="context-policy-switches" data-context-policies></div>
             <h3>Подключённые правила</h3>
             <ul class="context-rules-list" data-context-links></ul>
             <form class="context-rules-inline" data-context-link>
@@ -2081,8 +2074,21 @@
               <label>Текст правила
                 <textarea class="root-agents-input" name="content" required spellcheck="false"></textarea>
               </label>
+              <div class="context-policy-switches">
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" name="workspaceOnly">
+                  <span class="switch-text">Только для Workspace/папки</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" name="streamOnly">
+                  <span class="switch-text">Только для потока</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
               <button type="submit" class="chip-button">Сохранить</button>
               <button type="button" class="chip-button ghost" data-context-discard>Перечитать</button>
+              <button type="button" class="chip-button ghost" data-context-restore hidden>Восстановить стандартное правило</button>
             </form>
           </section>
         </div>
@@ -2102,6 +2108,15 @@
       <p class="root-agents-note" data-context-preview-note hidden></p>
       <pre class="context-rules-output" data-context-preview-output hidden></pre>
     </section>
+    <dialog class="context-rule-confirm server-card" data-context-scope-confirm aria-labelledby="context-rule-confirm-title">
+      <form method="dialog">
+        <h2 id="context-rule-confirm-title">Правило подключено к другим объектам</h2>
+        <p>Смена области отключит правило в этих карточках:</p>
+        <ul data-context-scope-conflicts></ul>
+        <button type="submit" value="detach" class="chip-button">Отключить правило</button>
+        <button type="submit" value="cancel" class="chip-button ghost" autofocus>Отмена</button>
+      </form>
+    </dialog>
   </main>
 
   <dialog id="opencode-providers" class="opencode-providers-modal" data-opencode-providers

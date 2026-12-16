@@ -19,6 +19,16 @@ New context commands use the server's existing owner decision from ADR-HUB-683.
 Local and paired direct HTTPS owners have the same access. Existing editor and
 MCP commands retain their authorization.
 
+Use stable library entries for release workflow, auto-review, Release Manager
+and Team Lead. The same entries supply the text for the provider snapshot.
+Workspace and Stream flags already stored by the catalog remain their direct
+settings, and Folder flags use the existing connection table. Lower scopes
+inherit enabled policy from their ancestors. Release workflow remains a
+Workspace or Folder setting and Streams display its effective value.
+User rule scope changes only remove confirmed direct connections. Inherited
+text continues to flow from the original scope. Store the chosen scope and
+detach the confirmed connections in the same catalog transaction.
+
 ## Verification
 
 Check the retained data through cold reopen, folder rename and removal,

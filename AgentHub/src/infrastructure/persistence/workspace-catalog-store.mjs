@@ -1,6 +1,6 @@
 import { assertNoPendingTaskInterruption } from "./task-operation-interruption-fence.mjs";
 import { configureWorkspaceFolders, WorkspaceFolderCatalog, workspaceFolderName } from "./workspace-folder-catalog.mjs";
-import { configureWorkspaceContextRules, DEVELOPER_RULES_MAX_BYTES, developerRuleContent,
+import { configureWorkspaceContextRules, DEVELOPER_RULES_MAX_BYTES, developerRuleContent, folderContextPolicyEnabled,
   requireRuleRevision, WorkspaceContextRules } from "./workspace-context-rules.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
@@ -32,8 +32,8 @@ import {
   workspaceProviderThreadTitle,
 } from "../../domain/workspace-stream-identity.mjs";
 import {
-  effectiveStreamDeveloperRules,
-  effectiveWorkspaceDeveloperRules,
+  CONTEXT_POLICY_RULES,
+  contextRuleAllowsScope,
   RELEASE_WORKFLOW_SETTING,
   releaseWorkflowEnabled,
   workspaceSettingsWithReleaseWorkflow,
@@ -736,6 +736,9 @@ export class WorkspaceCatalogStore {
       if (workspaceFolderName(settings.catalogFolder)) {
         settings = { ...settings, catalogFolder: this.#folders().ensureWorkspaceCreation(settings.catalogFolder) };
       }
+      if (settings.autoReviewEnabled === true && this.#contextRules().sharedRule("builtin-auto-review").scope === "stream") {
+        settings = { ...settings, autoReviewEnabled: false };
+      }
       const workspaceId = safeIdentifier(id, "workspace id");
       const workspaceName = normalizedWorkspaceName(name);
       const normalizedKind = String(kind).trim().toLowerCase();
@@ -791,13 +794,13 @@ export class WorkspaceCatalogStore {
   updateWorkspaceSettings(workspaceId, settings = {}) {
     return this.#transaction(() => {
       const id = safeIdentifier(workspaceId, "workspace id");
-      const current = this.workspace(id);
+      const current = this.#directWorkspace(id);
       if (!current) throw new Error(`workspace not found: ${id}`);
       const explicitReleaseWorkflow = Object.prototype.hasOwnProperty.call(
         settings ?? {},
         RELEASE_WORKFLOW_SETTING,
       );
-      const enabled = explicitReleaseWorkflow
+      const enabled = explicitReleaseWorkflow && !this.#inheritsFolderPolicy(current, "builtin-release-workflow")
         ? releaseWorkflowEnabled(settings)
         : releaseWorkflowEnabled(current.settings);
       const nextSettings = workspaceSettingsWithReleaseWorkflow(workspaceSettingsWithTaskPrefix(settings), enabled);
@@ -811,7 +814,9 @@ export class WorkspaceCatalogStore {
       else delete nextSettings.catalogFolder;
       if (Object.prototype.hasOwnProperty.call(settings ?? {}, "autoReviewEnabled")
         || Object.prototype.hasOwnProperty.call(current.settings ?? {}, "autoReviewEnabled")) {
-        nextSettings.autoReviewEnabled = Object.prototype.hasOwnProperty.call(settings ?? {}, "autoReviewEnabled")
+        const autoReview = this.#contextRules().sharedRule("builtin-auto-review");
+        nextSettings.autoReviewEnabled = Object.hasOwn(settings, "autoReviewEnabled")
+          && !this.#inheritsFolderPolicy(current, autoReview.id) && contextRuleAllowsScope(autoReview.scope, "workspace")
           ? settings.autoReviewEnabled === true
           : current.settings?.autoReviewEnabled === true;
       }
@@ -1764,23 +1769,42 @@ export class WorkspaceCatalogStore {
     });
   }
 
-  workspace(workspaceId) {
+  #directWorkspace(workspaceId) {
     const id = safeIdentifier(workspaceId, "workspace id");
     return workspaceFromRow(this.#database.prepare(
       "SELECT * FROM hub_workspaces WHERE id = ?",
     ).get(id));
   }
 
+  #inheritsFolderPolicy(workspace, ruleId) {
+    return folderContextPolicyEnabled(this.#database, workspace?.settings?.catalogFolder, ruleId);
+  }
+
+  #projectWorkspace(workspace) {
+    const inheritedContextPolicies = CONTEXT_POLICY_RULES.filter(policy =>
+      policy.scope !== "stream" && this.#inheritsFolderPolicy(workspace, policy.id));
+    if (!inheritedContextPolicies.length) return workspace;
+    return { ...workspace, inheritedContextPolicies: inheritedContextPolicies.map(policy => policy.setting),
+      settings: { ...workspace.settings, ...Object.fromEntries(inheritedContextPolicies.map(policy => [policy.setting, true])) } };
+  }
+
+  workspace(workspaceId) {
+    return this.#projectWorkspace(this.#directWorkspace(workspaceId));
+  }
+
   workspaceBySystemKey(systemKey) {
     const key = safeIdentifier(systemKey, "workspace system key");
-    return workspaceFromRow(this.#database.prepare(
+    return this.#projectWorkspace(workspaceFromRow(this.#database.prepare(
       "SELECT * FROM hub_workspaces WHERE system_key = ?",
-    ).get(key));
+    ).get(key)));
   }
 
   createStream({
     id, workspaceId, name = null, ordinal = null, settings = {}, creationId, rules = "",
   } = {}) {
+    if (settings?.autoReviewEnabled === true && this.#contextRules().sharedRule("builtin-auto-review").scope === "workspace") {
+      settings = { ...settings, autoReviewEnabled: false };
+    }
     if (creationId === undefined) {
       const streamId = insertCatalogStream(this.#database,
         { id: id === undefined ? this.#idFactory() : id, workspaceId, name, ordinal, settings }, this.#nowMs());
@@ -1839,12 +1863,23 @@ export class WorkspaceCatalogStore {
   }
 
   updateStreamSettings(streamId, settings = {}) {
-    const id = safeIdentifier(streamId, "stream id");
-    if (!this.stream(id)) throw new Error(`stream not found: ${id}`);
-    this.#database.prepare(`
-      UPDATE hub_streams SET settings_json = ?, updated_at_ms = ? WHERE id = ?
-    `).run(JSON.stringify(settings ?? {}), this.#nowMs(), id);
-    return this.stream(id);
+    return this.#transaction(() => {
+      const id = safeIdentifier(streamId, "stream id");
+      const current = this.stream(id);
+      if (!current) throw new Error(`stream not found: ${id}`);
+      const next = { ...settings };
+      const workspace = this.workspace(current.workspaceId);
+      const rule = this.#contextRules().sharedRule("builtin-auto-review");
+      if (!Object.hasOwn(next, "autoReviewEnabled") || workspace?.settings?.autoReviewEnabled === true
+        || !contextRuleAllowsScope(rule.scope, "stream")) {
+        if (Object.hasOwn(current.settings, "autoReviewEnabled")) next.autoReviewEnabled = current.settings.autoReviewEnabled;
+        else delete next.autoReviewEnabled;
+      }
+      this.#database.prepare(`
+        UPDATE hub_streams SET settings_json = ?, updated_at_ms = ? WHERE id = ?
+      `).run(JSON.stringify(next), this.#nowMs(), id);
+      return this.stream(id);
+    });
   }
 
   streamDeveloperRules(streamId) {
@@ -1901,12 +1936,12 @@ export class WorkspaceCatalogStore {
   #contextRuleScopes(scopeType, scopeId) {
     const id = safeIdentifier(scopeId, "context rules scope id");
     const stream = scopeType === "stream" ? this.stream(id) : null;
-    const workspace = scopeType === "workspace" || stream ? this.workspace(stream?.workspaceId ?? id) : null;
+    const workspace = scopeType === "workspace" || stream ? this.#directWorkspace(stream?.workspaceId ?? id) : null;
     const folder = scopeType === "folder" ? this.#folders().row(id) : this.#workspaceFolder(workspace);
     const scopes = [
       folder && { scopeType: "folder", id: folder.id, name: folder.name },
-      workspace && { scopeType: "workspace", id: workspace.id, name: workspace.name },
-      stream && { scopeType: "stream", id: stream.id, name: stream.displayName },
+      workspace && { scopeType: "workspace", id: workspace.id, name: workspace.name, settings: workspace.settings },
+      stream && { scopeType: "stream", id: stream.id, name: stream.displayName, settings: stream.settings },
     ].filter(Boolean);
     if (scopes.at(-1)?.scopeType !== scopeType || scopes.at(-1)?.id !== id) throw new Error("Объект правил не найден.");
     return scopes;
@@ -1918,13 +1953,27 @@ export class WorkspaceCatalogStore {
 
   contextRuleTarget({ scopeType, scopeId, includeLibrary = false } = {}) {
     return this.#readContextRules(() => {
-      const scopes = this.#contextRuleScopes(scopeType, scopeId).map(scope => ({
-        ...scope,
-        own: this.#ownContextRules(scope.scopeType, scope.id),
-        links: this.#contextRules().linkedRules(scope.scopeType, scope.id, { includeContent: false }),
-      }));
+      const rules = this.#contextRules();
+      const path = this.#contextRuleScopes(scopeType, scopeId);
+      const predefined = rules.predefinedRules();
+      const inheritedPolicy = new Set();
+      const scopes = path.map(({ settings, ...scope }) => {
+        const entries = rules.linkedRules(scope.scopeType, scope.id, { includeContent: false });
+        const folderLinks = new Set(entries.map(rule => rule.id));
+        const policies = CONTEXT_POLICY_RULES.flatMap(policy => {
+          const rule = predefined.get(policy.id);
+          const inherited = inheritedPolicy.has(policy.id);
+          const applicable = contextRuleAllowsScope(rule.scope, scope.scopeType);
+          const enabled = applicable && (scope.scopeType === "folder" ? folderLinks.has(rule.id) : settings?.[policy.setting] === true);
+          if (enabled) inheritedPolicy.add(rule.id);
+          if (!applicable && !inherited && !(scope.scopeType === "stream" && policy.setting === RELEASE_WORKFLOW_SETTING)) return [];
+          return [{ ...rule, enabled: enabled || inherited, direct: enabled, inherited, locked: inherited || !applicable }];
+        });
+        return { ...scope, own: this.#ownContextRules(scope.scopeType, scope.id), policies,
+          links: entries.filter(rule => !predefined.has(rule.id)) };
+      });
       return { target: scopes.at(-1), inherited: scopes.slice(0, -1),
-        ...(includeLibrary ? { rules: this.#contextRules().sharedRules() } : {}) };
+        ...(includeLibrary ? { rules: rules.sharedRules().filter(rule => !rule.predefined && contextRuleAllowsScope(rule.scope, scopeType)) } : {}) };
     });
   }
 
@@ -1947,13 +1996,37 @@ export class WorkspaceCatalogStore {
   }
 
   saveContextSharedRule({ ruleId, ...rule } = {}) {
-    return this.#transaction(() => this.#contextRules().saveSharedRule(safeIdentifier(ruleId, "shared rule id"), rule));
+    return this.#transaction(() => {
+      const id = safeIdentifier(ruleId, "shared rule id");
+      const policy = CONTEXT_POLICY_RULES.find(entry => entry.id === id);
+      const direct = policy && !policy.scopeLocked ? ["workspace", "stream"].flatMap(scopeType => {
+        const table = scopeType === "workspace" ? "hub_workspaces" : "hub_streams";
+        return this.#database.prepare(`
+          SELECT id FROM ${table}
+          WHERE json_extract(CASE WHEN json_valid(settings_json) THEN settings_json ELSE '{}' END, ?) = 1 ORDER BY id
+        `).all(`$.${policy.setting}`).map(row => ({ scopeType, id: row.id }));
+      }) : [];
+      const result = this.#contextRules().saveSharedRule(id, rule, direct);
+      if (result.conflicts) {
+        result.conflicts = result.conflicts.map(({ scopeType, id: scopeId }) => this.#contextRuleScopes(scopeType, scopeId)
+          .map(({ scopeType: type, id: scope, name }) => ({ scopeType: type, id: scope, name })));
+      }
+      return result;
+    });
   }
 
   setContextRuleLink({ scopeType, scopeId, ruleId, enabled } = {}) {
     return this.#transaction(() => {
       const { id } = this.#contextRuleScopes(scopeType, scopeId).at(-1);
-      return this.#contextRules().setLink(scopeType, id, safeIdentifier(ruleId, "shared rule id"), enabled);
+      const ruleKey = safeIdentifier(ruleId, "shared rule id");
+      const rules = this.#contextRules();
+      const policy = CONTEXT_POLICY_RULES.find(entry => entry.id === ruleKey);
+      if (!policy) return rules.setLink(scopeType, id, ruleKey, enabled);
+      const state = this.contextRuleTarget({ scopeType, scopeId: id }).target.policies.find(entry => entry.id === ruleKey);
+      if (!state || state.locked || typeof enabled !== "boolean") throw new Error("Состояние правила задано на другом уровне.");
+      if (scopeType === "folder") return rules.setLink(scopeType, id, ruleKey, enabled);
+      rules.setPolicySetting(scopeType, id, policy.setting, enabled);
+      return { ruleId: ruleKey, enabled };
     });
   }
 
@@ -1972,10 +2045,23 @@ export class WorkspaceCatalogStore {
   #effectiveContextRules(id) {
     const stream = this.stream(id);
     if (!stream) return { workspace: null, stream: null };
-    const workspace = this.workspace(stream.workspaceId);
+    const workspace = this.#directWorkspace(stream.workspaceId);
     const folder = this.#workspaceFolder(workspace);
     const rules = this.#contextRules();
-    const seen = new Set();
+    const predefined = rules.predefinedRules({ includeContent: true });
+    const seen = new Set(predefined.keys());
+    const attachedPolicies = new Set();
+    const policyText = (scopeType, scopeId, settings, content = "") => {
+      const folderLinks = scopeType === "folder"
+        ? new Set(rules.linkedRules(scopeType, scopeId, { includeContent: false }).map(rule => rule.id)) : null;
+      return [...CONTEXT_POLICY_RULES.flatMap(policy => {
+        const rule = predefined.get(policy.id);
+        const active = contextRuleAllowsScope(rule.scope, scopeType) && (folderLinks ? folderLinks.has(policy.id) : settings?.[policy.setting] === true);
+        if (!active || attachedPolicies.has(policy.id)) return [];
+        attachedPolicies.add(policy.id);
+        return [rule.content];
+      }), content].filter(Boolean).join("\n\n");
+    };
     // A rule attached at several layers appears in the most specific layer.
     const contentFor = (scopeType, scopeId, stored, base = stored?.content ?? "") => {
       const linked = [];
@@ -1991,10 +2077,13 @@ export class WorkspaceCatalogStore {
     };
     const rawStream = this.#developerRules("stream", id);
     const rawWorkspace = this.#developerRules("workspace", workspace.id);
-    const streamRules = contentFor("stream", id, rawStream, effectiveStreamDeveloperRules(rawStream?.content, stream.settings));
-    const workspaceRules = contentFor("workspace", workspace.id, rawWorkspace,
-      effectiveWorkspaceDeveloperRules(rawWorkspace?.content, workspace.settings));
-    const folderRules = folder ? contentFor("folder", folder.id, rules.folderRules(folder.id)) : null;
+    const rawFolder = folder ? rules.folderRules(folder.id) : null;
+    const folderBase = folder ? policyText("folder", folder.id, null, rawFolder?.content) : "";
+    const workspaceBase = policyText("workspace", workspace.id, workspace.settings, rawWorkspace?.content);
+    const streamBase = policyText("stream", id, stream.settings, rawStream?.content);
+    const streamRules = contentFor("stream", id, rawStream, streamBase);
+    const workspaceRules = contentFor("workspace", workspace.id, rawWorkspace, workspaceBase);
+    const folderRules = folder ? contentFor("folder", folder.id, rawFolder, folderBase) : null;
     return { workspace: workspaceRules, stream: streamRules, ...(folderRules ? { folder: folderRules } : {}) };
   }
 
@@ -2551,11 +2640,16 @@ export class WorkspaceCatalogStore {
 
   hierarchy() {
     const background = this.backgroundVisibility();
+    const library = this.#contextRules().predefinedRules();
+    const contextPolicies = Object.fromEntries(CONTEXT_POLICY_RULES.map(policy => {
+      const rule = library.get(policy.id);
+      return [policy.setting, { name: rule.name, scope: rule.scope }];
+    }));
     const workspaces = this.#database.prepare(`
       SELECT * FROM hub_workspaces WHERE archived_at_ms IS NULL
       ORDER BY CASE WHEN system_key = '${EXPERIMENTS_SYSTEM_KEY}' THEN 1 ELSE 0 END,
         updated_at_ms DESC, name, id
-    `).all().map(workspaceFromRow);
+    `).all().map(row => this.#projectWorkspace(workspaceFromRow(row)));
     const streams = this.#database.prepare(`
       SELECT s.* FROM hub_streams s
       JOIN hub_workspaces w ON w.id = s.workspace_id
@@ -2593,6 +2687,7 @@ export class WorkspaceCatalogStore {
     }
     return workspaces.map((workspace) => ({
       ...workspace,
+      contextPolicies,
       developerRules: developerRules.get(`workspace\0${workspace.id}`) ?? null,
       streams: streamsByWorkspace.get(workspace.id) ?? [],
     }));

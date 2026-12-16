@@ -8,7 +8,7 @@ import test from "node:test";
 import { createWorkspaceCatalogMutationOwner } from "../../src/application/sqlite-mutation-owner.mjs";
 import { previewHubDeveloperInstructions, resolveHubDeveloperInstructions,
   resolveOpenCodeSystemInstructions } from "../../src/composition/hub-developer-instructions-composition.mjs";
-import { AUTO_REVIEW_DEVELOPER_RULES } from "../../src/domain/workspace-task-workflow.mjs";
+import { AUTO_REVIEW_DEVELOPER_RULES, CONTEXT_POLICY_RULES } from "../../src/domain/workspace-task-workflow.mjs";
 import { PreTurnInstructionStore } from "../../src/infrastructure/persistence/pre-turn-instruction-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { buildCodexApplicationContext } from "../../src/providers/codex/codex-settings.mjs";
@@ -53,6 +53,10 @@ test("retained rules upgrade in place and folder context follows stable catalog 
     DROP TABLE hub_context_rule_links;
     DROP TABLE hub_context_shared_rules;
     DROP TABLE hub_context_folder_rules;
+    CREATE TABLE hub_context_shared_rules (
+      id TEXT PRIMARY KEY, revision INTEGER NOT NULL, name TEXT NOT NULL, content TEXT NOT NULL
+    ) WITHOUT ROWID;
+    INSERT INTO hub_context_shared_rules VALUES ('retained-rule', 7, 'Старое общее правило', 'Старый общий текст');
   `);
   legacy.close();
   await writeFile(guideFile, "# Guide\n\nHub overview\n\n## Tools\n\nTool instructions\n");
@@ -63,7 +67,12 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   const catalog = createWorkspaceCatalogMutationOwner(upgraded);
   assert.deepEqual(upgraded.streamDeveloperRules(stream.id), original);
   assert.equal(catalog.contextRulesCatalog().workspaces.find(item => item.id === workspace.id).folderId, folder.id);
-  assert.deepEqual(catalog.contextRulesCatalog().rules, []);
+  assert.deepEqual(catalog.contextRulesCatalog().rules.map(rule => rule.id),
+    [...CONTEXT_POLICY_RULES.map(rule => rule.id), "retained-rule"]);
+  assert.deepEqual(catalog.contextSharedRule("retained-rule"), {
+    id: "retained-rule", revision: 7, name: "Старое общее правило", content: "Старый общий текст",
+    scope: "all", predefined: false, scopeLocked: false,
+  });
 
   const target = (scopeType, scopeId) => ({ scopeType, scopeId });
   const folderScope = target("folder", folder.id);
@@ -160,4 +169,61 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   await upgraded.load();
   assert.equal(catalog.contextSharedRule(shared.ruleId).content, "Обновлённый общий текст");
   assert.match((await preview(stream.id)).content, /Из новой вкладки[\s\S]*Изменено в старом редакторе[\s\S]*Только поток/u);
+
+  const parent = target("folder", replacement.id);
+  const auto = "builtin-auto-review";
+  const release = "builtin-release-workflow";
+  const team = "builtin-team-lead";
+  folderCommand(upgraded, "move", { workspaceId: workspace.id, sourceFolderId: null, target: { id: replacement.id, revision: replacement.revision } });
+  await catalog.setContextRuleLink({ ...streamScope, ruleId: team, enabled: true });
+  await catalog.setContextRuleLink({ ...parent, ruleId: auto, enabled: true });
+  await catalog.setContextRuleLink({ ...parent, ruleId: release, enabled: true });
+  assert.equal(upgraded.workspace(workspace.id).settings.releaseWorkflowEnabled, true);
+  assert.equal(upgraded.releaseWorkflowEnabledForThread({ provider: "codex", threadId: "first-thread" }), true);
+  for (const scope of [workspaceScope, streamScope]) {
+    const policies = catalog.contextRuleTarget(scope).target.policies;
+    assert.ok(policies.filter(rule => [auto, release].includes(rule.id)).every(rule => rule.enabled && rule.inherited && rule.locked));
+    await assert.rejects(catalog.setContextRuleLink({ ...scope, ruleId: auto, enabled: false }), /другом уровне/u);
+  }
+  await catalog.saveContextSharedRule({ ruleId: team, expectedRevision: 1, scope: "stream", name: "Координатор", content: "Особое правило тим-лида" });
+  assert.match((await preview(stream.id)).content, /Особое правило тим-лида/u);
+  await assert.rejects(catalog.saveContextSharedRule({ ruleId: team, expectedRevision: 2, scope: "all", name: "Координатор", content: "Текст" }), /нельзя/u);
+  await catalog.saveContextSharedRule({ ruleId: team, expectedRevision: 2, restore: true });
+  assert.equal(catalog.contextSharedRule(team).name, "Тим-лид");
+  assert.doesNotMatch((await preview(stream.id)).content, /Особое правило тим-лида/u);
+  assert.equal((await preview(stream.id)).content.split(AUTO_REVIEW_DEVELOPER_RULES).length, 2);
+
+  const scopeRuleId = "custom-scoped";
+  const saved = await catalog.saveContextSharedRule({ ruleId: scopeRuleId, expectedRevision: 0, name: "Область", content: "Текст с областью" });
+  assert.equal(catalog.contextSharedRule(scopeRuleId).scope, "all");
+  for (const scope of [parent, streamScope]) await catalog.setContextRuleLink({ ...scope, ruleId: scopeRuleId, enabled: true });
+  const desired = { ruleId: scopeRuleId, expectedRevision: saved.revision, name: "Область", content: "Текст с областью", scope: "workspace" };
+  const review = await catalog.saveContextSharedRule(desired);
+  assert.deepEqual(review.conflicts.map(path => path.at(-1).id), [stream.id]);
+  assert.equal(catalog.contextSharedRule(scopeRuleId).scope, "all");
+  const outsideStream = target("stream", other.id);
+  await catalog.setContextRuleLink({ ...outsideStream, ruleId: scopeRuleId, enabled: true });
+  const changed = await catalog.saveContextSharedRule({ ...desired, confirmation: review.confirmation });
+  assert.deepEqual(new Set(changed.conflicts.map(path => path.at(-1).id)), new Set([stream.id, other.id]));
+  await catalog.saveContextSharedRule({ ...desired, confirmation: changed.confirmation });
+  assert.ok(catalog.contextRuleTarget(parent).target.links.some(rule => rule.id === scopeRuleId));
+  assert.ok(!catalog.contextRuleTarget(streamScope, { includeLibrary: true }).target.links.some(rule => rule.id === scopeRuleId));
+  await assert.rejects(catalog.setContextRuleLink({ ...streamScope, ruleId: scopeRuleId, enabled: true }), /недоступно/u);
+  assert.match((await preview(stream.id)).content, /Текст с областью/u);
+  assert.doesNotMatch((await preview(other.id)).content, /Текст с областью/u);
+
+  const autoRule = catalog.contextSharedRule(auto);
+  const autoStreamOnly = { ...autoRule, ruleId: auto, expectedRevision: autoRule.revision, scope: "stream" };
+  const autoReviewConflicts = await catalog.saveContextSharedRule(autoStreamOnly);
+  assert.deepEqual(autoReviewConflicts.conflicts.map(path => path.at(-1).id), [replacement.id, workspace.id]);
+  await catalog.saveContextSharedRule({ ...autoStreamOnly, confirmation: autoReviewConflicts.confirmation });
+  assert.equal(upgraded.workspace(workspace.id).settings.autoReviewEnabled, false);
+  await catalog.setContextRuleLink({ ...streamScope, ruleId: auto, enabled: true });
+  assert.match((await preview(stream.id)).content, /Auto-review applies when enabled/u);
+  assert.doesNotMatch((await preview(neighbor.id)).content, /Auto-review applies when enabled/u);
+
+  await upgraded.updateWorkspaceSettings(workspace.id, { ...upgraded.workspace(workspace.id).settings, workingDirectory: "D:/example" });
+  await catalog.setContextRuleLink({ ...parent, ruleId: release, enabled: false });
+  assert.equal(upgraded.workspace(workspace.id).settings.releaseWorkflowEnabled, false);
+  assert.equal(upgraded.workspace(workspace.id).settings.workingDirectory, "D:/example");
 });

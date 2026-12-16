@@ -6179,7 +6179,7 @@ agentHub.on("workspace:create", ({
 }, reject));
 agentHub.on("workspace:update", ({
   workspaceId, name, folderName, folderTarget, sourceFolderId, folderChangedByUser, comment, workingDirectory, taskPrefix, rules, releaseWorkflowEnabled, autoReviewEnabled,
-  beforeColumnId, changed, committed, resolve, reject, clientTraceId,
+  changed, committed, resolve, reject, clientTraceId,
 }) => runAction(async () => {
   if (!lastSnapshot?.boardLayout) {
     throw new Error("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
@@ -6217,14 +6217,6 @@ agentHub.on("workspace:update", ({
   if (edited("rules") && String(rules ?? "") !== currentRules) {
     applySnapshot(await control("update-workspace-rules", { workspaceId, content: String(rules ?? "") }));
     committed?.("rules");
-  }
-  const columnId = `workspace:${workspaceId}`;
-  const currentOrder = lastSnapshot.boardLayout?.columnOrder ?? [];
-  const currentIndex = currentOrder.indexOf(columnId);
-  const currentBeforeColumnId = currentIndex < 0 ? null : currentOrder[currentIndex + 1] ?? null;
-  if (edited("order") && beforeColumnId !== currentBeforeColumnId) {
-    applySnapshot(await control("board-column-move", { columnId, beforeColumnId }));
-    committed?.("order");
   }
   if (folderChanged && (!folderName || moveTarget)) {
     const receipt = await agentHub.workspaceFolders.submit("move", {
@@ -8446,7 +8438,13 @@ agentHub.on("server:config-update", ({ key, value, changes }) => runAction(async
   if (result == null) agentHub.setServerStatus(lastSnapshot?.server ?? null);
 }));
 const contextRulesView = document.querySelector("[data-context-rules-view]");
-const contextRules = contextRulesView && window.AgentHubContextRules.create(contextRulesView, control, hubErrorMessage);
+const contextRules = contextRulesView && window.AgentHubContextRules.create(contextRulesView, async (action, params) => {
+  const result = await control(action, params);
+  if (action === "save-context-rules" && params.ruleId?.startsWith("builtin-") && !result.conflicts) {
+    void runAction(async () => applySnapshot(await control("snapshot")));
+  }
+  return result;
+}, hubErrorMessage);
 agentHub.on("context:shown", () => void contextRules?.activate());
 
 document.addEventListener("agenthub:root-agents-read", () => void (async () => {

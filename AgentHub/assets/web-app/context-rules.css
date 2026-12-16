@@ -45,7 +45,7 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
 .context-rules-view form > label { margin: 0.65rem 0; }
 .context-rules-inline { align-items: end; }
 .context-rules-inline > label { flex: 1 1 14rem; margin: 0 !important; min-width: 0; }
-.context-rules-view :is(input, select) {
+.context-rules-view :is(input:not([type="checkbox"]), select) {
   background: var(--surface-1);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
@@ -131,6 +131,7 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   height: 1.25rem;
   margin: 0;
   padding: 0;
+  border: 1px solid var(--line);
   border-radius: 1rem;
   background: radial-gradient(circle at 0.55rem center, var(--text-muted) 0.33rem, transparent 0.36rem), var(--surface-2);
   cursor: pointer;
@@ -141,6 +142,13 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
 }
 .context-rules-view .context-guide-section input:disabled { cursor: default; }
 .context-guide-section[data-section-disabled] summary { color: var(--text-muted); }
+.context-policy-switches { display: grid; gap: 0.55rem; margin: 0.9rem 0; }
+.context-rules-view .context-policy-switches .setting-switch { display: flex; }
+.context-rules-view .context-rules-list .setting-switch { display: flex; }
+.context-policy-switches .switch-track { flex: 0 0 var(--switch-track-width); }
+.context-rule-confirm { color: var(--text); width: min(32rem, calc(100% - 2rem)); max-height: 80dvh; }
+.context-rule-confirm::backdrop { background: rgb(0 0 0 / 55%); }
+.context-rule-confirm li { overflow-wrap: anywhere; }
 .context-rules-preview .context-rules-inline { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
 
 @media (max-width: 47rem) {
