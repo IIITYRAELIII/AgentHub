@@ -215,6 +215,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.ok(panel.width <= 18 * 16);
       const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
       assert.ok(collapseBounds.y >= panel.y + panel.height);
+      assert.ok(Math.abs(panel.x + panel.width / 2 - collapseBounds.x - collapseBounds.width / 2) < 2);
       const listed = results(page).getByRole("link", { name: fileLabel, exact: true });
       const geometry = await listed.evaluate(link => ({
         truncated: link.scrollWidth > link.clientWidth && getComputedStyle(link).textOverflow === "ellipsis",
@@ -225,6 +226,9 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.equal(await listed.getAttribute("data-agent-hub-local-link"), await inChat.getAttribute("data-agent-hub-local-link"));
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "desktop.png") });
+        await page.locator("[data-chat-results]").screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "panel.png"),
+        });
       }
       for (const link of [listed, inChat]) {
         const response = page.waitForResponse(response => new URL(response.url()).pathname === "/api/workspace-file");
@@ -285,6 +289,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.ok(panel.y + panel.height <= scroll.y && panel.x + panel.width <= 390);
       const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
       assert.ok(collapseBounds.y >= panel.y + panel.height && collapseBounds.y + collapseBounds.height <= scroll.y);
+      assert.ok(Math.abs(panel.x + panel.width / 2 - collapseBounds.x - collapseBounds.width / 2) < 2);
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "narrow.png") });
       }

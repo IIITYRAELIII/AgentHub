@@ -953,6 +953,10 @@ html[data-view="chat"][data-surface][data-theme] {
   text-decoration: underline;
 }
 
+.chat-pane[data-chat-results-open] > .chat-results {
+  text-align: center;
+}
+
 .chat-results-panel {
   background: var(--dialog-raised);
   border: 1px solid var(--dialog-hairline);
