@@ -3102,7 +3102,21 @@ function projectedTaskApprovals(snapshot, task, serverSelected) {
     .filter((approval) => !answeredAsyncQuestions.has(approval.id));
 }
 
-function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
+function resultHistoryRevisionsByStream(tasks) {
+  const revisionsByStream = new Map();
+  for (const task of tasks ?? []) {
+    const id = taskId(task.provider, task.threadId, task.streamId);
+    if (!revisionsByStream.has(id)) revisionsByStream.set(id, []);
+    revisionsByStream.get(id).push(JSON.stringify([
+      task.provider, task.threadId, readMarker.finalIdentity(task.latestFinal),
+      task.lastAnswerAt, task.projectRoot, task.sessionCwd,
+    ]));
+  }
+  for (const revisions of revisionsByStream.values()) revisions.sort();
+  return revisionsByStream;
+}
+
+function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId, resultHistoryRevisions) {
   const id = taskId(task.provider, task.threadId, task.streamId);
   const streamId = String(task.streamId ?? "").trim()
     || `legacy:${String(task.provider ?? "").trim()}:${String(task.threadId ?? "").trim()}`;
@@ -3176,6 +3190,10 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     providerStart: task.run?.providerStart ?? null,
     providerTurnTelemetry: task.providerTurnTelemetry ?? null,
     latestFinal: task.latestFinal ?? null,
+    resultHistoryVersion: JSON.stringify([
+      snapshotServerKey(serverIdentity(snapshot)), resultHistoryRevisions,
+      (catalogStream?.threads ?? []).map(thread => [thread.provider, thread.id, thread.detachedAtMs]),
+    ]),
     readyFinal: readyFinal(task, queue) ?? null,
     readyAnswers: queue,
     streamSettings: { ...(catalogStream?.settings ?? {}) },
@@ -3893,8 +3911,10 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
         : workspaceFallbackExists
           ? workspaceFallbackSelectionId
           : serverSelectedId;
+    const resultHistoryRevisions = resultHistoryRevisionsByStream(snapshot.tasks);
     tasks = [
-      ...representativeTasks.map((task) => modelTask(task, snapshot, effectiveSelectedId, serverSelectedId)),
+      ...representativeTasks.map((task) => modelTask(task, snapshot, effectiveSelectedId, serverSelectedId,
+        resultHistoryRevisions.get(taskId(task.provider, task.threadId, task.streamId)))),
       ...emptyStreamModels(snapshot, effectiveSelectedId),
     ].sort((left, right) => Date.parse(right.lastActivity || 0) - Date.parse(left.lastActivity || 0));
     const selectedTask = tasks.find((task) => task.id === effectiveSelectedId);

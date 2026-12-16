@@ -75,6 +75,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   const allowOlder = Promise.withResolvers();
   const headStarted = Promise.withResolvers();
   const allowHead = Promise.withResolvers();
+  const refreshedHeadStarted = Promise.withResolvers();
+  const allowRefreshedHead = Promise.withResolvers();
   let holdOlder = false;
   let holdHead = false;
   let clipPage = false;
@@ -90,9 +92,10 @@ test("chat results page through the Stream, reuse file preview and focus the exa
         olderStarted.resolve();
         await allowOlder.promise;
       }
-      if (holdHead && binding === head) {
-        headStarted.resolve();
-        await allowHead.promise;
+      if (holdHead && binding === head && params.before == null) {
+        const refreshed = head.latestFinal?.revision === 2;
+        (refreshed ? refreshedHeadStarted : headStarted).resolve();
+        await (refreshed ? allowRefreshedHead : allowHead).promise;
       }
     }
     const focusedItem = params.focusTurnId ? items.find(turn => turn.id === params.focusTurnId) : null;
@@ -157,6 +160,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   t.after(() => {
     allowOlder.resolve();
     allowHead.resolve();
+    allowRefreshedHead.resolve();
     return server.close();
   });
   const browser = await launchBrowser();
@@ -196,13 +200,48 @@ test("chat results page through the Stream, reuse file preview and focus the exa
     assert.equal(top.border, "0px");
     assert.ok(Math.abs(top.gap) < 2);
   };
+  const checkPanelBottom = async (page, panel) => {
+    const button = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
+    const gap = button.y - panel.y - panel.height;
+    assert.ok(Math.abs(gap) < 0.05, `Gap above collapse button: ${gap} CSS px`);
+    assert.ok(Math.abs(panel.x + panel.width / 2 - button.x - button.width / 2) < 2);
+    return button;
+  };
   const count = (page, expected) => page.waitForFunction(expected => (
     document.querySelectorAll("[data-chat-result]").length === expected
   ), expected);
+  const reopenResults = async (page, expected) => {
+    const priorCalls = pageCalls.length;
+    const retained = await page.getByRole("button", { name: "Результаты", exact: true }).evaluate(async toggle => {
+      const started = performance.now();
+      toggle.click();
+      const panel = document.getElementById(toggle.getAttribute("aria-controls"));
+      const firstFrame = {
+        links: [...panel.querySelectorAll("[data-hub-result]")].map(link => link.textContent),
+        loading: panel.querySelector("[data-chat-results-status]").textContent.includes("Загрузка"),
+      };
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { ...firstFrame, elapsedMs: performance.now() - started };
+    });
+    assert.deepEqual(retained.links, expected);
+    assert.equal(retained.loading, false);
+    assert.equal(pageCalls.length, priorCalls);
+    t.diagnostic(`Cached results visible on click with 0 requests, observed after ${retained.elapsedMs.toFixed(1)} ms`);
+  };
+  const checkResultToggleTint = async page => {
+    const alpha = await page.locator("[data-chat-results-toggle]").evaluate(toggle => {
+      const context = document.createElement("canvas").getContext("2d");
+      context.fillStyle = getComputedStyle(toggle, "::before").backgroundColor;
+      context.fillRect(0, 0, 1, 1);
+      return context.getImageData(0, 0, 1, 1).data[3];
+    });
+    assert.ok(alpha > 0 && alpha < 255);
+  };
 
   await t.test("wide chat, file parity, pagination and exact retained focus", async () => {
     const { page, context, errors } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
     try {
+      await checkResultToggleTint(page);
       const source = page.locator('[data-chat-log] [data-item-id="answer-16"]');
       const inChat = source.getByRole("link", { name: fileLabel });
       const scroll = page.locator("[data-chat-scroll]");
@@ -228,9 +267,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const panel = await results(page).boundingBox();
       assert.ok(panel.x >= opened.x + opened.width && closed.width > opened.width);
       assert.ok(panel.width <= 18 * 16);
-      const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
-      assert.ok(collapseBounds.y >= panel.y + panel.height);
-      assert.ok(Math.abs(panel.x + panel.width / 2 - collapseBounds.x - collapseBounds.width / 2) < 2);
+      await checkPanelBottom(page, panel);
       const listed = results(page).getByRole("link", { name: fileLabel, exact: true });
       const geometry = await listed.evaluate(link => ({
         truncated: link.scrollWidth > link.clientWidth && getComputedStyle(link).textOverflow === "ellipsis",
@@ -275,6 +312,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const neighboringResults = results(page).locator("[data-chat-result-source]");
       assert.equal(await neighboringResults.nth(5).getAttribute("href"), await neighboringResults.nth(6).getAttribute("href"));
       assert.deepEqual(pageCalls.map(call => call.before), [undefined, 20, 16, 12, 8, 4]);
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+      await reopenResults(page, names(0, 17));
       const old = results(page).locator("[data-chat-result]").nth(3).locator("[data-chat-result-source]");
       assert.equal(await old.locator("time").getAttribute("datetime"), turns[3].time);
       await old.click();
@@ -293,6 +332,9 @@ test("chat results page through the Stream, reuse file preview and focus the exa
 
   await t.test("narrow chat, collapse, and changing Stream", async () => {
     const { page, context, errors } = await openChat({ width: 390, height: 844 }, "graphite");
+    const source = turns[16].messages[1];
+    const savedText = source.text;
+    const savedCatalogVersion = catalog.version;
     try {
       clipPage = true;
       await page.getByRole("button", { name: "Результаты", exact: true }).click();
@@ -303,25 +345,109 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const panel = await results(page).boundingBox();
       const scroll = await page.locator("[data-chat-scroll]").boundingBox();
       assert.ok(panel.y + panel.height <= scroll.y && panel.x + panel.width <= 390);
-      const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
-      assert.ok(collapseBounds.y >= panel.y + panel.height && collapseBounds.y + collapseBounds.height <= scroll.y);
-      assert.ok(Math.abs(panel.x + panel.width / 2 - collapseBounds.x - collapseBounds.width / 2) < 2);
+      const collapseBounds = await checkPanelBottom(page, panel);
+      assert.ok(collapseBounds.y + collapseBounds.height <= scroll.y);
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "narrow.png") });
       }
       await page.getByRole("button", { name: "Свернуть", exact: true }).click();
       assert.equal(await results(page).isVisible(), false);
+      await checkResultToggleTint(page);
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "narrow-collapsed.png") });
+      }
       holdHead = true;
-      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await reopenResults(page, names(10, 17));
+
+      const finalIdentity = { provider: head.provider, threadId: head.threadId,
+        turnId: turns[16].id, completedAt: turns[16].completedAt };
+      head.latestFinal = { ...finalIdentity, revision: 1 };
+      catalog.version = "fixture-final-1";
+      await page.locator("[data-provider-connection-retry]").evaluate(button => button.click());
       await headStarted.promise;
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+      const loadingCalls = pageCalls.length;
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await results(page).getByText("Загрузка результатов…").waitFor();
+      assert.equal(pageCalls.length, loadingCalls);
+      allowHead.resolve();
+      await count(page, 7);
+
+      source.text = "This revision has no result.";
+      head.latestFinal = { ...finalIdentity, revision: 2 };
+      catalog.version = "fixture-final-2";
+      await page.locator("[data-provider-connection-retry]").evaluate(button => button.click());
+      await refreshedHeadStarted.promise;
+      assert.equal(await links(page).count(), 0);
       await page.evaluate(() => window.AgentHub.selectTask("stream-b"));
       await page.getByRole("button", { name: "Результаты", exact: true }).click();
       await results(page).getByText("Результатов пока нет.").waitFor();
-      allowHead.resolve();
+      allowRefreshedHead.resolve();
       assert.equal(await links(page).count(), 0);
       assert.equal(pageCalls.at(-1).streamId, "stream-b");
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+      await reopenResults(page, []);
+      holdHead = false;
+      await page.evaluate(() => window.AgentHub.selectTask("stream-a"));
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await count(page, 7);
+      assert.deepEqual(await links(page).allTextContents(), names(9, 16));
       assert.deepEqual(errors, []);
     } finally {
+      source.text = savedText;
+      delete head.latestFinal;
+      catalog.version = savedCatalogVersion;
+      await context.close();
+    }
+  });
+
+  await t.test("a revised answer in a retained Thread invalidates the Stream result cache", async () => {
+    const oldTurn = turns[7];
+    const oldLink = oldTurn.messages[1];
+    const savedText = oldLink.text;
+    const savedCatalogVersion = catalog.version;
+    retained.lastAnswerAt = oldTurn.completedAt;
+    retained.latestFinal = { provider: retained.provider, threadId: retained.threadId,
+      turnId: oldTurn.id, revision: 1, completedAt: oldTurn.completedAt };
+    const { page, context } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
+    try {
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await count(page, 7);
+      const more = results(page).getByRole("button", { name: "Ещё...", exact: true });
+      await more.click();
+      await count(page, 14);
+      assert.deepEqual(await links(page).allTextContents(), names(3, 17));
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+
+      const revisedLabel = "Обновлённый архивный результат";
+      oldLink.text = `[${revisedLabel}](https://example.com/revised ${marker})`;
+      oldTurn.terminalRevision = 2;
+      retained.latestFinal = { ...retained.latestFinal, revision: 2 };
+      catalog.version = "retained-answer-revision-2";
+      await page.evaluate(version => new Promise(resolve => {
+        const setTasks = window.AgentHub.setTasks;
+        window.AgentHub.setTasks = function (tasks, context) {
+          const value = setTasks.call(this, tasks, context);
+          if (context?.snapshotVersion === version) {
+            window.AgentHub.setTasks = setTasks;
+            resolve();
+          }
+          return value;
+        };
+        document.querySelector("[data-provider-connection-retry]").click();
+      }), catalog.version);
+
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await count(page, 7);
+      await more.click();
+      await count(page, 14);
+      assert.deepEqual(await links(page).allTextContents(), names(3, 17).map(name => name === label(7) ? revisedLabel : name));
+    } finally {
+      oldLink.text = savedText;
+      oldTurn.terminalRevision = 1;
+      delete retained.lastAnswerAt;
+      delete retained.latestFinal;
+      catalog.version = savedCatalogVersion;
       await context.close();
     }
   });
