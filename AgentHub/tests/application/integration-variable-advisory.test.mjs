@@ -28,6 +28,7 @@ async function fixture(t, diagnostic) {
     snapshotAndMergeOwned: async () => ({
       snapshot: { repositoryRoot: root, projectRoot: root, branch: "HUB-1", baseCommit: "a".repeat(40), headCommit: resultCommit },
       integration: { outcome: "integrated", resultProved: true, integrated: true,
+        advisoryBaselineCommit: "1".repeat(40),
         dev: { projectRoot: root, branch: "dev", headCommit: devCommit } },
     }), cleanupOwned: async () => ({}), cleanupPreview: async () => ({}),
   };
@@ -35,7 +36,8 @@ async function fixture(t, diagnostic) {
     withAwaitTransition: (_id, run) => run(),
     prepareAwaitAcceptance: async ({ commitPrepared }) => commitPrepared({
       task: { taskId: task.id, resultCommit }, planRevision: "plan-1",
-      releaseCandidates: [{ releaseRoot: root, preReleaseHead: awaitCommit, tree, baseCommit: "a".repeat(40) }],
+      releaseCandidates: [{ releaseRoot: root, preReleaseHead: awaitCommit, tree,
+        baseCommit: "a".repeat(40), advisoryBaselineCommit: "2".repeat(40) }],
     }),
   };
   const service = new TaskLifecycleService({ taskBoard: board, workspaceCatalog: catalog, taskGitWorkspaces: git,
@@ -63,7 +65,8 @@ test("Test and Await keep successful status and persist the same advisory in can
     assert.deepEqual(f.board.lifecycleOutcome(operationId).result.evidence.response.integrationAdvisory, result.integrationAdvisory);
   }
   assert.equal(f.calls.length, 2);
-  assert.deepEqual(f.calls[1].compositions, [{ repositoryRoot: f.root, commit: f.awaitCommit, expectedTree: f.tree, baselineCommit: "a".repeat(40) }]);
+  assert.equal(f.calls[0].compositions[0].baselineCommit, "1".repeat(40));
+  assert.deepEqual(f.calls[1].compositions, [{ repositoryRoot: f.root, commit: f.awaitCommit, expectedTree: f.tree, baselineCommit: "2".repeat(40) }]);
   const reopened = f.reopen();
   assert.equal(reopened.lifecycleOutcome("advisory-testing").result.evidence.response.integrationAdvisory.stage, "dev/Test");
   assert.equal(reopened.lifecycleOutcome("advisory-awaiting_implementation").result.evidence.response.integrationAdvisory.stage, "PreRelease/Await");

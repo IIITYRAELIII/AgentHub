@@ -4,10 +4,13 @@
 
 Ordinary dev/Test and prepared PreRelease/Await return a bounded
 `integrationAdvisory` to the executor and retain it in the same canonical
-lifecycle outcome `evidence.response`. It analyzes immutable final JS blobs with
-a parser/scope library, not just incoming Task hunks or conflict paths. Exact
-Task/original operation/stage and composition commit/tree accompany relative
-file/line/identifier diagnostics. See ADR-0354.
+lifecycle outcome `evidence.response`. It compares the immutable target before
+and after the operation, analyzing complete changed JavaScript files and reporting
+new unresolved uses in successfully compared files. Integrate uses the native
+dev journal boundary. Accept uses the previous PreRelease ref, or the selected
+published target for the first preparation. Exact Task, original operation,
+stage, before and after commit/tree accompany relative file/line/identifier
+diagnostics. See ADR-0354.
 
 Warnings direct the executor to inspect the source Task and coordinate a removed
 or renamed declaration with its owner. They neither veto integration nor require

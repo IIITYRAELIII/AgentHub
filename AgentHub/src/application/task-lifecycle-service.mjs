@@ -1249,7 +1249,7 @@ export class TaskLifecycleService {
                 const advisory = await this.#integrationAdvisory(task, operationId, "PreRelease/Await",
                   (prepared.releaseCandidates ?? []).map(candidate => ({
                     repositoryRoot: candidate.releaseRoot, commit: candidate.preReleaseHead,
-                    expectedTree: candidate.tree, baselineCommit: candidate.baseCommit,
+                    expectedTree: candidate.tree, baselineCommit: candidate.advisoryBaselineCommit,
                   })), repositoryLease);
                 await this.#assertOwned(repositoryLease);
                 let current;
@@ -1377,7 +1377,7 @@ export class TaskLifecycleService {
           }
           const advisory = await this.#integrationAdvisory(task, operationId, "dev/Test", [{
             repositoryRoot: integration.dev?.projectRoot ?? snapshot.repositoryRoot,
-            commit: integration.dev?.headCommit, baselineCommit: snapshot.baseCommit,
+            commit: integration.dev?.headCommit, baselineCommit: integration.advisoryBaselineCommit,
           }], lease);
           await this.#assertOwned(lease);
           const gitWorkspaceResult = {

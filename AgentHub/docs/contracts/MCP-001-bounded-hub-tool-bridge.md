@@ -4,7 +4,8 @@
 
 Successful ordinary Test/Await responses may include `integrationAdvisory` with
 `advisoryOnly=true`, Task/original operation/stage, bounded undeclared-variable
-locations and exact final composition commit/tree. The existing lifecycle
+locations newly introduced by the operation and exact before/after composition
+commit/tree. An incomplete pair contributes no warning. The existing lifecycle
 `evidence.response` and original MCP receipt preserve that object on readback;
 no extra status, acknowledgment or writer is introduced. Diagnostic unavailable,
 partial or warning results do not change integration success. Primary errors
