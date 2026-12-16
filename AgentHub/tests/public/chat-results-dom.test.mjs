@@ -12,19 +12,23 @@ import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 const marker = '"hub-result"';
 const fileName = "Report (review).txt";
 const fileLabel = "Report with a deliberately long file name for the compact results column (review).txt";
-const label = index => index === 16 ? fileLabel : "Результат " + index;
+const cfeName = "WebsiteIntegration.cfe";
+const cfePath = "D:/1C Project/Output/" + cfeName;
+const label = index => index === 16 ? fileLabel : index === 15 ? cfeName : "Результат " + index;
 
 function fixtureTurn(index) {
   const threadId = index < 8 ? "thread-retained" : "thread-a";
   const day = index < 12 ? 14 : 15;
   const time = new Date(Date.UTC(2026, 11, day, 12, index)).toISOString();
   const completedAt = new Date(Date.UTC(2026, 11, day, 13, index)).toISOString();
-  const file = index === 16
-    ? `[${fileLabel}](<./${fileName}:2> ${marker})`
-    : `[${label(index)}](https://example.com/${index} ${marker})`;
+  const destination = index === 16 ? `<./${fileName}:2>`
+    : index === 15 ? "<file:///" + cfePath.replaceAll(" ", "%20") + ">"
+      : "https://example.com/" + index;
+  const file = `[${label(index)}](${destination} ${marker})`;
   const literal = `[Литерал](https://example.com/literal ${marker})`;
   const other = index === 16 ? [
     '[Обычная](https://example.com/ordinary "Hub-result")',
+    '[Обычный файл](./Standard.txt "Подсказка файла")',
     '\x60' + literal + '\x60',
     '\\' + literal,
     "!" + literal,
@@ -244,6 +248,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       await checkResultToggleTint(page);
       const source = page.locator('[data-chat-log] [data-item-id="answer-16"]');
       const inChat = source.getByRole("link", { name: fileLabel });
+      const expectedPath = path.join(workspace, fileName).replaceAll("\\", "/");
+      const cfeInChat = page.locator("[data-chat-log]").getByRole("link", { name: cfeName, exact: true });
       const scroll = page.locator("[data-chat-scroll]");
       const closed = await scroll.boundingBox();
       const toggle = page.getByRole("button", { name: "Результаты", exact: true });
@@ -251,7 +257,12 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.ok(Math.abs(toggleBounds.y - closed.y) < 2);
       assert.ok(closed.x + closed.width - toggleBounds.x - toggleBounds.width < 20);
       assert.equal(await inChat.locator("strong").textContent(), fileLabel);
-      assert.equal(await source.getByRole("link", { name: "Обычная" }).locator("strong").count(), 0);
+      assert.equal(await inChat.getAttribute("title"), expectedPath);
+      assert.equal(await cfeInChat.getAttribute("title"), cfePath);
+      const ordinary = source.getByRole("link", { name: "Обычная", exact: true });
+      assert.equal(await ordinary.locator("strong").count(), 0);
+      assert.equal(await ordinary.getAttribute("title"), "Hub-result");
+      assert.equal(await source.getByRole("link", { name: "Обычный файл", exact: true }).getAttribute("title"), "Подсказка файла");
       assert.deepEqual(pageCalls, []);
       assert.equal(await page.locator('[data-chat-log] [data-item-id="answer-3"]').count(), 0);
       await toggle.click();
@@ -274,7 +285,9 @@ test("chat results page through the Stream, reuse file preview and focus the exa
         timestamp: link.previousElementSibling.textContent,
       }));
       assert.deepEqual(geometry, { truncated: true, timestamp: "12:16" });
-      assert.equal(await listed.getAttribute("title"), fileLabel);
+      await listed.hover();
+      assert.equal(await listed.getAttribute("title"), expectedPath);
+      assert.equal(await results(page).getByRole("link", { name: cfeName, exact: true }).getAttribute("title"), cfePath);
       assert.equal(await listed.getAttribute("data-agent-hub-local-link"), await inChat.getAttribute("data-agent-hub-local-link"));
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "desktop.png") });
@@ -287,7 +300,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
         await link.click();
         const preview = await response;
         assert.equal(preview.status(), 200);
-        assert.equal(new URL(preview.url()).searchParams.get("path"), path.join(workspace, fileName).replaceAll("\\", "/"));
+        assert.equal(new URL(preview.url()).searchParams.get("path"), expectedPath);
         const highlight = page.locator("[data-attachment-viewer-document] mark");
         await highlight.waitFor();
         assert.equal(await highlight.textContent(), "exact source line");
