@@ -594,6 +594,10 @@ export class TaskBoardService {
     return this.store.closedWorktreeEvidence(scope);
   }
 
+  hasDeletedWorktreeEvidence(scope) {
+    return this.store.hasDeletedWorktreeEvidence(scope);
+  }
+
   mutationDiagnostics() {
     return this.store.mutationDiagnostics?.() ?? {};
   }

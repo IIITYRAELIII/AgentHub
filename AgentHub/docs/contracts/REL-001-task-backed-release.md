@@ -184,12 +184,15 @@ must recheck the Task under its lease before creating any files. Unidentified
 legacy entries, original receipts, shared Git objects, dev, PreRelease and the
 separate Task artifacts remain available.
 
-An explicit Codex Stream working directory is its effective provider cwd,
-including on Dashboard Task Start and when resuming an existing Thread.
+Codex uses the explicit Stream working directory, or inherits the Workspace
+working directory when the Stream setting is empty. This applies on Dashboard
+Task Start and when starting or resuming a turn on an existing Thread, including
+after Close or a confirmed Delete. The sandbox mode is independent of cwd.
 An available managed Task checkout remains the edit and Git operation binding.
 With the release workflow disabled, a Task without a managed checkout uses the
 ordinary project access rules.
 See [ADR-HUB-723](../decisions/ADR-HUB-723-codex-cwd-after-close.md).
+See [ADR-HUB-745](../decisions/ADR-HUB-745-codex-cwd-after-delete.md).
 
 Explicit `archive` with `retain_artifacts=true` closes the card in the Task
 store and preserves workflow status, Git artifacts and publication evidence.

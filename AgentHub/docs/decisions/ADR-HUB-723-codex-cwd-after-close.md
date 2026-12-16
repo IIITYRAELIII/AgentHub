@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+[ADR-HUB-745](ADR-HUB-745-codex-cwd-after-delete.md) extends the retention
+rule to confirmed Delete and defines Workspace cwd inheritance for live copies.
+
 The durable catalog owns Codex Thread identity and creation context. Dashboard
 Close owns Task artifact cleanup. An exact owned Codex Thread remains selectable
 when its Task is closed and its checkout is absent. The Close outcome identifies

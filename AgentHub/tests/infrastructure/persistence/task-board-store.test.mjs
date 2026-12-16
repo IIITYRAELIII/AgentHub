@@ -960,19 +960,36 @@ test("Task mutation queue retries the owning transaction without blocking timers
 
 test("delete transition keeps the Task durable until cleanup is confirmed successful", async (t) => {
   const store = await fixture(t);
-  const created = store.create({ text: "Crash-safe delete" });
+  const workspaceId = "workspace-1", streamId = "stream-1";
+  const created = store.create({ text: "Crash-safe delete", bucket: "workspace", workspaceId });
+  store.claim(created.id, { workspaceId, streamId, provider: "codex", threadId: "delete-codex",
+    turnId: "task-turn", operationId: "delete-claim" });
+  const checkout = path.resolve("task-worktrees", created.id, "123abc456def");
+  const linkedAtMs = Date.parse(created.createdAt);
+  const scope = { taskId: created.id, streamId, workspaceId, checkout, repositoryKey: "123abc456def", linkedAtMs };
   store.beginLifecycleTransition(created.id, {
-    operationId: "delete-1", kind: "delete", expectedRevision: created.revision,
+    operationId: "delete-1", kind: "delete", expectedRevision: store.task(created.id).revision,
   });
   assert.equal(store.task(created.id).id, created.id);
+  assert.equal(store.hasDeletedWorktreeEvidence(scope), false);
   store.failLifecycleTransition("delete-1", new Error("cleanup failed"));
-  assert.equal(store.task(created.id).status, "open");
+  assert.equal(store.task(created.id).status, "started");
+  assert.equal(store.hasDeletedWorktreeEvidence(scope), false);
 
   store.beginLifecycleTransition(created.id, {
     operationId: "delete-2", kind: "delete", expectedRevision: store.task(created.id).revision,
   });
-  assert.equal(store.finalizeCleanupTransition("delete-2", { deleteTask: true }).deleted, true);
+  assert.equal(store.finalizeCleanupTransition("delete-2", { deleteTask: true, receiptEvidence: { cleanup: {
+    taskId: created.id, workspaces: [{ taskId: created.id, repositoryKey: scope.repositoryKey, projectRoot: checkout }],
+    deleting: [{ kind: "worktree", path: checkout }],
+  } } }).deleted, true);
   assert.equal(store.task(created.id), null);
+  assert.equal(store.hasDeletedWorktreeEvidence(scope), true);
+  assert.equal(store.hasDeletedWorktreeEvidence({ ...scope, checkout: checkout + "-foreign" }), false);
+  assert.equal(store.hasDeletedWorktreeEvidence({ ...scope, repositoryKey: "000000000000" }), false);
+  assert.equal(store.hasDeletedWorktreeEvidence({ ...scope, streamId: "stream-2" }), false);
+  assert.equal(store.hasDeletedWorktreeEvidence({ ...scope, workspaceId: "workspace-2" }), false);
+  assert.equal(store.hasDeletedWorktreeEvidence({ ...scope, linkedAtMs: linkedAtMs + 10_000 }), false);
 });
 
 test("status integration records a Git result without fabricating a provider turn", async (t) => {

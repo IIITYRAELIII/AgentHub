@@ -56,6 +56,12 @@ import {
 
 const NOTES_COLUMN_ID = "notes";
 
+const DIRECT_CLOSE_WITH_REMOVED_WORKTREES = `
+  o.kind = 'complete'
+  AND json_extract(o.result_json, '$.evidence.directClose') = 1
+  AND json_array_length(o.result_json, '$.evidence.removed.worktrees') > 0
+`;
+
 export const LATEST_TASK_SQUASH_TRANSFER_OUTCOME_SQL = `
   SELECT result_json FROM (
     SELECT result_json, completed_at_ms FROM hub_task_lifecycle_outcomes
@@ -3657,12 +3663,10 @@ export class TaskBoardStore {
           json_extract(o.result_json, '$.evidence.targets.repositories') AS repositories,
           json_extract(o.result_json, '$.result.gitReferences') AS gitReferences
         FROM hub_task_lifecycle_outcomes AS o JOIN hub_board_tasks AS b ON b.id = o.task_id
-        WHERE o.task_id = ? AND o.kind = 'complete' AND b.status = 'done'
+        WHERE o.task_id = ? AND ${DIRECT_CLOSE_WITH_REMOVED_WORKTREES} AND b.status = 'done'
           AND b.stream_id = ? AND b.workspace_id = ?
           AND json_extract(o.result_json, '$.result.streamId') = b.stream_id
           AND json_extract(o.result_json, '$.result.workspaceId') = b.workspace_id
-          AND json_extract(o.result_json, '$.evidence.directClose') = 1
-          AND json_array_length(o.result_json, '$.evidence.removed.worktrees') > 0
         ORDER BY o.completed_at_ms DESC, o.operation_id DESC LIMIT 1
       `).get(taskId, streamId, workspaceId);
       if (row) return { operationId: row.operation_id, completedAtMs: row.completed_at_ms,
@@ -3670,6 +3674,56 @@ export class TaskBoardStore {
         repositoryIdentities: JSON.parse(row.repositoryIdentities ?? "null"),
         gitReferences: JSON.parse(row.gitReferences ?? "[]") };
       return pending ? { pending: true } : null;
+    });
+  }
+
+  hasDeletedWorktreeEvidence({ taskId, streamId, workspaceId, checkout, repositoryKey, linkedAtMs }) {
+    if (!workspaceId || !Number.isFinite(linkedAtMs) || linkedAtMs <= 0) return false;
+    return this.#withDatabase(database => {
+      const row = database.prepare(`
+        SELECT o.completed_at_ms,
+          json_extract(o.result_json, '$.result.task.status') = 'done' AS archived,
+          COALESCE(
+          json_extract(o.result_json, '$.evidence.cleanupForward.authority.preview'),
+          json_extract(o.result_json, '$.evidence.cleanup')
+        ) AS preview
+        FROM hub_task_lifecycle_outcomes AS o
+        WHERE o.task_id = ? AND o.kind = 'delete' AND o.completed_at_ms >= ?
+          AND NOT EXISTS (SELECT 1 FROM hub_board_tasks WHERE id = o.task_id)
+          AND json_extract(o.result_json, '$.result.deleted') = 1
+          AND json_extract(o.result_json, '$.result.task.id') = o.task_id
+          AND json_extract(o.result_json, '$.result.task.streamId') = ?
+          AND json_extract(o.result_json, '$.result.task.workspaceId') = ?
+        ORDER BY o.completed_at_ms DESC, o.operation_id DESC LIMIT 1
+      `).get(taskId, linkedAtMs, streamId, workspaceId);
+      const preview = JSON.parse(row?.preview ?? "null");
+      // A continued Delete can have no remaining worktrees in its final cleanup.
+      // Its terminal outcome retains the original confirmed plan in cleanupForward.
+      if (preview?.taskId !== taskId || !Array.isArray(preview.workspaces) || !Array.isArray(preview.deleting)) return false;
+      if (preview.workspaces.length) {
+        return preview.workspaces.some(worktree => worktree?.taskId === taskId && worktree.repositoryKey === repositoryKey
+          && typeof worktree.projectRoot === "string" && sameResolvedPath(worktree.projectRoot, checkout))
+          && preview.deleting.some(entry => entry?.kind === "worktree"
+            && typeof entry.path === "string" && sameResolvedPath(entry.path, checkout));
+      }
+      // A terminal Delete of an archived card can follow a Close that removed
+      // this checkout. Only accept receipts within the original binding's lifetime.
+      if (!row.archived || preview.deleting.some(entry => entry?.kind === "worktree")) return false;
+      const closes = database.prepare(`
+        SELECT json_extract(o.result_json, '$.evidence.removed.worktrees') AS worktrees
+        FROM hub_task_lifecycle_outcomes AS o
+        WHERE o.task_id = ? AND ${DIRECT_CLOSE_WITH_REMOVED_WORKTREES}
+          AND o.completed_at_ms BETWEEN ? AND ?
+          AND json_extract(o.result_json, '$.result.id') = o.task_id
+          AND json_extract(o.result_json, '$.result.status') = 'done'
+          AND json_extract(o.result_json, '$.result.streamId') = ?
+          AND json_extract(o.result_json, '$.result.workspaceId') = ?
+      `).iterate(taskId, linkedAtMs, row.completed_at_ms, streamId, workspaceId);
+      for (const { worktrees } of closes) {
+        if (JSON.parse(worktrees).some(directory => typeof directory === "string"
+          && sameResolvedPath(directory, checkout))) return true;
+      }
+      return false;
     });
   }
 

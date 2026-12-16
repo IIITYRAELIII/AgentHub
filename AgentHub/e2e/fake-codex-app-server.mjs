@@ -321,6 +321,8 @@ function startTurn(params) {
   const turn = {
     id: uuid("turn", state.nextTurn++),
     status: "inProgress",
+    cwd: params.cwd,
+    sandboxType: params.sandboxPolicy?.type,
     prompt,
     items: [{
       id: `${uuid("message", state.nextMessage++)}:user`,
