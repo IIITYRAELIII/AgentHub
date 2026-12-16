@@ -1533,7 +1533,7 @@ test("metropolis uses square pixel rain cells on mobile", () => {
 });
 
 
-test("current limits live in settings and statistics instead of the compact header", () => {
+test("settings and statistics retain their existing quota slots and selector", () => {
   const html = fs.readFileSync(require.resolve("../assets/web-app/index.html"), "utf8");
   const app = fs.readFileSync(require.resolve("../assets/web-app/app.js"), "utf8");
   assert.doesNotMatch(html, /data-rate-limits-slot/u);

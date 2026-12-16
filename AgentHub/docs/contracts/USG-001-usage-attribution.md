@@ -390,6 +390,17 @@ mode doubles each rate. A *single request* with more than 272,000 input tokens
 has 2× input/cache rates and 1.5× output rates for the entire request.
 Only per-request provider evidence may classify tokens into that long-context
 tier; the aggregate token count of a turn never establishes the threshold.
+For GPT-6.3 Astra, `2026-12-11T00:00:00Z` is the launch day and first
+verified pricing day. A turn with an earlier or unavailable completion time
+falls back to this first known tariff; the projection does not invent an
+unpublished historical tariff.
+Its Standard API-equivalent rates per million are USD `8` uncached input,
+`0.40` cached input, `10` 30-minute cache writes and `40` output, corresponding
+to `200 / 10 / 250 / 1000 cr`. Fast doubles those categories; no Ultrafast
+multiplier is inferred. A measured zero cache count is priceable evidence, but
+an absent cache counter keeps the turn unpriced until exact provider evidence
+is recovered. The retained usage fact is not rewritten when the accounting
+projection marker advances and rebuilds Journal and Statistics.
 For other GPT-5.6-or-later API estimates, the documented cache-write rate is
 1.25× that model's uncached input rate; empirical QU calibration remains
 unchanged and simply displays observed write tokens separately.

@@ -431,7 +431,7 @@ const {
   normalizedResponseAnnotations,
   normalizedUserMessage,
   outgoingTaskId,
-  responseAnnotationPrompt,
+  responseAnnotationSubmission,
   reconcile: reconcileMessageLifecycle,
   rememberBounded: rememberBoundedMessage,
   retryConnectionFailure,
@@ -5535,7 +5535,7 @@ agentHub.on("history:activity-page", ({ identity, activityPage, resolve, reject 
   }).catch(reject);
 });
 
-agentHub.on("history:open-annotation-turn", ({ source, streamId, commandId, current, resolve, reject }) => {
+agentHub.on("history:open-annotation-turn", ({ source, retainedItemId, streamId, commandId, current, resolve, reject }) => {
   const id = selectedTaskId;
   const navigation = navigationIntents.capture();
   const turnTarget = { provider: source.provider, threadId: source.threadId, turnId: source.turnId };
@@ -5543,18 +5543,40 @@ agentHub.on("history:open-annotation-turn", ({ source, streamId, commandId, curr
     provider: turnTarget.provider, threadId: turnTarget.threadId, streamId,
     focusTurnId: turnTarget.turnId, limit: 1, refreshSource: false, includeActive: false,
     ...(commandId ? { clientTraceId: commandId } : {}),
-  }).then(history => {
+  }).then(async history => {
     const turn = history?.focusedItem;
+    if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId) { resolve(false); return; }
+    let itemId = source.itemId;
+    if (retainedItemId && retainedItemId !== itemId) {
+      if (source.version !== 3 || source.role !== "agent") { resolve(false); return; }
+      const proof = await control("task-history", { provider: source.provider, threadId: source.threadId,
+        streamId, annotationSource: source });
+      if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId) { resolve(false); return; }
+      if (proof?.provider !== source.provider || proof.threadId !== source.threadId || proof.streamId !== streamId
+        || proof.messageKey !== source.messageKey || proof.annotationSource?.retainedItemId !== retainedItemId
+        || !await window.AgentHubMessageReply.verifySource(source, proof.annotationSource,
+          { workspaceId: source.workspaceId, streamId })) { resolve(false); return; }
+      itemId = retainedItemId;
+    }
     if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId || history?.streamId !== streamId
       || turn?.id !== turnTarget.turnId || turn?.provider !== turnTarget.provider
       || turn.threadId !== turnTarget.threadId
-      || turn.messages?.filter(message => message.itemId === source.itemId && message.role === source.role).length !== 1) {
+      || turn.messages?.filter(message => message.itemId === itemId && message.role === source.role).length !== 1) {
       resolve(false);
       return;
     }
     const messages = historyMessages({ items: [turn] }).map(({ historyOrder, ...message }) => message);
+    if (source.version === 3) {
+      const lookup = { ...source, itemId, messageKey: window.AgentHubMessageDisclosure.responseAnnotationSourceMessageKey({ ...source, itemId }) };
+      const projection = window.AgentHubMessageDisclosure.responseAnnotationSourceProjection(messages, lookup);
+      if (!projection || !await window.AgentHubMessageReply.verifySource(source, { ...projection.message, itemId: source.itemId },
+        { workspaceId: source.workspaceId, streamId }) || !current()
+        || !navigationIntents.current(navigation) || id !== selectedTaskId) {
+        resolve(false); return;
+      }
+    }
     focusedHistoryWindowByTask.set(id, { streamId, turnId: turnTarget.turnId, turnTarget,
-      citationItem: { itemId: source.itemId, role: source.role }, messages });
+      citationItem: { itemId, role: source.role }, messages });
     historyByTask.set(id, displayedHistory(id));
     renderTaskMessages(id, { preserveScroll: true });
     resolve(true);
@@ -5663,6 +5685,32 @@ agentHub.on("message:upload-cancel", ({ clientUserMessageId }) => {
   session.resume?.();
 });
 
+function sendReplyCheckedCommand(request, operation, params, { retry = false, onSubmit = () => {} } = {}) {
+  const R = window.AgentHubMessageReply;
+  if (!(request.annotations ?? []).some(R.isReply)) { onSubmit(); return control("send-message", params); }
+  const scope = { workspaceId: request.annotations.find(R.isReply).source.workspaceId, streamId: operation?.identity.streamId };
+  const available = () => request.annotations.filter(R.isReply).every(item => R.bindingAvailable(item, scope, reconciledMessages(request.taskId)));
+  return R.guardSend(request.annotations, scope, {
+    current: () => currentSendTaskOperation(operation), available,
+    readCurrent: source => window.AgentHubMessageDisclosure.responseAnnotationSourceProjection(reconciledMessages(request.taskId), source)?.message,
+    resolve: async source => {
+      const result = await control("task-history", { provider: source.provider, threadId: source.threadId,
+        streamId: scope.streamId, annotationSource: source });
+      if (result?.provider !== source.provider || result.threadId !== source.threadId
+        || result.streamId !== scope.streamId || result.messageKey !== source.messageKey) return null;
+      return result.annotationSource;
+    },
+    commit: () => { onSubmit(); return control("send-message", params); },
+  }).then(result => {
+    if (result !== false) return result;
+    const error = new Error("Источник ответа недоступен. Отмените ответ или выберите сообщение заново.");
+    // A frozen retry already has an uncertain command outcome. A failed new
+    // proof must never rewrite that original outcome as a definite rejection.
+    if (!retry) error.agentHubMessagePreparationCancelled = true;
+    throw error;
+  });
+}
+
 function sendUserMessage(request, frozenParams = null) {
   const sendTransaction = window.AgentHubMessageSendTransaction;
   const optimisticId = `local:${request.requestId}`;
@@ -5735,8 +5783,10 @@ function sendUserMessage(request, frozenParams = null) {
     send: async () => {
       if (frozenParams) {
         assertCurrentSendTaskOperation(sendTaskOperation);
-        return control("send-message", structuredClone(frozenParams));
+        return sendReplyCheckedCommand(request, sendTaskOperation, structuredClone(frozenParams), { retry: true });
       }
+      const annotated = responseAnnotationSubmission(request.text, request.annotations, request.requestId);
+      updateOutgoing(request.taskId, request.requestId, { responseAnnotations: annotated.annotations });
       if (request.draftStream) {
         const ownerBeforeCreation = snapshotServerKey(observedServerIdentity);
         const createdSnapshot = await control("new-task", {
@@ -5861,9 +5911,9 @@ function sendUserMessage(request, frozenParams = null) {
       );
       renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
       const params = {
-        text: responseAnnotationPrompt(request.text, request.annotations, request.requestId),
+        text: annotated.text,
         displayText: visibleText,
-        responseAnnotations: normalizedResponseAnnotations(request.annotations),
+        responseAnnotations: annotated.annotations,
         responseAnnotationRequest: String(request.text ?? "").trim(),
         streamId: identity?.streamId ?? request.streamId,
         provider: identity?.provider,
@@ -5888,8 +5938,9 @@ function sendUserMessage(request, frozenParams = null) {
         }));
       }
       assertCurrentSendTaskOperation(sendTaskOperation);
-      submittedParams = structuredClone(params);
-      return control("send-message", params);
+      return sendReplyCheckedCommand(request, sendTaskOperation, params, {
+        onSubmit: () => { submittedParams = structuredClone(params); },
+      });
     },
     receive: (result) => {
       const projection = queueHistoryReceiptProjection(result);

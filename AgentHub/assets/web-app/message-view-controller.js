@@ -54,11 +54,9 @@
 
   function messageContentSignature(message, { withDiff = false, diffText = "" } = {}) {
     const responseAnnotations = message?.role === "user" && Array.isArray(message?.responseAnnotations)
-      ? message.responseAnnotations
+      ? message.responseAnnotations.map(citationAnnotation).filter(Boolean)
       : [];
-    const rendersResponseAnnotations = responseAnnotations.some((item) => (
-      String(item?.text ?? "").trim() || String(item?.annotation ?? "").trim()
-    ));
+    const rendersResponseAnnotations = responseAnnotations.length > 0;
     try {
       return JSON.stringify({
         role: message?.role ?? "",
@@ -89,6 +87,16 @@
     }
   }
 
+  function citationAnnotation(item) {
+    if (Number(item?.source?.version) === 3) {
+      try {
+        const normalized = globalThis.AgentHubMessageLifecycle?.normalizedResponseAnnotations([item]);
+        return Array.isArray(normalized) && normalized.length === 1 ? normalized[0] : null;
+      } catch { return null; }
+    }
+    return String(item?.text ?? "").trim() || String(item?.annotation ?? "").trim() ? item : null;
+  }
+
   function responseCitationPresentations(messages, messageIndex, capture = null) {
     const values = Array.isArray(messages) ? messages : [];
     const message = values[messageIndex];
@@ -107,11 +115,8 @@
         && sameScope(candidate)
         ? [{ candidate, offset }] : []
     ));
-    const getAnnotation = (batch, index) => batch?.candidate.responseAnnotations[index - 1];
-    const visibleAnnotation = (batch, index) => {
-      const item = getAnnotation(batch, index);
-      return Boolean(String(item?.text ?? "").trim() || String(item?.annotation ?? "").trim());
-    };
+    const getAnnotation = (batch, index) => citationAnnotation(batch?.candidate.responseAnnotations[index - 1]);
+    const visibleAnnotation = (batch, index) => Boolean(getAnnotation(batch, index));
     const addressed = (locator) => {
       const field = annotationLocatorField(locator);
       if (!scoped || !field) return null;
@@ -179,8 +184,9 @@
         owned.add(key);
       }
       const comment = String(annotation?.annotation ?? "").trim();
-      const quote = comment || String(target?.candidate.text ?? "").trim();
-      const originalQuote = comment || String(annotation?.text ?? "").trim();
+      const replying = annotation?.source?.version === 3;
+      const quote = replying ? annotation.bodyPrefix : comment || String(target?.candidate.text ?? "").trim();
+      const originalQuote = replying ? annotation.bodyPrefix : comment || String(annotation?.text ?? "").trim();
       const source = globalThis.AgentHubMessageDisclosure?.normalizedResponseAnnotationSource?.(
         annotation?.source,
       );
@@ -192,6 +198,7 @@
         quote: interactive ? quote : "",
         ...(interactive && quote !== originalQuote ? { originalQuote } : {}),
         annotation: comment,
+        ...(interactive && replying ? { bodyPrefix: annotation.bodyPrefix, bodyLength: annotation.bodyLength, isTruncated: annotation.isTruncated } : {}),
         targetMessageKey: interactive ? messageKey(target.candidate, target.offset) : "",
         ...(target?.retained ? { retainedAnnotation: target.retained } : {}),
         ...(interactive && source ? { source } : {}),
@@ -211,7 +218,10 @@
       className: `msg-response-citation${interactive ? "" : " is-fallback"}`,
       interactive,
       label: String(citation?.label ?? (Number.isSafeInteger(index) ? `Цитата ${index}` : "Цитата")),
-      quote: interactive ? String(citation?.quote ?? "").trim() : "",
+      quote: interactive ? citation?.source?.version === 3
+        ? String(citation.quote ?? "") : String(citation?.quote ?? "").trim() : "",
+      ...(interactive && citation?.source?.version === 3
+        ? { bodyPrefix: citation.bodyPrefix, bodyLength: citation.bodyLength, isTruncated: citation.isTruncated } : {}),
       ...(interactive && citation?.originalQuote ? { originalQuote: citation.originalQuote } : {}),
       ...(citation?.unavailable ? { unavailable: "Не удалось однозначно определить цитату" } : {}),
       ...(interactive ? { index, targetMessageKey } : {}),

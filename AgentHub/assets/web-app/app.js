@@ -61,6 +61,25 @@ const responseCitationSources = new WeakMap();
 const retainedAnnotationCards = new WeakMap();
 const responseAnnotationBodyOwners = new WeakMap();
 let chatSelectionRender = null;
+const MessageReply = window.AgentHubMessageReply;
+const replyController = MessageReply.createController({
+  available: item => MessageReply.bindingAvailable(item, MessageReply.scope(currentTask()), selectedResponseAnnotationSourceMessages()),
+  readScope: () => MessageReply.scope(currentTask()),
+  read: () => currentAnnotations(),
+  write: values => { setAnnotations(values); saveDraft({ userEdited: true }); },
+  captureOwner: () => captureComposerTaskOperation(),
+  currentOwner: owner => state.selectedId === owner.taskId
+    && composerTaskOperationCurrent(owner, { allowDraftEdits: true }),
+  focus: () => composerInput.focus({ preventScroll: true }),
+  reveal: () => composer.scrollIntoView({ block: "nearest", behavior: "smooth" }),
+  openSource: item => {
+    const button = document.querySelector("[data-composer-reply] .composer-reply-source");
+    if (!button) return;
+    responseCitationSources.set(button, item);
+    void openResponseCitationSource(button, window.AgentHubCommandTrace.newId(), window.AgentHubCommandTrace.now());
+  },
+  notify: message => showToast(message),
+});
 let activeSourceCitationCleanup = null;
 let sourceCitationNavigation = 0;
 let recoveredCitationSource = null;
@@ -2172,12 +2191,16 @@ function normalizedDraftAnnotations(value) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 20).map((annotation) => {
     const source = normalizedResponseAnnotationSource(annotation?.source);
+    if (MessageReply.isReply(annotation)) return {
+      bodyPrefix: String(annotation?.bodyPrefix ?? ""), bodyLength: annotation?.bodyLength,
+      isTruncated: annotation?.isTruncated, source: source ?? annotation.source,
+    };
     return {
       quote: String(annotation?.quote ?? ""),
       annotation: String(annotation?.annotation ?? annotation?.comment ?? "").slice(0, 20_000),
-      ...(source ? { source } : {}),
+      ...(source || Number(annotation?.source?.version) === 3 ? { source: source ?? annotation.source } : {}),
     };
-  }).filter((annotation) => annotation.quote);
+  }).filter((annotation) => annotation.quote || MessageReply.isReply(annotation));
 }
 
 async function restorePersistedDrafts() {
@@ -8183,6 +8206,10 @@ function renderMessages(options = {}, commandId) {
     renderedChatHistory = chatHistoryRenderIdentity(task, limit);
   }
   syncReadyEnds();
+  if (currentAnnotations().some(MessageReply.isReply)) {
+    replyController.render(document, document.querySelector("[data-composer-reply]"), composerInput);
+    updateSendState();
+  }
 }
 
 function renderMessagesContent({
@@ -9572,12 +9599,12 @@ function turnTraceNode(identity) {
   return details;
 }
 
-function messageActionButton({ icon, label, action, onClick, pressed = null, disabled = false }) {
+function messageActionButton({ icon, label, action, onClick, ariaLabel = `${label} сообщение`, pressed = null, disabled = false }) {
   const button = el("button", {
     type: "button",
     class: "msg-action",
-    title: label,
-    "aria-label": `${label} сообщение`,
+    title: action === "reply" ? ariaLabel : label,
+    "aria-label": ariaLabel,
     [`data-message-${action}`]: "",
     ...(pressed === null ? {} : { "aria-pressed": String(pressed) }),
     disabled,
@@ -9616,9 +9643,15 @@ function repeatAgentMessage(message) {
   submitComposer();
 }
 
-function renderMessageActions(message, role) {
+function renderMessageActions(message, role, task) {
   if (!["user", "agent"].includes(role)) return null;
   const actions = [];
+  const replyScope = MessageReply.scope(task);
+  const replyMessage = { ...message };
+  if (MessageReply.eligible(message, replyScope)) actions.push(messageActionButton({
+    icon: "arrow-bend-up-left", label: "Ответить", ariaLabel: "Ответить на сообщение", action: "reply",
+    onClick: () => { void replyController.start(replyMessage, replyScope); },
+  }));
   const request = MessageView.messageCopyRequest(message);
   if (request) actions.push(messageActionButton({
     icon: "copy",
@@ -9826,7 +9859,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
   }
-  const actions = readOnly || message.traceOnly ? null : renderMessageActions(message, role);
+  const actions = readOnly || message.traceOnly ? null : renderMessageActions(message, role, task);
   if (subagent) {
     if (actions) article.append(actions);
     return article;
@@ -9958,9 +9991,10 @@ function renderResponseAnnotations(body, message) {
     || message.responseAnnotations.length === 0) return false;
   const annotations = el("div", { class: "msg-annotations" });
   message.responseAnnotations.forEach((item, index) => {
-    const text = String(item?.text ?? "").trim();
+    const replying = MessageReply.isReply(item);
+    const text = String(replying ? item.bodyPrefix ?? "" : item?.text ?? "").trim();
     const comment = String(item?.annotation ?? "").trim();
-    if (!text && !comment) return;
+    if (!text && !comment && !replying) return;
     const control = MessageView.responseAnnotationCardControl(item);
     const content = el(control.tagName, {
       class: "msg-annotation-content",
@@ -9970,10 +10004,10 @@ function renderResponseAnnotations(body, message) {
         type: "button",
         tabIndex: 0,
         "data-response-annotation-source": "",
-        title: "Перейти к исходному фрагменту",
+        title: replying ? "Открыть исходное сообщение" : "Перейти к исходному фрагменту",
       } : {}),
     }, [
-      el("div", { class: "msg-annotation-label", text: `Цитата ${index + 1}` }),
+      el("div", { class: "msg-annotation-label", text: replying ? "Ответ на сообщение" : `Цитата ${index + 1}` }),
       text ? el("div", { class: "msg-annotation-quote", text }) : null,
     ]);
     if (comment) {
@@ -10333,10 +10367,58 @@ async function resolveRetainedCitationItem(source, streamId, commandId) {
   return message.retainedItemId ?? source.itemId;
 }
 
+async function focusWholeMessageSource(source, { current, streamId, commandId }) {
+  if (!MessageReply.validSource(source, MessageReply.scope(currentTask()))) return false;
+  return MessageReply.focusSource(source, {
+    current,
+    resolve: async () => {
+      let projection = sourceMessageProjection(source);
+      let article = renderedCitationArticle(projection);
+      if (!article && source.turnId && source.itemId) {
+        const shown = await new Promise((resolve, reject) => emit("history:open-annotation-turn", {
+          source, streamId, commandId, current, resolve, reject,
+        }));
+        if (!current()) return null;
+        if (shown) {
+          projection = sourceMessageProjection(source);
+          article = renderedCitationArticle(projection);
+        }
+      }
+      if (!article && current()) {
+        const itemId = await resolveRetainedCitationItem(source, streamId, commandId);
+        if (!itemId || !current()) return null;
+        const lookup = { ...source, itemId, messageKey: responseAnnotationSourceMessageKey({ ...source, itemId }) };
+        projection = sourceMessageProjection(lookup);
+        article = renderedCitationArticle(projection);
+        if (!article) {
+          const shown = await new Promise((resolve, reject) => emit("history:open-annotation-turn", {
+            source, retainedItemId: itemId, streamId, commandId, current, resolve, reject,
+          }));
+          if (!shown || !current()) return null;
+          projection = sourceMessageProjection(lookup);
+          article = renderedCitationArticle(projection);
+        }
+        // Only the existing server proof permits this ephemeral identity view.
+        // Keep the saved locator and hash; focusSource hashes the entire loaded body.
+        if (projection) projection = { ...projection, message: { ...projection.message, itemId: source.itemId } };
+      }
+      return projection && article ? { message: projection.message, article } : null;
+    },
+    materialize: article => materializeDeferredCitationSource(article, "message-body"),
+    surfaceFor: responseAnnotationSourceSurface,
+    reveal: revealResponseCitationSource,
+    retainCleanup: cleanup => { activeSourceCitationCleanup = cleanup; },
+    later: (cleanup, delay) => window.setTimeout(() => {
+      cleanup(); if (activeSourceCitationCleanup === cleanup) activeSourceCitationCleanup = null;
+    }, delay),
+  });
+}
+
 async function focusResponseCitationSource(button, { current, streamId, commandId }) {
   const target = responseCitationSources.get(button);
   const source = normalizedResponseAnnotationSource(target?.source);
   if (!source) return false;
+  if (source.version === 3) return focusWholeMessageSource(source, { current, streamId, commandId });
   let projection = sourceMessageProjection(source);
   let article = renderedCitationArticle(projection);
   materializeDeferredCitationSource(article, source.surfaceKind);
@@ -10941,10 +11023,11 @@ function renderQueueForTask(taskId, container) {
       entry.lastError ? el("div", { class: "queue-error", text: entry.lastError }) : null,
       entryAnnotations.length
         ? el("div", { class: "queue-annotation-list" }, entryAnnotations.map((annotation, index) => {
-          const quote = String(annotation?.text ?? "").trim();
+          const replying = MessageReply.isReply(annotation);
+          const quote = String(replying ? annotation.bodyPrefix ?? "" : annotation?.text ?? "").trim();
           const comment = String(annotation?.annotation ?? "").trim();
           return el("div", { class: "queue-annotation" }, [
-            el("span", { class: "queue-annotation-label", text: `Цитата ${index + 1}` }),
+            el("span", { class: "queue-annotation-label", text: replying ? "Ответ на сообщение" : `Цитата ${index + 1}` }),
             quote ? el("span", { class: "queue-annotation-quote", text: quote }) : null,
             comment ? el("span", { class: "queue-annotation-comment", text: comment }) : null,
           ]);
@@ -11046,13 +11129,13 @@ function autosizeComposer() {
 }
 
 function updateSendState() {
-  const draftFilled = composerInput.value.trim().length > 0
-    || currentAttachments().length > 0
-    || currentTaskReferences().length > 0
-    || currentAnnotations().length > 0;
+  const draftFilled = MessageReply.hasSendContent({ text: composerInput.value,
+    attachments: currentAttachments(), taskReferences: currentTaskReferences(), annotations: currentAnnotations() });
   const preparing = currentAttachmentPreviews().length > 0;
   composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest())
-    || preparing || Boolean(currentAnnotationPreview());
+    || preparing || Boolean(currentAnnotationPreview()) || !MessageReply.ready(currentAnnotations(), MessageReply.scope(currentTask()))
+    || currentAnnotations().filter(MessageReply.isReply).some(item =>
+      !MessageReply.bindingAvailable(item, MessageReply.scope(currentTask()), selectedResponseAnnotationSourceMessages()));
   if (composerVoice) {
     composerVoice.disabled = voiceRecording ? !voiceRecording.capture : !state.selectedId;
   }
@@ -11325,6 +11408,11 @@ composerInput.addEventListener("keydown", (event) => {
       return;
     }
   }
+  if (currentAnnotations().some(MessageReply.isReply) && MessageReply.cancelOnEscape(event, {
+    overlayOpen: Boolean(document.querySelector("dialog[open], [popover]:popover-open")), slashOpen: !slashMenu.hidden,
+  })) {
+    event.preventDefault(); replyController.remove(); return;
+  }
   if (chord === "enter" && !phoneComposerMode()) { applyShortcut(); return; }
   if (event.key !== "Enter" || event.shiftKey || phoneComposerMode()) return;
   event.preventDefault();
@@ -11341,7 +11429,38 @@ composer.addEventListener("submit", (event) => {
   submitComposer();
 });
 
-function sendComposerRequest({
+const replySendPreparations = new Set();
+function sendComposerRequest(options = {}) {
+  if (!(options.annotations ?? []).some(MessageReply.isReply)) return commitComposerRequest(options);
+  const owner = captureComposerTaskOperation();
+  if (!owner || replySendPreparations.has(owner.taskId) || currentPendingComposerRequest()) return;
+  const taskScope = MessageReply.scope(currentTask());
+  const snapshot = JSON.stringify(options);
+  const current = () => state.selectedId === owner.taskId && composerTaskOperationCurrent(owner)
+    && JSON.stringify(options) === snapshot;
+  const available = () => (options.annotations ?? []).filter(MessageReply.isReply).every(item =>
+    MessageReply.bindingAvailable(item, taskScope, selectedResponseAnnotationSourceMessages()));
+  replySendPreparations.add(owner.taskId);
+  return MessageReply.guardSend(options.annotations, taskScope, {
+    current, available,
+    readCurrent: source => sourceMessageProjection(source)?.message,
+    commit: () => commitComposerRequest(options),
+    resolve: source => new Promise((resolve, reject) => emit("history:annotation-source", {
+      source, streamId: taskScope.streamId, resolve, reject,
+    })),
+  }).then(confirmed => {
+    if (!confirmed) {
+      if (state.selectedId === owner.taskId) {
+        showToast("Источник ответа недоступен. Отмените ответ или выберите сообщение заново.");
+        replyController.render(document, document.querySelector("[data-composer-reply]"), composerInput);
+      }
+      return false;
+    }
+    return confirmed;
+  }).finally(() => replySendPreparations.delete(owner.taskId));
+}
+
+function commitComposerRequest({
   rawText,
   attachments: requestAttachments = [],
   taskReferences: requestTaskReferences = [],
@@ -11367,10 +11486,11 @@ function sendComposerRequest({
   const payloadAttachments = requestAttachments.slice();
   const payloadTaskReferences = requestTaskReferences.slice();
   const payloadAnnotations = requestAnnotations.slice();
-  if (!text
-    && payloadAttachments.length === 0
-    && payloadTaskReferences.length === 0
-    && payloadAnnotations.length === 0) return;
+  if (!MessageReply.ready(payloadAnnotations, MessageReply.scope(task))) {
+    showToast("Источник ответа недоступен. Отмените ответ или выберите сообщение заново."); return;
+  }
+  if (!MessageReply.hasSendContent({ text, attachments: payloadAttachments,
+    taskReferences: payloadTaskReferences, annotations: payloadAnnotations })) return;
   const fingerprint = window.AgentHubComposerDraftReconciliation.recoveryFingerprint({
     taskId: state.selectedId,
     rawText,
@@ -12179,8 +12299,9 @@ function renderAnnotations() {
   const preview = currentAnnotationPreview();
   const failure = annotationFailurePreviews.get(state.selectedId);
   annotationsBox.replaceChildren();
-  annotationsBox.hidden = annotations.length === 0 && !preview && !failure;
-  annotations.forEach(appendAnnotation);
+  annotationsBox.hidden = !annotations.some(item => !MessageReply.isReply(item)) && !preview && !failure;
+  annotations.forEach((item, index) => { if (!MessageReply.isReply(item)) appendAnnotation(item, index); });
+  replyController.render(document, document.querySelector("[data-composer-reply]"), composerInput);
   if (failure) annotationsBox.append(failure);
   if (preview) annotationsBox.append(preview);
 }
@@ -16528,41 +16649,12 @@ function currentLimitSeries(payload) {
   return selectCurrentLimitSeries(payload);
 }
 
-function renderCurrentLimit({ provider, label, remaining, point, status = "" }) {
-  const hasRemaining = Number.isFinite(remaining);
-  const progress = hasRemaining ? Math.max(0, Math.min(100, remaining)) : 0;
-  const countdown = formatResetCountdown(point);
-  const ring = el("span", { class: "current-limit-ring" }, [
-    el("span", {
-      class: "current-limit-ring-value",
-      text: hasRemaining ? `${Math.round(remaining)}%` : "—",
-    }),
-  ]);
-  ring.style.setProperty("--current-limit-progress", `${progress}%`);
-  const bar = el("span", { class: "current-limit-bar" }, [
-    el("span", { class: "current-limit-bar-fill" }),
-  ]);
-  bar.style.setProperty("--current-limit-progress", `${progress}%`);
-  return el("span", { class: "current-limit", "data-current-limit-provider": provider }, [
-    ring,
-    el("span", { class: "current-limit-copy" }, [
-      el("span", { class: "current-limit-primary" }, [
-        el("span", { class: "current-limit-name", text: label }),
-        el("strong", { class: "current-limit-value", text: hasRemaining ? `${remaining.toFixed(1)}%` : "—" }),
-      ]),
-      bar,
-      status ? el("span", { class: "current-limit-status", text: status }) : null,
-      countdown ? el("span", { class: "current-limit-reset", text: countdown }) : null,
-    ]),
-  ]);
-}
-
 function openCodeCurrentLimit() {
   const hasLocalAccounts = openCodeAccountAvailable && Array.isArray(openCodeProviders);
   const account = hasLocalAccounts
     ? openCodeProviders.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider)) : null;
   const summary = hasLocalAccounts ? null : (currentRateLimits ?? limitsState.payload)?.openCodeLimit;
-  if (!account && !summary) return [];
+  if (!account && !summary) return null;
   const cycle = account?.budgetCycle;
   const percent = account ? cycle?.balance?.remainingPercent : summary.remainingPercent;
   const remaining = Number.isFinite(percent) ? Math.max(0, percent) : null;
@@ -16572,46 +16664,28 @@ function openCodeCurrentLimit() {
     else if (account ? !account.monthlyBudget : summary.status === "budget-not-set") status = "Ориентир не задан";
     else status = "Расход неизвестен";
   }
-  return [renderCurrentLimit({
+  return {
     provider: "opencode", label: "OpenCode → OpenAI", remaining,
     point: { resetsAt: account ? cycle?.to : summary.resetsAt }, status,
-  })];
+  };
 }
 
+const currentLimitsController = window.AgentHubCurrentLimits.createController({
+  root: document.documentElement,
+  header: document.querySelector("[data-header-current-limits]"),
+  slots: currentLimitsSlots, el, formatResetCountdown,
+  getState: () => ({ status: limitsState.status,
+    series: currentLimitSeries(limitsState.payload), apiLimit: openCodeCurrentLimit() }),
+});
+currentLimitsController.render();
+
 function renderCurrentLimits() {
-  if (!currentLimitsSlots.length) return;
   const history = limitsState.payload;
   const payload = history && !history.error && (currentRateLimits?.error || !currentRateLimits
     || Date.parse(history.to) > Date.parse(currentRateLimits.to)) ? history : currentRateLimits ?? history;
   const status = payload ? statusFromPayload(payload) : "loading";
   const series = currentLimitSeries(payload);
-  for (const slot of currentLimitsSlots) {
-    const apiLimit = openCodeCurrentLimit();
-    if (status === "loading") {
-      slot.replaceChildren(el("span", { class: "current-limits-empty", text: "Загрузка…" }), ...apiLimit);
-      continue;
-    }
-    if (!series.length) {
-      slot.replaceChildren(el("span", {
-        class: "current-limits-empty",
-        text: status === "error" ? "Лимиты недоступны" : "Нет данных",
-      }), ...apiLimit);
-      continue;
-    }
-    slot.replaceChildren(...series.map((item) => {
-      const id = String(item.id ?? "").toLowerCase();
-      const name = String(item.name ?? "").toLowerCase();
-      const provider = id.startsWith("claude:") || name === "claude"
-        ? "claude"
-        : name === "spark" ? "spark" : "codex";
-      return renderCurrentLimit({
-        provider,
-        label: item.windowLabel ? `${item.label} · ${item.windowLabel}` : item.label,
-        remaining: Number(item.point?.remainingPercent),
-        point: item.point,
-      });
-    }), ...apiLimit);
-  }
+  currentLimitsController.render({ status, series, apiLimit: openCodeCurrentLimit() });
 }
 
 function updateOpenCodeUsageScopes() {

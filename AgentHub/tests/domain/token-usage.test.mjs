@@ -25,6 +25,8 @@ const ASTRA = "gpt-6-astra";
 const SOL_6 = "gpt-6-sol";
 const SOL_61 = "gpt-6.1-sol";
 const LUNA_6 = "gpt-6-luna";
+const ASTRA_63 = "gpt-6.3-astra";
+const ASTRA_63_LAUNCH = "2026-12-11T00:00:00.000Z";
 const BEFORE_PRICE_CHANGE = "2026-09-07T23:59:59.999Z";
 const AFTER_PRICE_CHANGE = "2026-09-08T00:00:00.001Z";
 
@@ -37,6 +39,9 @@ test("model rates and Fast multipliers are explicit", () => {
   });
   assert.deepEqual(modelCreditRates(LUNA_6), {
     input: 2.5, cachedInput: 0.25, output: 12.5,
+  });
+  assert.deepEqual(modelCreditRates(ASTRA_63), {
+    input: 200, cachedInput: 10, cacheWriteInput: 250, output: 1_000,
   });
   assert.deepEqual(modelCreditRates(SOL), {
     input: 125,
@@ -79,17 +84,20 @@ test("model rates and Fast multipliers are explicit", () => {
   assert.equal(fastModeCreditMultiplier(SOL_6, "fast"), 2);
   assert.equal(fastModeCreditMultiplier(SOL_61, "fast"), 2);
   assert.equal(fastModeCreditMultiplier(LUNA_6, "fast"), 2);
+  assert.equal(fastModeCreditMultiplier(ASTRA_63, "fast"), 2);
+  assert.equal(fastModeCreditMultiplier(ASTRA_63, "ultrafast"), 1);
 });
 
-test("GPT-6.2 estimates use the published rates for their own model and speed", () => {
+test("exact-usage models use the published rates for their own model and speed", () => {
   const usage = { inputTokens: 2_000_000, cachedInputTokens: 1_000_000,
     cacheWriteInputTokens: 100_000, outputTokens: 1_000_000, reasoningOutputTokens: 200_000 };
   const rows = [
     ["gpt-6.2-sol", { input: 2, cachedInput: 0.1, cacheWriteInput: 2.5, output: 10 }, 303.75],
     ["gpt-6.2-astra", { input: 8, cachedInput: 0.4, cacheWriteInput: 10, output: 40 }, 1215],
+    [ASTRA_63, { input: 8, cachedInput: 0.4, cacheWriteInput: 10, output: 40 }, 1215],
   ];
   for (const [model, dollars, total] of rows) {
-    const completedAt = "2026-11-23T12:00:00.000Z";
+    const completedAt = "2026-12-12T12:00:00.000Z";
     assert.deepEqual(modelPriceRates(model, { completedAt }), dollars);
     assert.equal(turnCredits(usage, { model, completedAt }), total);
     assert.equal(turnCredits(usage, { model, completedAt, serviceTier: "priority" }), total * 2);
@@ -98,6 +106,34 @@ test("GPT-6.2 estimates use the published rates for their own model and speed", 
     assert.equal(incomplete.missingTokenBreakdown, true);
   }
   assert.equal(modelPriceRates("gpt-6.2-unknown"), null);
+});
+
+test("GPT-6.3 Astra distinguishes an observed cache zero and prices paid modes", () => {
+  const completedAt = "2026-12-11T12:00:00.000Z";
+  const measured = { inputTokens: 100_000, cachedInputTokens: 0,
+    outputTokens: 10_000, totalTokens: 110_000 };
+  const missingCache = { inputTokens: 100_000, outputTokens: 10_000, totalTokens: 110_000 };
+  assert.deepEqual(turnCreditBreakdown(missingCache, { model: ASTRA_63, completedAt }), {
+    ...emptyCreditBreakdown(), priced: false, missingTokenBreakdown: true,
+  });
+  assert.equal(turnCredits(measured, { model: ASTRA_63, completedAt }), 30);
+  assert.equal(turnCredits(measured, { model: ASTRA_63, completedAt, serviceTier: "fast" }), 60);
+  assert.equal(turnCredits(measured, { model: ASTRA_63, completedAt, serviceTier: "priority" }), 60);
+  assert.equal(turnCredits(measured, { model: ASTRA_63, completedAt, serviceTier: "ultrafast" }), 30);
+  const cacheWrite = turnCreditBreakdown({ ...measured, outputTokens: 0, totalTokens: 100_000,
+    cacheWriteInputTokens: 20_000 }, { model: ASTRA_63, completedAt });
+  assert.equal(cacheWrite.input, 16);
+  assert.equal(cacheWrite.cacheWrite, 5);
+  assert.equal(cacheWrite.total, 21);
+});
+
+test("GPT-6.3 Astra prices launch-day usage and retains its first-known fallback", () => {
+  const expected = { input: 8, cachedInput: 0.4, cacheWriteInput: 10, output: 40 };
+  assert.deepEqual(modelPriceRates(ASTRA_63, { completedAt: ASTRA_63_LAUNCH }), expected);
+  assert.deepEqual(modelPriceRates(ASTRA_63, {
+    completedAt: "2026-12-10T23:59:59.999Z",
+  }), expected);
+  assert.deepEqual(modelPriceRates(ASTRA_63, { completedAt: "not-a-date" }), expected);
 });
 
 test("GPT-6 Sol and Luna API estimates retain exact tokens and exclude cached input from full input", () => {

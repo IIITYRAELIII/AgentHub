@@ -1100,7 +1100,7 @@ test("a long provisional quote is discarded on dismissal, Stream change or ambig
   }
 });
 
-test("same-turn steer B cannot replace commentary A before or after SQLite reload", { timeout: 35_000 }, async (t) => {
+test("same-turn steer B cannot replace commentary A before or after SQLite reload", { timeout: 70_000 }, async (t) => {
   const first = start() + user("user-A", "Comment A") + message("answer-A", "commentary", `${marked("Answer A.")}\n\nUntruncated native tail.`);
   let activity = parseCodexRolloutActivity(first);
   const service = observer(async () => activity);
@@ -1117,7 +1117,8 @@ test("same-turn steer B cannot replace commentary A before or after SQLite reloa
   let store = new LocalTaskSyncStore({ filePath });
   const browser = await launchBrowser();
   try {
-    for (const width of [1280, 390]) {
+    for (const { width, surface } of [{ width: 1280, surface: "vscode" }, { width: 390, surface: "vscode" },
+      { width: 520, surface: "vscode" }, { width: 390, surface: "browser" }]) {
       activity = parseCodexRolloutActivity(first);
       const opened = await service.read(binding);
       Object.assign(run, createObservedTaskRun({ ...binding, userMessages: opened.userMessages }, opened)); service.applyObserved(run, opened);
@@ -1195,11 +1196,38 @@ test("same-turn steer B cannot replace commentary A before or after SQLite reloa
         cold.setDefaultTimeout(3_000);
         try {
           const coldErrors = await openFixture(cold, { fixtureHistory: history, fixtureSnapshot: idle,
-            localWeb: true, tracePageReader: params => traceApi(params) });
+            localWeb: true, surface, tracePageReader: params => traceApi(params) });
           for (const reload of [false, true]) {
             if (reload) await cold.reload({ waitUntil: "load" });
             await cold.evaluate(() => window.AgentHub.showSelectedTask());
-            const details = cold.locator("details.turn-trace"); await details.locator("summary").click();
+            const details = cold.locator("details.turn-trace"), summary = details.locator("summary").first();
+            const actions = cold.locator('.msg-stack-user .msg-actions').first();
+            for (const action of ["reply", "edit"]) {
+              const button = actions.locator(`[data-message-${action}]`);
+              await button.focus();
+              assert.equal(await button.evaluate(node => document.activeElement === node), true);
+              if (width <= 760) {
+                const rect = await button.boundingBox(); assert.ok(rect.width >= 44 && rect.height >= 44);
+              }
+            }
+            await summary.scrollIntoViewIfNeeded();
+            const hit = await summary.evaluate(node => {
+              const r = node.getBoundingClientRect(), target = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+              return { owns: node === target || node.contains(target), target: target?.tagName };
+            });
+            assert.equal(hit.owns, true, `summary hit target ${width}/${surface}/${reload}: ${JSON.stringify(hit)}`);
+            if (width <= 760) assert.equal(await actions.evaluate(node => {
+              const row = node.getBoundingClientRect(), stack = node.closest('.msg-stack').getBoundingClientRect();
+              return row.top >= stack.top - 1 && row.bottom <= stack.bottom + 1
+                && row.left >= stack.left - 1 && row.right <= stack.right + 1;
+            }), true, "actions stay within their own message stack");
+            t.diagnostic(JSON.stringify({ width, surface, reload, summaryHit: hit.owns }));
+            if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await cold.screenshot({ path: path.join(
+              process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `hit-${width}-${surface}-${reload ? "reload" : "cold"}.png`) });
+            await summary.focus(); await cold.keyboard.press("Space");
+            assert.equal(await details.evaluate(node => node.open), true);
+            await cold.keyboard.press("Space"); assert.equal(await details.evaluate(node => node.open), false);
+            await summary.click(); assert.equal(await details.evaluate(node => node.open), true);
             const savedA = details.locator('[data-trace-group-id="commentary:answer-A"] [data-response-citation-index="1"]');
             await savedA.waitFor(); assert.match(await savedA.innerText(), /Comment A/u);
             assert.doesNotMatch(await savedA.innerText(), /Comment B/u);
@@ -1214,7 +1242,7 @@ test("same-turn steer B cannot replace commentary A before or after SQLite reloa
             assert.doesNotMatch(await recovered.innerText(), /Comment B|Quoted live A/u);
           }
           assert.deepEqual(coldErrors, []);
-          if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await cold.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `steer-source-${width}.png`) });
+          if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await cold.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `steer-source-${width}-${surface}.png`) });
         } finally { await cold.close(); }
         assert.deepEqual(store.history(binding), before);
         assert.equal(await page.title(), "Agent Hub"); assert.deepEqual(errors, []);

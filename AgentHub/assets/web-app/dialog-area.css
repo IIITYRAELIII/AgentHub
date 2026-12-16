@@ -2582,6 +2582,19 @@ html[data-view="chat"][data-surface][data-theme] {
   color: var(--dialog-raised);
 }
 
+@media (max-width: 760px), (hover: none) {
+  .msg-stack > .msg-actions {
+    position: static;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    max-inline-size: 100%;
+  }
+  .msg-action {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 @media (hover: none) {
   .msg-actions {
     opacity: 1;

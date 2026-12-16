@@ -10,6 +10,7 @@
   <link rel="icon" type="image/png" href="/agent-hub-mark.png">
   <link rel="stylesheet" href="/work-log.css">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/current-limits.css">
   <link rel="stylesheet" href="/workspace-folders.css">
   <link rel="stylesheet" href="/context-rules.css">
   <link rel="stylesheet" href="/backgrounds.css">
@@ -25,6 +26,7 @@
   <script src="/telegram-runtime-bootstrap.js"></script>
   <script src="/browser-device-auth.js" defer></script>
   <script src="/messages/disclosure.js" defer></script>
+  <script src="/messages/reply.js" defer></script>
   <script src="/live-card-render-controller.js" defer></script>
   <script src="/message-view-controller.js" defer></script>
   <script src="/visualization-card.js" defer></script>
@@ -68,6 +70,7 @@
   <script src="/tooltip-position.js" defer></script>
   <!-- agent-hub-theme-catalog -->
   <script src="/rate-limit-series.js" defer></script>
+  <script src="/current-limits-controller.js" defer></script>
   <script src="/usage-burn-rate.js" defer></script>
   <script src="/bug-report-flow.js" defer></script>
   <script src="/web-diagnostics.js" defer></script>
@@ -227,6 +230,8 @@
       <div class="toolbar">
         <div class="connection-banner" data-restart-banner hidden role="status"
           aria-live="polite"></div>
+        <div class="header-current-limits" data-header-current-limits hidden
+          role="group" aria-label="Остаток лимитов"></div>
         <button class="refresh view-settings" type="button" data-panel-open="settings"
           title="Настройки Agent Hub" aria-label="Настройки Agent Hub">
           <svg data-phosphor-icon="sliders-horizontal" viewBox="0 0 256 256" aria-hidden="true">
@@ -669,6 +674,7 @@
             aria-label="Prompt-шаблоны"></div>
           <div class="attachments" data-attachments hidden aria-label="Вложения"></div>
           <div class="composer-voice-preview" data-composer-voice-preview hidden></div>
+          <div class="composer-reply" data-composer-reply hidden></div>
           <div class="composer-main">
             <button type="button" class="icon-button chat-back" data-action="pane-tasks" title="К списку задач">
               <svg data-phosphor-icon="caret-left" viewBox="0 0 256 256" aria-hidden="true">
@@ -2270,8 +2276,8 @@
       </button>
     </header>
     <div class="settings-body">
-      <section class="settings-section">
-        <h3 class="settings-section-title">Лимиты</h3>
+      <section class="settings-section" data-current-limits-section aria-labelledby="settings-limits-title">
+        <h3 class="settings-section-title" id="settings-limits-title">Лимиты</h3>
         <div class="settings-card">
           <div class="current-limits-row current-limits-settings" data-current-limits="settings">
             <span class="current-limits-empty">Загрузка…</span>
