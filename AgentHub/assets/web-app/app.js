@@ -10291,9 +10291,29 @@ async function focusWholeMessageSource(source, { current, streamId, commandId })
         const shown = await new Promise((resolve, reject) => emit("history:open-annotation-turn", {
           source, streamId, commandId, current, resolve, reject,
         }));
-        if (!shown || !current()) return null;
-        projection = sourceMessageProjection(source);
+        if (!current()) return null;
+        if (shown) {
+          projection = sourceMessageProjection(source);
+          article = renderedCitationArticle(projection);
+        }
+      }
+      if (!article && current()) {
+        const itemId = await resolveRetainedCitationItem(source, streamId, commandId);
+        if (!itemId || !current()) return null;
+        const lookup = { ...source, itemId, messageKey: responseAnnotationSourceMessageKey({ ...source, itemId }) };
+        projection = sourceMessageProjection(lookup);
         article = renderedCitationArticle(projection);
+        if (!article) {
+          const shown = await new Promise((resolve, reject) => emit("history:open-annotation-turn", {
+            source, retainedItemId: itemId, streamId, commandId, current, resolve, reject,
+          }));
+          if (!shown || !current()) return null;
+          projection = sourceMessageProjection(lookup);
+          article = renderedCitationArticle(projection);
+        }
+        // Only the existing server proof permits this ephemeral identity view.
+        // Keep the saved locator and hash; focusSource hashes the entire loaded body.
+        if (projection) projection = { ...projection, message: { ...projection.message, itemId: source.itemId } };
       }
       return projection && article ? { message: projection.message, article } : null;
     },

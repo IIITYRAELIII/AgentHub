@@ -5466,7 +5466,7 @@ agentHub.on("history:activity-page", ({ identity, activityPage, resolve, reject 
   }).catch(reject);
 });
 
-agentHub.on("history:open-annotation-turn", ({ source, streamId, commandId, current, resolve, reject }) => {
+agentHub.on("history:open-annotation-turn", ({ source, retainedItemId, streamId, commandId, current, resolve, reject }) => {
   const id = selectedTaskId;
   const navigation = navigationIntents.capture();
   const turnTarget = { provider: source.provider, threadId: source.threadId, turnId: source.turnId };
@@ -5476,24 +5476,38 @@ agentHub.on("history:open-annotation-turn", ({ source, streamId, commandId, curr
     ...(commandId ? { clientTraceId: commandId } : {}),
   }).then(async history => {
     const turn = history?.focusedItem;
+    if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId) { resolve(false); return; }
+    let itemId = source.itemId;
+    if (retainedItemId && retainedItemId !== itemId) {
+      if (source.version !== 3 || source.role !== "agent") { resolve(false); return; }
+      const proof = await control("task-history", { provider: source.provider, threadId: source.threadId,
+        streamId, annotationSource: source });
+      if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId) { resolve(false); return; }
+      if (proof?.provider !== source.provider || proof.threadId !== source.threadId || proof.streamId !== streamId
+        || proof.messageKey !== source.messageKey || proof.annotationSource?.retainedItemId !== retainedItemId
+        || !await window.AgentHubMessageReply.verifySource(source, proof.annotationSource,
+          { workspaceId: source.workspaceId, streamId })) { resolve(false); return; }
+      itemId = retainedItemId;
+    }
     if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId || history?.streamId !== streamId
       || turn?.id !== turnTarget.turnId || turn?.provider !== turnTarget.provider
       || turn.threadId !== turnTarget.threadId
-      || turn.messages?.filter(message => message.itemId === source.itemId && message.role === source.role).length !== 1) {
+      || turn.messages?.filter(message => message.itemId === itemId && message.role === source.role).length !== 1) {
       resolve(false);
       return;
     }
     const messages = historyMessages({ items: [turn] }).map(({ historyOrder, ...message }) => message);
     if (source.version === 3) {
-      const projection = window.AgentHubMessageDisclosure.responseAnnotationSourceProjection(messages, source);
-      if (!projection || !await window.AgentHubMessageReply.verifySource(source, projection.message,
+      const lookup = { ...source, itemId, messageKey: window.AgentHubMessageDisclosure.responseAnnotationSourceMessageKey({ ...source, itemId }) };
+      const projection = window.AgentHubMessageDisclosure.responseAnnotationSourceProjection(messages, lookup);
+      if (!projection || !await window.AgentHubMessageReply.verifySource(source, { ...projection.message, itemId: source.itemId },
         { workspaceId: source.workspaceId, streamId }) || !current()
         || !navigationIntents.current(navigation) || id !== selectedTaskId) {
         resolve(false); return;
       }
     }
     focusedHistoryWindowByTask.set(id, { streamId, turnId: turnTarget.turnId, turnTarget,
-      citationItem: { itemId: source.itemId, role: source.role }, messages });
+      citationItem: { itemId, role: source.role }, messages });
     historyByTask.set(id, displayedHistory(id));
     renderTaskMessages(id, { preserveScroll: true });
     resolve(true);

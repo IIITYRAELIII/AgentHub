@@ -3,13 +3,18 @@ import test from "node:test";
 import vm from "node:vm";
 import { readFile } from "node:fs/promises";
 import { webcrypto } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { parse } from "acorn";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
 
 // Execute the actual shared owners without a browser, layout or provider.
-const app = await readFile(new URL("../../assets/web-app/app.js", import.meta.url), "utf8");
-const client = await readFile(new URL("../../assets/web-app/hub-client.js", import.meta.url), "utf8");
+const baseline = process.env.AGENT_HUB_TEST_REPLY_BASELINE;
+if (baseline && !/^[0-9a-f]{40}$/u.test(baseline)) throw new Error("Exact baseline OID required");
+const asset = file => baseline ? execFileSync("git", ["show", `${baseline}:AgentHub/assets/web-app/${file}`], { encoding: "utf8" })
+  : readFile(new URL(`../../assets/web-app/${file}`, import.meta.url), "utf8");
+const app = await asset("app.js");
+const client = await asset("hub-client.js");
 const ast = parse(app, { ecmaVersion: "latest" });
 function appFunction(name) {
   const node = ast.body.find(n => n.type === "FunctionDeclaration" && n.id.name === name);
@@ -56,13 +61,68 @@ test("production Stream details supplies canonical Workspace identity to source 
   assert.equal(details(scope.streamId).workspaceId, scope.workspaceId);
   archived = true; assert.equal(details(scope.streamId), null);
 });
-function historyApi(message, { receipt = null, onRead = () => {}, turnPatch = {} } = {}) {
+test("actual Reply navigation proves native/rollout aliases without changing saved identity, including rotated Thread", async () => {
+  for (const direction of ["direct", "native-rollout", "rollout-native"]) for (const failure of [null, "hash", "wrong-turn", "wrong-thread", "duplicate", "stale", "unproven"]) {
+    const c = runtime(), R = c.MessageReply, D = c.AgentHubMessageDisclosure;
+    const native = "msg_native", rollout = "old-turn:rollout-agent:final";
+    const savedId = direction === "rollout-native" ? rollout : native;
+    const itemId = direction === "native-rollout" ? rollout : native;
+    const message = { ...original("agent"), itemId: savedId, phase: "final_answer" };
+    const reply = await R.capture(message, scope), saved = JSON.stringify(reply);
+    const source = failure === "hash" ? { ...reply.source, contentHash: `sha256:${"f".repeat(64)}` } : reply.source;
+    const retained = { ...message, itemId };
+    const api = historyApi(retained, { rotated: true, nativeText: failure === "unproven" ? undefined : message.text, turnPatch: {
+      active: false, ...(failure === "wrong-turn" ? { id: "wrong" } : {}),
+      ...(failure === "wrong-thread" ? { threadId: "wrong" } : {}),
+      ...(failure === "duplicate" ? { messages: [retained, retained] } : {}),
+    } });
+    let loaded = [], handler, focused = 0, reads = 0, alive = true;
+    const surface = { dataset: {}, classList: { add() {}, remove() {} }, getAttribute: () => null,
+      removeAttribute() {}, focus() { focused++; }, scrollIntoView() {} };
+    const article = { isConnected: true };
+    Object.assign(c, { currentTask: () => ({ ...scope, threadId: "new-active-thread" }), selectedTaskId: "task",
+      navigationIntents: { capture: () => 1, current: () => alive }, agentHub: { on: (_name, fn) => { handler = fn; } },
+      control: async (_action, params) => {
+        if (params.annotationSource) { reads++; const result = await api(params); if (failure === "stale") alive = false; return result; }
+        if (failure === "stale" && direction === "direct") alive = false;
+        return { streamId: scope.streamId, focusedItem: { id: failure === "wrong-turn" ? "wrong" : "old-turn",
+          provider: "codex", threadId: failure === "wrong-thread" ? "wrong" : "thread",
+          messages: failure === "duplicate" ? [retained, retained] : [retained] } };
+      }, historyMessages: history => history.items[0].messages,
+      focusedHistoryWindowByTask: { set: (_id, value) => { loaded = value.messages; } }, historyByTask: new Map(),
+      displayedHistory: () => loaded, renderTaskMessages() {},
+      sourceMessageProjection: locator => D.responseAnnotationSourceProjection(loaded, locator),
+      renderedCitationArticle: projection => projection ? article : null,
+      materializeDeferredCitationSource() {}, responseAnnotationSourceSurface: () => surface, revealResponseCitationSource() {},
+      responseAnnotationSourceMessageKey: D.responseAnnotationSourceMessageKey,
+      responseAnnotationSourceIdentity: D.responseAnnotationSourceIdentity,
+      responseAnnotationSourceContent: D.responseAnnotationSourceContent, responseAnnotationSha256: D.responseAnnotationSha256,
+      emit: (event, payload) => {
+        if (event === "history:open-annotation-turn") return handler(payload);
+        assert.equal(event, "history:annotation-source");
+        c.control("task-history", { provider: source.provider, threadId: source.threadId, streamId: scope.streamId,
+          annotationSource: source }).then(result => payload.resolve(result.annotationSource), payload.reject);
+      } });
+    c.window.setTimeout = () => {};
+    vm.runInContext(clientHandler("history:open-annotation-turn"), c);
+    vm.runInContext(appFunction("resolveRetainedCitationItem") + "\n" + appFunction("focusWholeMessageSource"), c);
+    const result = await c.focusWholeMessageSource(source, { current: () => alive, streamId: scope.streamId });
+    const success = failure === null || (failure === "unproven" && direction === "direct");
+    assert.equal(Boolean(result), success, `${direction}/${failure}`);
+    assert.equal(focused, Number(success));
+    if (direction === "direct" && failure === null) assert.equal(reads, 0);
+    assert.equal(JSON.stringify(reply), saved);
+  }
+});
+function historyApi(message, { receipt = null, onRead = () => {}, turnPatch = {}, nativeText, rotated = false } = {}) {
   const entry = { ...scope, provider: "codex", threadId: "thread", projectRoot: "synthetic", workspaceName: "Workspace" };
+  const entries = rotated ? [entry, { ...entry, threadId: "new-active-thread" }] : [entry];
   const turn = () => ({ provider: "codex", threadId: "thread", id: "old-turn", status: "completed", completed: true,
     messages: [message], ...turnPatch });
   return createDesktopTaskHistoryFactory({ selection: { activeProvider: () => "codex", chatId: () => 1 },
-    catalog: { entries: () => [entry], threadsForStream: () => [entry], streamDetails: () => scope },
-    historyReader: { read: async () => ({ history: [turn()] }), readTurn: async query => { onRead(query); return turn(); } },
+    catalog: { entries: () => entries, threadsForStream: () => entries, streamDetails: () => scope },
+    historyReader: { read: async () => ({ history: [turn()] }), readTurn: async query => { onRead(query); return turn(); },
+      readCodexAnnotationSource: async () => nativeText },
     receipts: { forMessage: () => receipt }, runs: { forTask: () => null },
     historyMerger: { mergeCompleted: history => history, mergeActive: history => history }, responseBudget: { fit: value => value } });
 }
