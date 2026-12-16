@@ -1958,7 +1958,7 @@ export class LocalTaskSyncStore {
       if (metadataChanged) this.#writeTask(next);
       if (historyChanged) {
         this.#writeHistory(next, repairedHistory);
-        this.#writeSearchHistory(next, repairedHistory);
+        this.#reindexStoredHistory(next, repairedHistory, existing.history);
       }
     }
   }
@@ -2084,7 +2084,7 @@ export class LocalTaskSyncStore {
           const key = `${provider}\0${threadId}`;
           let update = pageRepairs.get(key);
           if (!update) {
-            update = { task, positions: [], turnPositions: [], turns: [],
+            update = { task, positions: [], turnPositions: [], turns: [], previousTurns: [],
               hadTotals: hasHistoryTotals(this.#database, task) };
             pageRepairs.set(key, update);
           }
@@ -2094,6 +2094,7 @@ export class LocalTaskSyncStore {
           if (cleaned) {
             update.turnPositions.push(position);
             update.turns.push(cleaned);
+            update.previousTurns.push(turn);
           }
           recovered += 1;
           continue;
@@ -2114,13 +2115,13 @@ export class LocalTaskSyncStore {
         recovered += 1;
       }
       const writePageRepairs = (stage, write) => timing ? timing.sync(stage, write) : write();
-      for (const { task, positions, turnPositions, turns, hadTotals } of pageRepairs.values()) {
+      for (const { task, positions, turnPositions, turns, previousTurns, hadTotals } of pageRepairs.values()) {
         writePageRepairs("history-terminal-repair-rows", () =>
           this.#writeHistory(task, turns, turnPositions, { rebuildOrder: false, removePositions: positions }));
         // Invalidate the whole-Thread fingerprint once, leaving documents for
         // the Journal and other turns intact.
         writePageRepairs("history-terminal-repair-search", () =>
-          this.#writeSearchHistory(task, turns, ""));
+          this.#reindexStoredHistory(task, turns, previousTurns, ""));
         writePageRepairs("history-terminal-repair-order", () =>
           rebuildHistoryOrder(this.#database, task, hadTotals ? positions : null));
       }
@@ -2133,7 +2134,7 @@ export class LocalTaskSyncStore {
         const next = { ...task, history: cleaned };
         this.#writeTask(next);
         this.#writeHistory(next, cleaned);
-        this.#writeSearchHistory(next, cleaned);
+        this.#reindexStoredHistory(next, cleaned, task.history);
       }
       return recovered;
     } finally {
@@ -2377,8 +2378,20 @@ export class LocalTaskSyncStore {
       if (JSON.stringify(existing.history) === JSON.stringify(repairedHistory)) continue;
       const next = { ...existing, history: repairedHistory };
       this.#writeHistory(next, repairedHistory);
-      this.#writeSearchHistory(next, repairedHistory);
+      this.#reindexStoredHistory(next, repairedHistory, existing.history);
     }
+  }
+
+  #reindexStoredHistory(task, history, previousHistory = history, fingerprint) {
+    const items = history.map(turn => ({
+      provider: task.provider,
+      threadId: task.threadId,
+      turn: { ...turn, messages: turn.messages.map(message => ({ ...message })) },
+    }));
+    // Repairs rebuild the index from capped rows. Keep the existing full
+    // history document only where the repaired body is exactly the old body.
+    this.#restoreIndexedResultText(items, new Map(previousHistory.map(turn => [turn.id, turn])));
+    this.#writeSearchHistory(task, items.map(item => item.turn), fingerprint);
   }
 
   #writeSearchHistory(task, history, fingerprint = searchHistoryFingerprint(history)) {
@@ -2468,10 +2481,8 @@ export class LocalTaskSyncStore {
     for (const task of this.#database.prepare(
       "SELECT provider, thread_id FROM task_read_model_tasks",
     ).all()) {
-      this.#writeSearchHistory({ provider: task.provider, threadId: task.thread_id }, this.#readHistory({
-        provider: task.provider,
-        threadId: task.thread_id,
-      }));
+      const binding = { provider: task.provider, threadId: task.thread_id };
+      this.#reindexStoredHistory(binding, this.#readHistory(binding));
     }
   }
 
@@ -3481,13 +3492,15 @@ export class LocalTaskSyncStore {
     return { total, messageTotal, start, end, items };
   }
 
-  #restoreIndexedResultText(items) {
+  #restoreIndexedResultText(items, previousHistory) {
     const read = this.#database.prepare(`
       SELECT item_id, message_text FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND role = 'agent'
         AND source = 'history'
     `);
     for (const { provider, threadId, turn } of items) {
+      const previous = previousHistory?.get(turn.id);
+      if (previousHistory && !previous) continue;
       const agentMessages = turn.messages.filter(message => message.role === "agent");
       if (turn.answer.length !== STORED_HISTORY_ANSWER_CHARS
         && !agentMessages.some(message => message.text.length === STORED_HISTORY_ANSWER_CHARS)) continue;
@@ -3496,7 +3509,8 @@ export class LocalTaskSyncStore {
         if (!sources.has(row.item_id)) sources.set(row.item_id, row.message_text);
         else if (sources.get(row.item_id) !== row.message_text) sources.set(row.item_id, null);
       }
-      const completeText = (prefix, itemId) => {
+      const completeText = (prefix, itemId, previousText) => {
+        if (previousHistory && prefix !== previousText) return prefix;
         const text = sources.get(itemId);
         // The history writer indexes the full answer and stores this exact
         // projection in the same transaction. A journal copy can be older.
@@ -3504,9 +3518,11 @@ export class LocalTaskSyncStore {
           && text?.length > STORED_HISTORY_ANSWER_CHARS && text.includes('"hub-result"')
           && cleanText(text, STORED_HISTORY_ANSWER_CHARS) === prefix ? text : prefix;
       };
-      turn.answer = completeText(turn.answer, `${turn.id}:answer`);
+      turn.answer = completeText(turn.answer, `${turn.id}:answer`, previous?.answer);
+      const previousMessages = previous && new Map(previous.messages.filter(message => message.role === "agent")
+        .map(message => [message.itemId, message.text]));
       for (const message of agentMessages) {
-        message.text = completeText(message.text, message.itemId);
+        message.text = completeText(message.text, message.itemId, previousMessages?.get(message.itemId));
       }
     }
   }

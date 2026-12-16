@@ -126,6 +126,54 @@ test("result history excludes older journal links when the current answer has no
   assert.deepEqual((await history({ ...params, resultSources: true })).items, []);
 });
 
+test("reopening a stored archive preserves a full result until its actual answer changes", async t => {
+  const current = legacyTurn("archive-result");
+  current.messages.pop();
+  current.answer = "x".repeat(41_016) + '\n\n[Новый файл](/D:/new.txt "hub-result")';
+  const f = await fixture(t, [[task, [current]]], []);
+  const journal = new JournalDatabase(f.options.databaseFile);
+  try {
+    await journal.upsertRecords([{
+      ...task, taskThreadId: task.threadId, turnId: current.id, projectRoot: "D:/repo",
+      status: "completed", startedAt: current.startedAt, completedAt: current.startedAt, body: current.answer,
+    }]);
+  } finally {
+    await journal.close();
+  }
+  const binding = { ...task, streamId: "result-stream" };
+  const openHistory = () => {
+    const projection = createDesktopHistoryProjection({ taskSyncStore: f.store });
+    return createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => null },
+      catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+      historyReader: {
+        readPage: projection.readHistoryPage, readTurn: projection.readExactHistoryTurn,
+        indexedResultSource: projection.readIndexedResultSource,
+      },
+      runs: { forTask: () => null },
+      historyMerger: { mergeActive() {}, mergeCompleted() {} },
+      responseBudget: { fit: payload => payload },
+    });
+  };
+  await f.reopen();
+  const params = { ...binding, includeActive: false };
+  const repaired = await openHistory()(params);
+  const cappedAnswer = current.answer.slice(0, 40_000);
+  assert.equal(repaired.items[0].completedAt, current.startedAt, "the archive repair must run");
+  assert.equal(repaired.items[0].answer, cappedAnswer);
+  const results = await openHistory()({ ...params, resultSources: true });
+  assert.equal(results.items.length, 1);
+  assert.equal(results.items[0].answer, current.answer);
+  const source = { turnId: current.id, itemId: `${current.id}:answer`, offset: 40_000,
+    sha256: results.items[0].resultAnswerText.sha256 };
+  assert.equal((await openHistory()({ ...params, resultSource: source })).text, current.answer.slice(40_000));
+
+  await f.store.recordHistory(task, [{ ...current, answer: cappedAnswer }]);
+  await f.reopen();
+  assert.deepEqual((await openHistory()({ ...params, resultSources: true })).items, []);
+  await assert.rejects(() => openHistory()({ ...params, resultSource: source }), /Исходный ответ изменился/u);
+});
+
 function legacyTurn(id, minute = "00") {
   return {
     id,
