@@ -289,8 +289,18 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     return true;
   }
 
+  async function manualStatus() {
+    for (const backup of backups) {
+      if (!versionPattern.test(backup?.version)) continue;
+      if ((await lstat(path.join(rootFor(backup), backup.version, "claude.exe")).catch(() => null))?.isFile()) {
+        return { activeVersion: active?.version, previousVersion: backup.version };
+      }
+    }
+    return { activeVersion: active?.version };
+  }
+
   return {
-    restore, tick, invocation, checkManual, prepareManual, applyManual,
+    restore, tick, invocation, manualStatus, checkManual, prepareManual, applyManual,
     diagnostics: () => ({ status, activeVersion: active?.version, candidateVersion: prepared?.version,
       previousVersion: backups[0]?.version }),
   };

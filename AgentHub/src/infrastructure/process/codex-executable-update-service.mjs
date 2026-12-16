@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { isCodexBundleSignatureRejectionMessage, sameCodexBundleIdentity, validCodexBundle } from "./codex-executable-bundle.mjs";
@@ -740,7 +740,14 @@ export class CodexExecutableUpdateService {
 
   async manualStatus() {
     await this.#load();
-    return { activeVersion: this.#state.lastKnownGood?.version, previousVersion: this.#state.backups[0]?.version,
+    let previousVersion;
+    for (const backup of this.#state.backups) {
+      if ((await lstat(backup.path).catch(() => null))?.isFile()) {
+        previousVersion = backup.version;
+        break;
+      }
+    }
+    return { activeVersion: this.#state.lastKnownGood?.version, previousVersion,
       needsReplacement: this.#state.status === "recorded-unavailable" };
   }
 

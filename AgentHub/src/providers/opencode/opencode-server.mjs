@@ -373,8 +373,13 @@ export class OpenCodeServer {
 
   async manualUpdateStatus() {
     const selection = this.#managedSelection ?? await this.#readManagedSelection();
-    return { activeVersion: selection?.version ?? OPEN_CODE_MANAGED_RELEASE.version,
-      previousVersion: selection?.backups?.[0]?.version };
+    const activeVersion = selection?.version ?? OPEN_CODE_MANAGED_RELEASE.version;
+    for (const backup of selection?.backups ?? []) {
+      if (!/^2\.\d+\.\d+$/u.test(backup?.version)) continue;
+      const file = path.resolve(this.config.managedDirectory, managedOpenCodeExecutable(backup));
+      if ((await lstat(file).catch(() => null))?.isFile()) return { activeVersion, previousVersion: backup.version };
+    }
+    return { activeVersion };
   }
 
   async checkManualUpdate(signal) {

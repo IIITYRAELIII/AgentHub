@@ -9,7 +9,8 @@ test("Accounts offers independent CLI checks, install and restore with a timed c
   const calls = [];
   const states = Object.fromEntries(["codex", "claude", "opencode"].map(provider => [provider, { supported: true }]));
   const data = snapshot();
-  data.openCodeCredentialsAvailable = true;
+  data.ownerAccess = true;
+  data.settings.openCodeEnabled = true;
   data.server = { process: { status: "running", version: "fixture" },
     accounts: [{ provider: "codex", status: "idle" }, { provider: "claude", status: "idle" }] };
   const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot: data,
@@ -34,7 +35,6 @@ test("Accounts offers independent CLI checks, install and restore with a timed c
       await route.fulfill({ json: { ok: true, result: { ...state, remainingMs: 15_000 } } });
     }),
   });
-  await page.evaluate(() => window.AgentHub.setOpenCodeAvailable(true, true));
   await page.locator('[data-view-button="server"]').click();
   const accounts = page.locator("[aria-labelledby=server-accounts-title]");
   const account = name => accounts.locator(".server-component").filter({ has: page.getByText(name, { exact: true }) });
