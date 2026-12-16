@@ -165,10 +165,26 @@ test("context tab moves the editors and saves shared, inherited and direct rules
   await view.getByLabel("Собственные правила").fill("Правило папки");
   await view.locator("[data-context-own]").getByRole("button", { name: "Сохранить" }).click();
   await view.getByText("Сохранено.", { exact: true }).waitFor();
-  await view.getByRole("button", { name: "Правило для подключения" }).click();
-  await desktop.page.getByRole("option", { name: "Формат отчёта" }).click();
-  await view.getByRole("button", { name: "Подключить", exact: true }).click();
-  await view.locator("[data-context-links]").getByRole("button", { name: "Формат отчёта", exact: true }).waitFor();
+  const ruleSwitch = view.locator("[data-context-links]").getByRole("switch", { name: "Формат отчёта", exact: true });
+  await ruleSwitch.waitFor();
+  assert.equal(await ruleSwitch.isChecked(), false);
+  assert.equal(await view.getByRole("button", { name: "Правило для подключения" }).count(), 0);
+  const saveRule = handlers["save-context-rules"];
+  handlers["save-context-rules"] = params => {
+    if (params.kind === "link" && params.ruleId === ruleId) {
+      handlers["save-context-rules"] = saveRule;
+      throw new Error("Проверка: связь не сохранена");
+    }
+    return saveRule(params);
+  };
+  const ruleTrack = ruleSwitch.locator("..").locator(".switch-track");
+  await ruleTrack.click();
+  await view.getByText("Проверка: связь не сохранена", { exact: true }).waitFor();
+  assert.equal(await ruleSwitch.isChecked(), false);
+  assert.deepEqual(desktop.errors.splice(0), ["Failed to load resource: the server responded with a status of 400 (Bad Request)"]);
+  await ruleTrack.click();
+  await view.getByText("Сохранено.", { exact: true }).waitFor();
+  assert.equal(await ruleSwitch.isChecked(), true);
   assert.equal(store.contextRuleTarget({ scopeType: "folder", scopeId: folder.id }).target.links[0].id, ruleId);
   await view.getByLabel("Найти объект").fill("Обсуждение");
   await view.locator("[data-context-targets]").getByRole("button", { name: /Обсуждение/u }).click();
@@ -176,7 +192,9 @@ test("context tab moves the editors and saves shared, inherited and direct rules
   await workspaceBranch.getByRole("button", { name: "Развернуть Внедрение" }).click();
   await view.locator("[data-context-inherited] summary").filter({ hasText: "Папка · Клиенты" }).click();
   await view.getByText("Правило папки", { exact: true }).waitFor();
-  assert.equal(await view.locator("[data-context-links]").getByText("Формат отчёта").count(), 0);
+  assert.equal(await ruleSwitch.count(), 1);
+  assert.equal(await ruleSwitch.isChecked(), true);
+  assert.equal(await ruleSwitch.isDisabled(), true);
   await view.getByLabel("Собственные правила").fill("Прямое правило потока");
   await view.locator("[data-context-own]").getByRole("button", { name: "Сохранить" }).click();
   await view.getByText("Сохранено.", { exact: true }).waitFor();
@@ -330,7 +348,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await page.locator('[data-view-button="context"]').click();
   const tree = view.locator("[data-context-targets]");
   await tree.getByRole("button", { name: "Клиенты Папка" }).click();
-  const checks = view.locator("[data-context-policies]");
+  const checks = view.locator("[data-context-links]");
   for (const name of ["Релизный процесс", "Авто-ревью"]) {
     await checks.getByText(name, { exact: true }).click();
     await view.getByText("Сохранено.", { exact: true }).waitFor();
