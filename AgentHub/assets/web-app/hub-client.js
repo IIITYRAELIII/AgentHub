@@ -8567,8 +8567,9 @@ window.AgentHubProviderCliUpdates = (provider) => {
       installing: "Устанавливаем…", waiting: "Ждём завершения ходов…",
     })[phase] ?? "Проверить обновления...";
     primary.disabled = submitting || busyPhases.has(phase) || phase === "current";
+    previous.hidden = !previousVersion;
     previous.disabled = submitting || busyPhases.has(phase) || !previousVersion;
-    previous.textContent = previousVersion ? `Откатиться к ${previousVersion}` : "Откатиться";
+    previous.textContent = previousVersion ? `Откатиться к ${previousVersion}` : "";
     notice.textContent = state.error ?? "";
     notice.hidden = !notice.textContent;
     clearTimeout(timer);
