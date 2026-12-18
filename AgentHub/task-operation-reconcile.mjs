@@ -10,6 +10,7 @@ import { createPersistenceMutationCapabilities } from "./src/composition/persist
 import { loadConfig } from "./src/infrastructure/filesystem/config.mjs";
 import { TaskIntegrationGitService } from "./src/infrastructure/filesystem/task-integration-git.mjs";
 import { TaskGitWorkspaceService } from "./src/infrastructure/filesystem/task-git-workspace.mjs";
+import { integrationVariableAdvisory } from "./src/infrastructure/filesystem/integration-variable-advisory.mjs";
 import { readPublicationState } from "./src/infrastructure/persistence/publication-state.mjs";
 import { openTaskOperationReconciliationStores } from "./src/interfaces/cli/task-operation-reconciliation-runtime.mjs";
 
@@ -86,6 +87,7 @@ try {
     readPublicationState,
   });
   const taskLifecycle = new TaskLifecycleService({
+    integrationVariableAdvisory,
     taskBoard,
     workspaceCatalog: workspaceCatalogStore,
     taskGitWorkspaces,

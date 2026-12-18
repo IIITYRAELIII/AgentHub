@@ -1,5 +1,25 @@
 # REL-001 — Task Git integration
 
+## Nonblocking integration variable advisory (HUB-354)
+
+Ordinary dev/Test and prepared PreRelease/Await return a bounded
+`integrationAdvisory` to the executor and retain it in the same canonical
+lifecycle outcome `evidence.response`. It compares the immutable target before
+and after the operation, analyzing complete changed JavaScript files and reporting
+new unresolved uses in successfully compared files. Integrate uses the native
+dev journal boundary. Accept uses the previous PreRelease ref, or the selected
+published target for the first preparation. Exact Task, original operation,
+stage, before and after commit/tree accompany relative file/line/identifier
+diagnostics. See ADR-0354.
+
+Warnings direct the executor to inspect the source Task and coordinate a removed
+or renamed declaration with its owner. They neither veto integration nor require
+ACK, Blocked, automatic restoration, automatic messaging or release validation.
+Unavailable/partial diagnostics remain explicit and preserve the primary result
+or error. Existing native history, leases, source fences, Task CAS, acceptance,
+UNKNOWN readback and original receipt rules remain authoritative. This advisory
+is not a publication prerequisite or evidence that the code is correct.
+
 ## Shared Git PreRelease (ADR-HUB-592)
 
 The Release Manager can preview and confirm a one-time migration of the actual

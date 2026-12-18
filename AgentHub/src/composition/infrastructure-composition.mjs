@@ -14,6 +14,7 @@ import { CodexEmbeddedBrowser } from "../providers/codex/codex-embedded-browser.
 import { chromiumWindowClient } from "../infrastructure/process/chromium-window-owner.mjs";
 import { measureTaskOperation } from "../infrastructure/process/task-operation-timing.mjs";
 import { TaskLifecycleService } from "../application/task-lifecycle-service.mjs";
+import { integrationVariableAdvisory } from "../infrastructure/filesystem/integration-variable-advisory.mjs";
 import { McpAdmissionCoordinator } from "../application/mcp-admission-coordinator.mjs";
 import { TurnEndNotificationRegistry } from "../application/turn-end-notifications.mjs";
 import { createWorkLogUsageStore } from "../application/work-log-usage-store.mjs";
@@ -486,6 +487,7 @@ export async function createHubInfrastructure({
     readPublicationState,
   });
   const taskLifecycle = new TaskLifecycleService({
+    integrationVariableAdvisory,
     taskBoard,
     workspaceCatalog: workspaceCatalogStore,
     taskGitWorkspaces,
