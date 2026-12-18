@@ -9,8 +9,11 @@ export function createProviderExecutableUpdateComposition({
 
   async function status(provider) {
     const state = providers.get(provider);
-    const supported = state && (await state.owner.supported?.()) !== false;
-    if (!supported) return { supported: false };
+    if (!state) return { supported: false };
+    if ((await state.owner.supported?.()) === false) {
+      const { activeVersion } = await state.owner.status();
+      return { supported: false, ...(activeVersion && { activeVersion }) };
+    }
     if (state.phase === "current" && now() >= state.until) state.phase = "idle";
     const { activeVersion, previousVersion } = await state.owner.status();
     return { supported: true, phase: state.phase, version: state.release?.version, activeVersion,

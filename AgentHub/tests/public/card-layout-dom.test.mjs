@@ -742,6 +742,9 @@ test("Server account cards show live identity and preserve login controls at des
       await cards.getByText(email, { exact: true }).waitFor({ state: "visible" });
       assert.equal(await cards.getByText("Вход не запускался", { exact: true }).count(), 0);
       await cards.getByText("Не выполнен вход", { exact: true }).waitFor({ state: "visible" });
+      const claude = cards.locator('[data-provider-account="claude"]');
+      assert.equal(await claude.getByRole("button", { name: "Отменить", exact: true }).isVisible(), false);
+      await claude.locator("summary").click();
       await cards.getByText("Ожидает входа в браузере", { exact: true }).waitFor({ state: "visible" });
       assert.equal(await cards.getByRole("button", { name: "Отменить", exact: true }).isVisible(), true);
       const fits = await cards.evaluate((host) => [...host.querySelectorAll(".server-account")].every((card) => card.scrollWidth <= card.clientWidth + 1));

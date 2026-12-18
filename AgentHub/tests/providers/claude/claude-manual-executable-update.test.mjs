@@ -36,6 +36,11 @@ test("Claude manual installation checks metadata, retains two verified versions 
   };
   const updater = createClaudeExecutableUpdates(ports);
   await updater.restore();
+  assert.deepEqual(await updater.manualStatus(installed), { activeVersion: "2.1.1" });
+  const probe = path.join(vendor, "version.cjs");
+  await writeFile(probe, 'console.log("2.1.1 (Claude Code)")');
+  assert.deepEqual(await updater.manualStatus({ command: process.execPath, prefixArgs: [probe] }),
+    { activeVersion: "2.1.1" });
   assert.deepEqual(downloads, []);
   for (const version of ["2.1.2", "2.1.3", "2.1.4"]) {
     latest = version;
@@ -61,6 +66,7 @@ test("Claude manual installation checks metadata, retains two verified versions 
   const reopened = createClaudeExecutableUpdates(ports);
   await reopened.restore();
   assert.equal(reopened.invocation().version, "2.1.4");
+  assert.deepEqual(await reopened.manualStatus(installed), { activeVersion: "2.1.4", previousVersion: "2.1.3" });
   const count = downloads.length;
   const backup = await reopened.prepareManual(null, { ...options, previous: true });
   assert.equal(await reopened.applyManual(backup, { ...options, isIdle: () => true }), true);

@@ -799,6 +799,9 @@ export class CodexExecutableUpdateService {
 
   async manualStatus() {
     await this.#load();
+    const lastKnownGood = this.#state.lastKnownGood;
+    const activeVersion = !this.requestedExecutable || sameIdentity(this.#selection, lastKnownGood)
+      ? lastKnownGood?.version : undefined;
     let previousVersion;
     for (const backup of this.#state.backups) {
       if ((await lstat(backup.path).catch(() => null))?.isFile()) {
@@ -806,7 +809,7 @@ export class CodexExecutableUpdateService {
         break;
       }
     }
-    return { activeVersion: this.#state.lastKnownGood?.version, previousVersion,
+    return { activeVersion, previousVersion,
       needsReplacement: this.#state.status === "recorded-unavailable" };
   }
 

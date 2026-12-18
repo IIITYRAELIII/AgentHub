@@ -8547,7 +8547,8 @@ window.AgentHubProviderCliUpdates = (provider) => {
     button.type = "button";
     button.className = "chip-button";
   }
-  previous.textContent = "Установить предыдущую";
+  const activeVersion = document.createElement("span");
+  activeVersion.textContent = " - —";
   const notice = document.createElement("small");
   notice.setAttribute("role", "status");
   panel.append(primary, previous, notice);
@@ -8559,15 +8560,17 @@ window.AgentHubProviderCliUpdates = (provider) => {
 
   function render() {
     panel.hidden = !state.supported;
-    const { phase, version, previousVersion } = state;
+    const { phase, version, previousVersion, activeVersion: installed } = state;
+    activeVersion.textContent = ` - ${installed || "—"}`;
     primary.textContent = ({
-      available: "Установить", current: "Обновления нет", checking: "Проверяем…",
+      available: `Установить ${version ?? ""}`.trimEnd(), current: "Обновления нет", checking: "Проверяем…",
       installing: "Устанавливаем…", waiting: "Ждём завершения ходов…",
     })[phase] ?? "Проверить обновления...";
     primary.disabled = submitting || busyPhases.has(phase) || phase === "current";
     previous.disabled = submitting || busyPhases.has(phase) || !previousVersion;
-    previous.title = previousVersion ? `Версия ${previousVersion}` : "";
-    notice.textContent = state.error ?? (phase === "available" ? `Доступна версия ${version}` : "");
+    previous.textContent = previousVersion ? `Откатиться к ${previousVersion}` : "Откатиться";
+    notice.textContent = state.error ?? "";
+    notice.hidden = !notice.textContent;
     clearTimeout(timer);
     timer = null;
     if (submitting) return;
@@ -8605,9 +8608,10 @@ window.AgentHubProviderCliUpdates = (provider) => {
 
   primary.addEventListener("click", () => void submit(state.phase === "available" ? "install" : "check"));
   previous.addEventListener("click", () => void submit("previous"));
-  cliUpdatePanels.set(provider, panel);
+  const controls = { actions: panel, activeVersion };
+  cliUpdatePanels.set(provider, controls);
   void refresh();
-  return panel;
+  return controls;
 };
 
 function applyProviderLoginReply(result) {

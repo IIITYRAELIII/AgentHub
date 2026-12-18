@@ -15211,8 +15211,54 @@ html[data-view="server"] .server-view {
   margin-top: 0.3rem;
 }
 
-.server-account .server-component-status {
-  overflow-wrap: anywhere;
+.server-account {
+  display: block;
+}
+
+.server-account-summary {
+  cursor: pointer;
+  display: grid;
+  gap: 0.22rem;
+  list-style: none;
+  padding-inline-end: 1.26rem;
+  position: relative;
+}
+
+.server-account-summary::-webkit-details-marker {
+  display: none;
+}
+
+.server-account-summary::after {
+  background: var(--text-faint);
+  content: "";
+  height: 0.72rem;
+  inset-inline-end: 0;
+  mask: var(--ph-mask-caret-right) center / contain no-repeat;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%) rotate(90deg);
+  width: 0.72rem;
+}
+
+.server-account[open] > .server-account-summary::after {
+  transform: translateY(-50%) rotate(-90deg);
+}
+
+.server-account-summary > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-account-body {
+  display: grid;
+  gap: 0.22rem;
+  margin-top: 0.25rem;
+  min-width: 0;
+}
+
+.server-account-body > .chip-button {
+  justify-self: start;
 }
 
 .server-accounts-grid,

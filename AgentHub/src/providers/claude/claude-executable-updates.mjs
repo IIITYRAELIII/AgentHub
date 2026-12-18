@@ -89,6 +89,7 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
   let failedVersion;
   let nextCheck = 0;
   let status = "installed";
+  let displayedVersion;
   const invocation = () => active && ({
     command: path.join(rootFor(active), active.version, "claude.exe"), prefixArgs: [], version: active.version, source: "managed",
   });
@@ -289,14 +290,24 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     return true;
   }
 
-  async function manualStatus() {
+  async function manualStatus(installed) {
+    let version = active?.version ?? installed?.version;
+    if (!version && installed?.command) {
+      const key = JSON.stringify([installed.command, installed.prefixArgs]);
+      if (displayedVersion?.key !== key || Date.now() >= displayedVersion.until) {
+        displayedVersion = { key, until: Date.now() + 30_000,
+          result: installedVersion(installed).catch(() => undefined) };
+      }
+      const observed = await displayedVersion.result;
+      version = active?.version ?? observed;
+    }
     for (const backup of backups) {
       if (!versionPattern.test(backup?.version)) continue;
       if ((await lstat(path.join(rootFor(backup), backup.version, "claude.exe")).catch(() => null))?.isFile()) {
-        return { activeVersion: active?.version, previousVersion: backup.version };
+        return { activeVersion: version, previousVersion: backup.version };
       }
     }
-    return { activeVersion: active?.version };
+    return { activeVersion: version };
   }
 
   return {
