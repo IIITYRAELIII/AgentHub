@@ -78,6 +78,19 @@ function intentionallyPaused(item) {
   ].includes(String(item?.waitReason ?? "")));
 }
 
+function deferredFifoEligible(item, pending, runnableOnly) {
+  if (pending && item.laneReleased === true) return false;
+  return !runnableOnly || (!item.composerTransfer?.token
+    && (pending || !intentionallyPaused(item) || Boolean(item.dispatchingAt)));
+}
+
+function deferredFifoOrder(item) {
+  const order = Number(item.queueOrder);
+  if (Number.isFinite(order)) return order;
+  const createdAt = Date.parse(String(item.createdAt ?? ""));
+  return Number.isFinite(createdAt) ? createdAt : Number.POSITIVE_INFINITY;
+}
+
 function restoreWaitState(item, previous) {
   const manualPaused = item.manualPaused === true;
   for (const key of Reflect.ownKeys(item)) delete item[key];
@@ -1032,6 +1045,23 @@ export class DeferredInputController {
     return this.laneKey(item);
   }
 
+  queuedBehindPending(items) {
+    const blocked = new Set();
+    if (!items.length || !this.pendingInputs.size) return blocked;
+    const oldestPendingByLane = new Map();
+    for (const candidate of this.pendingInputs.values()) {
+      if (!deferredFifoEligible(candidate, true, true)) continue;
+      const lane = this.taskKey(candidate);
+      const order = deferredFifoOrder(candidate);
+      oldestPendingByLane.set(lane, Math.min(oldestPendingByLane.get(lane) ?? Infinity, order));
+    }
+    for (const item of items) {
+      // Pending entries precede queued entries on a tied FIFO order.
+      if (oldestPendingByLane.get(this.taskKey(item)) <= deferredFifoOrder(item)) blocked.add(item.id);
+    }
+    return blocked;
+  }
+
   oldestForTask(item, { includePending = false, runnableOnly = false, streamMessagesOnly = false } = {}) {
     const key = this.taskKey(item);
     let oldest = null;
@@ -1041,15 +1071,9 @@ export class DeferredInputController {
       : this.queuedInputs.values();
     for (const candidate of candidates) {
       if (streamMessagesOnly && !streamMessage(candidate)) continue;
-      if (this.pendingInputs.has(candidate.id) && candidate.laneReleased === true) continue;
+      if (!deferredFifoEligible(candidate, this.pendingInputs.has(candidate.id), runnableOnly)) continue;
       if (this.taskKey(candidate) !== key) continue;
-      if (runnableOnly && (candidate.composerTransfer?.token
-        || (this.queuedInputs.has(candidate.id) && intentionallyPaused(candidate) && !candidate.dispatchingAt))) continue;
-      const order = Number(candidate.queueOrder);
-      const parsed = Date.parse(String(candidate.createdAt ?? ""));
-      const candidateAt = Number.isFinite(order)
-        ? order
-        : Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+      const candidateAt = deferredFifoOrder(candidate);
       if (!oldest || candidateAt < oldestAt) {
         oldest = candidate;
         oldestAt = candidateAt;

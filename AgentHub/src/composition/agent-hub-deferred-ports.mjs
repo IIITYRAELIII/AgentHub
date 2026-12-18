@@ -59,7 +59,7 @@ export function createAgentHubDeferredPorts() {
     "forgetDesktopControl",
   ]);
   const deferredInput = createDeferredCompositionPort("deferred input controller", [
-    "isProcessing", "cancelSchedule", "scheduleNextForTask", "wakeAll",
+    "isProcessing", "cancelSchedule", "scheduleNextForTask", "wakeAll", "queuedBehindPending",
   ]);
   const bootstrap = createDeferredCompositionPort("Agent Hub bootstrap", [
     "desktopControlServer",
@@ -142,6 +142,7 @@ export function createAgentHubDeferredPorts() {
       cancelDeferredInputSchedule: deferredInput.api.cancelSchedule,
       scheduleNextDeferredInput: deferredInput.api.scheduleNextForTask,
       wakeDeferredInputs: deferredInput.api.wakeAll,
+      queuedBehindPending: deferredInput.api.queuedBehindPending,
       desktopControlServer: bootstrap.api.desktopControlServer,
       ...runtimeFacades.api,
       ...statePersistence.api,

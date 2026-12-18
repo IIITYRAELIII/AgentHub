@@ -1012,6 +1012,9 @@ export function createDesktopSnapshotFactory({
       : claudeReasoningLabels;
     const activeCount = taskSnapshots.filter((item) => item.running).length;
     const queuedInputs = deferred.queuedValues().filter((item) => !background?.(item));
+    const legacyIdleIntake = (item) => item.conflictKind === "message-intake"
+      && !item.waitReason && !item.dispatchingAt;
+    const waitingBehindPending = deferred.queuedBehindPending?.(queuedInputs.filter(legacyIdleIntake));
     const queuedLaneCounts = new Map();
     for (const item of queuedInputs) {
       const lane = taskOccupancyIdentity(item)?.key;
@@ -1019,7 +1022,8 @@ export function createDesktopSnapshotFactory({
     }
     // Older intake rows may have recorded the idle reason despite same-lane work.
     const legacyIntakeHasBacklog = (item) => {
-      if (item.conflictKind !== "message-intake" || item.waitReason || item.dispatchingAt) return false;
+      if (!legacyIdleIntake(item)) return false;
+      if (waitingBehindPending?.has(item.id)) return true;
       const lane = taskOccupancyIdentity(item)?.key;
       if (!lane) return false;
       if (queuedLaneCounts.get(lane) > 1) return true;

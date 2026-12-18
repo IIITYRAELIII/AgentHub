@@ -95,6 +95,7 @@ export function createDesktopShellComposition({
     updateDeferredMessage,
     scheduleNextDeferredInput,
     wakeDeferredInputs,
+    queuedBehindPending,
     startTurn,
     launchTurn,
     runTaskTitle,
@@ -298,6 +299,7 @@ export function createDesktopShellComposition({
       mergeCatalog: mergeTaskCatalog,
       pendingValues: () => [...pendingInputs.values()],
       queuedValues: () => [...queuedInputs.values()],
+      queuedBehindPending,
       describeAttachments: desktopAttachmentDescriptors,
       receiptForMessage: (identity) => runtimeStateStore.projectMessageReceipt(desktopMessageReceipts.get(identity)),
       receiptForCommand: (clientUserMessageId) => {
