@@ -918,7 +918,6 @@ html[data-view="chat"][data-surface][data-theme] {
   max-inline-size: calc(100% - 24px);
   min-inline-size: 0;
   position: relative;
-  text-align: end;
   z-index: 5;
 }
 
@@ -936,10 +935,12 @@ html[data-view="chat"][data-surface][data-theme] {
   border: 0;
   color: var(--text-soft);
   cursor: pointer;
+  display: block;
   font: inherit;
   font-size: 0.72rem;
   isolation: isolate;
   line-height: 1.2;
+  margin-inline-start: auto;
   min-block-size: 1.4rem;
   min-inline-size: 7rem;
   padding: 0.2rem 1.2rem;
@@ -971,7 +972,6 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .chat-pane[data-chat-results-open] > .chat-results > .chat-results-toggle {
-  display: block;
   margin-inline: auto;
 }
 
