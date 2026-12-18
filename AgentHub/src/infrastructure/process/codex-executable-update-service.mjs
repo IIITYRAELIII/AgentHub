@@ -767,6 +767,7 @@ export class CodexExecutableUpdateService {
 
   async manualStatus() {
     await this.#load();
+    const activeVersion = this.#selection?.source === "manual-override" ? undefined : this.#state.lastKnownGood?.version;
     let previousVersion;
     for (const backup of this.#state.backups) {
       if ((await lstat(backup.path).catch(() => null))?.isFile()) {
@@ -774,7 +775,7 @@ export class CodexExecutableUpdateService {
         break;
       }
     }
-    return { activeVersion: this.#state.lastKnownGood?.version, previousVersion,
+    return { activeVersion, previousVersion,
       needsReplacement: this.#state.status === "recorded-unavailable" };
   }
 

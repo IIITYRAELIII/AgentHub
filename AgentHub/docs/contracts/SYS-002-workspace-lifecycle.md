@@ -203,8 +203,10 @@ See [ADR-HUB-121](../decisions/ADR-HUB-121-workspace-folder-catalog.md).
 
 The Codex, Claude and OpenCode account cards open collapsed. Their summaries
 show the provider, the current CLI version when known, and the current account
-or saved API provider names. Login, configuration and CLI actions are available
-when the card is expanded. An account snapshot preserves its expanded state.
+or saved API provider names. Version display is independent of permission to
+update the CLI. Login, configuration and eligible CLI actions are available
+when the card is expanded. An account snapshot preserves its expanded state
+and keyboard focus on the summary.
 
 Sign-in replies carry the initiating attempt and allowlisted account display.
 The client updates account cards before opening the initiation URL and

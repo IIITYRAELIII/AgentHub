@@ -65,6 +65,18 @@ for (const provider of ["codex", "claude", "opencode"]) {
   });
 }
 
+test("the pinned Codex version is available without permission to update or restore", async () => {
+  const updates = createProviderExecutableUpdateComposition({
+    owners: { codex: {
+      supported: () => false,
+      status: () => ({ activeVersion: "0.177.4", previousVersion: "0.177.3" }),
+    } },
+  });
+  assert.deepEqual(await updates.status("codex"), { supported: false, activeVersion: "0.177.4" });
+  await assert.rejects(updates.start("codex", "check"), /недоступно/u);
+  await assert.rejects(updates.start("codex", "previous"), /недоступно/u);
+});
+
 test("shutdown during an explicitly requested check cannot start an install", async () => {
   const response = Promise.withResolvers();
   const updates = createProviderExecutableUpdateComposition({

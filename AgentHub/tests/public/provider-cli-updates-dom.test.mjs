@@ -78,9 +78,11 @@ test("Accounts offers independent CLI checks, install and restore with a timed c
   await check(openCode).click();
   await openCode.getByRole("button", { name: "Установить 2.9.1", exact: true }).waitFor();
   assert.equal(await accounts.getByText(/Доступна версия/u).count(), 0);
+  await summary(codex).focus();
   await page.evaluate(() => window.AgentHub.setServerStatus({
     accounts: [{ provider: "codex", status: "pending" }, { provider: "claude", status: "succeeded" }],
   }));
+  assert.equal(await summary(codex).evaluate(node => document.activeElement === node), true);
   await claude.getByRole("button", { name: "Войти", exact: true }).waitFor();
   await summary(openCode).click();
   assert.equal(await openCode.getByRole("button", { name: "Установить 2.9.1", exact: true }).isVisible(), false);
@@ -96,4 +98,27 @@ test("Accounts offers independent CLI checks, install and restore with a timed c
     { provider: "opencode", operation: "check", version: undefined },
   ]);
   assert.deepEqual(errors, []);
+});
+
+test("a pinned Codex version is visible with its update actions unavailable", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const data = snapshot();
+  data.ownerAccess = true;
+  data.server = { accounts: [{ provider: "codex", status: "idle" }] };
+  await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot: data,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      if (route.request().postDataJSON().action !== "provider-cli-update-status") return route.fallback();
+      return route.fulfill({ json: { ok: true, result: { supported: false, activeVersion: "0.177.4" } } });
+    }),
+  });
+  await page.locator('[data-view-button="server"]').click();
+  const card = page.locator('[data-provider-account="codex"]');
+  const summary = card.locator("summary");
+  await summary.getByText("Codex - 0.177.4", { exact: true }).waitFor();
+  await summary.press("Space");
+  await card.getByRole("button", { name: "Войти", exact: true }).waitFor();
+  assert.equal(await card.getByRole("button", { name: "Проверить обновления...", exact: true }).isVisible(), false);
+  assert.equal(await card.getByRole("button", { name: "Откатиться", exact: true }).isVisible(), false);
 });

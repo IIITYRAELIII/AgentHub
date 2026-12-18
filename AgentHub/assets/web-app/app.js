@@ -14409,6 +14409,7 @@ function renderServerAccounts(accounts) {
   if (key === providerLoginRenderKey && serverAccounts.childElementCount) return;
   providerLoginRenderKey = key;
   const expanded = new Set([...serverAccounts.querySelectorAll("details[open]")].map(card => card.dataset.providerAccount));
+  const focused = serverAccounts.querySelector("details > summary:focus")?.parentElement.dataset.providerAccount;
   serverAccounts.replaceChildren(...(views.length ? views.map((view) => {
     const start = el("button", { type: "button", class: "chip-button", text: view.startText });
     start.addEventListener("click", () => emit("server:provider-login", { provider: view.provider }));
@@ -14469,6 +14470,9 @@ function renderServerAccounts(accounts) {
       ]),
     ]);
   }) : [el("span", { class: "setting-empty", text: "Вход недоступен в этой версии Hub" })]));
+  if (focused) {
+    serverAccounts.querySelector(`[data-provider-account="${CSS.escape(focused)}"] > summary`)?.focus({ preventScroll: true });
+  }
 }
 
 /* Автозапуск — такая же настройка Hub, поэтому лежит первой плиткой сетки. В
