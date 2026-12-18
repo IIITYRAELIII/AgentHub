@@ -380,7 +380,7 @@ function retainReadMarker(map, key, value) {
   map.set(key, value);
 }
 const { isUserRunningProjection, projectCanonicalMessages, prependOlderHistory, retainCompleteHistoryFinals,
-  projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
+  submissionAliases, projectionState: canonicalProjectionState } = window.AgentHubMessageProjection;
 const {
   activeRunSubmissionTiming,
   activeRunMessageReceipts,
@@ -4375,14 +4375,27 @@ function firstCurrentLatestHistory(result, id) {
   });
 }
 
-function historyRegressesLatestFinal(history, incoming, priorHead, final) {
-  if (!priorHead || history.end !== history.total || history.end > priorHead.end
-    || !readMarker.finalIdentity(final)) return false;
+function historyRegressesConfirmedExchange(history, incoming, priorHead, final) {
+  if (!priorHead || history.end !== history.total || !readMarker.finalIdentity(final)) return false;
   const retained = answerTarget(priorHead.messages, final);
   if (!retained || !Number.isSafeInteger(retained.historyOrder)
     || history.start > Math.floor(retained.historyOrder / 1000)) return false;
+
   const observed = answerTarget(incoming, { ...final, revision: 0 });
-  return Number(observed?.terminalRevision || 0) < Number(final.revision);
+  if (observed?.role !== "agent" || Number(observed.terminalRevision || 0) < Number(final.revision)
+    || (retained.text?.trim() && !observed.text?.trim())) return true;
+
+  const isRoot = message => message.role === "user" && message.turnUserSlot === "root"
+    && completedConversationTurnVisible([message], final);
+  const retainedRoot = priorHead.messages.find(isRoot);
+  if (!retainedRoot) return false;
+  const retainedAliases = submissionAliases(retainedRoot);
+  return !incoming.some(message => {
+    if (!isRoot(message)) return false;
+    const aliases = submissionAliases(message);
+    if (retainedAliases.length && aliases.length) return aliases.some(alias => retainedAliases.includes(alias));
+    return !retainedRoot.itemId || identityKey(message) === identityKey(retainedRoot);
+  });
 }
 
 function applyOpened(result, options) {
@@ -4459,9 +4472,9 @@ function applyOpenedContent(result, {
   const snapshotFinalIdentity = readMarker.finalIdentity(latestFinal);
   const incoming = preparedHistory?.messages
     ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
-  // A later read can still describe a head from before the confirmed final.
-  // Keep the accepted page and its cursor until a current head replaces it.
-  if (!result.focusedTurn && !exactNavigation && historyRegressesLatestFinal(
+  // The head can grow through a live turn while the durable exchange is still
+  // incomplete in the reply. Keep the accepted page and cursor together.
+  if (!result.focusedTurn && !exactNavigation && historyRegressesConfirmedExchange(
     history, incoming, previousPage?.ranges.at(-1), latestFinal,
   )) {
     const traceId = commandTrace.objectId(result) || commandTrace.objectId(history);

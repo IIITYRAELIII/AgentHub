@@ -221,7 +221,8 @@ test("mobile maintenance preserves terminal revision across replay and reload an
     pageOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } });
 });
 
-test("automatic compaction keeps the confirmed exchange across a late head page and reopening", { timeout: 35_000 }, async () => {
+for (const lateShape of ["shorter head", "larger head without final", "same head without root"]) test(
+  `automatic compaction keeps the confirmed exchange across a late history page: ${lateShape}`, { timeout: 35_000 }, async () => {
   const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
   const time = ms => new Date(Date.parse("2026-12-18T10:08:34Z") + ms).toISOString();
   const question = entry({ clientUserMessageId: "mcp:source-request", itemId: "mcp:source-request",
@@ -231,8 +232,8 @@ test("automatic compaction keeps the confirmed exchange across a late head page 
     text: "Exact final answer\n\n" + "A completed reply to the interstream question. ".repeat(12) };
   const turn = { id: "last-user-turn", completed: true, terminalRevision: 1, startedAt: time(-46_449),
     completedAt: answer.time, messages: [question, answer] };
-  const previous = Array.from({ length: 30 }, (_, index) => {
-    const startedAt = time((index - 39) * 60_000);
+  const previous = Array.from({ length: 12 }, (_, index) => {
+    const startedAt = time((index - 21) * 60_000);
     return { id: `earlier-${index}`, completed: true, terminalRevision: 1, startedAt,
       completedAt: startedAt, messages: [
         { role: "user", itemId: `question-${index}`, text: `Earlier question ${index}`, time: startedAt },
@@ -240,10 +241,22 @@ test("automatic compaction keeps the confirmed exchange across a late head page 
           text: `Earlier answer ${index}\n\n` + "Visible history. ".repeat(24) },
       ] };
   });
-  const oldHead = { ...identity, items: previous, start: 18, end: 48, total: 48, nextBefore: 18,
-    messageTotal: 96, version: "before-terminal" };
-  const head = { ...oldHead, items: [...previous.slice(1), turn], start: 19, end: 49, total: 49,
-    nextBefore: 19, messageTotal: 98, version: "with-terminal" };
+  const oldHead = { ...identity, items: previous, start: 0, end: 12, total: 12, nextBefore: null,
+    messageTotal: 24, version: "before-terminal" };
+  const head = { ...oldHead, items: [...previous, turn], end: 13, total: 13,
+    messageTotal: 26, version: "with-terminal" };
+  const nextTurn = { id: "next-active-turn", active: true, startedAt: time(95_000),
+    messages: [{ role: "user", itemId: "next-question", text: "Next active request", time: time(95_000) }] };
+  const freshHead = { ...head, items: [...head.items, nextTurn], end: 14, total: 14,
+    messageTotal: 27, version: "after-maintenance" };
+  const lateHead = {
+    "shorter head": oldHead,
+    "larger head without final": { ...freshHead, items: [...freshHead.items.slice(0, -2),
+      { ...turn, completed: false, active: true, terminalRevision: 0, messages: [question] }, nextTurn],
+      messageTotal: 26 },
+    "same head without root": { ...head, items: [...head.items.slice(0, -1), { ...turn, messages: [answer] }],
+      messageTotal: 25 },
+  }[lateShape];
   const live = snapshot();
   Object.assign(live.tasks[0], { running: true, lastAnswerTurnId: previous.at(-1).id,
     lastAnswerAt: previous.at(-1).completedAt, run: {
@@ -295,14 +308,16 @@ test("automatic compaction keeps the confirmed exchange across a late head page 
       const rows = [...scroll.querySelectorAll("[data-chat-log] [data-message-id]")];
       const exchange = rows.filter(node => node.dataset.turnId === "last-user-turn");
       const marker = rows.find(node => node.classList.contains("msg-maintenance"));
-      return { roles: exchange.map(node => node.dataset.role),
+      return { items: exchange.map(node => [node.dataset.role, node.dataset.itemId]),
         question: bounds(exchange.find(node => node.dataset.role === "user")),
         answer: bounds(exchange.find(node => node.dataset.role === "agent")?.querySelector(".msg-body")),
         markerAfterAnswer: rows.indexOf(marker) > rows.indexOf(exchange.at(-1)) && Boolean(marker),
-        anchor: bounds(rows.find(node => node.dataset.turnId === "earlier-29" && node.dataset.role === "agent")),
+        anchor: bounds(rows.find(node => node.dataset.turnId === "earlier-11" && node.dataset.role === "agent")),
         distance: scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop };
     });
-    const expectExchange = state => assert.deepEqual(state.roles, ["user", "agent"]);
+    const expectExchange = state => assert.deepEqual(state.items, [
+      ["user", question.itemId], ["agent", answer.itemId],
+    ]);
     const expectTail = state => {
       expectExchange(state);
       assert.ok(state.question.visible && state.answer.visible && state.markerAfterAnswer, JSON.stringify(state));
@@ -332,7 +347,7 @@ test("automatic compaction keeps the confirmed exchange across a late head page 
     await publish("compaction-started", compaction);
     expectTail(await measure());
 
-    history = { ...oldHead, version: "late-head" };
+    history = { ...lateHead, version: "late-head" };
     await select(identity.streamId);
     assert.ok(lateReads > 0, "the older response must reach the history owner");
     expectTail(await measure());
@@ -343,10 +358,11 @@ test("automatic compaction keeps the confirmed exchange across a late head page 
     });
     const reading = await measure();
     assert.ok(reading.anchor.visible && reading.distance > 200);
-    history = { ...head, version: "after-maintenance" };
+    history = freshHead;
     await publish("compaction-completed", { ...compaction, status: "completed", revision: 3,
       measurementStatus: "completed", beforePercent: 84, afterPercent: 37, completedAt: time(89_596) });
     await select(identity.streamId);
+    await page.locator('[data-chat-log] [data-item-id="next-question"]').waitFor({ timeout: 5000 });
     const completed = await measure();
     expectExchange(completed);
     assert.ok(completed.markerAfterAnswer);
