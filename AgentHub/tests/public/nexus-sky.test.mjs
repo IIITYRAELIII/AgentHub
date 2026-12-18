@@ -68,8 +68,15 @@ test("Nexus Sky navigation keeps the same geometry and type on every page", asyn
       await page.setViewportSize({ width, height: 900 });
       await nav.getByRole("button", { name: "Диалоги" }).click();
       const chat = await bounds();
+      const { slack, labels } = await nav.evaluate(node => ({
+        slack: node.getBoundingClientRect().right - node.lastElementChild.getBoundingClientRect().right,
+        labels: [...node.querySelectorAll("button > span")].map(label => label.getBoundingClientRect().width),
+      }));
+      assert.ok(slack > 0 && slack < 8, `navigation fits its tabs at ${width}px`);
+      assert.ok(labels.every(labelWidth => labelWidth > 1), `tab labels are visible at ${width}px`);
+      assert.ok(chat[0][0] + chat[0][2] <= chat.at(-1)[0], `navigation fits before settings at ${width}px`);
       for (const [view, title] of [
-        ["dashboard", "Dash"], ["journal", "Log"], ["context", "Контекст"], ["statistics", "Stats"],
+        ["dashboard", "Dash"], ["journal", "Log"], ["context", "Context"], ["statistics", "Stats"],
         ["background", "Null"], ["server", "Server"], ["chat", "Chat"],
       ]) {
         await nav.locator(`[data-view-button="${view}"]`).click();

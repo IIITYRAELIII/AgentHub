@@ -602,33 +602,14 @@ h1 {
   outline-offset: 2px;
 }
 
-/* Компактная шапка зависит от ширины окна и темы. */
-@media (min-width: 860px) and (max-width: 1119px) {
-  html:not([data-surface="mobile"]) .app-header-inner {
-    padding-bottom: 0.45rem;
-    padding-top: 0.45rem;
-  }
-
+/* Сохраняем полные подписи у нижней границы desktop-раскладки. */
+@media (min-width: 860px) and (max-width: 959px) {
   html:not([data-surface="mobile"]) .view-switch {
-    --shell-tab-padding: 0.32rem 0.5rem;
-    flex: 1 1 auto;
-    min-width: 0;
+    --shell-tab-padding: 0.32rem 0.22rem;
   }
 
-  /* Gothic, Lake и Verdant используют текст вместо иконок. */
-  html:not([data-surface="mobile"]):not([data-theme="gothic"], [data-theme="lake"], [data-theme="verdant"]) .view-tab > span {
-    position: absolute;
-    inline-size: 1px;
-    block-size: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-
-  html:not([data-surface="mobile"]) .toolbar {
-    flex: 0 0 auto;
-    margin-left: 0;
-    width: auto;
+  html:not([data-surface="mobile"]) .view-tab {
+    gap: 0.22rem;
   }
 }
 
@@ -6933,7 +6914,7 @@ html[data-surface="mobile"]
   }
 
   html:not([data-surface="mobile"]) .brand-text {
-    inline-size: 5.5rem;
+    inline-size: 4.75rem;
   }
 
   html:not([data-surface="mobile"]) .view-switch {
