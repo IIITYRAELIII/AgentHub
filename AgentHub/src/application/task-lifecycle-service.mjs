@@ -39,6 +39,15 @@ export class TaskIntegrationConflictError extends Error {
   }
 }
 
+export class TaskDevResultConflictError extends Error {
+  constructor(cause) {
+    super(cause.message, { cause });
+    this.code = "TASK_DEV_RESULT_CONFLICT";
+    this.details = { conflicts: cause.conflicts, nativeConflictRoot: cause.nativeConflictRoot };
+    this.nativeConflictRoot = cause.nativeConflictRoot;
+  }
+}
+
 export class TaskAwaitIntegrationError extends Error {
   constructor(cause) {
     super(`Accept integration evidence failed; Task status was not changed: ${cause.message}`, { cause });
@@ -344,28 +353,6 @@ export class TaskLifecycleService {
       throw new TaskLifecycleNoEffectError(outcome.result.noEffect, { cause: error });
     }
     return result;
-  }
-
-  // A proven withdrawal is durable before this runs. The remaining accepted
-  // membership is recomposed so the candidate keeps matching the accepted set;
-  // a failure here never undoes the withdrawal and never reports ready.
-  async #recomposeAfterWithdrawal(workspaceId, projectRoot, lease) {
-    try {
-      const prepared = await this.releasePreflight.prepareAwaitSet({
-        workspaceId,
-        fallbackProjectRoots: projectRoot ? [projectRoot] : [],
-        preserveFrozen: true,
-        lease,
-      });
-      return { ...prepared, status: "ready" };
-    } catch (error) {
-      return {
-        status: "blocked",
-        reason: `Accepted result returned for rework; remaining Await set requires explicit preparation: ${
-          String(error?.message ?? error)}`,
-        ...(error?.code ? { code: error.code } : {}),
-      };
-    }
   }
 
   async #validateInitialNativeTest(evidence, source, { record = null, lease, recovery = false } = {}) {
@@ -1033,7 +1020,7 @@ export class TaskLifecycleService {
         && ["testing", "awaiting_implementation"].includes(task.workflowStatus);
        const defersResult = releaseWorkflow && workflowStatus === "blocked"
          && ["in_progress", "testing", "awaiting_implementation"].includes(task.workflowStatus)
-         && task.gitReferences.length > 0;
+         && task.gitReferences?.length > 0;
       const acceptsExistingResult = releaseWorkflow
         && ["awaiting_implementation", "done"].includes(workflowStatus);
       const workspace = task.workspaceId ? this.workspaceCatalog.workspace(task.workspaceId) : null;
@@ -1149,7 +1136,7 @@ export class TaskLifecycleService {
         throw error;
       }
       try {
-          const readWorkflowOutcome = () => {
+         const readWorkflowOutcome = () => {
            const outcome = this.taskBoard.lifecycleOutcome(operationId);
            if (outcome?.taskId === task.id && outcome.result?.task?.workflowStatus === workflowStatus
                && outcome.result.task.revision === task.revision + 1) {
@@ -1221,11 +1208,27 @@ export class TaskLifecycleService {
                const { results } = this.taskBoard.taskDevHistory(task.id, acceptedReference.projectRoot);
                return await this.taskGitWorkspaces.acceptDevResultOwned({
                  taskId: task.id, projectRoot: acceptedReference.projectRoot, reference: acceptedReference, results, lease,
-               }, (devAcceptance) => this.#mutation(() => this.taskBoard.commitWorkflowTransition({
-                 operationId, gitReferences: [], replaceGitReferences: false, ...binding,
-                 evidence: { ...(operationEvidence ?? {}), outcome: "accepted_existing_result",
-                   resultCommit: acceptedReference.resultCommit, devAcceptance, response: { devAcceptance } },
-               }), operationId).then(current => ({ task: current, devAcceptance })));
+               }, async (devAcceptance) => {
+                 try {
+                   const current = await this.#mutation(() => this.taskBoard.commitWorkflowTransition({
+                     operationId, gitReferences: [], replaceGitReferences: false, ...binding,
+                     evidence: { ...(operationEvidence ?? {}), outcome: "accepted_existing_result",
+                       resultCommit: acceptedReference.resultCommit, devAcceptance, response: { devAcceptance } },
+                   }), operationId);
+                   return { task: current, devAcceptance };
+                 } catch (error) {
+                   let outcome;
+                   try { outcome = readWorkflowOutcome(); }
+                   catch (cause) {
+                     throw Object.assign(new Error("Accept requires original outcome readback", { cause }),
+                       { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
+                   }
+                   if (outcome.status === "committed") return { task: outcome.result, devAcceptance };
+                   if (outcome.status === "not_committed") throw error;
+                   throw Object.assign(new Error("Accept outcome does not match the original", { cause: error }),
+                     { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
+                 }
+               });
              }
             requiredMethod(this.releasePreflight, "prepareAwaitAcceptance");
             // Guard-based recovery arrives with its repository owner already held.
@@ -1459,6 +1462,14 @@ export class TaskLifecycleService {
           : await integrate(lease);
       } catch (error) {
         if (["TASK_WITHDRAWAL_UNKNOWN", "AWAIT_ACCEPTANCE_UNKNOWN", "AWAIT_PREPARATION_UNKNOWN", "TASK_NATIVE_INTEGRATION_UNKNOWN"].includes(error?.code)) throw error;
+         if (error?.code === "TASK_DEV_RESULT_CONFLICT" && error.nativeConflictRoot) {
+           const conflict = new TaskDevResultConflictError(error);
+           await this.#failWhileOwned(lease, operationId, conflict);
+           const terminal = this.taskBoard.lifecycleTransition(operationId);
+           if (terminal?.taskId === task.id && terminal.phase === "failed"
+               && terminal.error === conflict.message.slice(0, 4000)) throw conflict;
+           throw error;
+         }
         if (releaseWorkflow && workflowStatus === "testing" && this.taskGitWorkspaces.pendingNativeIntegrationOwned) {
           const native = await this.taskGitWorkspaces.pendingNativeIntegrationOwned({
             taskId: task.id, projectRoot: selectedProjectRoot, operationId, lease,
@@ -1516,9 +1527,10 @@ export class TaskLifecycleService {
         || (transition.expectedRevision !== task.revision
           && !(allowMetadataRecovery && nativeTestMetadataDrift(task, transition)))
         || !this.taskGitWorkspaces?.pendingNativeIntegrationOwned) return false;
-    if (task.workflowStatus === "blocked" && await this.taskGitWorkspaces.pendingWithdrawal?.({
-      taskId, operationId, projectRoot, includeRecord: true,
-    }).then(record => !!record?.sourceSnapshot)) return true;
+    if (task.workflowStatus === "blocked") {
+      const pending = await this.taskGitWorkspaces.pendingWithdrawal?.({ taskId, operationId, projectRoot, includeRecord: true });
+      if (pending?.sourceSnapshot) return true;
+    }
     return Boolean(await this.taskGitWorkspaces.pendingNativeIntegrationOwned({ taskId, operationId, projectRoot, lease }));
   }
 
@@ -1944,7 +1956,6 @@ export class TaskLifecycleService {
     const initial = this.#task(taskId);
     const workspace = initial.workspaceId ? this.workspaceCatalog.workspace(initial.workspaceId) : null;
     const releaseWorkflow = workspace?.settings?.releaseWorkflowEnabled === true;
-    if (releaseWorkflow) requiredMethod(this.releasePreflight, "prepareAwaitSet");
     const complete = () => this.taskGitWorkspaces.withTaskLocks([taskId, absorbedIntoTaskId], async (lease) => {
       const task = this.#task(taskId);
       const target = this.#task(absorbedIntoTaskId);
@@ -1968,12 +1979,12 @@ export class TaskLifecycleService {
         // This gate precedes lifecycle admission. Only this bounded scope can
         // classify composition failure as proof that no source closure began.
         try {
-          composition = releaseWorkflow ? await this.releasePreflight.prepareAwaitSet({
-            workspaceId: task.workspaceId, validateOnly: true, lease: ownedLease,
-            ...(target.workflowStatus === "testing" ? { acceptingTask: { id: target.id, revision: target.revision } } : {}),
-          }) : null;
-          if (composition && !composition.taskIds.includes(target.id)) {
-            throw new Error("Surviving Task is absent from the verified release composition");
+          if (releaseWorkflow) {
+            if (!targetRef) throw new Error("Surviving Task has no exact dev result");
+            const { results } = this.taskBoard.taskDevHistory(target.id, targetRef.projectRoot);
+            composition = await this.taskGitWorkspaces.acceptDevResultOwned({
+              taskId: target.id, projectRoot: targetRef.projectRoot, reference: targetRef, results, lease: ownedLease,
+            }, devAcceptance => ({ taskIds: [target.id], devAcceptance }));
           }
           // External editors and Git do not take Hub's leases. Reuse the held
           // repository leases to read both workspaces again after slow validation.

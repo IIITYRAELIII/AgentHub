@@ -233,7 +233,9 @@ export class DesktopTaskBoardController {
         argumentsHash: mcpArgumentsHash({ task_id: taskId, status: params.status, request_id: operationId, ...parameters }),
       })
       : this.taskLifecycle.updateWorkflowStatus({ taskId, status: params.status, operationId,
-        expectedRevision: params.expectedRevision, expectedWorkflowStatus: params.expectedWorkflowStatus });
+        ...(params.expectedRevision != null ? { expectedRevision: params.expectedRevision } : {}),
+        ...(params.expectedWorkflowStatus != null ? { expectedWorkflowStatus: params.expectedWorkflowStatus } : {}),
+      });
     const result = this.hubMcpService
       ? await this.hubMcpService.runDesktopTaskOperation(this.taskBoard.task(params.id), operationId, params.status, run,
         { receiptOnly: context.taskOperationReceipt === true, parameters }) : await run();

@@ -19,6 +19,9 @@
     const links = get("[data-context-links]");
     const library = get("[data-context-library]");
     const sharedCard = get("[data-context-shared-card]");
+    const sharedTitle = get("[data-context-shared-title]");
+    const sharedHelpButton = get("[data-context-shared-help-button]");
+    const sharedHelp = get("[data-context-shared-help]");
     const sharedForm = get("[data-context-shared]");
     const restoreRule = sharedForm.querySelector("[data-context-restore]");
     const scopeConfirm = get("[data-context-scope-confirm]");
@@ -260,6 +263,7 @@
       }
       if (discard) sharedDrafts.delete(id);
       shared = null;
+      sharedHelp.hidePopover();
       sharedCard.hidden = true;
       renderLibrary();
       try {
@@ -284,7 +288,17 @@
       streamOnly.checked = draft.scope === "stream";
       sharedForm.querySelector("[data-context-discard]").hidden = draft.revision === 0;
       restoreRule.hidden = !draft.predefined;
-      get("[data-context-shared-title]").textContent = draft.revision ? "Правило" : "Новое правило";
+      sharedTitle.textContent = draft.predefined ? draft.name : draft.revision ? "Правило" : "Новое правило";
+      sharedHelp.replaceChildren();
+      const help = window.AgentHubWorkspaceTaskWorkflow;
+      if (draft.id === "builtin-release-workflow") help?.renderTooltip(sharedHelp);
+      if (draft.id === "builtin-auto-review") help?.renderAutoReviewTooltip(sharedHelp);
+      if (draft.id === "builtin-release-manager") sharedHelp.append(node("p",
+        "Поток с этой ролью готовит, проверяет и публикует выпуск Workspace после явной команды пользователя."));
+      if (draft.id === "builtin-team-lead") sharedHelp.append(node("p",
+        "Тим-лид распределяет задачи по потокам Workspace и подключается, когда участникам нужно решение, например при конфликте или смене ревьюера."));
+      sharedHelpButton.hidden = !draft.predefined || !sharedHelp.childElementCount;
+      sharedHelpButton.setAttribute("aria-label", `Справка о правиле ${draft.name}`);
       sharedCard.hidden = false;
       renderLibrary();
       syncButtons();

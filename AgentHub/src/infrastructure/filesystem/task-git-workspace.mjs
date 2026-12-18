@@ -5949,7 +5949,7 @@ export class TaskGitWorkspaceService {
       } catch (error) {
         throw Object.assign(new Error(`Native Integrate original Git effect requires readback: ${error.message}`), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
       }
-      return { integrated: true, alreadyIntegrated: record.before === record.target, devBeforeCommit: record.before,
+      return { integrated: true, alreadyIntegrated: record.before === record.target,
         nativeOperationId: operationId, dev: { ...dev, headCommit: record.target } };
     });
   }
@@ -6128,9 +6128,17 @@ export class TaskGitWorkspaceService {
     if (!samePath(root, projectRoot)) throw new Error("Dev release requires the registered primary root");
     return this.#withClearDevLock(root, null, async lease => {
       const dev = await this.inspectForwardPreparationDevOwned(root, { lease });
-      return operation({ root, dev, assertOwned: () => lease.assertOwned(),
-        gitAt: (cwd, args, options) => this.#runOwned(args, { ...options, cwd, lease, guardRepositoryRoot: root }),
-      });
+      let tail = Promise.resolve();
+      const gitAt = (cwd, args, options) => {
+        const next = tail.then(() => this.#runOwned(args, { ...options, cwd, lease, guardRepositoryRoot: root }));
+        tail = next.catch(() => {});
+        return next;
+      };
+      try {
+        return await operation({ root, dev, assertOwned: () => lease.assertOwned(), gitAt });
+      } finally {
+        await tail;
+      }
     });
   }
 
@@ -6204,8 +6212,8 @@ export class TaskGitWorkspaceService {
                   || await git(["merge-base", deferred.afterDevCommit, dev.headCommit]) !== deferred.afterDevCommit) {
                 throw new Error("The deferred result or its current dev ancestry changed");
               }
-              const prior = await taskSourceProjection(git, deferred.baseCommit, deferred.resultCommit);
-              const next = await taskSourceProjection(git, snapshot.baseCommit, result);
+              const prior = await taskSourceProjection(git, { baseCommit: deferred.baseCommit, resultCommit: deferred.resultCommit });
+              const next = await taskSourceProjection(git, { baseCommit: snapshot.baseCommit, resultCommit: result });
               const tree = await restoreDevResult(git, { head: dev.headCommit,
                 deferred: { ...deferred, baseCommit: prior?.base ?? deferred.baseCommit }, resultCommit: result,
                 sourceBase: next?.base ?? snapshot.baseCommit, resolveConflict });
@@ -6364,6 +6372,10 @@ export class TaskGitWorkspaceService {
               || await devTree(gitAtDev, intent.beforeDevCommit) !== intent.evidence.beforeDevTree) {
             throw new Error("Pending dev operation tree proof changed");
           }
+          const retained = `refs/agent-hub/dev-operations/${id}/${taskGitIdentityHash(operation)}`;
+          const pin = await gitAtDev(["rev-parse", "--revs-only", retained]);
+          if (pin && pin !== intent.afterDevCommit) throw new Error("Pending dev operation pin changed");
+          if (!pin) await gitAtDev(["update-ref", retained, intent.afterDevCommit, "0".repeat(40)]);
         }
         const prior = await readWorkflowOutcome();
         if (prior?.status === "committed") {
@@ -8489,6 +8501,7 @@ export class TaskGitWorkspaceService {
       const releaseSource = delivery.publishedRepository?.devReleaseSource;
       if (releaseSource && task.id !== releaseSource.releaseTaskId
           && (releaseSource.workspaceId !== task.workspaceId
+            || !["testing", "awaiting_implementation", "done"].includes(task.releaseWorkflowStatus ?? task.workflowStatus)
             || !releaseSource.tasks.some(item => item.taskId === task.id && results.includes(item.resultCommit)))) {
         throw Error("The current Task result is outside the pinned dev release");
       }

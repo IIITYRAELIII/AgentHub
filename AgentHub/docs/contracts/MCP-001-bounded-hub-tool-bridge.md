@@ -357,10 +357,9 @@ not produce RELEASE_CANDIDATE_FROZEN admission refusals. Their immutable bytes
 coexist with later Task work and Accept.
 
 TASK_AWAIT_INTEGRATION_FAILED is a terminal refusal only after the existing
-lifecycle owner reads back its own failed transition. PreRelease composition
-precedes the Await status CAS; a composition or proven SQLite rejection leaves
-the previous Task status and restores the prior candidate. A lost SQLite reply
-must be resolved from the original lifecycle outcome before rollback. Ambiguous
+lifecycle owner reads back its own failed transition. The exact dev result is
+verified before the Await CAS. A lost SQLite reply is resolved from the
+original lifecycle outcome. Ambiguous
 commit or rollback outcomes remain unknown/pending and use the existing exact
 operation reconciliation, not a new request or a second recovery owner. Ordinary
 Workspaces without the release workflow keep database-only status transitions.
@@ -593,9 +592,8 @@ identity are fenced atomically by the transition transaction. A later pending re
 preserves the transition's immutable source evidence in its outcome; terminal
 reconciliation reproduces those durable arguments and does not consult a newer
 source Task state or replay the target lifecycle. The transition records the
-accepted result. An ordinary Accept transition composes that result into the
-prospective `PreRelease` first and commits only after the composition succeeded;
-a conflict leaves the Task in Test with the last good candidate intact.
+accepted result. An ordinary Accept verifies the exact dev result and commits
+Await under the existing owner and CAS.
 
 Receipt creation is atomic `INSERT OR IGNORE` under the exact identity. Success
 stores a bounded structural result projection rather than arbitrary response
@@ -843,8 +841,8 @@ publication/remote, materialization and original-ID receipt rules apply.
 Preview refusals and legacy UNKNOWN settlement retain their existing owners;
 this classification does not itself prove that an old operation had no effect.
 
-Ordinary branch merges are part of the final Task commit tested in dev and
-accepted into PreRelease. Existing explicit legacy absorption operations
+Ordinary branch merges are part of the final Task commit tested and accepted
+in dev. Existing explicit legacy absorption operations
 (REL-001, ADR-0105) accept optional `selected_absorption_handoff: {requestId,text}`. The text is
 the exact JSON body of a successful authenticated source-executor
 `hub_stream_message_send` receipt targeted to the survivor executor:

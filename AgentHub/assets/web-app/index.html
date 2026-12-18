@@ -2033,7 +2033,13 @@
             <div class="context-rules-tree" data-context-library></div>
           </section>
           <section class="server-card" data-context-shared-card aria-labelledby="context-shared-title" hidden>
-            <h2 id="context-shared-title" data-context-shared-title>Правило</h2>
+            <div class="context-rules-heading">
+              <h2 id="context-shared-title" data-context-shared-title>Правило</h2>
+              <button type="button" class="chip-button" popovertarget="context-rule-help"
+                data-context-shared-help-button hidden>?</button>
+            </div>
+            <div id="context-rule-help" class="context-rules-help" popover
+              aria-labelledby="context-shared-title" data-context-shared-help></div>
             <form data-context-shared>
               <div class="context-shared-head">
                 <label>Название

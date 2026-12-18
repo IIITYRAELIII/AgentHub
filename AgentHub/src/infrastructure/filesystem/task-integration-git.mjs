@@ -1531,10 +1531,15 @@ export class TaskIntegrationGitService {
         const archiveRef = `refs/agent-hub/legacy-prerelease/${old}`;
         const archive = await git(["rev-parse", "--revs-only", archiveRef]);
         if (!live) {
-          if (!prior || migrationDigest(prior.plan) !== prior.digest || archive !== old) {
+          if (!prior || migrationDigest(prior.plan) !== prior.digest || archive !== old
+              || (expectedDigest && prior.digest !== expectedDigest)) {
             throw new Error("Legacy ref retirement cannot be verified");
           }
           return { ...prior, status: "retired" };
+        }
+        const journal = await readReleaseWorktreeRecord(path.join(active.root, "native-preparation.json"));
+        if (journal && !["completed", "rolled_back"].includes(journal.phase)) {
+          throw new Error("Resolve the original legacy Accept operation before retiring its branch");
         }
         const currentHead = await gitAt(active.releaseRoot, ["rev-parse", "HEAD^{commit}"]);
         const currentRef = await gitAt(active.releaseRoot, ["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] });
@@ -1549,8 +1554,9 @@ export class TaskIntegrationGitService {
             throw new Error(`Legacy Await result ${result.taskId} is not present in both histories`);
           }
         }
-        const objects = await git(["rev-list", "--objects", "--missing=print", old]);
-        if (objects.split(/\r?\n/u).some(line => line.startsWith("?"))) throw new Error("Legacy Git objects are missing");
+        if (await git(["rev-list", "--objects", "--quiet", "--missing=print", old])) {
+          throw new Error("Legacy Git objects are missing");
+        }
         const devTree = await git(["rev-parse", `${dev.headCommit}^{tree}`]);
         const legacyTree = await git(["rev-parse", `${old}^{tree}`]);
         const [merged, ...mergeEntries] = String(await git([

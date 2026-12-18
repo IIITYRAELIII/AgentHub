@@ -396,6 +396,18 @@ test("dashboard changes a Task workflow status manually", async () => {
   assert.deepEqual(calls[1], ["snapshot", { refresh: true }]);
 });
 
+test("dashboard Defer passes the displayed Git workflow revision to the Task operation", async () => {
+  const { controller, calls } = fixture();
+  await controller.status({
+    id: "board-1", status: "blocked", statusMode: "workflow",
+    expectedRevision: 7, expectedWorkflowStatus: "testing",
+  }, { commandId: "desktop-defer" });
+  assert.deepEqual(calls[0], ["lifecycle-status", {
+    taskId: "board-1", status: "blocked", operationId: "desktop-defer",
+    expectedRevision: 7, expectedWorkflowStatus: "testing",
+  }]);
+});
+
 test("dashboard Complete and Delete use the shared lifecycle owner", async () => {
   const { controller, calls } = fixture();
   await controller.complete({

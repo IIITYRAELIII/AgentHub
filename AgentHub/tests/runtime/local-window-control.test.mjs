@@ -311,6 +311,8 @@ test("branch selection is grounded in a connected Git checkout and shows exact l
   git("branch", "feature");
   git("branch", "dev");
   git("branch", "HUB-12");
+  git("branch", "PreRelease");
+  git("branch", "hub-release/candidate");
   git("update-ref", "refs/remotes/origin/main", head);
   git("update-ref", "refs/remotes/origin/other", head);
   git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/other");
@@ -337,21 +339,11 @@ test("branch selection is grounded in a connected Git checkout and shows exact l
   await writeFile(path.join(runtimeRoot, "config.json"), JSON.stringify({ projectRoot: repo }));
   const branches = await listLocalBranches(runtimeRoot);
   assert.deepEqual(branches.map(item => [item.ref, item.commit]),
-    [["refs/remotes/origin/main", remoteHead], ["refs/heads/main", head], ["refs/heads/PreRelease", remoteHead],
-      ["refs/heads/dev", head], ["refs/heads/HUB-12", head], ["refs/heads/feature", head], ["refs/remotes/origin/other", head]]);
-  assert.equal(branches[2].kind, "manual-pre-release");
-  assert.equal(branches[2].repository, await realpath(releaseRoot));
-  assert.equal(branches[2].preparedCommit, head);
+    [["refs/remotes/origin/main", remoteHead], ["refs/heads/main", head], ["refs/heads/dev", head],
+      ["refs/heads/HUB-12", head], ["refs/heads/feature", head], ["refs/remotes/origin/other", head]]);
+  assert.equal(branches[2].repository, await realpath(repo));
   assert.equal(await readFile(checkpoint, "utf8"), previous);
-  const prepared = JSON.stringify({ phase: "prepared", preReleaseHead: remoteHead });
-  await writeFile(checkpoint, prepared);
-  assert.equal((await listLocalBranches(runtimeRoot))[2].preparedCommit, remoteHead);
-  assert.equal(await readFile(checkpoint, "utf8"), prepared);
-  await writeFile(checkpoint, "{");
-  const unprepared = (await listLocalBranches(runtimeRoot))[2];
-  assert.equal(unprepared.commit, remoteHead);
-  assert.equal(unprepared.preparedCommit, null);
-  assert.equal(await readFile(checkpoint, "utf8"), "{");
+  assert.equal(gitAt(releaseRoot, "rev-parse", "PreRelease"), remoteHead);
   assert.equal(git("rev-parse", "refs/remotes/origin/main"), head);
   assert.equal(git("symbolic-ref", "HEAD"), "refs/heads/main");
   assert.equal((await readFile(path.join(repo, ".git", "HEAD"), "utf8")).trim(), "ref: refs/heads/main");
