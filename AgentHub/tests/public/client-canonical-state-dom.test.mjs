@@ -221,6 +221,156 @@ test("mobile maintenance preserves terminal revision across replay and reload an
     pageOptions: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } });
 });
 
+test("automatic compaction keeps the confirmed exchange across a late head page and reopening", { timeout: 35_000 }, async () => {
+  const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+  const time = ms => new Date(Date.parse("2026-12-18T10:08:34Z") + ms).toISOString();
+  const question = entry({ clientUserMessageId: "mcp:source-request", itemId: "mcp:source-request",
+    turnUserSlot: "root", role: "user", kind: "interstream", submittedAt: time(-46_730),
+    text: "Last interstream question" });
+  const answer = { role: "agent", itemId: "terminal-item", phase: "final", time: time(3553),
+    text: "Exact final answer\n\n" + "A completed reply to the interstream question. ".repeat(12) };
+  const turn = { id: "last-user-turn", completed: true, terminalRevision: 1, startedAt: time(-46_449),
+    completedAt: answer.time, messages: [question, answer] };
+  const previous = Array.from({ length: 30 }, (_, index) => {
+    const startedAt = time((index - 39) * 60_000);
+    return { id: `earlier-${index}`, completed: true, terminalRevision: 1, startedAt,
+      completedAt: startedAt, messages: [
+        { role: "user", itemId: `question-${index}`, text: `Earlier question ${index}`, time: startedAt },
+        { role: "agent", itemId: `answer-${index}`, phase: "final", time: startedAt,
+          text: `Earlier answer ${index}\n\n` + "Visible history. ".repeat(24) },
+      ] };
+  });
+  const oldHead = { ...identity, items: previous, start: 18, end: 48, total: 48, nextBefore: 18,
+    messageTotal: 96, version: "before-terminal" };
+  const head = { ...oldHead, items: [...previous.slice(1), turn], start: 19, end: 49, total: 49,
+    nextBefore: 19, messageTotal: 98, version: "with-terminal" };
+  const live = snapshot();
+  Object.assign(live.tasks[0], { running: true, lastAnswerTurnId: previous.at(-1).id,
+    lastAnswerAt: previous.at(-1).completedAt, run: {
+      id: "active-run", turnId: turn.id, operationKind: "user-turn", projectionState: "active",
+      startedAt: turn.startedAt, userMessages: [question], clientUserMessageId: question.clientUserMessageId,
+      response: answer.text, responseItemId: answer.itemId, responsePhase: answer.phase,
+      responseFinalItemCompleted: true,
+    } });
+  const idle = snapshot();
+  Object.assign(idle.tasks[0], { lastAnswerTurnId: turn.id, lastAnswerRevision: 1, lastAnswerAt: turn.completedAt,
+    latestFinal: { ...identity, turnId: turn.id, revision: 1, completedAt: turn.completedAt } });
+  const compaction = { operationId: "automatic-op", status: "running", revision: 2, turnId: "compaction-turn",
+    origin: "automatic", dedicatedProviderTurn: true, startedAt: time(5051) };
+  await fixture(async page => {
+    let history = oldHead;
+    let lateReads = 0;
+    let addressedOpens = 0;
+    await page.route("**/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (params.streamId === identity.streamId && action === "task-history" && params.before == null) {
+        if (history.version === "late-head") lateReads += 1;
+        return route.fulfill({ json: { ok: true, result: history } });
+      }
+      if (action === "open-turn") {
+        assert.equal(params.turnId, turn.id);
+        addressedOpens += 1;
+        const focusedTurn = { provider: identity.provider, taskThreadId: identity.threadId,
+          turnThreadId: identity.threadId, turnId: turn.id, status: "completed", terminalRevision: 1,
+          messages: turn.messages };
+        const focusedMessage = { ...identity, turnId: turn.id, itemId: answer.itemId, role: "agent" };
+        const focusedItem = { ...identity, ...turn };
+        return route.fulfill({ json: { ok: true, result: {
+          history: { ...head, focusedItem }, focusedTurn, focusedMessage,
+        } } });
+      }
+      return route.fallback();
+    });
+    const final = page.locator('[data-chat-log] [data-role="agent"][data-turn-id="last-user-turn"]');
+    const measure = () => page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const scroll = document.querySelector("[data-chat-scroll]");
+      const viewport = scroll.getBoundingClientRect();
+      const bounds = node => {
+        if (!node) return null;
+        const rect = node.getBoundingClientRect();
+        return { visible: rect.height > 0 && rect.bottom > viewport.top && rect.top < viewport.bottom,
+          offset: rect.top - viewport.top };
+      };
+      const rows = [...scroll.querySelectorAll("[data-chat-log] [data-message-id]")];
+      const exchange = rows.filter(node => node.dataset.turnId === "last-user-turn");
+      const marker = rows.find(node => node.classList.contains("msg-maintenance"));
+      return { roles: exchange.map(node => node.dataset.role),
+        question: bounds(exchange.find(node => node.dataset.role === "user")),
+        answer: bounds(exchange.find(node => node.dataset.role === "agent")?.querySelector(".msg-body")),
+        markerAfterAnswer: rows.indexOf(marker) > rows.indexOf(exchange.at(-1)) && Boolean(marker),
+        anchor: bounds(rows.find(node => node.dataset.turnId === "earlier-29" && node.dataset.role === "agent")),
+        distance: scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop };
+    });
+    const expectExchange = state => assert.deepEqual(state.roles, ["user", "agent"]);
+    const expectTail = state => {
+      expectExchange(state);
+      assert.ok(state.question.visible && state.answer.visible && state.markerAfterAnswer, JSON.stringify(state));
+      assert.ok(Math.abs(state.distance) <= 2, JSON.stringify(state));
+    };
+    const publish = async (version, operation) => {
+      const value = structuredClone(idle);
+      value.version = version;
+      if (operation) value.tasks[0].context = { compaction: operation, compacting: operation.status === "running" };
+      await page.evaluate(snapshot => {
+        window.__agentHubFixture.snapshot = snapshot;
+        localStorage.setItem("fixture:snapshot", JSON.stringify(snapshot));
+        return window.__dispatchClientFixture("connection:retry");
+      }, value);
+      await page.waitForFunction(version => window.__clientAppliedVersion === version, version);
+    };
+    const select = id => page.evaluate(id => window.__dispatchClientFixture("task:select", { id }), id);
+    await page.locator("[data-chat-live] [data-live-body]").getByText("Exact final answer", { exact: true }).waitFor();
+    await publish("terminal-snapshot");
+    expectExchange(await measure());
+    history = head;
+    await select(identity.streamId);
+    await final.locator(".msg-body").waitFor();
+    await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-a"]?.some(
+      item => item.itemId === "terminal-item" && item.projectionAuthority === "canonical",
+    ));
+    await publish("compaction-started", compaction);
+    expectTail(await measure());
+
+    history = { ...oldHead, version: "late-head" };
+    await select(identity.streamId);
+    assert.ok(lateReads > 0, "the older response must reach the history owner");
+    expectTail(await measure());
+
+    await page.locator("[data-chat-scroll]").evaluate(scroll => {
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -250, bubbles: true }));
+      scroll.scrollTop -= 250;
+    });
+    const reading = await measure();
+    assert.ok(reading.anchor.visible && reading.distance > 200);
+    history = { ...head, version: "after-maintenance" };
+    await publish("compaction-completed", { ...compaction, status: "completed", revision: 3,
+      measurementStatus: "completed", beforePercent: 84, afterPercent: 37, completedAt: time(89_596) });
+    await select(identity.streamId);
+    const completed = await measure();
+    expectExchange(completed);
+    assert.ok(completed.markerAfterAnswer);
+    assert.ok(Math.abs(completed.anchor.offset - reading.anchor.offset) <= 2);
+
+    await select("stream-b");
+    await select(identity.streamId);
+    const reopened = await measure();
+    expectExchange(reopened);
+    assert.equal(addressedOpens, 0, "ordinary return must not need the answer link");
+    assert.ok(Math.abs(reopened.anchor.offset - reading.anchor.offset) <= 2);
+
+    await page.evaluate(() => { location.hash = "#/chat/codex/thread-a/turn/thread-a/last-user-turn/message/agent/terminal-item"; });
+    await page.locator('[data-chat-log] [data-item-id="terminal-item"][data-search-match]').waitFor({ timeout: 5000 });
+    const addressed = await measure();
+    assert.equal(addressedOpens, 1);
+    expectExchange(addressed);
+    assert.equal(addressed.answer.visible, true);
+  }, live, { surface: "web", followSelection: true, fixtureHistory: oldHead,
+    pageOptions: { viewport: { width: 1064, height: 846 }, reducedMotion: "reduce" } });
+});
+
+
+
 test("failed pending intake exposes decisions only in the exact Stream despite a shared Thread", { timeout: 30_000 }, async () => {
   const value = snapshot();
   value.tasks[1].threadId = "thread-a";

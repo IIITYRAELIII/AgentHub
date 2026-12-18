@@ -4375,6 +4375,16 @@ function firstCurrentLatestHistory(result, id) {
   });
 }
 
+function historyRegressesLatestFinal(history, incoming, priorHead, final) {
+  if (!priorHead || history.end !== history.total || history.end > priorHead.end
+    || !readMarker.finalIdentity(final)) return false;
+  const retained = answerTarget(priorHead.messages, final);
+  if (!retained || !Number.isSafeInteger(retained.historyOrder)
+    || history.start > Math.floor(retained.historyOrder / 1000)) return false;
+  const observed = answerTarget(incoming, { ...final, revision: 0 });
+  return Number(observed?.terminalRevision || 0) < Number(final.revision);
+}
+
 function applyOpened(result, options) {
   // The live card is retired before its durable replacement is painted.
   return agentHub.preserveChatSelection(() => applyOpenedContent(result, options));
@@ -4445,9 +4455,25 @@ function applyOpenedContent(result, {
   }
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
-  const snapshotFinalIdentity = readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal);
+  const latestFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
+  const snapshotFinalIdentity = readMarker.finalIdentity(latestFinal);
   const incoming = preparedHistory?.messages
     ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
+  // A later read can still describe a head from before the confirmed final.
+  // Keep the accepted page and its cursor until a current head replaces it.
+  if (!result.focusedTurn && !exactNavigation && historyRegressesLatestFinal(
+    history, incoming, previousPage?.ranges.at(-1), latestFinal,
+  )) {
+    const traceId = commandTrace.objectId(result) || commandTrace.objectId(history);
+    if (traceId) commandTrace.record("ui-control", "history-page-decision", 0, traceId,
+      { ...stableIdentity(history), decision: "stale-terminal", turnId: latestFinal.turnId,
+        terminalRevision: Number(latestFinal.revision) });
+    if (selectTask) {
+      rememberSelectedTaskId(id);
+      agentHub.selectTask(id);
+    }
+    return false;
+  }
   const newest = applyLiveCitationHandoff(incoming, liveCardsByTask.get(id));
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
@@ -4531,7 +4557,17 @@ function applyOpenedContent(result, {
       const terminalNode = document.querySelector(`[data-chat-pane] [data-message-id="${CSS.escape(finalMessage.id)}"]`);
       commandTrace.afterPaint("ui-render", "history-terminal-paint", historyProjectionStarted,
         rootUser.clientUserMessageId, metadata,
-        () => citationPaintResult(terminalNode?.querySelector(":scope > .msg-body")),
+        () => {
+          const body = terminalNode.querySelector(":scope > .msg-body");
+          const result = citationPaintResult(body);
+          const viewport = terminalNode.closest("[data-chat-scroll]");
+          const userNode = viewport?.querySelector(`[data-message-id="${CSS.escape(rootUser.id)}"]`);
+          return { ...result, metadata: { ...result.metadata,
+            textInViewport: result.metadata.textRendered && Boolean(viewport && liveContentIntersectsViewport(body, viewport)),
+            rootUserRendered: Boolean(userNode?.getClientRects().length),
+            rootUserInViewport: Boolean(userNode && liveContentIntersectsViewport(userNode, viewport)),
+          } };
+        },
         () => navigationIntents.current(navigationGeneration)
           && selectedTaskId === id && document.documentElement.dataset.view === "chat"
           && window.location.hash === route && historyPageByTask.get(id) === page
@@ -5297,12 +5333,12 @@ function enqueueTaskHistoryLoad(id, identity, {
             preparedHistory = { messages, receivedAtMs, projectionStarted };
           }
         }
-        applyOpened({ history }, {
+        if (applyOpened({ history }, {
           preserveScroll: pending.preserveScroll,
           skipSnapshot: true,
           selectTask: false,
           preparedHistory,
-        });
+        }) === false) continue;
         agentHub.settleChatReadingPosition(id, history);
         const paintedPage = historyPageByTask.get(id);
         if (paintedPage && sameIdentity(paintedPage.identity, history)) {

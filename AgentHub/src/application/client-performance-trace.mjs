@@ -79,6 +79,8 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if (key === "source" && ["live-final", "snapshot-final"].includes(value)) metadata[key] = value;
         if (key === "textRendered" && typeof value === "boolean") metadata[key] = value;
       }
+      if (action === "history-terminal-paint" && typeof value === "boolean"
+        && ["textInViewport", "rootUserRendered", "rootUserInViewport"].includes(key)) metadata[key] = value;
       if (citationCounts?.includes(key)
         && Number.isSafeInteger(value) && value >= 0 && value <= 1_000) metadata[key] = value;
       if (citationCounts && key === "citationItemId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
