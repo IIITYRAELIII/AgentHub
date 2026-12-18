@@ -3018,7 +3018,9 @@
       { id: "backlog", label: "Бэклог", count: modeTasks.filter(t => t.bucket === "backlog").length },
       { id: "notes", label: "Заметки", count: modeTasks.filter(t => t.bucket === "notes").length },
     ];
-    const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, state.workspaceNavigation);
+    const workspaceIds = new Set(state.workspaces.map(workspace => workspace.id));
+    const navigation = state.workspaceNavigation.filter(task => workspaceIds.has(task.workspaceId));
+    const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, navigation);
     const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
       folderNames: state.folderNames, standaloneByRelevance: true,
     });
