@@ -12,6 +12,7 @@ import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 import {
   chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision,
 } from "./chat-result-index.mjs";
+import { historyChronologyAnchors, historyTurnTimestamp } from "../../domain/history-chronology.mjs";
 
 import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
 import { MAX_MESSAGE_ATTACHMENTS } from "../../domain/attachment-files.mjs";
@@ -2536,13 +2537,15 @@ export class LocalTaskSyncStore {
       projectAttachments: cleanAttachments,
       batchTurnIds: new Set(turns.map(turn => turn.id)),
     }) : null;
+    const resultChronology = writeResults && historyChronologyAnchors(turns.map(turn =>
+      provider === "codex" && isCodexAutoCompactionTurnId(turn.id) ? null : historyTurnTimestamp(turn)));
     const knownAnswer = writeResults && this.#database.prepare(`
       SELECT 1 FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
         AND source = 'history' AND role = 'agent' AND message_text = ? AND occurred_at IS ?
       LIMIT 1
     `);
-    for (const turn of turns) {
+    for (const [turnIndex, turn] of turns.entries()) {
       if (!turn.id) continue;
       const messages = (Array.isArray(turn?.messages) ? turn.messages : []).flatMap((message) => {
         const role = String(message?.role ?? "").trim() === "assistant"
@@ -2574,6 +2577,7 @@ export class LocalTaskSyncStore {
         threadId,
       }).messages;
       writeResults?.(provider, threadId, { ...turn, messages: durableMessages }, {
+        chronology: resultChronology[turnIndex] ?? 0,
         knownAnswer: message => Boolean(knownAnswer.get(provider, threadId, turn.id, message.itemId,
           String(message.text ?? "").trim(), String(message.time ?? turn.completedAt ?? "").trim() || null)),
       });

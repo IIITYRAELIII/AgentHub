@@ -41,6 +41,7 @@ import {
 import { projectUserMessageAttachments } from "../../domain/task-board-task.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
+import { historyChronologyAnchors, historyTurnTimestamp } from "../../domain/history-chronology.mjs";
 import { taskRunIsActive } from "../../domain/task-runs.mjs";
 import { isLegacyCodexContextProbeTurn } from "../../domain/legacy-codex-context-probe.mjs";
 import { withDurableMessageMetadata } from "../../domain/stream-message-pin.mjs";
@@ -149,36 +150,11 @@ function coalesceInterstreamRootAlias(messages, turn) {
   return values;
 }
 
-function historyItemTimestamp(item) {
-  const startedAt = Date.parse(String(item?.startedAt ?? ""));
-  if (Number.isFinite(startedAt)) return startedAt;
-  const values = [
-    item?.time,
-    ...(Array.isArray(item?.messages) ? item.messages.map((message) => message?.time) : []),
-    item?.completedAt,
-    item?.createdAt,
-    item?.updatedAt,
-  ].map((value) => Date.parse(String(value ?? ""))).filter(Number.isFinite);
-  return values.length ? Math.min(...values) : Number.NaN;
-}
-
 function sortTaskHistoryChronologically(history) {
-  const values = history
-    .map((item, index) => ({ item, index, time: historyItemTimestamp(item) }));
-  const anchors = values.filter(({ time }) => Number.isFinite(time));
-  for (const value of values) {
-    if (Number.isFinite(value.time)) continue;
-    const previous = anchors.findLast((anchor) => anchor.index < value.index);
-    const next = anchors.find((anchor) => anchor.index > value.index);
-    value.time = next?.time ?? previous?.time ?? Number.NaN;
-  }
-  return values
-    .sort((left, right) => {
-      if (Number.isFinite(left.time) && Number.isFinite(right.time) && left.time !== right.time) {
-        return left.time - right.time;
-      }
-      return left.index - right.index;
-    })
+  const anchors = historyChronologyAnchors(history.map(historyTurnTimestamp));
+  return history
+    .map((item, index) => ({ item, time: anchors[index] ?? 0 }))
+    .sort((left, right) => left.time - right.time)
     .map(({ item }) => item);
 }
 

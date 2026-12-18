@@ -251,6 +251,30 @@ test("result pages keep canonical order for equal timestamps across saves and ev
   checkPages([...ids, "turn-aa"]);
 });
 
+test("undated results keep their canonical neighbors and leave the displayed time empty", async t => {
+  const turns = [
+    { id: "first", minute: "00" },
+    { id: "undated-middle" },
+    { id: "dated-without-result", minute: "40" },
+    { id: "earlier-dated", minute: "20" },
+    { id: "undated-tail" },
+  ].map(({ id, minute }) => {
+    const turn = legacyTurn(id, minute);
+    if (minute === undefined) delete turn.startedAt;
+    if (id !== "dated-without-result") turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  });
+  const f = await fixture(t, [[task, turns]], []);
+  const history = await f.store.readHistoryPage([task], { limit: 30, deferRecovery: true });
+  const canonical = history.items.map(entry => entry.turn.id).filter(id => id !== "dated-without-result");
+  assert.deepEqual(canonical, ["first", "earlier-dated", "undated-tail", "undated-middle"]);
+  const links = f.store.chatResultPage([task]).links;
+  assert.deepEqual(links.map(row => row.turnId), canonical);
+  assert.deepEqual(links.filter(row => row.turnId.startsWith("undated")).map(row => row.time), [null, null]);
+  await f.reopen();
+  assert.deepEqual(f.store.chatResultPage([task]).links, links);
+});
+
 function legacyTurn(id, minute = "00") {
   return {
     id,

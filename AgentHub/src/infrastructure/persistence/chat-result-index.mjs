@@ -2,6 +2,7 @@ import "../../../assets/web-app/message-view-controller.js";
 import "../../../assets/web-app/messages/lifecycle.js";
 import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
 import { isLegacyCodexContextProbeTurn } from "../../domain/legacy-codex-context-probe.mjs";
+import { historyTurnTimestamp } from "../../domain/history-chronology.mjs";
 
 const { markdownResultLinks } = globalThis.AgentHubMessageView;
 const { historicalMessagesForDisplay } = globalThis.AgentHubMessageLifecycle;
@@ -29,20 +30,10 @@ export function configureChatResultIndex(database) {
   `);
 }
 
-function epoch(value) {
-  const ms = Date.parse(value ?? "");
-  return Number.isFinite(ms) ? ms : null;
-}
-
 function annotatedTurnResults(turn) {
   if (!(String(turn.answer ?? "").includes('"hub-result"')
     || turn.messages?.some(message => message.role === "agent" && String(message.text ?? "").includes('"hub-result"')))) return [];
   return historicalMessagesForDisplay(turn);
-}
-
-export function chatResultChronology(turn, messages = annotatedTurnResults(turn)) {
-  const dated = [turn.time, turn.completedAt, ...messages.map(message => message.time)].map(epoch).filter(ms => ms !== null);
-  return epoch(turn.startedAt) ?? (dated.length ? Math.min(...dated) : 0);
 }
 
 function revisionKey(provider, threadId) {
@@ -95,7 +86,7 @@ export function chatResultWriter(database, {
     positions.set(key, position + 1);
     return position + 1;
   }
-  return (provider, threadId, turn, { knownAnswer, turnPosition } = {}) => {
+  return (provider, threadId, turn, { knownAnswer, turnPosition, chronology = historyTurnTimestamp(turn) ?? 0 } = {}) => {
     if (turn.active === true) return;
     const messages = annotatedTurnResults({ ...turn, provider });
     const identity = [provider, threadId, turn.id];
@@ -106,7 +97,6 @@ export function chatResultWriter(database, {
     }
     const previous = read.all(...identity).map(row => Object.values(row));
     if (insertOnly && previous.length) return;
-    const chronology = chatResultChronology(turn, messages);
     const seen = new Set();
     const sources = [];
     const rows = [];
