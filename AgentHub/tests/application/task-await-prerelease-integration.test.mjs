@@ -260,7 +260,7 @@ test("dev migration projects its exact Integrate onto the legacy Await compositi
   await commit(dev.projectRoot, "Remove the actual accepted bytes");
   await git(f.primary, "merge-base", "--is-ancestor", retired.plan.legacyCommit, "dev");
   await assert.rejects(pin("Release with missing result"), error =>
-    error.message.startsWith(`Pinned dev does not verify the current result for ${historical.taskNumber}:`));
+    error.message.startsWith(`Pinned dev does not verify the current result for ${historical.taskNumber || task.id}:`));
 });
 
 test("PreRelease migration preserves its actual history and ordinary Accept, with a pinned build and separate dev", async t => {
