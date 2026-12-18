@@ -116,6 +116,9 @@ operation's actual before/after delta to the old tree, and verifies the whole
 projected effect in the new dev tree. The activation digest binds the
 projection and both original trees. Later pins reconstruct that projection
 from the retained commits and verify its effect in the pinned dev tree.
+If retirement stops after detaching the managed checkout and before updating
+the refs, confirmation with the original digest revalidates the recorded intent
+and current Git and Await identities before continuing the ref transaction.
 
 ## Exact retained insertion (ADR-HUB-460)
 

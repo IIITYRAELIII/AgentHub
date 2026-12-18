@@ -1594,7 +1594,7 @@ export class TaskIntegrationGitService {
         const receiptFile = path.join(this.releaseRepositoriesRoot, taskRepositoryKey(root), "dev-activation.json");
         const prior = await readReleaseWorktreeRecord(receiptFile);
         const live = await git(["rev-parse", "--revs-only", PRERELEASE_REF]);
-        const old = live || prior?.plan.legacyCommit;
+        const old = live || prior?.plan?.legacyCommit;
         if (!old) return { status: "absent" };
         if (!active || active.receipt.plan.workspaceId !== workspaceId) {
           throw new Error("Cannot retire a Git ref outside the verified legacy Workspace checkout");
@@ -1616,8 +1616,15 @@ export class TaskIntegrationGitService {
         const currentHead = await gitAt(active.releaseRoot, ["rev-parse", "HEAD^{commit}"]);
         const currentRef = await gitAt(active.releaseRoot, ["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] });
         const clean = await gitAt(active.releaseRoot, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"]);
-        if (clean || currentHead !== old || (currentRef !== PRERELEASE_REF && (!prior || currentRef))) {
+        if (clean || currentHead !== old || (currentRef && currentRef !== PRERELEASE_REF)) {
           throw new Error("Retirement requires the exact clean owned legacy checkout");
+        }
+        const detached = !currentRef;
+        if (detached && (!expectedDigest || prior?.digest !== expectedDigest || !prior.plan
+            || migrationDigest(prior.plan) !== expectedDigest || prior.plan.workspaceId !== workspaceId
+            || !samePath(prior.plan.projectRoot, root) || prior.plan.legacyCommit !== old
+            || prior.plan.archiveRef !== archiveRef || prior.plan.migrationDigest !== active.receipt.digest)) {
+          throw new Error("Detached legacy retirement requires the original confirmed intent");
         }
         const awaitResults = await readAwaitResults(workspaceId, root);
         const devTree = await git(["rev-parse", `${dev.headCommit}^{tree}`]);
@@ -1644,7 +1651,9 @@ export class TaskIntegrationGitService {
         let legacyCoverage = null;
         const projectMigration = migrationTaskId !== null || migrationOperationId !== null;
         if (projectMigration || (needsLegacyProof.length && !comparison.uniquePaths && !comparison.conflicts.length)) {
-          const candidate = await this.#readFrozenCandidate(root);
+          const candidate = await this.#readFrozenCandidate(root, {
+            detachedRetirementDigest: detached ? expectedDigest : null,
+          });
           if (candidate.preReleaseHead !== old || candidate.tree !== legacyTree || candidate.manifest.workspaceId !== workspaceId
               || needsLegacyProof.some(result => !candidate.manifest.tasks.some(item =>
                 item.taskId === result.taskId && item.taskRevision === result.taskRevision
@@ -1689,11 +1698,13 @@ export class TaskIntegrationGitService {
         if (expectedDigest !== digest || uniquePaths || conflicts.length) {
           throw new Error("Legacy retirement evidence changed or the legacy tree has unique work. Resolve and verify that work in dev before retrying.");
         }
+        if (archive && archive !== old) throw new Error("Legacy archive ref changed");
         await awaitLease.assertOwned();
         await assertOwned();
-        await writeJsonAtomic(receiptFile, { plan, digest });
-        if (currentRef) await gitAt(active.releaseRoot, ["checkout", "--detach", "--no-overwrite-ignore", old]);
-        if (archive && archive !== old) throw new Error("Legacy archive ref changed");
+        if (!detached) {
+          await writeJsonAtomic(receiptFile, { plan, digest });
+          await gitAt(active.releaseRoot, ["checkout", "--detach", "--no-overwrite-ignore", old]);
+        }
         await awaitLease.assertOwned();
         await assertOwned();
         await git(["update-ref", "--stdin"], { input: `verify refs/heads/${dev.branch} ${dev.headCommit}\n`
@@ -3659,10 +3670,12 @@ export class TaskIntegrationGitService {
     return this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent });
   }
 
-  async #readFrozenCandidate(projectRoot, { changelogContent = undefined, allowAbsent = false, verifySharedContents = true } = {}) {
+  async #readFrozenCandidate(projectRoot, {
+    changelogContent = undefined, allowAbsent = false, verifySharedContents = true, detachedRetirementDigest = null,
+  } = {}) {
     const authority = this.#readPreparationAuthority(canonicalPath(projectRoot));
     if (authority && !preparationGitIsolationActive()) return withPreparationGitIsolation(authority.isolation.dataDir,
-      () => this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent, verifySharedContents }));
+      () => this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent, verifySharedContents, detachedRetirementDigest }));
     const primary = await primarySnapshot(projectRoot, { includeDirty: false });
     const layout = await this.#layout(primary.root);
     const checkpoint = await readJson(layout.checkpointFile);
@@ -3700,9 +3713,12 @@ export class TaskIntegrationGitService {
     const retirement = layout.shared
       ? await readReleaseWorktreeRecord(path.join(layout.legacyRoot, "dev-activation.json")) : null;
     const liveLegacy = await gitMaybe(["rev-parse", "--verify", `${PRERELEASE_REF}^{commit}`], { cwd: marker.releaseRoot });
-    const archived = !liveLegacy && retirement && migrationDigest(retirement.plan) === retirement.digest
+    const retirementMatches = retirement?.plan && migrationDigest(retirement.plan) === retirement.digest
       && samePath(retirement.plan.projectRoot, primary.root) && retirement.plan.legacyCommit === checkpoint.preReleaseHead
       && retirement.plan.archiveRef === `refs/agent-hub/legacy-prerelease/${checkpoint.preReleaseHead}`;
+    const archived = !liveLegacy && retirementMatches;
+    const resumingRetirement = liveLegacy === checkpoint.preReleaseHead && retirementMatches
+      && detachedRetirementDigest === retirement.digest;
     const [branchHead, mainHead] = await Promise.all([
       runGit(["rev-parse", `${archived ? retirement.plan.archiveRef : PRERELEASE_REF}^{commit}`], { cwd: marker.releaseRoot }),
       runGit(["rev-parse", "refs/heads/main^{commit}"], { cwd: marker.releaseRoot }),
@@ -3738,7 +3754,7 @@ export class TaskIntegrationGitService {
         && (await readFile(file)).equals(Buffer.from(changelogContent)));
     }
     const pendingMetadata = [];
-    if (releaseBranch !== (archived ? null : expectedCheckout) || releaseHead !== branchHead
+    if (releaseBranch !== (archived || resumingRetirement ? null : expectedCheckout) || releaseHead !== branchHead
         || (releaseDirty && !authorizedNotes && !pendingMetadata.length)) {
       throw new Error(`release checkpoint clone is not an exact clean ${expectedCheckout} checkout for phase ${checkpointPhase}`);
     }

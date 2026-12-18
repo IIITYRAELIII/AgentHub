@@ -240,7 +240,28 @@ test("dev migration projects its exact Integrate onto the legacy Await compositi
   const projection = migrated.plan.legacyCoverage.migration.projectedTree;
   assert.equal(await git(f.primary, "show", `${projection}:accepted.txt`), "migrated accepted bytes");
   await assert.rejects(git(f.primary, "show", `${projection}:unrelated-test.txt`));
+
+  // Simulate process loss after saving the intent and detaching the worktree.
+  const intentPath = path.join(f.root, "data", "release-repositories", taskRepositoryKey(f.primary), "dev-activation.json");
+  const intent = JSON.stringify({ plan: migrated.plan, digest: migrated.digest });
+  await writeFile(intentPath, intent);
+  await git(candidate.releaseRoot, "checkout", "--detach", "--no-overwrite-ignore", candidate.preReleaseHead);
+  await assert.rejects(f.releaseGitWorkspaces.frozenCandidate(f.primary), /not an exact clean PreRelease checkout/u);
+  await assert.rejects(devMaintenance("dev-release-activate", input), /original confirmed intent/u);
+  await assert.rejects(devMaintenance("dev-release-activate", { ...input, expectedDigest: "0".repeat(64) }),
+    /original confirmed intent/u);
+  await assert.rejects(devMaintenance("dev-release-activate", {
+    ...input, migrationOperationId: `test-${task.id}`, expectedDigest: migrated.digest,
+  }), /exact current migration Integrate receipt/u);
+  assert.equal(await git(f.primary, "rev-parse", "PreRelease"), candidate.preReleaseHead);
+  assert.equal(await git(f.primary, "for-each-ref", "refs/agent-hub/legacy-prerelease"), "");
+
   const retired = await devMaintenance("dev-release-activate", { ...input, expectedDigest: migrated.digest });
+  assert.deepEqual(retired, { ...migrated, status: "retired" });
+  assert.equal(await readFile(intentPath, "utf8"), intent);
+  await assert.rejects(git(f.primary, "rev-parse", "--verify", "refs/heads/PreRelease"));
+  assert.equal(await git(candidate.releaseRoot, "rev-parse", "HEAD"), candidate.preReleaseHead);
+  assert.deepEqual(await devMaintenance("dev-release-activate", { ...input, expectedDigest: migrated.digest }), retired);
   assert.equal(await git(f.primary, "show", `${retired.plan.archiveRef}:accepted.txt`), "accepted bytes");
   assert.equal(f.store.task(task.id).releaseRevision, historical.releaseRevision);
 
