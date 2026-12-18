@@ -63,7 +63,8 @@ export async function removeDevResult(git, { head, effects, resolveConflict }) {
 export async function verifyDevResult(git, { head, tree, resultCommit, results }) {
   const receipt = results.at(-1);
   if (receipt?.resultCommit !== resultCommit || await git(["merge-base", resultCommit, head]) !== resultCommit) {
-    throw new Error("The current exact Integrate result is missing from dev");
+    throw Object.assign(new Error("The current exact Integrate result is missing from dev"),
+      { code: "TASK_DEV_RESULT_MISSING" });
   }
   const effects = await devResultEffects(git, { head, results });
   const latest = effects.at(-1);
@@ -72,7 +73,8 @@ export async function verifyDevResult(git, { head, tree, resultCommit, results }
   else if (latest) base = await removeDevResult(git, { head: latest.after, effects });
   else base = (await taskSourceProjection(git, { baseCommit: receipt.baseCommit, resultCommit }))?.base ?? receipt.baseCommit;
   if (await composeDevTrees(git, { base, head, incoming: latest?.after ?? resultCommit }) !== tree) {
-    throw new Error("The tested integration is no longer represented in dev");
+    throw Object.assign(new Error("The tested integration is no longer represented in dev"),
+      { code: "TASK_DEV_RESULT_MISSING" });
   }
   return { resultCommit, integrationOperationId: receipt.operationId, devCommit: head, devTree: tree };
 }

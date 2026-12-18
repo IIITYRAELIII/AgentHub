@@ -3729,6 +3729,7 @@ export class TaskBoardStore {
         }
         results.push({ operationId: row.operation_id, resultCommit: ref.resultCommit, baseCommit: workspace.baseCommit,
           devCommit: evidence.devHeadCommit, devBeforeCommit: evidence.devBeforeCommit,
+          integrationAdvisory: evidence.response?.integrationAdvisory,
           alreadyIntegrated: integration.alreadyIntegrated === true });
         deferred = null;
       }

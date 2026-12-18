@@ -1423,6 +1423,35 @@ export class TaskIntegrationGitService {
     return { plan, manifest, checkpoint };
   }
 
+  async #legacyDevTreeComparison(git, { head, tree, legacyCommit, baseCommit = null }) {
+    const [mergedTree, ...entries] = String(await git([
+      "merge-tree", "--write-tree", "--no-messages", "--name-only", "-z",
+      ...(baseCommit ? [`--merge-base=${baseCommit}`] : []), head, legacyCommit,
+    ], { rawOutput: true, acceptableExitCodes: [1] })).split("\0");
+    const conflicts = entries.filter(Boolean);
+    return { mergedTree, conflicts, uniquePaths: mergedTree === tree ? "" : await git(["diff", "--name-only", tree, mergedTree]) };
+  }
+
+  async #readLegacyDevCoverage(git, { root, workspaceId, head, tree }) {
+    const file = path.join(this.releaseRepositoriesRoot, taskRepositoryKey(root), "dev-activation.json");
+    const receipt = await readReleaseWorktreeRecord(file);
+    const { plan } = receipt ?? {};
+    if (!plan?.legacyCoverage) return null;
+    if (migrationDigest(plan) !== receipt.digest || plan.workspaceId !== workspaceId || !samePath(plan.projectRoot, root)
+        || !/^[a-f0-9]{40}$/u.test(plan.legacyCoverage.baseCommit ?? "")
+        || plan.archiveRef !== `refs/agent-hub/legacy-prerelease/${plan.legacyCommit}`
+        || await git(["rev-parse", "--revs-only", PRERELEASE_REF])
+        || await git(["rev-parse", "--revs-only", plan.archiveRef]) !== plan.legacyCommit
+        || await git(["rev-parse", `${plan.legacyCommit}^{tree}`]) !== plan.legacyTree) {
+      throw new Error("Legacy dev activation source identity changed");
+    }
+    const comparison = await this.#legacyDevTreeComparison(git, {
+      head, tree, legacyCommit: plan.legacyCommit, baseCommit: plan.legacyCoverage.baseCommit,
+    });
+    if (comparison.conflicts.length || comparison.mergedTree !== tree) return null;
+    return { ...plan.legacyCoverage, digest: receipt.digest };
+  }
+
   async pinDevRelease({ projectRoot, workspaceId, releaseTaskId, commit = null, tree = null,
     readReleaseTask, readReleaseTasks, readTaskDevHistory } = {}) {
     if ((commit !== null || tree !== null) && ![commit, tree].every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))) {
@@ -1448,22 +1477,36 @@ export class TaskIntegrationGitService {
           if (commit) throw new Error("Pin the release source before pinning a build");
           const tasks = [];
           const pinnedTree = await treeAt(dev.headCommit);
+          let legacyCoverage;
           for (const item of readReleaseTasks(workspaceId)) {
             if (item.id === releaseTaskId || item.status === "done"
                 || !["testing", "awaiting_implementation"].includes(item.workflowStatus)) continue;
             const result = item.gitReferences.find(value => samePath(value.projectRoot, root));
             if (!result) continue;
             let verified;
+            let historical;
             try {
               const { results } = readTaskDevHistory(item.id, root);
               verified = await verifyDevResult(git, { head: dev.headCommit, tree: pinnedTree,
                 resultCommit: result.resultCommit, results });
             } catch (error) {
-              throw new Error(`Pinned dev does not verify the current result for ${item.taskNumber || item.id}: ${error.message}`, { cause: error });
+              if (item.workflowStatus === "awaiting_implementation"
+                  && ["TASK_DEV_RESULT_MISSING", "TASK_DEV_RESULT_CONFLICT"].includes(error.code)) {
+                legacyCoverage ??= await this.#readLegacyDevCoverage(git, {
+                  root, workspaceId, head: dev.headCommit, tree: pinnedTree,
+                }) ?? false;
+                historical = legacyCoverage?.results?.find(saved => saved.taskId === item.id
+                  && saved.taskRevision === item.releaseRevision && saved.resultCommit === result.resultCommit);
+              }
+              if (!historical) {
+                throw new Error(`Pinned dev does not verify the current result for ${item.taskNumber || item.id}: ${error.message}`, { cause: error });
+              }
             }
             tasks.push({ taskId: item.id, taskNumber: item.taskNumber, title: item.title,
               workflowStatus: item.workflowStatus, resultCommit: result.resultCommit,
-              integrationOperationId: verified.integrationOperationId });
+              ...(verified ? { integrationOperationId: verified.integrationOperationId }
+                : { legacyAcceptance: { activationDigest: legacyCoverage.digest, manifestHash: legacyCoverage.manifestHash } }),
+            });
           }
           tasks.sort((a, b) => a.taskId.localeCompare(b.taskId));
           const source = { workspaceId, releaseTaskId, projectRoot: root, mainCommit: dev.mainCommit,
@@ -1558,6 +1601,7 @@ export class TaskIntegrationGitService {
         }
         const awaitResults = await readAwaitResults(workspaceId, root);
         const devTree = await git(["rev-parse", `${dev.headCommit}^{tree}`]);
+        const needsLegacyProof = [];
         for (const result of awaitResults) {
           if (await git(["rev-list", "-1", result.resultCommit, `^${old}`])) {
             throw new Error(`Legacy Await result ${result.taskId} is outside the archived history`);
@@ -1566,21 +1610,37 @@ export class TaskIntegrationGitService {
             await verifyDevResult(git, { head: dev.headCommit, tree: devTree,
               resultCommit: result.resultCommit, results: readTaskDevHistory(result.taskId, root).results });
           } catch (error) {
-            throw new Error(`Legacy Await result ${result.taskId} is not verified in dev: ${error.message}`, { cause: error });
+            if (!["TASK_DEV_RESULT_MISSING", "TASK_DEV_RESULT_CONFLICT"].includes(error.code)) throw error;
+            needsLegacyProof.push({ taskId: result.taskId, taskRevision: result.taskRevision, resultCommit: result.resultCommit });
           }
         }
         if (await git(["rev-list", "--objects", "--quiet", "--missing=print", old])) {
           throw new Error("Legacy Git objects are missing");
         }
         const legacyTree = await git(["rev-parse", `${old}^{tree}`]);
-        const [merged, ...mergeEntries] = String(await git([
-          "merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", dev.headCommit, old,
-        ], { rawOutput: true, acceptableExitCodes: [1] })).split("\0");
-        const conflicts = mergeEntries.filter(Boolean);
-        const uniquePaths = await git(["diff", "--name-only", devTree, merged]);
+        const { mergedTree, conflicts, uniquePaths } = await this.#legacyDevTreeComparison(git, {
+          head: dev.headCommit, tree: devTree, legacyCommit: old,
+        });
+        let legacyCoverage = null;
+        if (needsLegacyProof.length && !uniquePaths && !conflicts.length) {
+          const candidate = await this.#readFrozenCandidate(root);
+          if (candidate.preReleaseHead !== old || candidate.tree !== legacyTree || candidate.manifest.workspaceId !== workspaceId
+              || needsLegacyProof.some(result => !candidate.manifest.tasks.some(item =>
+                item.taskId === result.taskId && item.resultCommit === result.resultCommit))) {
+            throw new Error("The verified legacy candidate does not cover the superseded Await results");
+          }
+          const retained = await this.#legacyDevTreeComparison(git, {
+            head: dev.headCommit, tree: devTree, legacyCommit: old, baseCommit: candidate.baseCommit,
+          });
+          if (retained.conflicts.length || retained.mergedTree !== devTree) {
+            throw new Error("The confirmed legacy composition is no longer represented in dev");
+          }
+          legacyCoverage = { manifestHash: candidate.manifestHash, baseCommit: candidate.baseCommit, results: needsLegacyProof };
+        }
         const plan = { workspaceId, projectRoot: root, legacyCommit: old, legacyTree, archiveRef,
-          devCommit: dev.headCommit, devTree, mergedTree: merged, uniquePaths, conflicts,
+          devCommit: dev.headCommit, devTree, mergedTree, uniquePaths, conflicts,
           awaitResults: awaitResults.map(({ taskId, taskRevision, resultCommit }) => ({ taskId, taskRevision, resultCommit })),
+          ...(legacyCoverage ? { legacyCoverage } : {}),
           migrationDigest: active.receipt.digest };
         const digest = migrationDigest(plan);
         if (!expectedDigest) return { status: uniquePaths || conflicts.length ? "unique-work" : "ready", plan, digest };

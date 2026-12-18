@@ -1236,13 +1236,16 @@ export class TaskLifecycleService {
                return await this.taskGitWorkspaces.acceptDevResultOwned({
                  taskId: task.id, projectRoot: acceptedReference.projectRoot, reference: acceptedReference, results, lease,
                }, async (devAcceptance) => {
+                 const testedAdvisory = results.at(-1)?.integrationAdvisory;
+                 const response = { devAcceptance, ...(testedAdvisory
+                   ? { integrationAdvisory: { ...testedAdvisory, operationId, testedOperationId: testedAdvisory.operationId } } : {}) };
                  try {
                    const current = await this.#mutation(() => this.taskBoard.commitWorkflowTransition({
                      operationId, gitReferences: [], replaceGitReferences: false, ...binding,
                      evidence: { ...(operationEvidence ?? {}), outcome: "accepted_existing_result",
-                       resultCommit: acceptedReference.resultCommit, devAcceptance, response: { devAcceptance } },
+                       resultCommit: acceptedReference.resultCommit, devAcceptance, response },
                    }), operationId);
-                   return { task: current, devAcceptance };
+                   return { task: current, ...response };
                  } catch (error) {
                    let outcome;
                    try { outcome = readWorkflowOutcome(); }
@@ -1250,7 +1253,7 @@ export class TaskLifecycleService {
                      throw Object.assign(new Error("Accept requires original outcome readback", { cause }),
                        { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
                    }
-                   if (outcome.status === "committed") return { task: outcome.result, devAcceptance };
+                   if (outcome.status === "committed") return { task: outcome.result, ...response };
                    if (outcome.status === "not_committed") throw error;
                    throw Object.assign(new Error("Accept outcome does not match the original", { cause: error }),
                      { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
@@ -1491,7 +1494,8 @@ export class TaskLifecycleService {
              ...testInput, deferred, lease, readWorkflowOutcome,
              commitWorkflow: async (snapshot, proof) => (await integrate(lease, async () => ({ snapshot,
                integration: { outcome: "integrated", integrated: true, resultProved: true,
-                 dev: { headCommit: proof.afterDevCommit }, devBeforeCommit: proof.beforeDevCommit, devRestoration: proof },
+                 dev: { headCommit: proof.afterDevCommit }, devBeforeCommit: proof.beforeDevCommit,
+                 advisoryBaselineCommit: proof.beforeDevCommit, devRestoration: proof },
              }))).task,
            });
            const outcome = this.taskBoard.lifecycleOutcome(operationId);

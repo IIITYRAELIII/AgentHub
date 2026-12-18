@@ -62,13 +62,20 @@ export function installLegacyAcceptFixture({ lifecycle, taskBoard, taskGitWorksp
         await lease.assertOwned();
         await prepared.verifyNativeAwaitAuthority?.();
         const releaseCandidate = { status: "prepared", reason: "LiveIntegration includes the accepted result", planRevision: prepared.planRevision };
+        const adviser = lifecycle.integrationVariableAdvisory;
+        const candidate = prepared.releaseCandidates.find(item => item.repositoryRoot === projectRoot);
+        const advisory = adviser && candidate ? { integrationAdvisory: {
+          version: 1, advisoryOnly: true, taskId, operationId, stage: "PreRelease/Await",
+          diagnostic: await adviser({ compositions: [{ repositoryRoot: candidate.releaseRoot, commit: candidate.preReleaseHead,
+            expectedTree: candidate.tree, baselineCommit: candidate.advisoryBaselineCommit }], signal: lease.signal }),
+        } } : {};
         let task;
         try {
           task = await taskBoard.commitWorkflowTransition({ operationId, gitReferences: [],
             replaceGitReferences: false, ...binding, evidence: { outcome: "accepted_existing_result",
               resultCommit: reference.resultCommit, releaseIntegration: prepared.task,
               ...(prepared.nativeAwaitProof ? { nativeAwaitProof: prepared.nativeAwaitProof } : {}),
-              response: { releaseCandidate },
+              response: { releaseCandidate, ...advisory },
             },
           });
         } catch (error) {
@@ -82,7 +89,7 @@ export function installLegacyAcceptFixture({ lifecycle, taskBoard, taskGitWorksp
               { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
           }
         }
-        return { task, releaseIntegration: prepared.task, releaseCandidate };
+        return { task, releaseIntegration: prepared.task, releaseCandidate, ...advisory };
       },
     });
   };

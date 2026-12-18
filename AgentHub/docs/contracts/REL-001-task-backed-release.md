@@ -2,15 +2,13 @@
 
 ## Nonblocking integration variable advisory (HUB-354)
 
-Ordinary dev/Test and prepared PreRelease/Await return a bounded
-`integrationAdvisory` to the executor and retain it in the same canonical
-lifecycle outcome `evidence.response`. It compares the immutable target before
-and after the operation, analyzing complete changed JavaScript files and reporting
-new unresolved uses in successfully compared files. Integrate uses the native
-dev journal boundary. Accept uses the previous PreRelease ref, or the selected
-published target for the first preparation. Exact Task, original operation,
-stage, before and after commit/tree accompany relative file/line/identifier
-diagnostics. See ADR-0354.
+Ordinary dev/Test returns a bounded `integrationAdvisory` to the executor.
+The owner's canonical lifecycle outcome retains it in `evidence.response`.
+Integrate compares the exact before and after trees from the native journal,
+analyzes complete changed JavaScript files, and reports new unresolved uses in
+successfully compared files. Accept carries forward the diagnostic from the
+exact tested result when available. The original operation, stage, commits and
+trees remain alongside the file, line and identifier details. See ADR-0354.
 
 Warnings direct the executor to inspect the source Task and coordinate a removed
 or renamed declaration with its owner. They neither veto integration nor require
@@ -92,7 +90,8 @@ effect is present after a Defer.
 
 The release Task pins the complete dev commit and tree. The result list includes
 Test and Await Tasks whose current Integrate effects pass the same tree proof
-as Accept. A reachable commit with a missing effect refuses the pin. The native linked checklist identifies
+as Accept. A reachable commit with a missing effect refuses the pin. The native
+linked checklist identifies
 the included Tasks. A release preparation checkout starts at the pinned
 commit. Each build owns a separate detached checkout and retained ref at
 the exact candidate SHA and tree. The pinned source and build survive later
@@ -105,6 +104,11 @@ clean merge that would change the dev tree requires proof that the unique work
 has been carried into dev before retirement. The old branch head is retained
 under its own archival ref before losing reachability. Existing receipts,
 historical checkout paths and archived build identities remain readable.
+If later legacy-approved work changed an individual Await effect, the
+confirmed legacy manifest can bind that exact Await revision to its whole
+prepared tree. Activation and release pinning prove that tree's effect from
+its original base in the proposed dev tree. An exact older receipt alone
+cannot attest the effect, and a new Test cannot use a legacy acceptance.
 
 ## Exact retained insertion (ADR-HUB-460)
 

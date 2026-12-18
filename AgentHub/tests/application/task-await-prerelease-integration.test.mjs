@@ -173,6 +173,58 @@ test("historical shared Git migration retains the exact detached build identity"
   assert.deepEqual(await f.releaseGitWorkspaces.pinPreReleaseBuild(pin), build);
 });
 
+test("dev migration carries a superseded Await only while its full legacy composition remains in the tree", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const task = await f.testedTask("Legacy accepted result", "accepted.txt", "accepted bytes\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation", operationId: "legacy-accept" });
+  await activateCommonPreRelease(f, "legacy-activation-fixture");
+  const candidate = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const historical = f.store.task(task.id);
+  const dev = await f.taskGitWorkspaces.readDev(f.primary);
+  const result = historical.gitReferences[0].resultCommit;
+  await writeFile(path.join(dev.projectRoot, "dev-only-resolution.txt"), "historical dev resolution\n");
+  await git(dev.projectRoot, "add", "dev-only-resolution.txt");
+  const resolvedTree = await git(dev.projectRoot, "write-tree");
+  const resolved = await git(dev.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", resolvedTree, "-p", dev.headCommit, "-p", result, "-m", "Fixture historic dev resolution");
+  await git(dev.projectRoot, "reset", "--hard", resolved);
+  const original = f.store.lifecycleOutcome(`test-${task.id}`);
+  original.result.evidence.devHeadCommit = resolved;
+  original.result.evidence.devBeforeCommit = dev.headCommit;
+  original.result.evidence.response.gitIntegration.devHeadCommit = resolved;
+  const fixtureDatabase = new DatabaseSync(f.databaseFile);
+  try {
+    fixtureDatabase.prepare("UPDATE hub_task_lifecycle_outcomes SET result_json=? WHERE operation_id=?")
+      .run(JSON.stringify(original.result), original.operationId);
+  } finally { fixtureDatabase.close(); }
+  await git(dev.projectRoot, "rm", "dev-only-resolution.txt");
+  await commit(dev.projectRoot, "Later dev dropped only the unaccepted resolution");
+
+  const scope = { projectRoot: f.primary, workspaceId: f.workspace.id,
+    readAwaitResults: (...args) => f.store.acceptedReleaseResults(...args),
+    readTaskDevHistory: (...args) => f.store.taskDevHistory(...args) };
+  const preview = await f.releaseGitWorkspaces.retireLegacyPreRelease(scope);
+  assert.equal(preview.status, "ready");
+  assert.equal(preview.plan.legacyCoverage.manifestHash, candidate.manifestHash);
+  assert.deepEqual(preview.plan.legacyCoverage.results.map(item => item.taskId), [task.id]);
+  const retired = await f.releaseGitWorkspaces.retireLegacyPreRelease({ ...scope, expectedDigest: preview.digest });
+
+  const pin = async title => {
+    const release = f.store.create({ text: title, bucket: "workspace", workspaceId: f.workspace.id });
+    return f.releaseGitWorkspaces.pinDevRelease({ ...scope, releaseTaskId: release.id,
+      readReleaseTask: id => f.store.task(id), readReleaseTasks: id => f.store.releaseTasksSnapshot(id) });
+  };
+  const source = (await pin("Release with migrated result")).source;
+  assert.deepEqual(source.tasks[0].legacyAcceptance, { activationDigest: retired.digest, manifestHash: candidate.manifestHash });
+
+  await git(dev.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "merge", "--no-ff", retired.plan.archiveRef, "-m", "Record historic composition as a dev ancestor");
+  await git(dev.projectRoot, "rm", "accepted.txt");
+  await commit(dev.projectRoot, "Remove the actual accepted bytes");
+  await git(f.primary, "merge-base", "--is-ancestor", retired.plan.legacyCommit, "dev");
+  await assert.rejects(pin("Release with missing result"), /Pinned dev does not verify/u);
+});
+
 test("PreRelease migration preserves its actual history and ordinary Accept, with a pinned build and separate dev", async t => {
   const f = await fixture(t, { maintenance: true, isolatePublication: true });
   const publishedFile = publicationStateFile(f.environment);
@@ -645,8 +697,27 @@ test("Await refuses a missing native runtime import before promotion and accepts
 
 
 
+// The legacy command is exercised via the retained Git owner using the
+// original fixture database, without exposing it through current maintenance.
+async function runtimeMaintenance(action, { runtimeRoot, ...input }) {
+  assert.equal(action, "prerelease-worktree-migrate");
+  const dataDir = path.join(runtimeRoot, "data");
+  const tasks = new TaskBoardStore({ databaseFile: path.join(dataDir, "journal.sqlite"), readOnly: true });
+  try {
+    const owner = new TaskIntegrationGitService({ dataDir, readAcceptedAwaitOutcome: id => tasks.lifecycleOutcome(id) });
+    return await owner.migratePreReleaseWorktree({ ...input, readAwaitResults: (...args) => tasks.acceptedReleaseResults(...args) });
+  } finally { tasks.close(); }
+}
+
 // Await, return and re-acceptance exercise finite Git/SQLite transitions. Await
 // their assertions and cleanup instead of cancelling the scenario by wall time.
+async function activateCommonPreRelease(f, requestId) {
+  const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId };
+  const preview = await runtimeMaintenance("prerelease-worktree-migrate", input);
+  const result = await runtimeMaintenance("prerelease-worktree-migrate", { ...input, expectedDigest: preview.digest });
+  assert.equal(result.phase, "succeeded");
+}
+
 test("ordinary Accept rebuilds a shared PreRelease after an accepted Task returns", async t => {
   const f = await fixture(t, { maintenance: true, variableAdvisory: integrationVariableAdvisory });
   await writeFile(path.join(f.primary, "CHANGELOG.md"), "Published release notes\n");
@@ -1854,13 +1925,6 @@ test("same-status Await refuses an unrecognized native candidate ref rewind", as
   assert.equal(f.taskBoard.task(accepted.id).gitReferences[0].resultCommit, acceptedTask.gitReferences[0].resultCommit);
   assert.equal(await git(candidate.releaseRoot, "rev-parse", "PreRelease"), candidate.baseCommit);
 });
-
-async function activateCommonPreRelease(f, requestId) {
-  const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId };
-  const preview = await legacyMigration(f, input);
-  const result = await legacyMigration(f, { ...input, expectedDigest: preview.digest });
-  assert.equal(result.phase, "succeeded");
-}
 
 test("ordinary Accept rechecks a retained migration pin before Task CAS", async t => {
   const f = await fixture(t, { maintenance: true, isolatePublication: true });
