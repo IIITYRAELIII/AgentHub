@@ -8,6 +8,7 @@ import test from "node:test";
 import { importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
 import { createAgentHubDeferredPorts } from "../../src/composition/agent-hub-deferred-ports.mjs";
 import { DesktopAttachmentService } from "../../src/interfaces/desktop/desktop-attachment-service.mjs";
+import { samePath } from "../../src/infrastructure/filesystem/config.mjs";
 import { createCodexAssistantAttachmentImporter } from "../../src/providers/codex/codex-assistant-attachments.mjs";
 import { createCodexTerminalAttachmentResolver } from "../../src/providers/codex/codex-terminal-attachments.mjs";
 import { readCodexRolloutActivityOnCurrentThread } from "../../src/providers/codex/codex-rollout-activity.mjs";
@@ -34,7 +35,7 @@ async function rootProviderInputs(root, importAttachments) {
   await assert.rejects(importCompositionWithPorts(
     new URL("../../src/composition/agent-hub-composition.mjs", import.meta.url), {
       "../infrastructure/filesystem/config.mjs": {
-        AGENT_HUB_ROOT: root, canonicalizeProjectRoots() {},
+        AGENT_HUB_ROOT: root, canonicalizeProjectRoots() {}, samePath,
         loadConfig: () => ({ provider: "codex", miniApp: { enabled: false }, configPath: path.join(root, "config.json") }),
       },
       "./agent-hub-deferred-ports.mjs": { createAgentHubDeferredPorts: () => deferred },
@@ -58,6 +59,19 @@ async function rootProviderInputs(root, importAttachments) {
     }), error => error === reachedProvider);
   return captured;
 }
+
+test("production root forwards CLI update operations to the bound Codex lifecycle", async () => {
+  const inputs = await rootProviderInputs(os.tmpdir(), () => []);
+  const options = { signal: new AbortController().signal };
+  const updates = [];
+  const lifecycle = Object.fromEntries(Object.keys(inputs.ports.codexLifecycle.api).map(name => [
+    name, name === "operateExecutableUpdate" ? (...args) => updates.push(args) : () => {},
+  ]));
+  inputs.ports.codexLifecycle.bind(lifecycle);
+  inputs.ports.codexLifecycle.api.operateExecutableUpdate("status");
+  inputs.ports.codexLifecycle.api.operateExecutableUpdate("check", options);
+  assert.deepEqual(updates, [["status"], ["check", options]]);
+});
 
 test("production root carries generated images through completion, history and reopen", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-generated-root-"));
