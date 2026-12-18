@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -21,7 +22,7 @@ import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs"
 
 const task = { provider: "codex", threadId: "old-page-thread", title: "Old history" };
 
-test("result history pages hydrate only marked answer candidates across retained Threads", async t => {
+test("upgrading leaves legacy results empty and new saves page seven links across Threads", async t => {
   const current = { ...task, threadId: "current-result-thread", streamId: "result-stream" };
   const outside = { ...task, threadId: "other-result-stream" };
   const marker = '[Отчёт](/D:/report.txt "hub-result")';
@@ -31,14 +32,29 @@ test("result history pages hydrate only marked answer candidates across retained
   fallback.messages.pop();
   fallback.answer = marker;
   const newest = legacyTurn("new-result", "05");
-  newest.messages[2].text = marker;
+  newest.messages[2].text = Array.from({ length: 12 }, (_, index) =>
+    `[Файл ${index}](/D:/report-${index}.txt "hub-result")`).join("\n");
   const userOnly = legacyTurn("user-marker", "06");
   userOnly.messages[0].text = marker;
   const unrelated = legacyTurn("other-stream-result", "07");
   unrelated.messages[2].text = marker;
-  const noise = Array.from({ length: 180 }, (_, index) => legacyTurn(`ordinary-${index}`, "08"));
-  const f = await fixture(t, [[task, [older]], [current, [fallback, newest, userOnly, ...noise]], [outside, [unrelated]]], [],
-    { historyLimit: 240 });
+  const noise = Array.from({ length: 60 }, (_, index) => ({
+    ...legacyTurn(`ordinary-${index}`, "08"), startedAt: new Date(Date.UTC(2026, 8, 2, 0, index)).toISOString(),
+    prompt: `Question ${index}`, messages: [],
+  }));
+  const f = await fixture(t, [[task, [older, ...noise]]], []);
+  assert.equal(f.store.history(task).length, 50);
+  assert.equal(f.store.historyTurn({ ...task, turnId: older.id }), null);
+  await reopenLegacyResultDatabase(f);
+  assert.deepEqual(f.store.chatResultPage([task]).links, []);
+  const extra = { ...legacyTurn("ordinary-extra", "09"), startedAt: "2026-09-04T00:00:00.000Z" };
+  await f.store.recordHistory(task, [older, ...noise, extra]);
+  assert.deepEqual(f.store.chatResultPage([task]).links, [], "saving an unchanged legacy answer with new history does not import it");
+  older.messages[2].text += "\n\nИсправленная версия";
+  await f.store.recordHistory(task, [older, ...noise, extra]);
+  await f.store.recordHistory(current, [fallback, newest, userOnly]);
+  await f.store.recordHistory(outside, [unrelated]);
+  assert.equal(f.store.historyTurn({ ...task, turnId: older.id }), null);
   const readTimes = [];
   const timing = { sync(stage, run) {
     const started = performance.now();
@@ -48,35 +64,52 @@ test("result history pages hydrate only marked answer candidates across retained
   } };
   const service = createDesktopTaskHistoryFactory({
     selection: { activeProvider: () => current.provider, threadId: () => current.threadId, chatId: () => null },
-    catalog: { entries: () => [current, task], threadsForStream: () => [task, current] },
+    catalog: { entries: () => [current, task], threadsForStream: () => [
+      task, { ...outside, detachedAtMs: 1 }, current,
+    ] },
     historyReader: {
-      readPage: (references, options) => f.store.readHistoryPage(references, options),
+      readPage: () => assert.fail("Result pages cannot hydrate history"),
+      readTurn: () => assert.fail("Result pages cannot recover a turn"),
+      readResults: (references, before) => f.store.chatResultPage(references, before),
       indexedResultSource: createDesktopHistoryProjection({ taskSyncStore: f.store }).readIndexedResultSource,
     },
     runs: { forTask: () => null },
     historyMerger: { mergeActive() {}, mergeCompleted() {} },
     responseBudget: { fit: payload => payload },
   });
-  const request = { provider: current.provider, threadId: current.threadId, streamId: "result-stream", limit: 2,
+  const request = { provider: current.provider, threadId: current.threadId, streamId: "result-stream", limit: 30,
     resultSources: true, includeActive: false };
   const context = { historyTiming: { sync: timing.sync, async measure(stage, run) { return timing.sync(stage, run); } } };
-  const indexed = f.store.historyPage([task, current], { ...CHAT_HISTORY_VISIBILITY, resultCandidates: true, limit: 2 });
-  assert.equal(indexed.total, 3, JSON.stringify(f.store.historyPage([task, current], { limit: 2 }).items.map(value => value.turn.id)));
   const latest = await service(request, context);
-  assert.equal(latest.total, 3);
-  assert.deepEqual(latest.items.map(item => item.id), ["answer-result", "new-result"]);
+  assert.equal(latest.links.length, 7);
+  assert.deepEqual(latest.links.map(link => link.markdown), newest.messages[2].text.split("\n").slice(5));
   const previous = await service({ ...request, before: latest.nextBefore }, context);
-  assert.deepEqual(previous.items.map(item => item.id), ["old-result"]);
-  assert.equal(previous.items[0].messages.find(message => message.role === "agent").resultText.length, older.messages[2].text.length);
+  assert.equal(previous.links.length, 7);
+  assert.deepEqual(previous.links.map(link => link.turnId), ["old-result", "answer-result", ...Array(5).fill("new-result")]);
   assert.equal(previous.nextBefore, null);
-  const source = previous.items[0].messages.find(message => message.role === "agent");
-  const chunk = await service({ ...request, threadId: task.threadId, resultSource: {
-    turnId: older.id, itemId: source.itemId, sha256: source.resultText.sha256, offset: 209_998,
-  } }, context);
-  assert.equal(chunk.text, older.messages[2].text.slice(209_998));
-  t.diagnostic(readTimes.filter(([stage]) => ["history-fallback-query", "history-hydrate-rows"].includes(stage))
-    .map(([stage, ms]) => `${stage} ${ms.toFixed(2)} ms`).join(", "));
+  assert.deepEqual(previous.links[0], {
+    provider: task.provider, threadId: task.threadId, turnId: older.id, itemId: older.messages[2].itemId,
+    time: null, markdown: marker, attachments: [],
+  });
+  assert.deepEqual(readTimes.map(([stage]) => stage), ["history-result-index-read", "history-result-index-read"]);
+  assert.deepEqual(f.store.chatResultPage([outside]).links.map(link => link.turnId), ["other-stream-result"]);
+  await assert.rejects(() => service({ ...request, threadId: outside.threadId }), /Поток не найден/u);
+  await f.reopen();
+  assert.deepEqual((await service({ ...request, before: latest.nextBefore })).links, previous.links);
 });
+
+async function reopenLegacyResultDatabase(f) {
+  f.store.close();
+  const db = new DatabaseSync(f.options.databaseFile);
+  try {
+    db.exec(`
+      DROP TABLE task_chat_result_links;
+      UPDATE task_read_model_meta SET value = '14' WHERE key = 'schema_version';
+      DELETE FROM task_read_model_meta WHERE key = 'backfill_task_message_search_version';
+    `);
+  } finally { db.close(); }
+  await f.reopen();
+}
 
 test("result history excludes older journal links when the current answer has no link", async t => {
   const short = legacyTurn("revised-report", "01");
@@ -97,7 +130,7 @@ test("result history excludes older journal links when the current answer has no
   } finally {
     await journal.close();
   }
-  await f.reopen();
+  await reopenLegacyResultDatabase(f);
   const db = new DatabaseSync(f.options.databaseFile, { readOnly: true });
   try {
     const rows = db.prepare(`
@@ -120,6 +153,7 @@ test("result history excludes older journal links when the current answer has no
     historyReader: {
       readPage: (references, options) => f.store.readHistoryPage(references, options),
       indexedResultSource: projection.readIndexedResultSource,
+      readResults: projection.readChatResultPage,
     },
     runs: { forTask: () => null },
     historyMerger: { mergeActive() {}, mergeCompleted() {} },
@@ -127,7 +161,7 @@ test("result history excludes older journal links when the current answer has no
   });
   const params = { ...binding, includeActive: false };
   assert.deepEqual((await history(params)).items.map(turn => turn.answer), turns.map(turn => turn.answer));
-  assert.deepEqual((await history({ ...params, resultSources: true })).items, []);
+  assert.deepEqual((await history({ ...params, resultSources: true })).links, []);
 });
 
 test("reopening a stored archive preserves a full result until its actual answer changes", async t => {
@@ -153,29 +187,175 @@ test("reopening a stored archive preserves a full result until its actual answer
       historyReader: {
         readPage: projection.readHistoryPage, readTurn: projection.readExactHistoryTurn,
         indexedResultSource: projection.readIndexedResultSource,
+        readResults: projection.readChatResultPage,
       },
       runs: { forTask: () => null },
       historyMerger: { mergeActive() {}, mergeCompleted() {} },
       responseBudget: { fit: payload => payload },
     });
   };
-  await f.reopen();
+  await reopenLegacyResultDatabase(f);
   const params = { ...binding, includeActive: false };
   const repaired = await openHistory()(params);
   const cappedAnswer = current.answer.slice(0, 40_000);
   assert.equal(repaired.items[0].completedAt, current.startedAt, "the archive repair must run");
   assert.equal(repaired.items[0].answer, cappedAnswer);
+  assert.deepEqual((await openHistory()({ ...params, resultSources: true })).links, []);
+  current.answer += "\n\nИсправленная версия";
+  await f.store.recordHistory(task, [current]);
+  await f.reopen();
   const results = await openHistory()({ ...params, resultSources: true });
-  assert.equal(results.items.length, 1);
-  assert.equal(results.items[0].answer, current.answer);
+  assert.equal(results.links.length, 1);
+  assert.equal(results.links[0].markdown, '[Новый файл](/D:/new.txt "hub-result")');
   const source = { turnId: current.id, itemId: `${current.id}:answer`, offset: 40_000,
-    sha256: results.items[0].resultAnswerText.sha256 };
+    sha256: createHash("sha256").update(current.answer, "utf16le").digest("hex") };
   assert.equal((await openHistory()({ ...params, resultSource: source })).text, current.answer.slice(40_000));
 
+  const updated = { ...current, answer: '[Исправленный файл](/D:/fixed.txt "hub-result")' };
+  await f.store.recordHistory(task, [updated]);
+  const updatedRevision = f.store.chatResultRevision(task);
+  await f.store.recordHistory(task, [{ ...updated, prompt: "Изменённый вопрос" }]);
+  assert.equal(f.store.chatResultRevision(task), updatedRevision);
+  const updatedLinks = (await openHistory()({ ...params, resultSources: true })).links;
+  assert.deepEqual(updatedLinks.map(link => link.markdown), [updated.answer]);
   await f.store.recordHistory(task, [{ ...current, answer: cappedAnswer }]);
+  assert.ok(f.store.chatResultRevision(task) > updatedRevision);
   await f.reopen();
-  assert.deepEqual((await openHistory()({ ...params, resultSources: true })).items, []);
+  assert.deepEqual((await openHistory()({ ...params, resultSources: true })).links, []);
   await assert.rejects(() => openHistory()({ ...params, resultSource: source }), /Исходный ответ изменился/u);
+});
+
+test("result pages keep canonical order for equal timestamps across saves and eviction", async t => {
+  const ids = ["turn-z", "turn-y", "turn-x", "turn-d", "turn-c", "turn-b", "turn-a", "turn-k", "turn-v"];
+  const marked = id => {
+    const turn = legacyTurn(id);
+    turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  };
+  const f = await fixture(t, [[task, ids.map(marked)]], [], { historyLimit: 9 });
+  const canonical = await f.store.readHistoryPage([task], { limit: 9, deferRecovery: true });
+  assert.deepEqual(canonical.items.map(item => item.turn.id), ids);
+  function checkPages(expected) {
+    const first = f.store.chatResultPage([task]);
+    const second = f.store.chatResultPage([task], first.nextBefore);
+    assert.deepEqual(first.links.map(row => row.turnId), expected.slice(-7));
+    assert.deepEqual(second.links.map(row => row.turnId), expected.slice(0, -7));
+    assert.equal(second.nextBefore, null);
+  }
+  checkPages(ids);
+  const next = [...ids.slice(4), "turn-aa"];
+  await f.store.recordHistory(task, next.map(marked));
+  assert.equal(f.store.historyTurn({ ...task, turnId: ids[0] }), null);
+  checkPages([...ids, "turn-aa"]);
+  await f.reopen();
+  checkPages([...ids, "turn-aa"]);
+});
+
+test("undated results keep their canonical neighbors and leave the displayed time empty", async t => {
+  const turns = [
+    { id: "first", minute: "00" },
+    { id: "undated-middle" },
+    { id: "dated-without-result", minute: "40" },
+    { id: "earlier-dated", minute: "20" },
+    { id: "undated-tail" },
+  ].map(({ id, minute }) => {
+    const turn = legacyTurn(id, minute);
+    if (minute === undefined) delete turn.startedAt;
+    if (id !== "dated-without-result") turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  });
+  const f = await fixture(t, [[task, turns]], []);
+  const history = await f.store.readHistoryPage([task], { limit: 30, deferRecovery: true });
+  const canonical = history.items.map(entry => entry.turn.id).filter(id => id !== "dated-without-result");
+  assert.deepEqual(canonical, ["first", "earlier-dated", "undated-tail", "undated-middle"]);
+  const links = f.store.chatResultPage([task]).links;
+  assert.deepEqual(links.map(row => row.turnId), canonical);
+  assert.deepEqual(links.filter(row => row.turnId.startsWith("undated")).map(row => row.time), [null, null]);
+  await f.reopen();
+  assert.deepEqual(f.store.chatResultPage([task]).links, links);
+});
+
+test("undated results follow the ordered Thread boundaries even when the anchor has no link", async t => {
+  const [old, gap, anchor, current] = ["old", "gap", "anchor", "current"].map(threadId =>
+    ({ ...task, threadId, streamId: "undated-with-empty-anchor" }));
+  function turn(id, minute, result = true) {
+    const value = legacyTurn(id, minute);
+    if (minute === undefined) delete value.startedAt;
+    if (result) value.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return value;
+  }
+  const references = [old, gap, anchor, current];
+  const f = await fixture(t, [
+    [old, [turn("old-1", "01"), turn("old-2", "02"), turn("undated-end-of-old")]],
+    [gap, [turn("undated-gap")]],
+    [anchor, [turn("date-without-link", "40", false)]],
+    [current, [turn("current-1", "20"), turn("current-2", "21"), turn("current-3", "22"),
+      turn("current-4", "23"), turn("undated-tail")]],
+  ], []);
+  const history = await f.store.readHistoryPage(references, { limit: 30, deferRecovery: true });
+  const expected = history.items.map(entry => entry.turn.id).filter(id => id !== "date-without-link");
+  assert.deepEqual(expected, ["old-1", "old-2", "current-1", "current-2", "current-3", "current-4",
+    "undated-tail", "undated-end-of-old", "undated-gap"]);
+  const newest = f.store.chatResultPage(references);
+  const older = f.store.chatResultPage(references, newest.nextBefore);
+  assert.deepEqual(newest.links.map(link => link.turnId), expected.slice(-7));
+  assert.deepEqual(older.links.map(link => link.turnId), expected.slice(0, -7));
+  assert.deepEqual(newest.links.filter(link => link.turnId.startsWith("undated")).map(link => link.time), [null, null, null]);
+  assert.equal(older.nextBefore, null);
+  await f.reopen();
+  assert.deepEqual(f.store.chatResultPage(references), newest);
+});
+
+test("the results cursor resumes within a Thread's undated tail when its anchor ties across Threads", async t => {
+  const first = { ...task, threadId: "first-dated" };
+  const last = { ...task, threadId: "last-dated" };
+  const marked = (id, dated) => {
+    const turn = legacyTurn(id);
+    if (!dated) delete turn.startedAt;
+    turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  };
+  const ids = Array.from({ length: 10 }, (_, index) => `undated-${index}`);
+  const references = [first, task, last];
+  const f = await fixture(t, [
+    [first, [marked("previous", true)]],
+    [task, [marked("same-thread", true), ...ids.map(id => marked(id, false))]],
+    [last, [marked("next", true)]],
+  ], []);
+  const canonical = await f.store.readHistoryPage(references, { limit: 30, deferRecovery: true });
+  const expected = ["previous", "same-thread", ...ids, "next"];
+  assert.deepEqual(canonical.items.map(item => item.turn.id), expected);
+  const newest = f.store.chatResultPage(references);
+  const older = f.store.chatResultPage(references, newest.nextBefore);
+  assert.deepEqual(newest.links.map(link => link.turnId), expected.slice(-7));
+  assert.deepEqual(older.links.map(link => link.turnId), expected.slice(0, -7));
+  assert.equal(older.nextBefore, null);
+});
+
+test("the results keep dated anchors after eviction and update them on authoritative saves", async t => {
+  function marked(id, minute) {
+    const turn = legacyTurn(id, minute);
+    if (minute === undefined) delete turn.startedAt;
+    turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  }
+  const first = marked("first-dated", "10");
+  const last = marked("last-dated", "20");
+  const tail = Array.from({ length: 8 }, (_, index) => marked(`undated-${index}`));
+  const f = await fixture(t, [[task, [first, last, ...tail]]], [], { historyLimit: 3 });
+  assert.equal(f.store.historyTurn({ ...task, turnId: first.id }), null);
+  assert.equal(f.store.historyTurn({ ...task, turnId: last.id }), null);
+  const firstPage = () => f.store.chatResultPage([task]).links.map(link => link.turnId);
+  assert.deepEqual(firstPage(), tail.slice(-7).map(turn => turn.id));
+  const correctedFirst = marked(first.id, "30");
+  await f.store.recordHistory(task, [correctedFirst, ...tail]);
+  // Updating the first anchor must not replace the later anchor's date.
+  assert.deepEqual(firstPage(), [...tail.slice(-6).map(turn => turn.id), first.id]);
+  await f.store.recordHistory(task, [correctedFirst, marked(last.id), ...tail]);
+  // The explicitly cleared last date falls back to the corrected first date.
+  assert.deepEqual(firstPage(), tail.slice(-7).map(turn => turn.id));
+  await f.reopen();
+  assert.deepEqual(firstPage(), tail.slice(-7).map(turn => turn.id));
 });
 
 function legacyTurn(id, minute = "00") {

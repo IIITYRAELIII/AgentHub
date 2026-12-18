@@ -9,6 +9,11 @@ import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { committedAnswerReferences } from "./ready-answer-index.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
+import {
+  chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision,
+} from "./chat-result-index.mjs";
+import { configureChatResultChronology, writeChatResultChronology } from "./chat-result-chronology.mjs";
+import { historyChronologyAnchors, historyTurnTimestamp, sqliteHistoryTimestamp } from "../../domain/history-chronology.mjs";
 
 import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
 import { MAX_MESSAGE_ATTACHMENTS } from "../../domain/attachment-files.mjs";
@@ -34,7 +39,7 @@ import {
 } from "../../domain/stream-message-pin.mjs";
 
 const FORMAT_VERSION = 1;
-const TASK_SCHEMA_VERSION = 14;
+const TASK_SCHEMA_VERSION = 15;
 const MODEL_BACKFILL_VERSION = "1";
 const SUBAGENT_MODEL_BACKFILL_VERSION = "1";
 const SEARCH_BACKFILL_VERSION = "5";
@@ -1333,6 +1338,8 @@ function configure(database) {
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(String(TASK_SCHEMA_VERSION));
   configureHistoryOrder(database);
+  configureChatResultChronology(database);
+  configureChatResultIndex(database);
 }
 
 function taskFromRow(row, history = []) {
@@ -1540,7 +1547,7 @@ function hasHistoryTotals(database, { provider, threadId }) {
     .get(provider, threadId));
 }
 
-function rebuildHistoryOrder(database, task, positions = null) {
+function rebuildHistoryOrder(database, task, positions = null, projectResultDates = true) {
   const keys = [task.provider, task.threadId];
   const { base, params } = historyPageQuery([{ ...task, sourceOrder: 0 }], CHAT_HISTORY_VISIBILITY, positions);
   if (!positions) database.prepare("DELETE FROM chat_turn_order WHERE provider = ? AND thread_id = ?").run(...keys);
@@ -1555,6 +1562,17 @@ function rebuildHistoryOrder(database, task, positions = null) {
       (SELECT sort_time FROM chat_turn_order WHERE provider = ? AND thread_id = ?
         AND sort_time IS NOT NULL ORDER BY position DESC LIMIT 1)
     FROM chat_turn_order WHERE provider = ? AND thread_id = ?`).run(...keys, ...keys, ...keys, ...keys);
+  if (projectResultDates) {
+    const datedTurns = database.prepare(`
+      SELECT t.id, o.sort_time FROM chat_turn_order o
+      JOIN task_read_model_turns t USING (provider, thread_id, position)
+      WHERE o.provider = ? AND o.thread_id = ?
+      ORDER BY o.position
+    `).all(...keys);
+    writeChatResultChronology(database, ...keys, datedTurns.map(row => ({
+      id: row.id, datedMs: sqliteHistoryTimestamp(row.sort_time),
+    })));
+  }
 }
 
 function configureHistoryOrder(database) {
@@ -2325,7 +2343,9 @@ export class LocalTaskSyncStore {
     );
   }
 
-  #writeHistory(task, history, positions = null, { rebuildOrder = true, removePositions = positions } = {}) {
+  #writeHistory(task, history, positions = null, {
+    rebuildOrder = true, removePositions = positions, projectResultDates = true,
+  } = {}) {
     const provider = task.provider;
     const threadId = task.threadId;
     const indexedPositions = rebuildOrder && positions && hasHistoryTotals(this.#database, task) ? positions : null;
@@ -2414,7 +2434,7 @@ export class LocalTaskSyncStore {
         );
       });
     });
-    if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions);
+    if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions, projectResultDates);
   }
 
   #searchDocumentWriter({ replace = true } = {}) {
@@ -2518,7 +2538,7 @@ export class LocalTaskSyncStore {
     this.#writeSearchHistory(task, items.map(item => item.turn), fingerprint);
   }
 
-  #writeSearchHistory(task, history, fingerprint = searchHistoryFingerprint(history)) {
+  #writeSearchHistory(task, history, fingerprint = searchHistoryFingerprint(history), { saveResults = false } = {}) {
     const provider = cleanText(task?.provider, 20).toLowerCase();
     const threadId = cleanText(task?.threadId, 100);
     if (!provider || !threadId) return;
@@ -2528,9 +2548,24 @@ export class LocalTaskSyncStore {
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND source = 'history'
     `);
     const writeDocument = this.#searchDocumentWriter();
-    for (const turn of turns) {
+    const writeResults = saveResults ? chatResultWriter(this.#database, {
+      projectAttachments: cleanAttachments,
+      batchTurnIds: new Set(turns.map(turn => turn.id)),
+    }) : null;
+    const resultDates = writeResults && turns.map(turn => ({
+      id: turn.id,
+      datedMs: provider === "codex" && isCodexAutoCompactionTurnId(turn.id) ? null : historyTurnTimestamp(turn),
+    }));
+    const resultChronology = resultDates && historyChronologyAnchors(resultDates.map(row => row.datedMs), null);
+    if (resultDates) writeChatResultChronology(this.#database, provider, threadId, resultDates);
+    const knownAnswer = writeResults && this.#database.prepare(`
+      SELECT 1 FROM task_message_search_documents
+      WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
+        AND source = 'history' AND role = 'agent' AND message_text = ? AND occurred_at IS ?
+      LIMIT 1
+    `);
+    for (const [turnIndex, turn] of turns.entries()) {
       if (!turn.id) continue;
-      removeTurn.run(provider, threadId, turn.id);
       const messages = (Array.isArray(turn?.messages) ? turn.messages : []).flatMap((message) => {
         const role = String(message?.role ?? "").trim() === "assistant"
           ? "agent"
@@ -2560,6 +2595,12 @@ export class LocalTaskSyncStore {
         provider,
         threadId,
       }).messages;
+      writeResults?.(provider, threadId, { ...turn, messages: durableMessages }, {
+        chronology: resultChronology[turnIndex],
+        knownAnswer: message => Boolean(knownAnswer.get(provider, threadId, turn.id, message.itemId,
+          String(message.text ?? "").trim(), String(message.time ?? turn.completedAt ?? "").trim() || null)),
+      });
+      removeTurn.run(provider, threadId, turn.id);
       for (const [position, message] of durableMessages.entries()) {
         const text = String(message?.text ?? "").trim();
         const annotations = [
@@ -3138,8 +3179,8 @@ export class LocalTaskSyncStore {
     try {
       this.#transaction(() => {
         if (metadataChanged || historyChanged) this.#writeTask(next);
-        if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint);
-        if (historyChanged) this.#writeHistory(next, cleanedHistory);
+        if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint, { saveResults: true });
+        if (historyChanged) this.#writeHistory(next, cleanedHistory, null, { projectResultDates: !searchChanged });
         this.#prune();
       });
       if (timing) timing.committedAt = performance.now();
@@ -3603,11 +3644,18 @@ export class LocalTaskSyncStore {
     return this.#readSnapshot(() => this.#historyPage(references, options));
   }
 
+  chatResultPage(references, before) {
+    return this.#readSnapshot(() => readChatResultPage(this.#database, references, before));
+  }
+
+  chatResultRevision({ provider, threadId }) {
+    return this.#database ? readChatResultRevision(this.#database, provider, threadId) : 0;
+  }
+
   #historyPage(references, {
     before,
     limit = 10,
     timing,
-    resultCandidates = false,
     ...visibility
   } = {}) {
     const measure = (stage, operation) => timing ? timing.sync(stage, operation) : operation();
@@ -3619,7 +3667,7 @@ export class LocalTaskSyncStore {
     const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 10), 30));
     const requestedEnd = Number(before);
     const beforePosition = Number.isSafeInteger(requestedEnd) ? Math.max(0, requestedEnd) : null;
-    if (!resultCandidates && visibility.hiddenTurnIdPrefixes?.length === 1
+    if (visibility.hiddenTurnIdPrefixes?.length === 1
       && visibility.hiddenTurnIdPrefixes[0] === CHAT_HISTORY_VISIBILITY.hiddenTurnIdPrefixes[0]
       && visibility.hiddenProvider === CHAT_HISTORY_VISIBILITY.hiddenProvider
       && visibility.emptyCompletionText === CHAT_HISTORY_VISIBILITY.emptyCompletionText
@@ -3637,35 +3685,15 @@ export class LocalTaskSyncStore {
       }
     }
     const query = historyPageQuery(normalizedReferences, visibility);
-    const resultTurns = resultCandidates ? `, indexed_result_turns AS MATERIALIZED (
-      SELECT DISTINCT documents.provider, documents.thread_id, documents.turn_id
-      FROM task_message_search_fts
-      JOIN task_message_search_documents documents ON documents.id = task_message_search_fts.rowid
-      JOIN selected_threads USING (provider, thread_id)
-      WHERE task_message_search_fts MATCH 'message_text : "hub-result"'
-        AND documents.source = 'history' AND documents.role = 'agent'
-        AND instr(documents.message_text, '"hub-result"') > 0
-    ), result_turns AS MATERIALIZED (
-      SELECT visible.* FROM visible_turns visible
-      JOIN task_read_model_turns turns USING (provider, thread_id, position)
-      LEFT JOIN indexed_result_turns sources
-        ON sources.provider = visible.provider AND sources.thread_id = visible.thread_id AND sources.turn_id = turns.id
-      WHERE sources.turn_id IS NOT NULL OR instr(turns.answer, '"hub-result"') > 0 OR EXISTS (
-        SELECT 1 FROM task_read_model_messages message
-        WHERE message.provider = visible.provider AND message.thread_id = visible.thread_id
-          AND message.turn_position = visible.position AND message.role = 'agent'
-          AND instr(message.text, '"hub-result"') > 0
-      )
-    )` : "";
     // Share the narrow per-turn counts and chronology between totals and page selection.
-    const rows = measure("history-fallback-query", () => this.#database.prepare(`${query.cte}${resultTurns}, totals AS (
+    const rows = measure("history-fallback-query", () => this.#database.prepare(`${query.cte}, totals AS (
       SELECT COUNT(*) AS total, COALESCE(SUM(message_count), 0) AS message_total
-      FROM ${resultCandidates ? "result_turns" : "base_turns"}
+      FROM base_turns
     ), bounds AS (
       SELECT total, message_total, MIN(COALESCE(?, total), total) AS page_end FROM totals
     ), selected_page AS (
       SELECT provider, thread_id, position, chronology_anchor, source_order
-      FROM ${resultCandidates ? "result_turns" : "visible_turns"}
+      FROM visible_turns
       ORDER BY chronology_anchor, source_order, position
       LIMIT (SELECT MIN(page_end, ?) FROM bounds)
       OFFSET (SELECT MAX(0, page_end - ?) FROM bounds)
@@ -3681,7 +3709,6 @@ export class LocalTaskSyncStore {
     const start = Math.max(0, end - safeLimit);
     if (start === end) return { total, messageTotal, start, end, items: [] };
     const items = pageItems(rows);
-    if (resultCandidates) measure("history-result-text", () => this.#restoreIndexedResultText(items));
     return { total, messageTotal, start, end, items };
   }
 

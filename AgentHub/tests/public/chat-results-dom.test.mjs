@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
+import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
@@ -35,7 +36,7 @@ function fixtureTurn(index) {
     "~~~text\n" + literal + "\n~~~",
   ] : index === 5 ? [`**[Результат 6](https://example.com/6 ${marker})**`] : [];
   return {
-    id: "turn-" + index, provider: "codex", threadId, time, completedAt,
+    id: "turn-" + index, provider: "codex", threadId, time, startedAt: time, completedAt,
     completed: true, status: "completed", terminalRevision: 1,
     messages: [
       { itemId: "prompt-" + index, role: "user", text: index === 16 ? literal : "Запрос " + index },
@@ -47,7 +48,11 @@ function fixtureTurn(index) {
 
 test("chat results page through the Stream, reuse file preview and focus the exact retained message", { timeout: 45_000 }, async t => {
   const workspace = await realpath(await mkdtemp(path.join(tmpdir(), "hub-chat-results-")));
-  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const store = new LocalTaskSyncStore({ filePath: path.join(workspace, "task-sync.json") });
+  t.after(() => {
+    store.close();
+    return rm(workspace, { recursive: true, force: true });
+  });
   await writeFile(path.join(workspace, fileName), "first line\nexact source line\nlast line");
   const catalog = snapshot();
   const [head, other] = catalog.tasks;
@@ -60,18 +65,23 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   const longPrefix = "Retained paragraph.\n\n".repeat(10_020);
   durableTurns[16].messages[1].text = longPrefix + durableTurns[16].messages[1].text;
   durableTurns[15].answer = longPrefix + durableTurns[15].messages.pop().text;
+  await store.load();
+  const saveResults = (binding, values = turns) =>
+    store.recordHistory(binding, values.filter(turn => turn.threadId === binding.threadId));
+  await saveResults(retained);
+  await saveResults(head);
   const durableHistory = createDesktopTaskHistoryFactory({
     selection: { activeProvider: () => head.provider, threadId: () => head.threadId, chatId: () => null },
-    catalog: { entries: () => [head, retained], threadsForStream: () => [retained, head] },
+    catalog: { entries: () => [head, retained, other], threadsForStream: id => id === head.streamId ? [retained, head] : [other] },
     historyReader: {
       read: async binding => ({ history: structuredClone(durableTurns.filter(turn => turn.threadId === binding.threadId)) }),
       readTurn: async ({ threadId, turnId }) => durableTurns.find(turn => turn.threadId === threadId && turn.id === turnId),
+      readResults: (references, before) => store.chatResultPage(references, before),
     },
     runs: { forTask: () => null },
     historyMerger: { mergeActive() {}, mergeCompleted() {} },
     responseBudget: { fit: fitTaskHistoryPayload },
   });
-  const sourceReads = [];
   let useDurableHistory = false;
   const pageCalls = [];
   const openCalls = [];
@@ -83,16 +93,12 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   const allowRefreshedHead = Promise.withResolvers();
   let holdOlder = false;
   let holdHead = false;
-  let clipPage = false;
   const taskHistory = async (params) => {
     const binding = params.streamId === other.streamId ? other : head;
     const items = binding === head ? turns : [];
-    const end = Math.min(params.before ?? items.length, items.length);
-    const resultsRead = params.includeActive === false;
-    const start = Math.max(0, end - Math.min(params.limit ?? 10, resultsRead ? 4 : 10));
-    if (resultsRead) {
-      pageCalls.push({ threadId: params.threadId, streamId: params.streamId, before: params.before, limit: params.limit });
-      if (holdOlder && params.before === 8) {
+    if (params.resultSources) {
+      pageCalls.push({ threadId: params.threadId, streamId: params.streamId, before: params.before });
+      if (holdOlder && params.before != null) {
         olderStarted.resolve();
         await allowOlder.promise;
       }
@@ -101,15 +107,14 @@ test("chat results page through the Stream, reuse file preview and focus the exa
         (refreshed ? refreshedHeadStarted : headStarted).resolve();
         await (refreshed ? allowRefreshedHead : allowHead).promise;
       }
+      return durableHistory(params);
     }
+    const end = Math.min(params.before ?? items.length, items.length);
+    const start = Math.max(0, end - Math.min(params.limit ?? 10, 10));
     const focusedItem = params.focusTurnId ? items.find(turn => turn.id === params.focusTurnId) : null;
-    const transportTruncated = clipPage && resultsRead && end === 16 && params.limit === 30;
     const pageItems = items.slice(start, end);
-    if (transportTruncated) {
-      pageItems[pageItems.length - 1] = { ...pageItems.at(-1), messages: [] };
-    }
     return { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId,
-      items: pageItems, ...(focusedItem ? { focusedItem } : {}), transportTruncated,
+      items: pageItems, ...(focusedItem ? { focusedItem } : {}),
       start, end, total: items.length, messageTotal: items.length * 2, nextBefore: start || null,
       version: `${binding.streamId}:${start}-${end}` };
   };
@@ -142,13 +147,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       if (action === "snapshot") return catalog;
       if (action === "runtime-health") return { ok: true, ready: true };
       if (action === "task-history") {
-        if (useDurableHistory && params.streamId === head.streamId) {
-          if (params.resultSource) {
-            sourceReads.push(params.resultSource);
-            return durableHistory({ ...params, maxResponseBytes: 64 * 1024 });
-          }
-          return durableHistory(params);
-        }
+        assert.equal(params.resultSource, undefined, "A results page must not read message-body chunks");
+        if (useDurableHistory && params.streamId === head.streamId && !params.resultSources) return durableHistory(params);
         return taskHistory(params);
       }
       if (action === "open-task") return service.openTask(params);
@@ -307,7 +307,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.deepEqual(await headings(page).allTextContents(), ["14.12.2026", "15.12.2026"]);
       assert.equal(await headings(page).first().evaluate(node => getComputedStyle(node).textAlign), "center");
       assert.equal(await headings(page).nth(1).evaluate(node => node.nextElementSibling.querySelector("strong").textContent), label(12));
-      assert.deepEqual(pageCalls.map(call => call.before), [undefined, 20, 16, 12]);
+      assert.deepEqual(pageCalls.map(call => call.before), [undefined]);
       assert.ok(pageCalls.every(call => call.threadId === head.threadId && call.streamId === head.streamId));
       const opened = await scroll.boundingBox();
       const panel = await results(page).boundingBox();
@@ -348,7 +348,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       await olderStarted.promise;
       assert.equal(await more.isDisabled(), true);
       await more.evaluate(button => button.click());
-      assert.equal(pageCalls.filter(call => call.before === 8).length, 1);
+      assert.equal(pageCalls.filter(call => typeof call.before === "string").length, 1);
       allowOlder.resolve();
       await count(page, 14);
       assert.deepEqual(await links(page).allTextContents(), names(3, 17));
@@ -359,7 +359,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.deepEqual(await links(page).allTextContents(), names(0, 17));
       const neighboringResults = results(page).locator("[data-chat-result-source]");
       assert.equal(await neighboringResults.nth(5).getAttribute("href"), await neighboringResults.nth(6).getAttribute("href"));
-      assert.deepEqual(pageCalls.map(call => call.before), [undefined, 20, 16, 12, 8, 4]);
+      assert.equal(pageCalls.length, 3);
       await page.getByRole("button", { name: "Свернуть", exact: true }).click();
       await reopenResults(page, names(0, 17));
       const old = results(page).locator("[data-chat-result]").nth(3).locator("[data-chat-result-source]");
@@ -384,12 +384,12 @@ test("chat results page through the Stream, reuse file preview and focus the exa
     const savedText = source.text;
     const savedCatalogVersion = catalog.version;
     try {
-      clipPage = true;
+      const beforeOpen = pageCalls.length;
       await page.getByRole("button", { name: "Результаты", exact: true }).click();
       await count(page, 7);
       await checkPanelTop(page);
       assert.deepEqual(await links(page).allTextContents(), names(10, 17));
-      assert.deepEqual(pageCalls.filter(call => call.before === 16).map(call => call.limit), [30, 30, 2]);
+      assert.equal(pageCalls.length, beforeOpen + 1);
       const panel = await results(page).boundingBox();
       const scroll = await page.locator("[data-chat-scroll]").boundingBox();
       assert.ok(panel.y + panel.height <= scroll.y && panel.x + panel.width <= 390);
@@ -422,6 +422,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       await count(page, 7);
 
       source.text = "This revision has no result.";
+      await saveResults(head);
       head.latestFinal = { ...finalIdentity, revision: 2 };
       catalog.version = "fixture-final-2";
       await page.locator("[data-provider-connection-retry]").evaluate(button => button.click());
@@ -443,6 +444,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.deepEqual(errors, []);
     } finally {
       source.text = savedText;
+      await saveResults(head);
       delete head.latestFinal;
       catalog.version = savedCatalogVersion;
       await context.close();
@@ -455,6 +457,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
     const savedText = oldLink.text;
     const savedCatalogVersion = catalog.version;
     retained.lastAnswerAt = oldTurn.completedAt;
+    retained.chatResultRevision = store.chatResultRevision(retained);
     retained.latestFinal = { provider: retained.provider, threadId: retained.threadId,
       turnId: oldTurn.id, revision: 1, completedAt: oldTurn.completedAt };
     const { page, context } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
@@ -469,8 +472,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
 
       const revisedLabel = "Обновлённый архивный результат";
       oldLink.text = `[${revisedLabel}](https://example.com/revised ${marker})`;
-      oldTurn.terminalRevision = 2;
-      retained.latestFinal = { ...retained.latestFinal, revision: 2 };
+      await saveResults(retained);
+      retained.chatResultRevision = store.chatResultRevision(retained);
       catalog.version = "retained-answer-revision-2";
       await page.evaluate(version => new Promise(resolve => {
         const setTasks = window.AgentHub.setTasks;
@@ -492,9 +495,11 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       assert.deepEqual(await links(page).allTextContents(), names(3, 17).map(name => name === label(7) ? revisedLabel : name));
     } finally {
       oldLink.text = savedText;
+      await saveResults(retained);
       oldTurn.terminalRevision = 1;
       delete retained.lastAnswerAt;
       delete retained.latestFinal;
+      delete retained.chatResultRevision;
       catalog.version = savedCatalogVersion;
       await context.close();
     }
@@ -502,6 +507,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
 
   await t.test("results after the history text limit keep their order and original message IDs", async () => {
     useDurableHistory = true;
+    await saveResults(head, durableTurns);
     const ordinary = await durableHistory({ ...head, limit: 10 });
     const ordinarySource = ordinary.items.find(turn => turn.id === "turn-16").messages.find(item => item.itemId === "answer-16");
     assert.equal(ordinarySource.text.length, 200_000);
@@ -530,12 +536,6 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const sourceLinks = results(page).locator("[data-chat-result-source]");
       assert.match(await sourceLinks.nth(5).getAttribute("href"), /\/turn-15\/message\/agent\/turn-15%3Aanswer$/u);
       assert.match(await sourceLinks.nth(6).getAttribute("href"), /\/turn-16\/message\/agent\/answer-16$/u);
-      for (const itemId of ["answer-16", "turn-15:answer"]) {
-        const reads = sourceReads.filter(read => read.itemId === itemId);
-        assert.equal(reads[0].offset, 0);
-        assert.ok(reads.at(-1).offset > 0);
-        assert.equal(new Set(reads.map(read => read.sha256)).size, 1);
-      }
       await results(page).getByRole("button", { name: "Ещё...", exact: true }).click();
       await count(page, 14);
       assert.deepEqual(await links(page).allTextContents(), names(3, 17));

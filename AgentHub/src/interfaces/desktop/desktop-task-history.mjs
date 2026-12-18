@@ -41,6 +41,7 @@ import {
 import { projectUserMessageAttachments } from "../../domain/task-board-task.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
+import { historyChronologyAnchors, historyTurnTimestamp } from "../../domain/history-chronology.mjs";
 import { taskRunIsActive } from "../../domain/task-runs.mjs";
 import { isLegacyCodexContextProbeTurn } from "../../domain/legacy-codex-context-probe.mjs";
 import { withDurableMessageMetadata } from "../../domain/stream-message-pin.mjs";
@@ -58,11 +59,6 @@ function historyResponseBytes(value) {
 
 function resultTextIdentity(text) {
   return { length: text.length, sha256: createHash("sha256").update(text, "utf16le").digest("hex") };
-}
-
-function resultTextPreview(text, limit, source) {
-  // The results client reads an oversized marked body by its exact source.
-  return text.slice(0, source && text.length > limit ? 1_000 : limit);
 }
 
 function fitResultTextChunk(text, offset, result, budget) {
@@ -154,36 +150,11 @@ function coalesceInterstreamRootAlias(messages, turn) {
   return values;
 }
 
-function historyItemTimestamp(item) {
-  const startedAt = Date.parse(String(item?.startedAt ?? ""));
-  if (Number.isFinite(startedAt)) return startedAt;
-  const values = [
-    item?.time,
-    ...(Array.isArray(item?.messages) ? item.messages.map((message) => message?.time) : []),
-    item?.completedAt,
-    item?.createdAt,
-    item?.updatedAt,
-  ].map((value) => Date.parse(String(value ?? ""))).filter(Number.isFinite);
-  return values.length ? Math.min(...values) : Number.NaN;
-}
-
 function sortTaskHistoryChronologically(history) {
-  const values = history
-    .map((item, index) => ({ item, index, time: historyItemTimestamp(item) }));
-  const anchors = values.filter(({ time }) => Number.isFinite(time));
-  for (const value of values) {
-    if (Number.isFinite(value.time)) continue;
-    const previous = anchors.findLast((anchor) => anchor.index < value.index);
-    const next = anchors.find((anchor) => anchor.index > value.index);
-    value.time = next?.time ?? previous?.time ?? Number.NaN;
-  }
-  return values
-    .sort((left, right) => {
-      if (Number.isFinite(left.time) && Number.isFinite(right.time) && left.time !== right.time) {
-        return left.time - right.time;
-      }
-      return left.index - right.index;
-    })
+  const anchors = historyChronologyAnchors(history.map(historyTurnTimestamp));
+  return history
+    .map((item, index) => ({ item, time: anchors[index] ?? 0 }))
+    .sort((left, right) => left.time - right.time)
     .map(({ item }) => item);
 }
 
@@ -490,6 +461,9 @@ export function createDesktopHistoryProjection({
     readIndexedResultSource(identity) {
       const message = taskSyncStore.searchMessage({ ...identity, historyOnly: true });
       return message?.role === "agent" ? message.text : null;
+    },
+    readChatResultPage(references, before) {
+      return taskSyncStore.chatResultPage(references, before);
     },
     async waitForHistoryRecovery(references) {
       const key = pageKey(references);
@@ -817,8 +791,8 @@ export function createDesktopTaskHistoryFactory({
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
       : params.annotationSource ? [] : await catalog.refresh();
-    const resultCandidates = params.resultSources === true;
-    if (!params.visualization && !params.annotationSource && !params.activityPage && !params.resultSource && !resultCandidates
+    const resultPage = params.resultSources === true;
+    if (!params.visualization && !params.annotationSource && !params.activityPage && !params.resultSource && !resultPage
       && !context?.addressedFirstPaint && !params.waitForHistoryRecovery) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
@@ -851,11 +825,19 @@ export function createDesktopTaskHistoryFactory({
       taskTitle: taskDisplayTitle(entry),
       chatId: selection.chatId(),
     };
-    const completedOnly = backgroundVisibility()?.thread(binding) === true;
     const streamThreads = selectedStreamId ? selectedStreamThreads
       : binding.streamId && typeof catalog.threadsForStream === "function"
       ? catalog.threadsForStream(binding.streamId)
       : [];
+    if (resultPage) {
+      const attached = streamThreads.length ? streamThreads.filter(thread => thread.detachedAtMs == null) : [binding];
+      if (!attached.some(thread => thread.provider === provider && thread.threadId === selectedThreadId)) {
+        throw new Error("Поток не найден в локальном каталоге");
+      }
+      const page = await measure("history-result-index-read", () => historyReader.readResults(attached, params.before));
+      return { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId, ...page };
+    }
+    const completedOnly = backgroundVisibility()?.thread(binding) === true;
     const threadBindings = streamThreads.length ? streamThreads.map((thread) => ({
       streamId: binding.streamId,
       provider: thread.provider,
@@ -1139,7 +1121,7 @@ export function createDesktopTaskHistoryFactory({
     }
     const history = [];
     let citationSourceReceipts;
-    const deferProviderRefresh = resultCandidates || (params.coldHistory === true && params.before == null);
+    const deferProviderRefresh = params.coldHistory === true && params.before == null;
     let sourceFresh = null;
     let sourceRefreshId = "";
     const currentThreadBinding = threadBindings.find((threadBinding) => (
@@ -1169,7 +1151,6 @@ export function createDesktopTaskHistoryFactory({
         timing,
         before: params.before,
         limit,
-        ...(resultCandidates ? { resultCandidates: true, deferRecovery: true } : {}),
         ...(params.recoveryReadback === true ? { recoveryReadback: true } : {}),
         ...(params.focusTurnId ? { exactFocus: true } : deferProviderRefresh ? { deferRecovery: true } : {}),
         ...CHAT_HISTORY_VISIBILITY,
@@ -1202,7 +1183,7 @@ export function createDesktopTaskHistoryFactory({
           const key = `${source.provider}:${source.threadId}`;
           const id = String(source.turn?.id ?? "").trim();
           const providerTurn = readCachedTurn(providerHistories, key, id);
-          const item = resultCandidates ? source.turn : mergeCachedTaskHistory(
+          const item = mergeCachedTaskHistory(
             providerTurn ? [providerTurn] : [],
             [source.turn],
           )[0];
@@ -1278,7 +1259,7 @@ export function createDesktopTaskHistoryFactory({
         attachments: running.messageAttachments ?? [],
       });
     }
-    let savedCompletion = completedOnly || resultCandidates ? null : latestMessage(binding);
+    let savedCompletion = completedOnly ? null : latestMessage(binding);
     if (savedCompletion?.turnId && historyReader.supersededAnswer?.({
       provider: binding.provider, threadId: binding.threadId, turnId: savedCompletion.turnId,
       revision: savedCompletion.terminalRevision || 1,
@@ -1482,10 +1463,6 @@ export function createDesktopTaskHistoryFactory({
     }
 
     let orderedHistory = sortTaskHistoryChronologically(history);
-    if (resultCandidates && !pagedHistory) {
-      orderedHistory = orderedHistory.filter(item => String(item.answer ?? "").includes('"hub-result"')
-        || item.messages?.some(message => message.role === "agent" && String(message.text ?? "").includes('"hub-result"')));
-    }
     const pagedLengthDelta = pagedHistory ? orderedHistory.length - pagedBaseLength : 0;
     const total = pagedHistory
       ? pagedHistory.total + pagedLengthDelta
@@ -1653,7 +1630,6 @@ export function createDesktopTaskHistoryFactory({
           || String(item.promptAuthor ?? "").trim();
         const terminalRevision = historyTerminalRevision(item);
         const answer = String(item.answer ?? "");
-        const resultAnswerText = resultCandidates && answer.includes('"hub-result"') ? resultTextIdentity(answer) : null;
         const projectedTurn = {
           id: String(item.id ?? ""),
           // Stream history is an aggregate of sequential provider Threads.
@@ -1666,8 +1642,7 @@ export function createDesktopTaskHistoryFactory({
           ...(promptOrigin ? { promptOrigin } : {}),
           promptAnnotations: normalizedResponseAnnotations(item.promptAnnotations),
           promptRequest: String(item.promptRequest ?? ""),
-          answer: resultTextPreview(answer, maxAnswerChars, resultAnswerText),
-          ...(resultAnswerText ? { resultAnswerText } : {}),
+          answer: answer.slice(0, maxAnswerChars),
           status: String(item.status ?? ""),
           active: item.active === true,
           completed: item.completed === true,
@@ -1792,8 +1767,6 @@ export function createDesktopTaskHistoryFactory({
                 ? retainedAnnotationBatches(references, { provider: itemProvider, threadId: itemThreadId, turnId: item.id },
                   sourceMessages.slice(0, messageIndex), annotationBatches)
                 : [];
-              const resultText = resultCandidates && role === "agent" && visibleText.includes('"hub-result"')
-                ? resultTextIdentity(visibleText) : null;
               return [{
                 itemId: String(message.itemId ?? ""),
                 ...(clientUserMessageId ? { clientUserMessageId } : {}),
@@ -1803,8 +1776,7 @@ export function createDesktopTaskHistoryFactory({
                   ? { sourceOccurrenceId: String(message.sourceOccurrenceId).trim() }
                   : {}),
                 role,
-                text: role === "agent" ? resultTextPreview(visibleText, maxAnswerChars, resultText) : visibleText,
-                ...(resultText ? { resultText } : {}),
+                text: role === "agent" ? visibleText.slice(0, maxAnswerChars) : visibleText,
                 ...(author ? { author } : {}),
                 ...(messageKind ? { kind: messageKind } : {}),
                 ...(origin ? { origin } : {}),

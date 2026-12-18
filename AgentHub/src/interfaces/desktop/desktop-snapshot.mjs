@@ -743,6 +743,7 @@ export function createDesktopSnapshotFactory({
       }),
     );
     const lastAnswer = compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "";
+    const chatResultRevision = tasks.chatResultRevision?.(entry);
     return {
       workspaceId: entry.workspaceId ?? null,
       workspaceName: entry.workspaceName ?? null,
@@ -784,6 +785,7 @@ export function createDesktopSnapshotFactory({
         : {}),
       lastAnswerAt: lastMessage?.updatedAt ?? null,
       lastAnswerTurnId: lastMessage?.turnId ?? null,
+      ...(chatResultRevision ? { chatResultRevision } : {}),
       unread,
       maintenance: backgroundThread ? null : maintenance.entryFor?.(task) ?? null,
       context,
