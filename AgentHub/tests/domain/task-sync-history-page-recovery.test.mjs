@@ -225,6 +225,32 @@ test("reopening a stored archive preserves a full result until its actual answer
   await assert.rejects(() => openHistory()({ ...params, resultSource: source }), /Исходный ответ изменился/u);
 });
 
+test("result pages keep canonical order for equal timestamps across saves and eviction", async t => {
+  const ids = ["turn-z", "turn-y", "turn-x", "turn-d", "turn-c", "turn-b", "turn-a", "turn-k", "turn-v"];
+  const marked = id => {
+    const turn = legacyTurn(id);
+    turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  };
+  const f = await fixture(t, [[task, ids.map(marked)]], [], { historyLimit: 9 });
+  const canonical = await f.store.readHistoryPage([task], { limit: 9, deferRecovery: true });
+  assert.deepEqual(canonical.items.map(item => item.turn.id), ids);
+  function checkPages(expected) {
+    const first = f.store.chatResultPage([task]);
+    const second = f.store.chatResultPage([task], first.nextBefore);
+    assert.deepEqual(first.links.map(row => row.turnId), expected.slice(-7));
+    assert.deepEqual(second.links.map(row => row.turnId), expected.slice(0, -7));
+    assert.equal(second.nextBefore, null);
+  }
+  checkPages(ids);
+  const next = [...ids.slice(4), "turn-aa"];
+  await f.store.recordHistory(task, next.map(marked));
+  assert.equal(f.store.historyTurn({ ...task, turnId: ids[0] }), null);
+  checkPages([...ids, "turn-aa"]);
+  await f.reopen();
+  checkPages([...ids, "turn-aa"]);
+});
+
 function legacyTurn(id, minute = "00") {
   return {
     id,

@@ -2532,7 +2532,10 @@ export class LocalTaskSyncStore {
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND source = 'history'
     `);
     const writeDocument = this.#searchDocumentWriter();
-    const writeResults = saveResults ? chatResultWriter(this.#database, cleanAttachments) : null;
+    const writeResults = saveResults ? chatResultWriter(this.#database, {
+      projectAttachments: cleanAttachments,
+      batchTurnIds: new Set(turns.map(turn => turn.id)),
+    }) : null;
     const knownAnswer = writeResults && this.#database.prepare(`
       SELECT 1 FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
@@ -2570,9 +2573,10 @@ export class LocalTaskSyncStore {
         provider,
         threadId,
       }).messages;
-      writeResults?.(provider, threadId, { ...turn, messages: durableMessages }, message =>
-        Boolean(knownAnswer.get(provider, threadId, turn.id, message.itemId, String(message.text ?? "").trim(),
-          String(message.time ?? turn.completedAt ?? "").trim() || null)));
+      writeResults?.(provider, threadId, { ...turn, messages: durableMessages }, {
+        knownAnswer: message => Boolean(knownAnswer.get(provider, threadId, turn.id, message.itemId,
+          String(message.text ?? "").trim(), String(message.time ?? turn.completedAt ?? "").trim() || null)),
+      });
       removeTurn.run(provider, threadId, turn.id);
       for (const [position, message] of durableMessages.entries()) {
         const text = String(message?.text ?? "").trim();

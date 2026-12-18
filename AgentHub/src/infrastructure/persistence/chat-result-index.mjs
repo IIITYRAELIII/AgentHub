@@ -13,6 +13,7 @@ export function configureChatResultIndex(database) {
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
       turn_id TEXT NOT NULL,
+      turn_position REAL NOT NULL,
       message_position INTEGER NOT NULL,
       link_position INTEGER NOT NULL,
       chronology_ms INTEGER NOT NULL,
@@ -24,7 +25,7 @@ export function configureChatResultIndex(database) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS task_chat_result_links_page
       ON task_chat_result_links(provider, thread_id, chronology_ms DESC,
-        turn_id DESC, message_position DESC, link_position DESC);
+        turn_position DESC, turn_id DESC, message_position DESC, link_position DESC);
   `);
 }
 
@@ -39,6 +40,11 @@ function annotatedTurnResults(turn) {
   return historicalMessagesForDisplay(turn);
 }
 
+export function chatResultChronology(turn, messages = annotatedTurnResults(turn)) {
+  const dated = [turn.time, turn.completedAt, ...messages.map(message => message.time)].map(epoch).filter(ms => ms !== null);
+  return epoch(turn.startedAt) ?? (dated.length ? Math.min(...dated) : 0);
+}
+
 function revisionKey(provider, threadId) {
   return "chat_result_revision:" + JSON.stringify([provider, threadId]);
 }
@@ -48,13 +54,17 @@ export function readChatResultRevision(database, provider, threadId) {
     .get(revisionKey(provider, threadId))?.value ?? 0);
 }
 
-export function chatResultWriter(database, projectAttachments = attachments => attachments ?? []) {
+export function chatResultWriter(database, {
+  projectAttachments = attachments => attachments ?? [],
+  batchTurnIds = new Set(),
+  insertOnly = false,
+} = {}) {
   const replaceRevision = database.prepare(`
     INSERT INTO task_read_model_meta (key, value) VALUES (?, '1')
     ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
   `);
   const read = database.prepare(`
-    SELECT message_position, link_position, chronology_ms, item_id, occurred_at, markdown, attachments_json
+    SELECT message_position, link_position, chronology_ms, item_id, occurred_at, markdown, attachments_json, turn_position
     FROM task_chat_result_links WHERE provider = ? AND thread_id = ? AND turn_id = ?
     ORDER BY message_position, link_position
   `);
@@ -64,20 +74,39 @@ export function chatResultWriter(database, projectAttachments = attachments => a
   const insert = database.prepare(`
     INSERT INTO task_chat_result_links (
       provider, thread_id, turn_id, message_position, link_position, chronology_ms,
-      item_id, occurred_at, markdown, attachments_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      item_id, occurred_at, markdown, attachments_json, turn_position
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  return (provider, threadId, turn, knownAnswer) => {
+  const existingOrder = database.prepare(`
+    SELECT turn_id, MAX(turn_position) AS position
+    FROM task_chat_result_links WHERE provider = ? AND thread_id = ? AND chronology_ms = ?
+    GROUP BY turn_id
+  `);
+  const positions = new Map();
+  function nextPosition(provider, threadId, chronology) {
+    const key = JSON.stringify([provider, threadId, chronology]);
+    let position = positions.get(key);
+    if (position === undefined) {
+      // Turns that rolled out of the incoming history keep their place. Assign
+      // new positions to its suffix in the canonical sequence, even on ties.
+      position = existingOrder.all(provider, threadId, chronology).reduce((max, row) =>
+        batchTurnIds.has(row.turn_id) ? max : Math.max(max, row.position), -1);
+    }
+    positions.set(key, position + 1);
+    return position + 1;
+  }
+  return (provider, threadId, turn, { knownAnswer, turnPosition } = {}) => {
     if (turn.active === true) return;
     const messages = annotatedTurnResults({ ...turn, provider });
     const identity = [provider, threadId, turn.id];
     if (!messages.length
       || (provider === "codex" && (isCodexAutoCompactionTurnId(turn.id) || isLegacyCodexContextProbeTurn(turn)))) {
-      if (remove.run(...identity).changes) replaceRevision.run(revisionKey(provider, threadId));
+      if (!insertOnly && remove.run(...identity).changes) replaceRevision.run(revisionKey(provider, threadId));
       return;
     }
-    const dated = [turn.time, turn.completedAt, ...messages.map(message => message.time)].map(epoch).filter(ms => ms !== null);
-    const chronology = epoch(turn.startedAt) ?? (dated.length ? Math.min(...dated) : 0);
+    const previous = read.all(...identity).map(row => Object.values(row));
+    if (insertOnly && previous.length) return;
+    const chronology = chatResultChronology(turn, messages);
     const seen = new Set();
     const sources = [];
     const rows = [];
@@ -93,11 +122,14 @@ export function chatResultWriter(database, projectAttachments = attachments => a
         rows.push([position, index, chronology, message.itemId, time, markdown, attachments]);
       }
     }
-    const previous = read.all(...identity).map(row => Object.values(row));
-    if (JSON.stringify(previous) === JSON.stringify(rows)) return;
     // Saving a new turn often includes an unchanged slice of older answers.
     // Keep an existing index current without importing that slice on replay.
     if (!previous.length && rows.length && knownAnswer && sources.every(knownAnswer)) return;
+    if (rows.length) {
+      const position = turnPosition ?? nextPosition(provider, threadId, chronology);
+      for (const row of rows) row.push(position);
+    }
+    if (JSON.stringify(previous) === JSON.stringify(rows)) return;
     remove.run(...identity);
     for (const row of rows) insert.run(...identity, ...row);
     replaceRevision.run(revisionKey(provider, threadId));
@@ -112,25 +144,25 @@ export function readChatResultPage(database, references, before) {
   let cursorThread = -1;
   if (before != null) {
     try { cursor = JSON.parse(before); } catch { /* Invalid cursor is handled below. */ }
-    if (Array.isArray(cursor) && cursor.length === 6) {
+    if (Array.isArray(cursor) && cursor.length === 7) {
       cursorThread = threads.findIndex(thread => thread.provider === cursor[1] && thread.threadId === cursor[2]);
     }
-    if (cursorThread < 0 || !Number.isSafeInteger(cursor[0]) || typeof cursor[3] !== "string"
-      || !Number.isSafeInteger(cursor[4]) || !Number.isSafeInteger(cursor[5])) {
+    if (cursorThread < 0 || !Number.isSafeInteger(cursor[0]) || !Number.isFinite(cursor[3])
+      || typeof cursor[4] !== "string" || !Number.isSafeInteger(cursor[5]) || !Number.isSafeInteger(cursor[6])) {
       throw new Error("Некорректная страница результатов.");
     }
   }
   const select = predicate => database.prepare(`
-    SELECT provider, thread_id, turn_id, message_position, link_position, chronology_ms, item_id, occurred_at,
+    SELECT provider, thread_id, turn_id, turn_position, message_position, link_position, chronology_ms, item_id, occurred_at,
       markdown, attachments_json FROM task_chat_result_links
     WHERE provider = ? AND thread_id = ? ${predicate}
-    ORDER BY chronology_ms DESC, turn_id DESC, message_position DESC, link_position DESC
+    ORDER BY chronology_ms DESC, turn_position DESC, turn_id DESC, message_position DESC, link_position DESC
     LIMIT ${PAGE_SIZE + 1}
   `);
   const read = select("");
   const earlier = cursor && select("AND chronology_ms < ?");
   const earlierOrTie = cursor && select("AND chronology_ms <= ?");
-  const sameThread = cursor && select("AND (chronology_ms, turn_id, message_position, link_position) < (?, ?, ?, ?)");
+  const sameThread = cursor && select("AND (chronology_ms, turn_position, turn_id, message_position, link_position) < (?, ?, ?, ?, ?)");
   const newestFirst = threads.flatMap(({ provider, threadId }, index) => {
     const rows = !cursor ? read.all(provider, threadId)
       : index === cursorThread ? sameThread.all(provider, threadId, cursor[0], ...cursor.slice(3))
@@ -145,7 +177,8 @@ export function readChatResultPage(database, references, before) {
       time: row.occurred_at, markdown: row.markdown, attachments: JSON.parse(row.attachments_json),
     })),
     nextBefore: newestFirst.length > PAGE_SIZE
-      ? JSON.stringify([last.chronology_ms, last.provider, last.thread_id, last.turn_id, last.message_position, last.link_position])
+      ? JSON.stringify([last.chronology_ms, last.provider, last.thread_id, last.turn_position,
+        last.turn_id, last.message_position, last.link_position])
       : null,
   };
 }
