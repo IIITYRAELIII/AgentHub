@@ -88,6 +88,7 @@ export function createDesktopReadSystemWiring({
       },
       tasks: {
         savedLastMessage: services.lastTaskMessage,
+        chatResultRevision: services.chatResultRevision,
         projectNameFor: (projectRoot) => (
           services.findProject(projectRoot)?.name ?? path.basename(projectRoot)
         ),
@@ -197,6 +198,7 @@ export function createDesktopReadSystemWiring({
         read: services.readCachedHistory,
         readTurn: services.readExactHistoryTurn,
         indexedResultSource: services.readIndexedResultSource,
+        readResults: services.readChatResultPage,
         waitForRecovery: services.waitForHistoryRecovery,
         readCodexAnnotationSource: services.readCodexAnnotationSource,
         committedAnswer: services.committedAnswer,

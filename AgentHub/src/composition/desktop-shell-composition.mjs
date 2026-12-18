@@ -335,6 +335,7 @@ export function createDesktopShellComposition({
         return file ? readCodexAnnotationSourceInWorker(file, identity) : null;
       },
       readCachedHistory,
+      chatResultRevision: (identity) => taskSyncStore.chatResultRevision(identity),
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),

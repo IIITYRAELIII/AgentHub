@@ -414,6 +414,132 @@
     return match ? match[1] : null;
   }
 
+  function markdownLinkToken(token) {
+    const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
+    if (!parts) return null;
+    const destination = parts[2];
+    const title = destination.endsWith('"')
+      ? /(\S)\s+"((?:[^"\\]|\\[^\n])*)"$/u.exec(destination)
+      : null;
+    return {
+      label: parts[1],
+      destination: title ? destination.slice(0, title.index + title[1].length) : destination,
+      title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
+    };
+  }
+
+  function markdownLinkLiteral(prefix) {
+    return (prefix.match(/\\+$/u)?.[0].length ?? 0) % 2 === 1 || prefix.endsWith("!");
+  }
+
+  function markdownTableCells(line) {
+    const source = String(line ?? "").trim();
+    if (!source.includes("|")) return null;
+    const cells = [];
+    let cell = "";
+    let code = false;
+    for (let index = 0; index < source.length; index += 1) {
+      const character = source[index];
+      if (character === "\\" && source[index + 1] === "|") {
+        cell += "|";
+        index += 1;
+        continue;
+      }
+      if (character === "`") code = !code;
+      if (character === "|" && !code) {
+        cells.push(cell.trim());
+        cell = "";
+      } else {
+        cell += character;
+      }
+    }
+    cells.push(cell.trim());
+    if (source.startsWith("|")) cells.shift();
+    if (source.endsWith("|")) cells.pop();
+    return cells.length >= 2 ? cells : null;
+  }
+
+  function markdownTableAt(lines, index) {
+    const headers = markdownTableCells(lines[index]);
+    const delimiters = markdownTableCells(lines[index + 1]);
+    if (!headers || !delimiters || headers.length !== delimiters.length) return null;
+    if (!delimiters.every((cell) => /^:?-{3,}:?$/u.test(cell.replace(/\s/gu, "")))) return null;
+    const alignments = delimiters.map((cell) => {
+      const value = cell.replace(/\s/gu, "");
+      if (value.startsWith(":") && value.endsWith(":")) return "center";
+      if (value.endsWith(":")) return "right";
+      return "left";
+    });
+    const rows = [];
+    let nextIndex = index + 2;
+    while (nextIndex < lines.length && lines[nextIndex].trim()) {
+      const row = markdownTableCells(lines[nextIndex]);
+      if (!row) break;
+      rows.push(headers.map((_, cellIndex) => row[cellIndex] ?? ""));
+      nextIndex += 1;
+    }
+    return { headers, alignments, rows, nextIndex };
+  }
+
+  function technicalTailLine(line) {
+    const match = String(line ?? "").match(/^\s*(?:[-*]\s+)?runtime\s*[:—-]\s*(?:`([^`]+)`|(\S+))(.*)$/iu);
+    if (!match) return null;
+    return {
+      label: "RUNTIME",
+      value: String(match[1] ?? match[2] ?? "").trim(),
+      note: String(match[3] ?? "").replace(/^\s*[,;—-]?\s*/u, "").trim(),
+    };
+  }
+
+  function markdownResultLinks(source) {
+    const marker = '"hub-result"';
+    const results = [];
+    function inline(text) {
+      if (!text.includes(marker)) return;
+      for (const { index, token } of inlineMarkdownTokens(text)) {
+        if (!token.includes(marker)) continue;
+        if (token.startsWith("*")) {
+          const width = token.startsWith("**") ? 2 : 1;
+          inline(token.slice(width, -width));
+        } else if (token.startsWith("[") && !markdownLinkLiteral(text.slice(0, index))
+          && markdownLinkToken(token)?.title === "hub-result") {
+          results.push(token);
+        }
+      }
+    }
+    function blocks(text, depth = 0) {
+      if (!text.includes(marker)) return;
+      const lines = text.replace(/\r\n?/gu, "\n").split("\n");
+      for (let index = 0; index < lines.length;) {
+        const line = lines[index];
+        const fence = markdownFenceStart(line);
+        if (fence) {
+          index += 1;
+          while (index < lines.length && !markdownFenceEnd(lines[index], fence)) index += 1;
+          index += 1;
+          continue;
+        }
+        const details = depth < 32 ? markdownDetailsAt(lines, index) : null;
+        if (details) {
+          inline(details.summary);
+          blocks(details.body, depth + 1);
+          index = details.nextIndex;
+          continue;
+        }
+        const table = line.includes("|") ? markdownTableAt(lines, index) : null;
+        if (table) {
+          for (const cells of [table.headers, ...table.rows]) cells.forEach(inline);
+          index = table.nextIndex;
+          continue;
+        }
+        if (line.includes(marker) && !technicalTailLine(line)) inline(line);
+        index += 1;
+      }
+    }
+    blocks(String(source ?? ""));
+    return results;
+  }
+
   function inlineMarkdownTokens(value, end = Infinity) {
     const text = String(value ?? "");
     // Code delimiters must be whole backtick runs of the same length.
@@ -950,6 +1076,11 @@
     markdownDetailsAt,
     markdownFenceStart,
     markdownFenceEnd,
+    markdownLinkToken,
+    markdownLinkLiteral,
+    markdownResultLinks,
+    markdownTableAt,
+    technicalTailLine,
     messageOwnsDeferredQueue,
     messageTailPagination,
     messageTimestampLabel,
