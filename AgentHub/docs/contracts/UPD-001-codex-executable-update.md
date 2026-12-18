@@ -175,6 +175,8 @@ failure do not authorize this recovery. An ENOENT at spawn permits the existing
 one retry only when a second filesystem check confirms the same selected file
 is gone. The configured path remains stored, and is preferred on the next
 startup if restored. See [ADR-HUB-749](../decisions/ADR-HUB-749-missing-codex-override.md).
+The absence check accounts for Windows spawning a file through its `.com`
+or `.exe` suffix when the configured spelling has no matching file.
 
 For recovery from a missing override, authenticated health exposes the
 configured path and its missing status separately from the selected and active

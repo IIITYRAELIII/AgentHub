@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -657,6 +658,26 @@ test("only spawn ENOENT with the selected manual file gone requests startup reco
   assert.equal(await owner.markStartupFailure(Object.assign(new Error("RPC ENOENT"), { code: "ENOENT" })), false);
   assert.equal(await owner.markStartupFailure(missing), true);
   assert.equal(await owner.selectForStart(), next.path);
+});
+
+test("Windows keeps an explicit path that spawn resolves with its executable suffix", {
+  skip: process.platform !== "win32",
+}, async context => {
+  const stateFile = await fixture(context);
+  const requestedExecutable = process.execPath.replace(/\.exe$/iu, "");
+  assert.notEqual(requestedExecutable, process.execPath);
+  const child = spawnSync(requestedExecutable, ["--version"], { windowsHide: true, encoding: "utf8" });
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+  const owner = new CodexExecutableUpdateService({
+    stateFile, requestedExecutable, platform: "win32",
+    discover: async () => assert.fail("A working override must not enter discovery"),
+    runCanary: async () => assert.fail("A working override must not run a canary"),
+  });
+  assert.equal(await owner.selectForStart(), requestedExecutable);
+  const missing = Object.assign(new Error("spawn ENOENT"), {
+    code: "ENOENT", syscall: `spawn ${requestedExecutable}`, path: requestedExecutable,
+  });
+  assert.equal(await owner.markStartupFailure(missing), false);
 });
 
 test("failed background canary keeps last-known-good and blocks identical bytes across reload", async (context) => {
