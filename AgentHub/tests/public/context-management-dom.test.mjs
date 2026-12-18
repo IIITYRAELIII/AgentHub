@@ -371,9 +371,9 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   const sharedCard = view.locator("[data-context-shared-card]");
   const help = sharedCard.locator("[data-context-shared-help]");
   for (const [name, description] of [
-    ["Релизный процесс", /Релизный процесс/u],
+    ["Релизный процесс", /Defer убирает фактический результат/u],
     ["Авто-ревью", /независимое ревью/u],
-    ["Роль: Релиз-менеджер", /публикует выпуск/u],
+    ["Роль: Релиз-менеджер", /Defer, Accept или "релизим как есть"/u],
     ["Роль: Тим-лид", /распределяет задачи/u],
   ]) {
     await library.getByRole("button", { name, exact: true }).click();

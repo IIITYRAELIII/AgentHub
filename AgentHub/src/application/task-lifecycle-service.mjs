@@ -1399,13 +1399,13 @@ export class TaskLifecycleService {
           turnId: null,
           summary: task.title,
           expectedResultReferences: task.workflowStatus === "testing" ? task.gitReferences ?? [] : null,
-           requireFreshBase: ordinaryTest && ["in_progress", "blocked"].includes(task.workflowStatus),
+          checkTaskBase: ordinaryTest && ["in_progress", "blocked"].includes(task.workflowStatus),
           nativeAbsorptionInput, nativeAbsorptionHistory, expectedTaskRevision: task.revision, validateAbsorption,
           initialNativeTest, validateInitialNativeTest, validateOrdinaryTask,
         };
          const integrate = async (lease, merge = () => this.taskGitWorkspaces.snapshotAndMergeOwned({ ...testInput, lease })) => {
           validateOrdinaryTask?.();
-          const { snapshot, integration } = await merge();
+          const { snapshot, integration, baseAdvisory } = await merge();
           if (!integration.resultProved || !integration.integrated) {
             if (integration.devRestored === true && integration.conflicts?.length) {
               const failure = new TaskIntegrationConflictError({
@@ -1424,10 +1424,13 @@ export class TaskLifecycleService {
             }
             throw new Error(integration.error || "Task result was not integrated into dev");
           }
-          const advisory = await this.#integrationAdvisory(task, operationId, "dev/Test", [{
-            repositoryRoot: integration.dev?.projectRoot ?? snapshot.repositoryRoot,
-            commit: integration.dev?.headCommit, baselineCommit: integration.advisoryBaselineCommit,
-          }], lease);
+          const advisory = {
+            ...await this.#integrationAdvisory(task, operationId, "dev/Test", [{
+              repositoryRoot: integration.dev?.projectRoot ?? snapshot.repositoryRoot,
+              commit: integration.dev?.headCommit, baselineCommit: integration.advisoryBaselineCommit,
+            }], lease),
+            ...(baseAdvisory ? { taskBaseAdvisory: baseAdvisory } : {}),
+          };
           await this.#assertOwned(lease);
           const gitWorkspaceResult = {
             branch: snapshot.branch,
@@ -1492,7 +1495,7 @@ export class TaskLifecycleService {
          if (deferred) {
            const { workflow } = await this.taskGitWorkspaces.restoreDeferredResultOwned({
              ...testInput, deferred, lease, readWorkflowOutcome,
-             commitWorkflow: async (snapshot, proof) => (await integrate(lease, async () => ({ snapshot,
+             commitWorkflow: async (snapshot, proof, baseAdvisory) => (await integrate(lease, async () => ({ snapshot, baseAdvisory,
                integration: { outcome: "integrated", integrated: true, resultProved: true,
                  dev: { headCommit: proof.afterDevCommit }, devBeforeCommit: proof.beforeDevCommit,
                  advisoryBaselineCommit: proof.beforeDevCommit, devRestoration: proof },

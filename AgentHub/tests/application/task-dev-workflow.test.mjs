@@ -166,9 +166,7 @@ test("dev Defer conflict leaves dev and Test intact and retries a committed Git 
   assert.equal(await git(f.primary, "show", "dev:app.txt"), "later work without the deferred edit");
 });
 
-test("MCP Defer replays the original receipt without changing dev twice", async t => {
-  const f = await fixture(t);
-  const task = await f.testedTask("Via MCP", "mcp.txt", "mcp\n");
+async function connectedMcp(f) {
   const { workspaceCatalogStore: catalog, taskBoardStore } = createPersistenceMutationCapabilities({
     rawWorkspaceCatalogStore: f.catalogStore, rawTaskBoardStore: f.store,
   });
@@ -182,7 +180,13 @@ test("MCP Defer replays the original receipt without changing dev twice", async 
   hub.setActiveRuns(() => [{ id: "run", streamId: stream.id, provider: "codex", threadId,
     turnId: "dev-defer-turn", status: "running" }]);
   hub.setDeferredInputs(() => []);
-  const token = hub.contextToken({ provider: "codex", threadId });
+  return { hub, token: hub.contextToken({ provider: "codex", threadId }) };
+}
+
+test("MCP Defer replays the original receipt without changing dev twice", async t => {
+  const f = await fixture(t);
+  const task = await f.testedTask("Via MCP", "mcp.txt", "mcp\n");
+  const { hub, token } = await connectedMcp(f);
   const args = { context_token: token, task_id: task.id, status: "blocked", request_id: "defer-via-mcp",
     expected_task_revision: f.store.task(task.id).revision, expected_workflow_status: "testing" };
   const result = await hub.call("hub_task_status_update", args);
@@ -292,28 +296,52 @@ test("legacy ref retirement preserves Await, historical objects and unique legac
   assert.deepEqual(await f.releaseGitWorkspaces.retireLegacyPreRelease({ ...scope, expectedDigest: ready.digest }), result);
 });
 
-test("Integrate refuses stale In Progress base and succeeds after normal Task Rebase", async t => {
+test("MCP Integrate warns about an old base, merges cleanly and still refuses Git conflicts", async t => {
   const f = await fixture(t);
   f.publication.generation = "rebase-published-fixture";
   const task = f.store.create({ text: "Stale work", bucket: "workspace", workspaceId: f.workspace.id });
+  const conflicting = f.store.create({ text: "Conflicting work", bucket: "workspace", workspaceId: f.workspace.id });
   await f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "in_progress", operationId: "begin-stale-task" });
+  await f.lifecycle.updateWorkflowStatus({ taskId: conflicting.id, status: "blocked", operationId: "block-stale-task" });
   const source = await f.taskGitWorkspaces.prepare({ taskId: task.id, taskNumber: task.taskNumber, projectRoot: f.primary });
+  const conflictSource = await f.taskGitWorkspaces.prepare({ taskId: conflicting.id, taskNumber: conflicting.taskNumber, projectRoot: f.primary });
   const dev = await f.taskGitWorkspaces.prepareDev(f.primary);
   await writeFile(path.join(source.projectRoot, "task.txt"), "task work\n");
   await commit(source.projectRoot, "Original task");
+  const taskHead = await git(source.projectRoot, "rev-parse", "HEAD");
+  await writeFile(path.join(conflictSource.projectRoot, "app.txt"), "conflicting task work\n");
+  await commit(conflictSource.projectRoot, "Conflicting task");
   await writeFile(path.join(f.primary, "upstream.txt"), "published work\n");
+  await writeFile(path.join(f.primary, "app.txt"), "published edit\n");
   await commit(f.primary, "Published main");
   await git(f.primary, "push", "origin", "main");
   f.publication.repositories[0].revision = await git(f.primary, "rev-parse", "main");
   await git(dev.projectRoot, "merge", "--ff-only", "main");
-  const integrate = operationId => f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "testing", operationId });
-  await assert.rejects(integrate("stale-integrate"), /Task Rebase.*repeat Integrate/u);
-  assert.equal(f.store.task(task.id).workflowStatus, "in_progress");
-  const rebase = await f.lifecycle.rebaseOnMain({ taskId: task.id, taskRevision: f.store.task(task.id).revision,
-    operationRequestId: "rebase-stale-task", action: "start" });
-  assert.equal(rebase.status, "succeeded");
-  assert.equal((await integrate("fresh-integrate")).task.workflowStatus, "testing");
+  const { hub, token } = await connectedMcp(f);
+  const input = {
+    context_token: token, task_id: task.id, status: "testing", request_id: "stale-integrate",
+    expected_task_revision: f.store.task(task.id).revision, expected_workflow_status: "in_progress",
+  };
+  const integrated = await hub.call("hub_task_status_update", input);
+  assert.equal(integrated.workflowStatus, "testing");
+  assert.equal(integrated.taskBaseAdvisory.code, "TASK_INTEGRATE_BASE_BEHIND");
+  assert.equal(integrated.taskBaseAdvisory.taskBaseCommit, source.baseCommit);
+  assert.equal(integrated.taskBaseAdvisory.publishedMainCommit, f.publication.repositories[0].revision);
+  assert.match(integrated.taskBaseAdvisory.message, /Task Rebase.*if needed/u);
+  const replay = await hub.call("hub_task_operation_get", {
+    context_token: token, task_id: task.id, operation_request_id: input.request_id,
+  });
+  assert.deepEqual(replay.result.taskBaseAdvisory, integrated.taskBaseAdvisory);
+  assert.equal(integrated.gitWorkspace.headCommit, taskHead);
+  assert.equal(await git(source.projectRoot, "rev-parse", "HEAD"), taskHead);
   assert.equal(await git(f.primary, "show", "dev:upstream.txt"), "published work");
   assert.equal(await git(f.primary, "show", "dev:task.txt"), "task work");
+
+  const devBeforeConflict = await git(f.primary, "rev-parse", "dev");
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({
+    taskId: conflicting.id, status: "testing", operationId: "stale-conflicting-integrate",
+  }), error => error.code === "TASK_INTEGRATION_CONFLICT" && error.details.conflicts.includes("app.txt"));
+  assert.equal(await git(f.primary, "rev-parse", "dev"), devBeforeConflict);
+  assert.equal(f.store.task(conflicting.id).workflowStatus, "blocked");
 });
 

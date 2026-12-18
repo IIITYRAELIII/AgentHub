@@ -1867,7 +1867,6 @@ export class TaskGitWorkspaceService {
           );
         }
         await this.#importCustodySnapshotOwned(snapshot, reader);
-        if (params.requireFreshBase) await this.#assertCurrentIntegrateBase(snapshot, reader);
         const captured = await this.#prepareNativeIntegrationRecord(snapshot, dev, { operationId, lease: reader, proof });
         // Stop or restart before cutover keeps the original bound to its private stage.
         await lease.assertOwned();
@@ -1915,18 +1914,21 @@ export class TaskGitWorkspaceService {
     }
   }
 
-  async #assertCurrentIntegrateBase(snapshot, lease) {
+  async #integrateBaseAdvisory(snapshot, lease) {
     const root = snapshot.repositoryRoot;
     const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: root, lease });
     const publication = await this.readPublication();
     const baseline = publicationStateRepositories(publication ?? {}).find(entry => samePath(entry.root, root));
     const published = baseline?.revision ?? await localMainCommit(root);
-    if (snapshot.baseCommit === published) return;
+    if (snapshot.baseCommit === published) return null;
     const currentBase = await projectTaskSource(git, published) ?? published;
-    if (snapshot.baseCommit !== currentBase) {
-      throw new TaskGitHistoryRejectedError(
-        `Task base ${snapshot.baseCommit} is behind published main ${published}. Run Task Rebase (hub_task_rebase), then repeat Integrate.`);
-    }
+    if (snapshot.baseCommit === currentBase) return null;
+    return {
+      code: "TASK_INTEGRATE_BASE_BEHIND",
+      taskBaseCommit: snapshot.baseCommit,
+      publishedMainCommit: published,
+      message: "Published main has advanced since this Task's base. Review the base changes and use Task Rebase (hub_task_rebase) if needed.",
+    };
   }
 
   #guardedLease(scopeId, lease) {
@@ -5771,7 +5773,7 @@ export class TaskGitWorkspaceService {
   async #mergeIntoDevOwned(snapshot, { lease, operationId = null, nativeAbsorptionInput = null,
     nativeAbsorptionHistory = null, expectedTaskRevision = null, validateAbsorption = null,
     initialNativeTest = null, validateInitialNativeTest = null, ordinaryTestStage = null, validateOrdinaryTask = null,
-    requireFreshBase = false }) {
+  }) {
     await requiredGuardLease(lease).assertOwned();
     await this.#assertNoProcessTreeGuard(snapshot.taskId);
     // Direct private Git callers also receive a stable content identity; public
@@ -5845,7 +5847,6 @@ export class TaskGitWorkspaceService {
       const sourceFence = async () => {
         await ownedLease.assertOwned();
         validateOrdinaryTask?.();
-        if (requireFreshBase) await this.#assertCurrentIntegrateBase(snapshot, ownedLease);
         if (record.nativeHistoryAuthority) {
           const proof = ordinaryTestStage?.proof;
           const historyAuthority = await this.#nativeHistoryAuthority(snapshot, dev, ownedLease,
@@ -6134,10 +6135,10 @@ export class TaskGitWorkspaceService {
     const root = snapshot.repositoryRoot;
     return this.#withClearDevLock(root, input.lease, async lease => {
       await this.#importCustodySnapshotOwned(snapshot, lease);
-      if (input.requireFreshBase) await this.#assertCurrentIntegrateBase(snapshot, lease);
+      const baseAdvisory = input.checkTaskBase ? await this.#integrateBaseAdvisory(snapshot, lease) : null;
       return this.withdrawResultOwned({ ...input, projectRoot: root, resultCommit: snapshot.headCommit, lease,
         devResult: { snapshot, deferred }, readWorkflowOutcome,
-        commitWorkflow: proof => commitWorkflow(snapshot, proof),
+        commitWorkflow: proof => commitWorkflow(snapshot, proof, baseAdvisory),
       });
     });
   }
@@ -6487,12 +6488,13 @@ export class TaskGitWorkspaceService {
       };
     }
     await params.lease.assertOwned();
+    const baseAdvisory = params.checkTaskBase ? await this.#integrateBaseAdvisory(snapshot, params.lease) : null;
     const integration = await this.mergeIntoDevOwned(snapshot, { lease: params.lease, operationId: params.operationId,
       nativeAbsorptionInput: params.nativeAbsorptionInput, expectedTaskRevision: params.expectedTaskRevision,
       nativeAbsorptionHistory: params.nativeAbsorptionHistory,
       initialNativeTest: params.initialNativeTest, validateInitialNativeTest: params.validateInitialNativeTest,
       validateAbsorption: params.validateAbsorption, ordinaryTestStage: prepared?.stage,
-      validateOrdinaryTask: params.validateOrdinaryTask, requireFreshBase: params.requireFreshBase });
+      validateOrdinaryTask: params.validateOrdinaryTask });
     if (integration.integrated) {
       await params.lease.assertOwned();
       await this.#withClearDevLock(snapshot.repositoryRoot, params.lease, (ownedLease) => (
@@ -6504,7 +6506,8 @@ export class TaskGitWorkspaceService {
       ));
       await params.lease.assertOwned();
     }
-    return { snapshot, integration: { ...integration, outcome: integration.integrated ? "integrated" : "conflict", resultProved: integration.integrated } };
+    return { snapshot, baseAdvisory,
+      integration: { ...integration, outcome: integration.integrated ? "integrated" : "conflict", resultProved: integration.integrated } };
   }
 
   async #reuseTestResultOwned(params) {

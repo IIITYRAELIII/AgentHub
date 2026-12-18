@@ -15,6 +15,12 @@ reachable. Restoring a Defer reapplies its effective change before applying
 the new source correction. Review of a conflict resolution is bound to the
 captured Git inputs and cannot alter paths Git composed automatically.
 
+Integrate from In Progress or Blocked compares the immutable Task base with
+published main and its source-only projection. When main advances, the
+successful original receipt advises the agent to review the base changes
+and use Task Rebase if needed. A clean merge sets Test. A real Git conflict
+still follows the same conflict path.
+
 Legacy ref retirement is an explicit activation action. Preview uses the
 exact old commit, dev commit, current Await results and merged tree. A unique
 legacy change stays in its existing branch until it is represented in dev.

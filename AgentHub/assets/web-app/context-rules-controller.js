@@ -294,7 +294,7 @@
       if (draft.id === "builtin-release-workflow") help?.renderTooltip(sharedHelp);
       if (draft.id === "builtin-auto-review") help?.renderAutoReviewTooltip(sharedHelp);
       if (draft.id === "builtin-release-manager") sharedHelp.append(node("p",
-        "Поток с этой ролью готовит, проверяет и публикует выпуск Workspace после явной команды пользователя."));
+        "Поток с этой ролью проверяет и публикует выпуск Workspace из зафиксированного dev по явной команде пользователя. Если есть открытые задачи в Test, перечисляет их и предлагает Defer, Accept или \"релизим как есть\". Состав подтверждает пользователь."));
       if (draft.id === "builtin-team-lead") sharedHelp.append(node("p",
         "Тим-лид распределяет задачи по потокам Workspace и подключается, когда участникам нужно решение, например при конфликте или смене ревьюера."));
       sharedHelpButton.hidden = !draft.predefined || !sharedHelp.childElementCount;

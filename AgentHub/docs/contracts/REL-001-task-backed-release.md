@@ -82,8 +82,11 @@ reconcile its own Git intent after an interrupted effect. Manual status
 continues to change only the displayed status.
 
 Integrate from In Progress or Blocked checks the base against recorded
-published main, including its source-only projection. A stale base is an
-actionable Rebase refusal. Test-to-Test Integrate may update a correction.
+published main, including its source-only projection. A stale base produces a
+nonblocking advisory in the successful Integrate response and original
+receipt. It identifies the Task base and published main and recommends Task
+Rebase if needed. The ordinary Git merge and conflict paths still apply.
+Test-to-Test Integrate may update a correction.
 Integrate after Defer restores the effective dev change and applies the
 Task correction. Reachability of the original Task commit does not prove its
 effect is present after a Defer.

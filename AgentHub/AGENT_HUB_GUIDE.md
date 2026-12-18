@@ -50,6 +50,8 @@ Reuse installed dependencies when the lockfile, runtime and platform requirement
 - `hub_task_complete` closes and hides a Task without changing its workflow status. Close completed analysis or other work that requires no delivery; for release work, follow the effective Workspace policy before closing it.
 - A release-enabled Workspace may inject stricter Task requirements, automatic fix acceptance and Release Manager-only release transitions. Follow those effective Workspace and Stream rules instead of applying release policy globally.
 - Individual Task branches must not edit `CHANGELOG.md`; release history is consolidated once for the selected release set.
+- In a release-enabled Workspace, Integrate merges the exact Task result into `dev` and sets Test. Accept verifies and records the exact tested result in `dev` and sets Await, leaving Git branches unchanged. Defer removes the actual Task effect from `dev`, preserves its branch and history, and sets Blocked. If a Task's effect is in `dev`, use Integrate or Defer instead of leaving it In Progress. Make quick corrections in Test and repeat Integrate. When Integrate starts from In Progress or Blocked and published `main` advanced, review the base changes and use Task Rebase if needed. A clean merge still proceeds to Test.
+- The Release Manager publishes the whole pinned `dev` tree, including conflict resolutions. When a release is requested with open Test Tasks, list them and offer Defer, Accept or an explicit "релизим как есть". Record the user's decision and the exact pinned composition in the release Task.
 
 ### Closed Tasks are an archive
 

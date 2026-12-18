@@ -12,6 +12,12 @@ partial or warning results do not change integration success. Primary errors
 retain their owner. Source snippets, values and raw parser/Git exceptions are
 excluded. See REL-001 and ADR-0354 for bounds and static-analysis limitations.
 
+A successful Integrate from In Progress or Blocked may also return
+`taskBaseAdvisory` when published main has advanced. The object identifies
+the Task base and published main and recommends reviewing the base and using
+Task Rebase if needed. The original MCP receipt returns the advisory on
+readback. Git conflicts still use the ordinary integration failure path.
+
 Explicit user instructions may call `hub_task_status_update` with `status_mode: "manual"`
 and any supported workflow status. Omit release, cutover and integration inputs
 in this mode. Optional expected revision and status compare against the visible
