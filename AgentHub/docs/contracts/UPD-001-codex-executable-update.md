@@ -167,6 +167,21 @@ Runtime health exposes the configured policy, selected active identity,
 last-known-good identity, highest trusted candidate, canary result, deferred or
 blocked reason, and last error. It never exposes auth material or executable
 contents.
+On Windows, a configured filesystem path that definitively no longer resolves
+allows startup through the existing installed-candidate policy, including the
+exact version pin, custody, and required compatibility checks. A manual command
+resolved through PATH, a permission or execution error, and an initialize
+failure do not authorize this recovery. An ENOENT at spawn permits the existing
+one retry only when a second filesystem check confirms the same selected file
+is gone. The configured path remains stored, and is preferred on the next
+startup if restored. See [ADR-HUB-749](../decisions/ADR-HUB-749-missing-codex-override.md).
+The absence check accounts for Windows spawning a file through its `.com`
+or `.exe` suffix when the configured spelling has no matching file.
+
+For recovery from a missing override, authenticated health exposes the
+configured path and its missing status separately from the selected and active
+identities. If recovery cannot select an executable, the startup error includes
+the missing path, selection failure and the setting to correct.
 A main executable signature refusal reports a bounded Authenticode status.
 Historical member-signature diagnostics in durable state and prior installer
 receipts remain readable. The autonomous Windows installer checks the recorded

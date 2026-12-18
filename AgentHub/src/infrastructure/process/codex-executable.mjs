@@ -527,3 +527,13 @@ export async function resolveCodexExecutable({
   if (platform !== "win32") return "codex";
   return path.join(environment.USERPROFILE ?? "", ".codex", ".sandbox-bin", "codex.exe");
 }
+
+export async function isCodexExecutablePathMissing(executable) {
+  // Windows spawn may append one of these suffixes even to a name with a dot.
+  const suffixStart = executable.endsWith(".") ? "" : ".";
+  for (const file of [executable, `${executable}${suffixStart}com`, `${executable}${suffixStart}exe`]) {
+    try { await stat(file); return false; }
+    catch (error) { if (!installPathMissing(error)) return false; }
+  }
+  return true;
+}
