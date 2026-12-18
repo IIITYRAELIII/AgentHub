@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
-import { launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
+import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
 import { catalogFixture as sqliteCatalogFixture } from "./workspace-folder.fixture.mjs";
 
 const folders = [
@@ -519,6 +519,56 @@ test("A compact folder retains running Workspaces with three Recent members rega
     await publish("folder-a-1-stream", false);
     assert.equal(await recent.locator('[data-activity-task-id="folder-a-1-stream"]').count(), 0);
     assert.deepEqual(await ids(), recentIds);
+  } finally { await browser.close(); }
+});
+
+test("A Dashboard opened directly shares the expanded Chat folder's activity order", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub-navigation-tab-v1", "dashboard"));
+    const data = catalogFixture();
+    const alpha = data.workspaces.filter(workspace => workspace.settings?.catalogFolder === "Alpha");
+    const older = new Date(now - 48 * 3600_000).toISOString();
+    for (const workspace of alpha.slice(3)) {
+      const entry = data.tasks.find(task => task.workspaceId === workspace.id);
+      Object.assign(entry, { running: false, run: null, lastActivity: older, lastAnswerAt: older });
+    }
+    data.workspaces.push({ id: "empty", kind: "user", name: "Alpha 0", settings: { catalogFolder: "Alpha" }, streams: [] });
+    data.boardTasks = [];
+    await openFixture(page, { surface: "web", fixtureSnapshot: data });
+
+    const dashboard = page.locator('[data-task-board-scopes] [data-board-folder="folder:Alpha"]');
+    const chat = page.locator('[data-task-list] [data-workspace-folder-name="Alpha"]');
+    const readBoard = () => dashboard.locator('[data-board-scope^="workspace:"]:visible')
+      .evaluateAll(rows => rows.map(row => row.dataset.boardScope.slice("workspace:".length)));
+    const readChat = () => chat.locator("[data-folder-member]:visible")
+      .evaluateAll(rows => rows.map(row => row.dataset.workspaceSelect));
+    const initial = ["folder-a-0", "folder-a-1", "folder-a-2", "folder-a-5", "folder-a-4", "folder-a-3", "empty"];
+
+    await dashboard.waitFor();
+    const boardToggle = dashboard.locator("[data-board-folder-toggle]");
+    if (await boardToggle.getAttribute("aria-expanded") === "false") await boardToggle.click();
+    assert.deepEqual(await readBoard(), initial);
+    assert.equal(await dashboard.locator('[data-board-scope="workspace:empty"] .task-workspace-folder-count').innerText(), "0");
+
+    await page.locator('[data-view-button="chat"]').click();
+    await chat.locator("[data-folder-members-toggle]").click();
+    assert.deepEqual(await readChat(), initial);
+    await page.locator('[data-view-button="dashboard"]').click();
+
+    const fresh = new Date(now + 1000).toISOString();
+    Object.assign(data.tasks.find(task => task.workspaceId === "folder-a-3"),
+      { lastActivity: fresh, lastAnswerAt: fresh, orderingActivityAtMs: Date.parse(fresh) });
+    data.version = "fixture-folder-activity-update";
+    await applyFixtureSnapshot(page, data);
+    const changed = ["folder-a-3", ...initial.filter(id => id !== "folder-a-3")];
+    await page.waitForFunction(() => document.querySelector(
+      '[data-board-folder="folder:Alpha"] [data-board-scope^="workspace:"]'
+    )?.dataset.boardScope === "workspace:folder-a-3");
+    assert.deepEqual(await readBoard(), changed);
+    await page.locator('[data-view-button="chat"]').click();
+    assert.deepEqual(await readChat(), changed);
   } finally { await browser.close(); }
 });
 

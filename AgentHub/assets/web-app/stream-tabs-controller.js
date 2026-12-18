@@ -871,7 +871,6 @@
     activeLimit = WORKSPACE_ACTIVE_LIMIT,
     activeWindowMs = WORKSPACE_ACTIVE_WINDOW_MS,
     folderNames = [],
-    folderMembersByRelevance = false,
     standaloneByRelevance = false,
   } = {}) {
     const activity = new Map([...(groups ?? [])].map(group => [group, workspaceGroupLastActivity(group)]));
@@ -909,9 +908,7 @@
         type: "folder",
         key: `folder:${name}`,
         name,
-        items: folderMembersByRelevance ? items : items.sort((left, right) => (
-          String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
-        )),
+        items,
       }));
     if (!standaloneByRelevance) unassigned.sort((left, right) => (
       String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")

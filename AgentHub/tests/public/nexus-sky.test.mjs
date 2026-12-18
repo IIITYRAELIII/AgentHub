@@ -44,3 +44,38 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
     assert.equal(await railHeader.evaluate(readBackground), darkHeaderBackground);
   } finally { await browser.close(); }
 });
+
+test("Nexus Sky navigation keeps the same geometry and type on every page", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+    const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../assets/web-app/", import.meta.url)));
+    await openFixture(page, { surface: "web", themeRegistry });
+    await page.locator("[data-theme-select]").first().selectOption("nexus-sky", { force: true });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "nexus-sky");
+    await page.evaluate(() => document.fonts.ready);
+    const nav = page.locator("[data-view-switch]");
+    const bounds = () => nav.evaluate(node => {
+      const box = element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return [x, y, width, height, getComputedStyle(element).fontSize];
+      };
+      return [box(node), ...Array.from(node.querySelectorAll("button"), box),
+        box(document.querySelector(".view-settings"))];
+    });
+
+    for (const width of [1440, 1080, 860]) {
+      await page.setViewportSize({ width, height: 900 });
+      await nav.getByRole("button", { name: "Диалоги" }).click();
+      const chat = await bounds();
+      for (const [view, title] of [
+        ["dashboard", "Dash"], ["journal", "Log"], ["statistics", "Stats"],
+        ["background", "Null"], ["server", "Server"], ["chat", "Chat"],
+      ]) {
+        await nav.locator(`[data-view-button="${view}"]`).click();
+        assert.equal(await page.locator("[data-view-title]").textContent(), title);
+        assert.deepEqual(await bounds(), chat, `${view} at ${width}px`);
+      }
+    }
+  } finally { await browser.close(); }
+});

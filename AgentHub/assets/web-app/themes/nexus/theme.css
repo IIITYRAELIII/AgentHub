@@ -292,6 +292,10 @@ html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][d
 }
 
 @media (min-width: 860px) {
+  html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-surface="desktop"] .view-tab {
+    font-size: 15px;
+  }
+
   html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][data-surface="desktop"] body::after {
     background-image: var(--nexus-ambient) !important;
   }
@@ -329,7 +333,6 @@ html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][d
       z-index: -1;
     }
 
-    .view-tab,
     .task-workspace-name,
     .stream-tabs-track .stream-tab { font-size: 15px; }
     .task-search input { font-size: 14px; }
