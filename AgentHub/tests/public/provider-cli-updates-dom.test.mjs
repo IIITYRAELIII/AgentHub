@@ -51,8 +51,8 @@ test("Accounts offers independent CLI checks, install and restore with a timed c
   const openCode = account("opencode");
   const summary = card => card.locator("summary");
   const check = card => card.getByRole("button", { name: "Проверить обновления...", exact: true });
-  const previous = (card, version) =>
-    card.getByRole("button", { name: `Откатиться к ${version}`, exact: true });
+  const previous = (card, version = "") =>
+    card.getByRole("button", { name: version ? `Откатиться к ${version}` : "Откатиться", exact: true });
   for (const [card, label] of [[codex, "Codex"], [claude, "Claude"], [openCode, "OpenCode"]]) {
     await summary(card).getByText(`${label} - 2.9.0`, { exact: true }).waitFor({ timeout: 5000 });
     assert.equal(await card.evaluate(node => node.open), false);
@@ -65,9 +65,7 @@ test("Accounts offers independent CLI checks, install and restore with a timed c
   await summary(openCode).click();
   await check(openCode).waitFor();
   assert.deepEqual(calls, []);
-  for (const card of [codex, claude, openCode]) {
-    assert.equal(await card.getByRole("button", { name: /^Откатиться/u }).count(), 0);
-  }
+  assert.equal(await previous(claude).isDisabled(), true);
   await check(codex).click();
   const current = codex.getByRole("button", { name: "Обновления нет" });
   await current.waitFor();
@@ -122,5 +120,5 @@ test("a pinned Codex version is visible with its update actions unavailable", as
   await summary.press("Space");
   await card.getByRole("button", { name: "Войти", exact: true }).waitFor();
   assert.equal(await card.getByRole("button", { name: "Проверить обновления...", exact: true }).isVisible(), false);
-  assert.equal(await card.getByRole("button", { name: /^Откатиться/u }).isVisible(), false);
+  assert.equal(await card.getByRole("button", { name: "Откатиться", exact: true }).isVisible(), false);
 });

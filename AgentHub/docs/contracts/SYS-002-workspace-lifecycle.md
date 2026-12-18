@@ -264,10 +264,8 @@ The Codex, Claude and OpenCode account cards open collapsed. Their summaries
 show the provider, the current CLI version when known, and the current account
 or saved API provider names. Version display is independent of permission to
 update the CLI. Login, configuration and eligible CLI actions are available
-when the card is expanded. The rollback action is visible only when the update
-status reports an available backup version. Its label names that version.
-An account snapshot preserves its expanded state and keyboard focus on the
-summary.
+when the card is expanded. An account snapshot preserves its expanded state
+and keyboard focus on the summary.
 
 Sign-in replies carry the initiating attempt and allowlisted account display.
 The client updates account cards before opening the initiation URL and
