@@ -1,6 +1,7 @@
 // Retained pre-cutover checkpoint data for recovery tests. The caller supplies
 // the synthetic historical Git tree; this fixture performs no composition.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readFile, realpath, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -33,4 +34,56 @@ export async function retainLegacyPreparedCandidate({ candidate, baseCommit,
   await git(["update-ref", "refs/heads/PreRelease", preReleaseHead, candidate.preReleaseHead]);
   await git(["read-tree", "--reset", "-u", preReleaseHead]);
   return { ...candidate, ...checkpoint, checkpointFile, manifest, frozenTasks: tasks };
+}
+
+// Generate the old Git and SQLite originals for tests that exercise their
+// retained readers. Current ordinary Accept has a separate dev workflow suite.
+export function installLegacyAcceptFixture({ lifecycle, taskBoard, taskGitWorkspaces, releasePreflight, workspace }) {
+  const legacyInvocation = new AsyncLocalStorage();
+  const update = lifecycle.updateWorkflowStatus.bind(lifecycle);
+  lifecycle.updateWorkflowStatus = options => legacyInvocation.run(options, () => update(options));
+  const begin = taskBoard.beginLifecycleTransition.bind(taskBoard);
+  taskBoard.beginLifecycleTransition = options => {
+    if (legacyInvocation.getStore()?.status !== "awaiting_implementation") return begin(options);
+    const { acceptInDev, ...historicalEvidence } = options.evidence ?? {};
+    return begin({ ...options, evidence: Object.keys(historicalEvidence).length ? historicalEvidence : null });
+  };
+  taskGitWorkspaces.acceptDevResultOwned = async ({ taskId, projectRoot, reference, lease }) => {
+    const original = legacyInvocation.getStore();
+    assert.equal(original?.status, "awaiting_implementation");
+    const { operationId, binding = {} } = original;
+    const prior = taskBoard.task(taskId);
+    return releasePreflight.prepareAwaitAcceptance({
+      workspaceId: workspace.id, acceptingTask: { id: taskId, revision: prior.revision },
+      projectRoot, lease, operationId, committedDev: !lease.repositoryLockKeys?.size,
+      readAcceptedAwaitOutcome: id => taskBoard.lifecycleOutcome(id),
+      async commitPrepared(prepared) {
+        assert.equal(prepared.task.resultCommit, reference.resultCommit);
+        await lease.assertOwned();
+        await prepared.verifyNativeAwaitAuthority?.();
+        const releaseCandidate = { status: "prepared", reason: "LiveIntegration includes the accepted result", planRevision: prepared.planRevision };
+        let task;
+        try {
+          task = await taskBoard.commitWorkflowTransition({ operationId, gitReferences: [],
+            replaceGitReferences: false, ...binding, evidence: { outcome: "accepted_existing_result",
+              resultCommit: reference.resultCommit, releaseIntegration: prepared.task,
+              ...(prepared.nativeAwaitProof ? { nativeAwaitProof: prepared.nativeAwaitProof } : {}),
+              response: { releaseCandidate },
+            },
+          });
+        } catch (error) {
+          try {
+            const outcome = taskBoard.lifecycleOutcome(operationId);
+            if (outcome?.taskId !== taskId || outcome?.result?.evidence?.resultCommit !== reference.resultCommit) throw error;
+            task = outcome.result.task;
+          } catch (readback) {
+            if (readback === error) throw error;
+            throw Object.assign(new Error("Legacy Accept fixture outcome is unknown", { cause: readback }),
+              { code: "AWAIT_ACCEPTANCE_UNKNOWN" });
+          }
+        }
+        return { task, releaseIntegration: prepared.task, releaseCandidate };
+      },
+    });
+  };
 }

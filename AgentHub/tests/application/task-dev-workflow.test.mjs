@@ -72,6 +72,7 @@ async function fixture(t, { maintenance = false } = {}) {
   };
   const taskBoard = new TaskBoardService({ store, workspaceCatalog });
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir,
+    recordTiming: () => {},
     withPublication: operation => withPublicationLock(operation, { lockTarget: path.join(root, "publication"), environment: {} }),
     readPublication: async () => publication });
   const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir });
@@ -88,7 +89,7 @@ async function fixture(t, { maintenance = false } = {}) {
     assert.equal(result.task.workflowStatus, "testing");
     return task;
   }
-  return { root, primary, catalogStore, store, taskGitWorkspaces, releaseGitWorkspaces, releasePreflight,
+  return { root, primary, catalogStore, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePreflight,
     lifecycle, testedTask, workspace, publication };
 }
 
@@ -126,6 +127,15 @@ test("dev workflow accepts without editing Git and defers the effective result a
   assert.equal(await git(f.primary, "show", "dev:a.txt"), "second");
   assert.equal(await git(f.primary, "show", "dev:b.txt"), "later");
   assert.equal(f.store.task(b.id).workflowStatus, "testing");
+  const beforeRefusal = await git(f.primary, "rev-parse", "dev");
+  const commitStatus = f.taskBoard.commitWorkflowTransition.bind(f.taskBoard);
+  f.taskBoard.commitWorkflowTransition = input => {
+    if (input.operationId.endsWith("-reject-defer")) throw new Error("SQLite rejected status");
+    return commitStatus(input);
+  };
+  await assert.rejects(status(a, "blocked", "reject-defer"), /SQLite rejected status/u);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), beforeRefusal);
+  assert.equal(f.store.task(a.id).workflowStatus, "testing");
   assert.equal((await status(a, "blocked", "second-defer")).gitWithdrawal.removedIntegrations.length, 1);
   assert.equal(await git(f.primary, "ls-tree", "dev", "a.txt"), "");
 });
@@ -137,6 +147,9 @@ test("dev Defer conflict leaves dev and Test intact and retries a committed Git 
   await writeFile(path.join(dev.projectRoot, "app.txt"), "edited afterwards\n");
   await commit(dev.projectRoot, "later edit");
   const before = await git(f.primary, "rev-parse", "dev");
+  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation",
+    operationId: "accept-overwritten-tree" }), /conflicting changes|no longer represented/u);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), before);
   const defer = request => f.lifecycle.updateWorkflowStatus({
     taskId: task.id, status: "blocked", operationId: request,
   });
@@ -193,9 +206,14 @@ test("release pins Test and Await results and builds their exact dev tree after 
   const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
   const task = { ...release, checklist: [{ linkedTaskId: accepted.id }, { linkedTaskId: tested.id }] };
   const input = { projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id,
-    readReleaseTask: () => task, readReleaseTasks: id => f.store.releaseTasksSnapshot(id) };
+    readReleaseTask: () => task, readReleaseTasks: id => f.store.releaseTasksSnapshot(id),
+    readTaskDevHistory: (id, root) => f.store.taskDevHistory(id, root) };
   const command = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id };
+  const other = await f.catalogStore.runMutation(() => f.catalogStore.createWorkspace({ name: "Other",
+    settings: { workingDirectory: f.root, releaseWorkflowEnabled: true } }));
+  await writeFile(path.join(f.root, "config.json"), JSON.stringify({ projectRoot: f.root }));
   await assert.rejects(runtimeMaintenance("dev-release-pin", { ...command, projectRoot: f.root }), /release-enabled Workspace/u);
+  await assert.rejects(runtimeMaintenance("dev-release-pin", { ...command, workspaceId: other.id }), /release-enabled Workspace/u);
   const pinned = await runtimeMaintenance("dev-release-pin", command);
   assert.deepEqual(new Set(pinned.source.tasks.map(item => item.taskId)), new Set([accepted.id, tested.id]));
   await f.testedTask("Later", "later.txt", "later\n");
@@ -220,10 +238,27 @@ test("release pins Test and Await results and builds their exact dev tree after 
   assert.deepEqual(published.devReleaseSource.tasks, pinned.source.tasks);
 });
 
+test("release pin rejects a Test result reachable from dev whose effect was removed", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const task = await f.testedTask("Removed effect", "removed.txt", "tested bytes\n");
+  const result = f.store.task(task.id).gitReferences[0].resultCommit;
+  const dev = await f.taskGitWorkspaces.readDev(f.primary);
+  await git(dev.projectRoot, "rm", "removed.txt");
+  await commit(dev.projectRoot, "Later dev removal");
+  await git(f.primary, "merge-base", "--is-ancestor", result, "dev");
+  const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
+  await assert.rejects(runtimeMaintenance("dev-release-pin", {
+    runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id,
+  }), /Pinned dev does not verify the current result.*no longer represented/u);
+  assert.equal(await git(f.primary, "for-each-ref", "refs/agent-hub/dev-releases"), "");
+  assert.equal(f.store.task(task.id).workflowStatus, "testing");
+});
+
 test("legacy ref retirement preserves Await, historical objects and unique legacy work", async t => {
   const f = await fixture(t);
   const scope = { projectRoot: f.primary, workspaceId: f.workspace.id,
-    readAwaitResults: (id, root) => f.store.acceptedReleaseResults(id, root) };
+    readAwaitResults: (id, root) => f.store.acceptedReleaseResults(id, root),
+    readTaskDevHistory: (id, root) => f.store.taskDevHistory(id, root) };
   const oldInput = { ...scope, requestId: "historical-worktree" };
   const preview = await f.releaseGitWorkspaces.migratePreReleaseWorktree(oldInput);
   const historical = await f.releaseGitWorkspaces.migratePreReleaseWorktree({ ...oldInput, expectedDigest: preview.digest });

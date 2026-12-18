@@ -66,11 +66,13 @@ export async function runtimeMaintenance(action, input) {
           readPreparationAuthority: root => catalog.preparationIsolationAuthority(root),
           readAcceptedAwaitOutcome: id => tasks.lifecycleOutcome(id) });
         if (action === "dev-release-activate") return await owner.retireLegacyPreRelease({ ...input, projectRoot,
-          readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root) });
+          readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root),
+          readTaskDevHistory: (id, root) => tasks.taskDevHistory(id, root) });
         if (action === "dev-build-pin" && (!input.commit || !input.tree)) throw new Error("Exact build commit and tree are required");
         return await owner.pinDevRelease({ ...input, projectRoot,
           ...(action === "dev-release-pin" ? { commit: null, tree: null } : {}),
-          readReleaseTask: id => tasks.task(id), readReleaseTasks: id => tasks.releaseTasksSnapshot(id) });
+          readReleaseTask: id => tasks.task(id), readReleaseTasks: id => tasks.releaseTasksSnapshot(id),
+          readTaskDevHistory: (id, root) => tasks.taskDevHistory(id, root) });
       } finally { tasks.close(); }
     } finally { catalog.close(); }
   }

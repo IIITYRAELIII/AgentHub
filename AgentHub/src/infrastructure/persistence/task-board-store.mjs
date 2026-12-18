@@ -3708,7 +3708,8 @@ export class TaskBoardStore {
       let deferred = null;
       const results = [];
       for (const row of rows) {
-        const { task, evidence } = JSON.parse(row.result_json);
+        const { task, evidence, rollback } = JSON.parse(row.result_json);
+        if (rollback?.completed) continue;
         const ref = task.gitReferences?.find(item => sameResolvedPath(item.projectRoot, projectRoot));
         if (!ref) continue;
         if (evidence.outcome === "deferred") {
@@ -3717,11 +3718,15 @@ export class TaskBoardStore {
           results.length = 0;
           continue;
         }
-        if (task.workflowStatus !== "testing" || evidence.resultCommit !== ref.resultCommit) continue;
+        if (task.workflowStatus !== "testing") continue;
         const workspace = evidence.response?.gitWorkspace;
         const integration = evidence.response?.gitIntegration;
-        if (integration?.integrated !== true || workspace?.headCommit !== ref.resultCommit
-            || integration.devHeadCommit !== evidence.devHeadCommit) continue;
+        if (evidence.resultCommit !== ref.resultCommit || integration?.integrated !== true
+            || workspace?.headCommit !== ref.resultCommit || workspace?.branch !== ref.branch
+            || integration.devHeadCommit !== evidence.devHeadCommit
+            || ![workspace.baseCommit, evidence.devHeadCommit].every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))) {
+          throw new Error("Committed Integrate receipt does not match the recorded dev result");
+        }
         results.push({ operationId: row.operation_id, resultCommit: ref.resultCommit, baseCommit: workspace.baseCommit,
           devCommit: evidence.devHeadCommit, devBeforeCommit: evidence.devBeforeCommit,
           alreadyIntegrated: integration.alreadyIntegrated === true });

@@ -1,3 +1,5 @@
+import { taskSourceProjection } from "./task-source-projection.mjs";
+
 const oid = /^[a-f0-9]{40}$/u;
 
 export async function devTree(git, commit) {
@@ -24,8 +26,7 @@ export async function devResultEffects(git, { head, main, results }) {
       throw new Error("Integrate receipt does not identify the exact dev effect");
     }
     // A published effect cannot be removed by a Task operation.
-    const unpublished = await git(["rev-list", "-1", after, `^${main}`]);
-    if (!unpublished) continue;
+    if (main && !await git(["rev-list", "-1", after, `^${main}`])) continue;
     if (await git(["merge-base", after, head]) !== after) {
       throw new Error("Integrate receipt is outside the current dev history");
     }
@@ -57,6 +58,23 @@ export async function removeDevResult(git, { head, effects, resolveConflict }) {
     });
   }
   return tree;
+}
+
+export async function verifyDevResult(git, { head, tree, resultCommit, results }) {
+  const receipt = results.at(-1);
+  if (receipt?.resultCommit !== resultCommit || await git(["merge-base", resultCommit, head]) !== resultCommit) {
+    throw new Error("The current exact Integrate result is missing from dev");
+  }
+  const effects = await devResultEffects(git, { head, results });
+  const latest = effects.at(-1);
+  let base;
+  if (effects.length === 1) base = latest.before;
+  else if (latest) base = await removeDevResult(git, { head: latest.after, effects });
+  else base = (await taskSourceProjection(git, { baseCommit: receipt.baseCommit, resultCommit }))?.base ?? receipt.baseCommit;
+  if (await composeDevTrees(git, { base, head, incoming: latest?.after ?? resultCommit }) !== tree) {
+    throw new Error("The tested integration is no longer represented in dev");
+  }
+  return { resultCommit, integrationOperationId: receipt.operationId, devCommit: head, devTree: tree };
 }
 
 export async function restoreDevResult(git, { head, deferred, resultCommit, sourceBase, resolveConflict }) {

@@ -31,6 +31,7 @@ import { publicationStateFile, publicationStateRepositories, readPublicationStat
 import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
   assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, readReviewedIntegrateMain,
   mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY, existingNativeMergeCapture, withCompositionObjects } from "./native-release-merge.mjs";
+import { verifyDevResult } from "./task-dev-result.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, devReleaseWorktrees, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -1423,7 +1424,7 @@ export class TaskIntegrationGitService {
   }
 
   async pinDevRelease({ projectRoot, workspaceId, releaseTaskId, commit = null, tree = null,
-    readReleaseTask, readReleaseTasks } = {}) {
+    readReleaseTask, readReleaseTasks, readTaskDevHistory } = {}) {
     if ((commit !== null || tree !== null) && ![commit, tree].every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))) {
       throw new Error("Build requires the exact candidate commit and tree");
     }
@@ -1446,19 +1447,27 @@ export class TaskIntegrationGitService {
         if (!receipt) {
           if (commit) throw new Error("Pin the release source before pinning a build");
           const tasks = [];
+          const pinnedTree = await treeAt(dev.headCommit);
           for (const item of readReleaseTasks(workspaceId)) {
             if (item.id === releaseTaskId || item.status === "done"
                 || !["testing", "awaiting_implementation"].includes(item.workflowStatus)) continue;
             const result = item.gitReferences.find(value => samePath(value.projectRoot, root));
             if (!result) continue;
-            const ancestry = await git(["rev-list", "-1", result.resultCommit, `^${dev.headCommit}`]);
-            if (ancestry) throw new Error(`Integrated result for ${item.taskNumber ?? item.id} is missing from dev`);
+            let verified;
+            try {
+              const { results } = readTaskDevHistory(item.id, root);
+              verified = await verifyDevResult(git, { head: dev.headCommit, tree: pinnedTree,
+                resultCommit: result.resultCommit, results });
+            } catch (error) {
+              throw new Error(`Pinned dev does not verify the current result for ${item.taskNumber || item.id}: ${error.message}`, { cause: error });
+            }
             tasks.push({ taskId: item.id, taskNumber: item.taskNumber, title: item.title,
-              workflowStatus: item.workflowStatus, resultCommit: result.resultCommit });
+              workflowStatus: item.workflowStatus, resultCommit: result.resultCommit,
+              integrationOperationId: verified.integrationOperationId });
           }
           tasks.sort((a, b) => a.taskId.localeCompare(b.taskId));
           const source = { workspaceId, releaseTaskId, projectRoot: root, mainCommit: dev.mainCommit,
-            commit: dev.headCommit, tree: await treeAt(dev.headCommit), tasks };
+            commit: dev.headCommit, tree: pinnedTree, tasks };
           await assertLease();
           await mkdir(directory, { recursive: true });
           receipt = { source, digest: migrationDigest(source) };
@@ -1514,7 +1523,7 @@ export class TaskIntegrationGitService {
       }));
   }
 
-  async retireLegacyPreRelease({ projectRoot, workspaceId, expectedDigest = null, readAwaitResults } = {}) {
+  async retireLegacyPreRelease({ projectRoot, workspaceId, expectedDigest = null, readAwaitResults, readTaskDevHistory } = {}) {
     return this.withAwaitTransition(workspaceId, awaitLease => this.#repositoryOwner
       .withDevReleaseOwned(projectRoot, async ({ root, dev, assertOwned, gitAt }) => {
         const git = (args, options) => gitAt(root, args, options);
@@ -1548,16 +1557,21 @@ export class TaskIntegrationGitService {
           throw new Error("Retirement requires the exact clean owned legacy checkout");
         }
         const awaitResults = await readAwaitResults(workspaceId, root);
+        const devTree = await git(["rev-parse", `${dev.headCommit}^{tree}`]);
         for (const result of awaitResults) {
-          if (await git(["rev-list", "-1", result.resultCommit, `^${dev.headCommit}`])
-              || await git(["rev-list", "-1", result.resultCommit, `^${old}`])) {
-            throw new Error(`Legacy Await result ${result.taskId} is not present in both histories`);
+          if (await git(["rev-list", "-1", result.resultCommit, `^${old}`])) {
+            throw new Error(`Legacy Await result ${result.taskId} is outside the archived history`);
+          }
+          try {
+            await verifyDevResult(git, { head: dev.headCommit, tree: devTree,
+              resultCommit: result.resultCommit, results: readTaskDevHistory(result.taskId, root).results });
+          } catch (error) {
+            throw new Error(`Legacy Await result ${result.taskId} is not verified in dev: ${error.message}`, { cause: error });
           }
         }
         if (await git(["rev-list", "--objects", "--quiet", "--missing=print", old])) {
           throw new Error("Legacy Git objects are missing");
         }
-        const devTree = await git(["rev-parse", `${dev.headCommit}^{tree}`]);
         const legacyTree = await git(["rev-parse", `${old}^{tree}`]);
         const [merged, ...mergeEntries] = String(await git([
           "merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", dev.headCommit, old,

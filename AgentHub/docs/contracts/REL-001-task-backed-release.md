@@ -70,8 +70,9 @@ Integrate after Defer restores the effective dev change and applies the
 Task correction. Reachability of the original Task commit does not prove its
 effect is present after a Defer.
 
-The release Task pins the complete dev commit and tree, including the Test
-and Await results in that snapshot. Its native linked checklist identifies
+The release Task pins the complete dev commit and tree. The result list includes
+Test and Await Tasks whose current Integrate effects pass the same tree proof
+as Accept. A reachable commit with a missing effect refuses the pin. The native linked checklist identifies
 the included Tasks. A release preparation checkout starts at the pinned
 commit. Each build owns a separate detached checkout and retained ref at
 the exact candidate SHA and tree. The pinned source and build survive later

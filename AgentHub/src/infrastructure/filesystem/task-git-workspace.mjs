@@ -22,7 +22,7 @@ import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { projectTaskSource, taskSourceProjection } from "./task-source-projection.mjs";
-import { composeDevTrees, devCommit, devResultEffects, devTree, removeDevResult, restoreDevResult } from "./task-dev-result.mjs";
+import { devCommit, devResultEffects, devTree, removeDevResult, restoreDevResult, verifyDevResult } from "./task-dev-result.mjs";
 import { effectiveRebasedTaskBase, runManagedTaskRebase, taskRebaseRefPrefix } from "./managed-task-rebase.mjs";
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture, readRepeatedNativeTest } from "./native-release-merge.mjs";
 import { completedAgreedMainSyncTarget, readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
@@ -1920,10 +1920,10 @@ export class TaskGitWorkspaceService {
     const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: root, lease });
     const publication = await this.readPublication();
     const baseline = publicationStateRepositories(publication ?? {}).find(entry => samePath(entry.root, root));
-    const localMain = await localMainCommit(root);
-    const published = baseline?.revision ?? localMain;
+    const published = baseline?.revision ?? await localMainCommit(root);
+    if (snapshot.baseCommit === published) return;
     const currentBase = await projectTaskSource(git, published) ?? published;
-    if (![currentBase, published].includes(snapshot.baseCommit)) {
+    if (snapshot.baseCommit !== currentBase) {
       throw new TaskGitHistoryRejectedError(
         `Task base ${snapshot.baseCommit} is behind published main ${published}. Run Task Rebase (hub_task_rebase), then repeat Integrate.`);
     }
@@ -6100,26 +6100,12 @@ export class TaskGitWorkspaceService {
     return this.#withClearDevLock(root, lease, async owner => {
       const git = (args, options) => this.#runOwned(args, { ...options, cwd: root, lease: owner });
       const head = await git(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`]);
-      const main = await localMainCommit(root);
-      if (await git(["merge-base", reference.resultCommit, head]) !== reference.resultCommit
-          || results.at(-1)?.resultCommit !== reference.resultCommit) {
-        throw new Error("Accept requires the current exact Integrate result in dev");
-      }
-      const effects = await devResultEffects(git, { head, main, results });
-      const latest = effects.at(-1);
-      const tree = await devTree(git, head);
-      if ((!latest && await git(["merge-base", reference.resultCommit, main]) !== reference.resultCommit)
-          || latest && await composeDevTrees(git, {
-            base: await removeDevResult(git, { head: latest.after, effects }), head, incoming: latest.after,
-          }) !== tree) {
-        throw new Error("The tested integration is no longer represented in dev");
-      }
+      const verified = await verifyDevResult(git, { head, tree: await devTree(git, head), resultCommit: reference.resultCommit, results });
       await owner.assertOwned();
       if (await git(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`]) !== head) {
         throw new Error("dev changed before recording Accept");
       }
-      return commitWorkflow({ taskId, resultCommit: reference.resultCommit, integrationOperationId: results.at(-1).operationId,
-        repositoryRoot: root, devCommit: head, devTree: tree }, owner);
+      return commitWorkflow({ taskId, repositoryRoot: root, ...verified }, owner);
     });
   }
 

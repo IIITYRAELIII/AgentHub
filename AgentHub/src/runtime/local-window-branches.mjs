@@ -76,7 +76,7 @@ export async function listLocalBranches(runtimeRoot) {
     }
     for (const row of contents.split(/\r?\n/u)) {
       const [commit, ref, symbolic] = row.split("\t");
-      if (!symbolic && ref !== upstreamMain && ref !== preReleaseRef
+      if (!symbolic && ref !== upstreamMain && ref !== preReleaseRef && !/^refs\/remotes\/[^/]+\/PreRelease$/u.test(ref ?? "")
           && !ref?.startsWith("refs/heads/hub-release/") && allowedRef.test(ref) && exactCommit.test(commit)) {
         choices.push({ repository, ref, commit });
       }
