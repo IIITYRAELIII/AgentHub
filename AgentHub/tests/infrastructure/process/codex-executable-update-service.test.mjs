@@ -663,6 +663,23 @@ test("manual path and non-Windows PATH compatibility bypass automatic discovery"
   assert.equal(discoveries, 0);
 });
 
+test("an explicit executable never reports a historical managed version as its own", async context => {
+  const stateFile = await fixture(context);
+  const old = candidate("0.177.4", "standalone");
+  const requestedExecutable = path.join(path.dirname(stateFile), "manual-codex.exe");
+  await writeFile(requestedExecutable, "");
+  await writeFile(stateFile, JSON.stringify({ schemaVersion: 1, active: old, lastKnownGood: old }));
+  const owner = new CodexExecutableUpdateService({
+    stateFile, requestedExecutable, platform: "win32", manualUpdates: true,
+    runCanary: async () => assert.fail("manual override does not need canary"),
+  });
+  assert.equal(owner.supportsManualUpdates, false);
+  assert.equal((await owner.manualStatus()).activeVersion, undefined);
+  assert.equal(await owner.selectForStart(), requestedExecutable);
+  await owner.markStartupSuccess();
+  assert.equal((await owner.manualStatus()).activeVersion, undefined);
+});
+
 test("manual path is an explicit recovery boundary when automatic state is corrupt", async (context) => {
   const stateFile = await fixture(context);
   await writeFile(stateFile, "{not-json", "utf8");
