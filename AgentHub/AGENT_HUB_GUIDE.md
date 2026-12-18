@@ -14,7 +14,7 @@ Start every final response with a descriptive plain-text title of no more than 7
 
 Prefer concise final responses and use clickable links to relevant local files.
 
-When linking to a result the user requested, such as an artifact or document, always use `hub-result` as the Markdown link title so the user can clearly identify the deliverable. Use this title only for the final file the user requested. Use ordinary links for logs and other supporting evidence.
+When linking to a result the user requested, such as an artifact or document, always use `hub-result` as the Markdown link title so the user can clearly identify the deliverable. Use this title only for the final file the user requested. Use ordinary links for logs and other supporting evidence. Do not share the same file again as a result if its contents have not changed since you last shared it.
 
     [WebsiteIntegration.cfe](</D:/1C Project/Output/WebsiteIntegration.cfe> "hub-result")
 
