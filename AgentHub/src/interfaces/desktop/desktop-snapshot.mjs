@@ -21,7 +21,7 @@ import {
 } from "../../domain/interstream-message.mjs";
 import { projectUserMessageAttachments } from "../../domain/task-board-task.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
-import { taskRunIsActive } from "../../domain/task-runs.mjs";
+import { taskOccupancyIdentity, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { claudeModelOptions } from "../../domain/agent-runtime-settings.mjs";
 import { presentContextUsageBreakdown } from "../../domain/context-usage-breakdown.mjs";
 import { restartUiProjection } from "../../domain/maintenance-operation.mjs";
@@ -390,6 +390,7 @@ export function createDesktopSnapshotFactory({
         unknown: result.unknown === true,
         attentionRequired: result.attentionRequired === true,
         paused: result.paused === true,
+        ...(typeof result.reason === "string" && result.reason ? { reason: result.reason } : {}),
         id: result.id ?? null,
         runId: result.runId ?? null,
         turnId: result.turnId ?? null,
@@ -1010,6 +1011,25 @@ export function createDesktopSnapshotFactory({
       ? current.reasoningLabels
       : claudeReasoningLabels;
     const activeCount = taskSnapshots.filter((item) => item.running).length;
+    const queuedInputs = deferred.queuedValues().filter((item) => !background?.(item));
+    const legacyIdleIntake = (item) => item.conflictKind === "message-intake"
+      && !item.waitReason && !item.dispatchingAt;
+    const waitingBehindPending = deferred.queuedBehindPending?.(queuedInputs.filter(legacyIdleIntake));
+    const queuedLaneCounts = new Map();
+    for (const item of queuedInputs) {
+      const lane = taskOccupancyIdentity(item)?.key;
+      if (lane) queuedLaneCounts.set(lane, (queuedLaneCounts.get(lane) ?? 0) + 1);
+    }
+    // Older intake rows may have recorded the idle reason despite same-lane work.
+    const legacyIntakeHasBacklog = (item) => {
+      if (!legacyIdleIntake(item)) return false;
+      if (waitingBehindPending?.has(item.id)) return true;
+      const lane = taskOccupancyIdentity(item)?.key;
+      if (!lane) return false;
+      if (queuedLaneCounts.get(lane) > 1) return true;
+      const run = runs.forTask(item);
+      return taskRunIsActive(run) && taskOccupancyIdentity(run)?.key === lane;
+    };
     const restartRequest = restart.request();
     const restartProjection = restartUiProjection(restartRequest);
     const restartBlockingCount = restartProjection.blockingCount;
@@ -1129,7 +1149,7 @@ export function createDesktopSnapshotFactory({
         ...deferred.pendingValues().filter(item => !background?.(item)).map((item) => (
           deferredPendingInputSnapshot(item, deferred, receipts, deferredTaskTitle(item))
         )),
-        ...deferred.queuedValues().filter(item => !background?.(item)).map((item) => ({
+        ...queuedInputs.map((item) => ({
           id: item.id,
           state: item.dispatchingAt
             ? "dispatching"
@@ -1145,7 +1165,9 @@ export function createDesktopSnapshotFactory({
           ...deferredMessageProjection(item, deferred, receipts),
           annotations: deferred.responseAnnotations?.(item.input) ?? [],
           allowForce: false,
+          manualPaused: item.manualPaused === true,
           conflictKind: item.conflictKind ?? null,
+          ...(legacyIntakeHasBacklog(item) ? { waitReason: "queue-backlog" } : {}),
           ...deferredWaitProjection(item),
           attempts: Number(item.attempts) || 0,
           queueOrder: Number.isFinite(Number(item.queueOrder)) ? Number(item.queueOrder) : null,

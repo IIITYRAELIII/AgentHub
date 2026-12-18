@@ -11107,6 +11107,8 @@ function renderQueueForTask(taskId, container) {
   const movable = queued.filter((entry) => !entry.optimistic && ["queued", "paused"].includes(entry.state));
   for (const entry of queued) {
     const actions = [];
+    const automaticWait = MessageView.deferredQueueIsAutomaticallyWaiting(entry);
+    const manuallyPaused = entry.state === "paused" && !automaticWait;
     if (entry.optimistic) {
       actions.push(el("span", {
         class: "queue-optimistic",
@@ -11179,7 +11181,7 @@ function renderQueueForTask(taskId, container) {
           disabled: movableIndex < 0 || movableIndex >= movable.length - 1,
         }));
         const paused = entry.state === "paused";
-        const recheck = paused && entry.waitReason === "provider-thread-active";
+        const recheck = automaticWait && entry.waitReason === "provider-thread-active";
         const pauseLabel = recheck ? "Проверить снова" : paused ? "Продолжить" : "Пауза";
         const pauseIcon = recheck ? "↻" : paused ? "▶" : "pause";
         actions.push(queueActionButton(pauseLabel, pauseIcon, {
@@ -11216,12 +11218,18 @@ function renderQueueForTask(taskId, container) {
     const visibleText = rawText && !(entryAnnotations.length && annotationEnvelope.test(rawText))
       ? rawText
       : (!entryAnnotations.length && rawPreview ? rawPreview : "");
+    const formattedText = visibleText ? el("div", { class: "queue-text" }) : null;
+    if (formattedText) {
+      renderMarkdown(formattedText, visibleText, {
+        ...currentFileLinkContext(task), attachments: entry.attachments,
+      }, "user");
+    }
     const content = el("div", { class: "queue-content" }, [
       entry.author ? el("strong", { class: "queue-author", text: entry.author }) : null,
-      visibleText ? el("div", { class: "queue-text", text: visibleText }) : null,
-      entry.state === "paused" && entry.waitReason === "task-running"
-        ? el("div", { class: "queue-status", text: 'Сообщение на паузе; нажми "Продолжить", чтобы вернуть его в очередь.' }) : null,
-      entry.waitReason === "provider-thread-active"
+      formattedText,
+      manuallyPaused
+        ? el("div", { class: "queue-status", text: 'Сообщение на паузе. Нажми "Продолжить", чтобы вернуть его в очередь.' })
+        : entry.waitReason === "provider-thread-active"
         ? el("div", { class: "queue-status", text: "Сообщение в очереди. Hub проверяет, свободен ли чат." })
         : entry.waitReason === "provider-temporarily-unavailable"
           ? el("div", { class: "queue-status", text: `Связь с ${waitingProvider || "провайдером"} временно недоступна; сообщение сохранено и будет отправлено автоматически.` })

@@ -116,6 +116,25 @@ test("RunCoordinator preserves exact durable steer during provider-internal comp
   assert.equal(deferred.steerTargetTurnId, "turn-active");
 });
 
+test("durable queue admission distinguishes a follower from an idle intake", async () => {
+  for (const backlog of [false, true]) {
+    const f = fixture({ hasDeferredBacklog: () => backlog });
+    const intake = await f.coordinator.acceptClientInput({
+      input: "Synthetic command", attachments: ["one.png", "two.png"],
+      target: { ...f.target, streamId: "stream-1" }, clientUserMessageId: "original-command",
+      followUpMode: "queue", clientProjectionIntent: "conversation",
+    });
+    const reason = backlog ? "queue-backlog" : "message-intake";
+    assert.equal(intake.reason, reason);
+    assert.equal(intake.providerAccepted, false);
+    assert.equal(intake.queued, true);
+    const [, , files, options] = f.calls.find(([operation]) => operation === "defer");
+    assert.deepEqual(files, ["one.png", "two.png"]);
+    assert.equal(options.conflictKind, reason);
+    assert.equal(options.clientProjectionIntent, "conversation");
+  }
+});
+
 test("RunCoordinator preserves exact steer behind managed maintenance", async () => {
   for (const [label, overrides] of [
     ["maintenance", { isMaintenanceActive: () => true, isManagedMaintenanceActive: () => true }],

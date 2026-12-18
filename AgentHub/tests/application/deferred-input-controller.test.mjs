@@ -518,10 +518,19 @@ test("DeferredInputController retries a transient app-server failure without los
 });
 
 test("DeferredInputController pauses an active writer instead of retrying forever", async () => {
+  const dispatch = [];
   const state = fixture({
     start: async () => { throw new Error("thread thread-1 already has an active writer"); },
+    commandTrace: {
+      startBestEffortSpan({ commandId, stage }) {
+        return { finish(result) { if (stage === "dispatch") dispatch.push({ commandId, ...result }); } };
+      },
+    },
   });
-  const item = { id: "occupied", provider: "codex", threadId: "thread-1", taskTitle: "Task" };
+  const item = {
+    id: "occupied", clientUserMessageId: "original-writer-wait",
+    provider: "codex", threadId: "thread-1", taskTitle: "Task",
+  };
   state.queuedInputs.set(item.id, item);
 
   await state.controller.process(item.id);
@@ -529,6 +538,8 @@ test("DeferredInputController pauses an active writer instead of retrying foreve
   assert.equal(item.waitReason, "provider-thread-active");
   assert.equal(item.lastError, undefined);
   assert.equal(item.paused, true);
+  assert.deepEqual(dispatch.map(({ commandId, outcome, metadata }) => [commandId, outcome, metadata.waitReason]),
+    [["original-writer-wait", "queued", "provider-thread-active"]]);
   assert.equal(state.timers.at(-1).delay, 2_000);
   assert.deepEqual(state.transitions.map((entry) => entry.state), ["dispatching", "paused"]);
 });

@@ -608,7 +608,7 @@ export class RunCoordinator {
         clientUserMessageId,
         clientProjectionIntent,
         messageFingerprint,
-        reason: "message-intake",
+        reason: "final-answer-active",
         scheduleDelayMs: 0,
       });
     }
@@ -629,6 +629,7 @@ export class RunCoordinator {
           clientUserMessageId,
           clientProjectionIntent,
           messageFingerprint,
+          reason: "task-running",
         });
       }
       const deferred = await this.deferOccupiedInput(input, attachments, {
@@ -661,7 +662,7 @@ export class RunCoordinator {
       clientUserMessageId,
       clientProjectionIntent,
       messageFingerprint,
-      reason: "message-intake",
+      reason: this.hasDeferredBacklog(target) ? "queue-backlog" : "message-intake",
       scheduleDelayMs: 0,
     });
   }

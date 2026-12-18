@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
@@ -18,6 +18,9 @@ import { MessageCommandLedgerStore } from "../../../src/infrastructure/persisten
 import { completeCodexAgentMessage } from "../../../src/providers/codex/codex-agent-message-reducer.mjs";
 
 import { DesktopControlServer, callDesktopControl } from "../../../src/infrastructure/process/desktop-control.mjs";
+import { runInNewContext } from "node:vm";
+import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
+import { taskOccupancyIdentity } from "../../../src/domain/task-runs.mjs";
 
 test("Desktop snapshot transports deferred Task presentation within the existing response bound", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-snapshot-presentation-"));
@@ -565,6 +568,7 @@ function fixture(overrides = {}) {
     deferred: {
       pendingValues: () => state.pending,
       queuedValues: () => state.queued,
+      queuedBehindPending: overrides.queuedBehindPending,
       inputPreview: (input) => String(input),
     },
     receipts: {
@@ -2326,6 +2330,61 @@ test("desktopSnapshot hides a legacy active-writer error behind a wait reason", 
   const snapshot = await desktopSnapshot();
   assert.equal(snapshot.deferredInputs[0].waitReason, "provider-thread-active");
   assert.equal(snapshot.deferredInputs[0].lastError, null);
+});
+
+test("desktopSnapshot marks old idle-intent intake waiting in the same lane", async () => {
+  const lane = { provider: "codex", threadId: "thread-1", streamId: "stream-1" };
+  const first = { ...lane, id: "first", paused: true, manualPaused: true, waitReason: "provider-thread-active" };
+  const follower = {
+    ...lane, id: "follower", clientProjectionIntent: "conversation", conflictKind: "message-intake",
+  };
+  const otherLane = { ...follower, id: "other", threadId: "thread-2" };
+  const { desktopSnapshot } = fixture({ queued: [first, follower, otherLane] });
+  const entries = new Map((await desktopSnapshot()).deferredInputs.map((entry) => [entry.id, entry]));
+  assert.equal(entries.get(first.id).manualPaused, true);
+  assert.equal(entries.get(first.id).waitReason, "provider-thread-active");
+  assert.equal(entries.get(follower.id).waitReason, "queue-backlog");
+  assert.equal(entries.get(follower.id).clientProjectionIntent, "conversation");
+  assert.equal(entries.get(otherLane.id).waitReason, undefined);
+});
+
+test("legacy intake keeps queue controls only behind a pending FIFO blocker", async () => {
+  const context = { Date };
+  runInNewContext(await readFile(new URL("../../../assets/web-app/messages/lifecycle.js", import.meta.url), "utf8"), context);
+  const lane = { provider: "codex", threadId: "thread-1", streamId: "stream-1" };
+  const first = { ...lane, id: "older-pending", clientUserMessageId: "older",
+    conflictKind: "repository", queueOrder: 1, input: "An older pending command" };
+  const follower = { ...lane, id: "follower", clientUserMessageId: "follower-client",
+    clientProjectionIntent: "conversation", conflictKind: "message-intake",
+    queueOrder: 2, input: "A younger queued command" };
+  const receipt = { ...lane, id: follower.id, clientUserMessageId: follower.clientUserMessageId,
+    providerAccepted: false, accepted: true, queued: true, deferred: true,
+    reason: "message-intake", clientProjectionIntent: "conversation" };
+  for (const [pending, blocked] of [
+    [[first], true],
+    [[{ ...first, queueOrder: follower.queueOrder }], true],
+    [[{ ...first, laneReleased: true }], false],
+    [[{ ...first, composerTransfer: { token: "held-draft" } }], false],
+    [[{ ...first, queueOrder: 3 }], false],
+    [[{ ...first, threadId: "another-thread" }], false],
+    [[], false],
+  ]) {
+    const queued = [follower];
+    const controller = new DeferredInputController({
+      pendingInputs: new Map(pending.map(item => [item.id, item])),
+      queuedInputs: new Map([[follower.id, follower]]),
+      laneKey: item => taskOccupancyIdentity(item).key,
+      start: () => assert.fail("Snapshot cannot dispatch"),
+    });
+    const older = controller.oldestForTask(follower, { includePending: true, runnableOnly: true });
+    assert.equal(older.id !== follower.id, blocked);
+    const setup = fixture({ pending, queued,
+      queuedBehindPending: items => controller.queuedBehindPending(items) });
+    const result = await setup.desktopSnapshot();
+    const entry = result.deferredInputs.find(item => item.id === follower.id);
+    assert.equal(context.AgentHubMessageLifecycle.queuedCommandUsesQueue(entry, [receipt]), blocked);
+    assert.equal(entry.waitReason, blocked ? "queue-backlog" : undefined);
+  }
 });
 
 test("desktopRunSnapshot preserves a subagent message role and model", () => {
