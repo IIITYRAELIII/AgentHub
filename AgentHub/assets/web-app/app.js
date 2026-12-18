@@ -474,6 +474,8 @@ let openCodeAccountAvailable = false;
 let openCodeInstallAvailable = false;
 let pendingOpenCodeInstall = false;
 const openCodeSummary = openCodeAccount?.querySelector("[data-opencode-saved-summary]");
+const openCodeCliVersion = openCodeAccount?.querySelector("[data-opencode-cli-version]");
+const openCodeCliActions = openCodeAccount?.querySelector("[data-opencode-cli-updates]");
 const openCodeSummaryStatus = openCodeAccount?.querySelector("[data-opencode-summary-status]");
 const openCodeDialog = document.querySelector("[data-opencode-providers]");
 const openCodeSavedList = openCodeDialog?.querySelector("[data-opencode-saved-list]");
@@ -14248,6 +14250,24 @@ function renderOpenCodeInstallation(state, version = lastServerPayload?.openCode
   openCodeInstallStatus.hidden = openCodeInstall.hidden || !openCodeInstallStatus.textContent;
 }
 
+function renderOpenCodeAccountSummary() {
+  if (!openCodeSummary) return;
+  const names = (openCodeProviders ?? []).filter(openCodeHasSavedKey).map(provider => provider.name);
+  const empty = openCodeAccountAvailable ? "Ключи пока не добавлены" : "OpenCode не установлен";
+  openCodeSummary.replaceChildren(...(openCodeAccountAvailable && names.length
+    ? names.flatMap((name, index) => [...(index ? [", "] : []), el("span", { text: name })])
+    : [empty]));
+  openCodeSummary.title = openCodeSummary.textContent;
+}
+
+function mountOpenCodeCliControls() {
+  if (!openCodeAccountAvailable || !openCodeCliActions || openCodeCliActions.firstChild) return;
+  const cli = window.AgentHubProviderCliUpdates?.("opencode");
+  if (!cli) return;
+  openCodeCliVersion.replaceChildren(cli.activeVersion);
+  openCodeCliActions.append(cli.actions);
+}
+
 openCodeInstall?.addEventListener("click", () => {
   if (openCodeInstall.disabled || openCodeInstall.hidden) return;
   pendingOpenCodeInstall = true;
@@ -14350,11 +14370,7 @@ function renderServerStatus(payload = {}) {
     component.note ? el("small", { text: component.note }) : null,
   ].filter(Boolean))) : [el("span", { class: "setting-empty", text: "Компоненты не определены" })]));
   renderServerAccounts(payload.accounts);
-  const openCodeCli = openCodeAccount?.querySelector("[data-opencode-cli-updates]");
-  if (openCodeAccountAvailable && openCodeCli && !openCodeCli.firstChild) {
-    const panel = window.AgentHubProviderCliUpdates?.("opencode");
-    if (panel) openCodeCli.append(panel);
-  }
+  mountOpenCodeCliControls();
   window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, payload.githubAccount, emit);
   /* Одно название вроде «Очередь входящих» ничего не объясняет, поэтому у
      плитки есть пояснение под значением и та же строка в подсказке. */
@@ -14392,6 +14408,7 @@ function renderServerAccounts(accounts) {
   const key = panel.renderKey(views);
   if (key === providerLoginRenderKey && serverAccounts.childElementCount) return;
   providerLoginRenderKey = key;
+  const expanded = new Set([...serverAccounts.querySelectorAll("details[open]")].map(card => card.dataset.providerAccount));
   serverAccounts.replaceChildren(...(views.length ? views.map((view) => {
     const start = el("button", { type: "button", class: "chip-button", text: view.startText });
     start.addEventListener("click", () => emit("server:provider-login", { provider: view.provider }));
@@ -14435,16 +14452,22 @@ function renderServerAccounts(accounts) {
         el("div", { class: "server-account-actions" }, [input, send]),
       ]);
     }
-    return el("div", { class: "server-component server-account", "data-status": view.status }, [
-      el("span", { class: "server-component-name", text: view.label }),
-      el("span", { class: "server-component-status", text: view.statusText }),
-      view.loginStatusText ? el("small", { text: view.loginStatusText }) : null,
-      view.error ? el("small", { text: view.error }) : null,
-      view.userCode ? el("small", { text: "Код для страницы входа: " + view.userCode }) : null,
-      el("div", { class: "server-account-actions" }, [start, open, cancel].filter(Boolean)),
-      window.AgentHubProviderCliUpdates?.(view.provider),
-      codeRow,
-    ].filter(Boolean));
+    const cli = window.AgentHubProviderCliUpdates?.(view.provider);
+    return el("details", { class: "server-component server-account", "data-status": view.status,
+      "data-provider-account": view.provider, open: expanded.has(view.provider) }, [
+      el("summary", { class: "server-account-summary" }, [
+        el("span", { class: "server-component-name" }, [view.label, cli?.activeVersion ?? " - —"]),
+        el("span", { class: "server-component-status", text: view.statusText, title: view.statusText }),
+      ]),
+      el("div", { class: "server-account-body" }, [
+        view.loginStatusText ? el("small", { text: view.loginStatusText }) : null,
+        view.error ? el("small", { text: view.error }) : null,
+        view.userCode ? el("small", { text: "Код для страницы входа: " + view.userCode }) : null,
+        el("div", { class: "server-account-actions" }, [start, open, cancel].filter(Boolean)),
+        cli?.actions,
+        codeRow,
+      ]),
+    ]);
   }) : [el("span", { class: "setting-empty", text: "Вход недоступен в этой версии Hub" })]));
 }
 
@@ -15737,14 +15760,10 @@ const AgentHub = {
     if (openCodeAccount) {
       openCodeAccount.hidden = !available && !installAvailable;
       openCodeToggle.hidden = !available;
-      openCodeSummary.hidden = !available;
       openCodeSummaryStatus.hidden = !available;
+      if (changed || !available) renderOpenCodeAccountSummary();
       renderOpenCodeInstallation(lastServerPayload?.openCodeInstallation);
-      if (available && root.dataset.view === "server") {
-        const container = openCodeAccount.querySelector("[data-opencode-cli-updates]");
-        const panel = !container?.firstChild && window.AgentHubProviderCliUpdates?.("opencode");
-        if (panel) container.append(panel);
-      }
+      if (root.dataset.view === "server") mountOpenCodeCliControls();
     }
     if (usageSourceField) usageSourceField.hidden = !available;
     if (!available && usageSource?.value === "opencode") {
@@ -15768,7 +15787,7 @@ const AgentHub = {
     if (providers) {
       openCodeProviders = providers;
       if (!selectedOpenCodeProvider()) openCodeSelectedId = null;
-      renderOpenCodeProviderList(openCodeSummary, providers.filter(openCodeHasSavedKey), "Ключи пока не добавлены");
+      renderOpenCodeAccountSummary();
     }
     renderCurrentLimits();
     renderOpenCodeProviderDialog();

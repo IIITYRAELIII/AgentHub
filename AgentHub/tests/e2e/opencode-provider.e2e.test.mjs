@@ -1507,6 +1507,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.equal(await account.evaluate(node => node.nextElementSibling.hasAttribute("data-github-account")), true);
     };
     const openProviderDialog = async () => {
+      if (!(await account.evaluate(node => node.open))) await account.locator("summary").click();
       await account.getByRole("button", { name: "API-провайдеры" }).click();
       await providerDialog.waitFor();
       await providerSearch.waitFor();

@@ -83,6 +83,7 @@ test("the OpenCode account offers installation and shows restart progress", asyn
   await page.locator('[data-mobile-dialogs-tab="more"]').click();
   await page.locator('[data-mobile-more-sheet]').getByRole("button", { name: "Сервер", exact: true }).click();
   const account = page.locator("[data-opencode-account]");
+  await account.locator("summary").click();
   const button = account.getByRole("button", { name: "Установить", exact: true });
   await button.click();
   await account.getByRole("status").filter({ hasText: "Загрузка и установка OpenCode 2.5.0…" }).waitFor();
@@ -135,6 +136,7 @@ test("reopening during OpenCode key replacement cannot restore the retired catal
   const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
   const saved = dialog.locator("[data-opencode-saved-list]");
   await page.locator('[data-view-button="server"]').click();
+  await page.locator("[data-opencode-account] > summary").click();
   await toggle.click();
   await saved.getByRole("button", { name: "Initial catalog", exact: true }).click();
   await dialog.getByLabel("API-ключ Initial catalog").fill("fixture-key");
@@ -300,6 +302,7 @@ test("OpenCode uses the Codex ring in narrow settings and a bar in desktop stati
     assert.match(await card.locator(gauge).innerText(), /^0(?:[.]0)?%$/u);
   }
   await desktop.locator('[data-view-button="server"]').click();
+  await desktop.locator("[data-opencode-account] > summary").click();
   await desktop.locator("[data-opencode-account]").getByRole("button", { name: "API-провайдеры" }).click();
   const providerDialog = desktop.getByRole("dialog", { name: "API-провайдеры OpenCode", exact: true });
   await desktop.evaluate(account => window.AgentHub.setOpenCodeProviders([account]), openCodeAccount(50));
@@ -372,6 +375,7 @@ test("paired domain owner can open OpenCode accounts without a local file sessio
   const listing = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
     && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials");
   await page.locator('[data-view-button="server"]').click();
+  await page.locator("[data-opencode-account] > summary").click();
   await page.locator("[data-opencode-account]").getByRole("button", { name: "API-провайдеры" }).click();
   const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode", exact: true });
   await dialog.getByRole("button", { name: "OpenAI", exact: true }).waitFor();
@@ -422,6 +426,7 @@ test("saved OpenCode account and budget stay usable while the provider catalog f
   const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
   const search = dialog.getByRole("searchbox");
   await page.locator('[data-view-button="server"]').click();
+  await page.locator("[data-opencode-account] > summary").click();
   const clicked = performance.now();
   await page.locator("[data-opencode-providers-toggle]").click();
   await search.fill("another");

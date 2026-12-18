@@ -133,8 +133,9 @@ availability. See ADR-0138.
   files across packages or rewrites an active package. A pre-spawn disappearance uses the
   same single retry decision; no tool/turn/command effect is replayed.
 - The owner checks official release metadata in Accounts. Only a separate
-  Install action stages the exact checked release. A Restore action selects the
-  latest verified backup. Selection and previous-version receipts retain two
+  Install action labeled with the offered version stages the exact checked
+  release. A Restore action labeled with the available backup version selects
+  the latest verified backup. Selection and previous-version receipts retain two
   backups per provider. The existing lifecycle admits the switch only when runs
   and RPCs are idle, fences new RPCs, and initializes without attaching an
   existing Thread. Successful Codex activation refreshes the model catalog

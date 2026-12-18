@@ -1965,16 +1965,20 @@
               <div class="server-component-grid" data-server-accounts>
                 <span class="setting-empty">Загрузка…</span>
               </div>
-              <div class="server-component" data-opencode-account hidden>
-                <span class="server-component-name">OpenCode</span>
-                <button type="button" class="chip-button" data-opencode-install hidden>Установить</button>
-                <small data-opencode-install-status role="status" hidden></small>
-                <div data-opencode-cli-updates></div>
-                <button type="button" class="chip-button" data-opencode-providers-toggle
-                  aria-haspopup="dialog" aria-controls="opencode-providers">API-провайдеры</button>
-                <div data-opencode-saved-summary></div>
-                <small data-opencode-summary-status></small>
-              </div>
+              <details class="server-component server-account" data-opencode-account data-provider-account="opencode" hidden>
+                <summary class="server-account-summary">
+                  <span class="server-component-name">OpenCode<span data-opencode-cli-version> - —</span></span>
+                  <span class="server-component-status" data-opencode-saved-summary>Ключи пока не добавлены</span>
+                </summary>
+                <div class="server-account-body">
+                  <button type="button" class="chip-button" data-opencode-install hidden>Установить</button>
+                  <small data-opencode-install-status role="status" hidden></small>
+                  <div data-opencode-cli-updates></div>
+                  <button type="button" class="chip-button" data-opencode-providers-toggle
+                    aria-haspopup="dialog" aria-controls="opencode-providers">API-провайдеры</button>
+                  <small data-opencode-summary-status></small>
+                </div>
+              </details>
               <div class="server-component github-account" data-github-account></div>
             </div>
           </section>

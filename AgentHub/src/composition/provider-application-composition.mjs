@@ -767,7 +767,7 @@ export async function createProviderApplicationComposition({
       codex: Object.fromEntries(["supported", "status", "check", "prepare", "apply"].map(method =>
         [method, (...args) => ports.codexLifecycle.api.operateExecutableUpdate(method, ...args)])),
       claude: claudeUpdates && {
-        status: claudeUpdates.manualStatus,
+        status: () => claudeUpdates.manualStatus(providerProcess.resolveClaudeInvocation()),
         check: ({ signal }) => claudeUpdates.checkManual(providerProcess.resolveClaudeInvocation(), signal),
         prepare: (release, options) => claudeUpdates.prepareManual(release, {
           ...options, installed: providerProcess.resolveClaudeInvocation(),
