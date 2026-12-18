@@ -395,6 +395,7 @@ async function composeAfterInfrastructure() {
       formatPermissionsApproval,
     },
     ports: {
+      codexLifecycle: codexLifecyclePort,
       providerStartup: providerStartupPort,
     },
   }));
