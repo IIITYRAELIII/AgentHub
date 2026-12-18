@@ -16,7 +16,7 @@ import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
 import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
-import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationConflictError, TaskAwaitIntegrationError, TaskWithdrawalDependencyError, TaskWithdrawalBusyError, TaskSquashTransferRejectedError } from "./task-lifecycle-service.mjs";
+import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationConflictError, TaskDevResultConflictError, TaskAwaitIntegrationError, TaskWithdrawalDependencyError, TaskWithdrawalBusyError, TaskSquashTransferRejectedError } from "./task-lifecycle-service.mjs";
 import { stoppedWorkflowReceipt, TaskOperationReconciliationService } from "./task-operation-reconciliation-service.mjs";
 import { TaskIntegrationRejectedError } from "./task-lifecycle-service.mjs";
 import { createWorkspaceCatalogMutationOwner } from "./sqlite-mutation-owner.mjs";
@@ -63,7 +63,8 @@ function completionReceiptOwner(receipt, ownerId) {
 function definiteMcpMutationFailure(error) {
   return error instanceof TaskClaimCustodyRejectedError || error instanceof TaskInputValidationError
     || error instanceof TaskRebaseRejectedError
-    || error instanceof TaskIntegrationConflictError || error instanceof TaskAwaitIntegrationError
+    || error instanceof TaskIntegrationConflictError || error instanceof TaskDevResultConflictError
+    || error instanceof TaskAwaitIntegrationError
     || error instanceof TaskDependencyPendingError || error instanceof TaskWithdrawalDependencyError
     || error instanceof TaskLifecycleBeginRejectedError || error instanceof TaskWithdrawalBusyError
     || error instanceof ReleaseCandidateFrozenError || error instanceof TaskAbsorptionCompositionError
@@ -863,7 +864,7 @@ export class HubMcpService {
         operation_request_id: { type: "string", description: "Original rebase request ID for read, continue or cancel." },
         expected_arguments_hash: { type: "string", description: "Original rebase arguments hash for read, continue or cancel." },
       }, ["task_id", "expected_task_revision", "action"]),
-      tool("hub_task_status_update", "Change Task workflow status. Use status_mode=manual only for an explicit user instruction to set the status without Git or release effects. With the mode omitted, Integrate, Accept and verified Done use their existing Git and release evidence.", {
+      tool("hub_task_status_update", "Change Task workflow status. With the mode omitted, testing integrates into dev, awaiting_implementation accepts the exact tested dev result, and blocked defers an integrated result from dev. Successful Integrate from In Progress or Blocked may return taskBaseAdvisory when published main has advanced. Use status_mode=manual to set the display status without Git or workflow effects.", {
         task_id: { type: "string" },
         status_mode: { type: "string", enum: ["manual"], description: "Explicit user-selected workflow status. Cannot be combined with integration or delivery evidence." },
         manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Confirmed manual release identity for Done with exact Task/status CAS; does not create an Integrate reference.", properties: {

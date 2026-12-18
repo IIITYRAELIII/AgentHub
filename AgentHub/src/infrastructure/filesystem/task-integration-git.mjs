@@ -31,7 +31,8 @@ import { publicationStateFile, publicationStateRepositories, readPublicationStat
 import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
   assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, readReviewedIntegrateMain,
   mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY, existingNativeMergeCapture, withCompositionObjects } from "./native-release-merge.mjs";
-import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, migrationDigest,
+import { composeDevTrees, devResultEffects, verifyDevResult } from "./task-dev-result.mjs";
+import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, devReleaseWorktrees, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
 
@@ -1420,6 +1421,296 @@ export class TaskIntegrationGitService {
       head, tree, preparedHead, checkpointSha256: sha256(checkpointBytes), manifestSha256: checkpoint.manifestHash,
       journalSha256: journal ? sha256(journal) : null };
     return { plan, manifest, checkpoint };
+  }
+
+  async #legacyDevTreeComparison(git, { head, tree, legacyCommit, baseCommit = null }) {
+    const [mergedTree, ...entries] = String(await git([
+      "merge-tree", "--write-tree", "--no-messages", "--name-only", "-z",
+      ...(baseCommit ? [`--merge-base=${baseCommit}`] : []), head, legacyCommit,
+    ], { rawOutput: true, acceptableExitCodes: [1] })).split("\0");
+    const conflicts = entries.filter(Boolean);
+    return { mergedTree, conflicts, uniquePaths: mergedTree === tree ? "" : await git(["diff", "--name-only", tree, mergedTree]) };
+  }
+
+  async #projectLegacyDevTree(git, { legacyCommit, baseCommit, before, after }) {
+    const beforeTree = await git(["rev-parse", `${before}^{tree}`]);
+    const retained = await this.#legacyDevTreeComparison(git, {
+      head: before, tree: beforeTree, legacyCommit, baseCommit,
+    });
+    if (retained.conflicts.length || retained.mergedTree !== beforeTree) {
+      throw new Error("The confirmed legacy composition was missing before the migration Integrate");
+    }
+    // Apply just the verified migration delta to the legacy tree, without bringing
+    // other Test work in the preceding dev tree into the legacy Await evidence.
+    return composeDevTrees(git, { base: before, head: legacyCommit, incoming: after });
+  }
+
+  async #readLegacyDevCoverage(git, { root, workspaceId, head, tree }) {
+    const file = path.join(this.releaseRepositoriesRoot, taskRepositoryKey(root), "dev-activation.json");
+    const receipt = await readReleaseWorktreeRecord(file);
+    const { plan } = receipt ?? {};
+    if (!plan?.legacyCoverage) return null;
+    if (migrationDigest(plan) !== receipt.digest || plan.workspaceId !== workspaceId || !samePath(plan.projectRoot, root)
+        || !/^[a-f0-9]{40}$/u.test(plan.legacyCoverage.baseCommit ?? "")
+        || plan.archiveRef !== `refs/agent-hub/legacy-prerelease/${plan.legacyCommit}`
+        || await git(["rev-parse", "--revs-only", PRERELEASE_REF])
+        || await git(["rev-parse", "--revs-only", plan.archiveRef]) !== plan.legacyCommit
+        || await git(["rev-parse", `${plan.legacyCommit}^{tree}`]) !== plan.legacyTree) {
+      throw new Error("Legacy dev activation source identity changed");
+    }
+    const { baseCommit, migration } = plan.legacyCoverage;
+    let legacyCommit = plan.legacyCommit;
+    if (migration) {
+      if (await git(["merge-base", migration.after, head]) !== migration.after) return null;
+      legacyCommit = await this.#projectLegacyDevTree(git, { legacyCommit, baseCommit,
+        before: migration.before, after: migration.after });
+      if (legacyCommit !== migration.projectedTree) throw new Error("Legacy migration projection changed");
+    }
+    const comparison = await this.#legacyDevTreeComparison(git, { head, tree, legacyCommit, baseCommit });
+    if (comparison.conflicts.length || comparison.mergedTree !== tree) return null;
+    return { ...plan.legacyCoverage, digest: receipt.digest };
+  }
+
+  async pinDevRelease({ projectRoot, workspaceId, releaseTaskId, commit = null, tree = null,
+    readReleaseTask, readReleaseTasks, readTaskDevHistory } = {}) {
+    if ((commit !== null || tree !== null) && ![commit, tree].every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))) {
+      throw new Error("Build requires the exact candidate commit and tree");
+    }
+    return this.withAwaitTransition(workspaceId, awaitLease => this.#repositoryOwner
+      .withDevReleaseOwned(projectRoot, async ({ root, dev, assertOwned, gitAt }) => {
+        const git = (args, options) => gitAt(root, args, options);
+        const task = readReleaseTask(releaseTaskId);
+        if (!task || task.status === "done" || task.workspaceId !== workspaceId) {
+          throw new Error("Release Task is not open in this Workspace");
+        }
+        const { directory, reason, receiptFile, releaseRef, sourceRef, sourceRoot, build } =
+          devReleaseWorktrees(this.dataDir, root, releaseTaskId, commit);
+        await assertPlainIsolationPath(directory);
+        const commonDir = await git(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        const clean = ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"];
+        const readRef = name => git(["rev-parse", "--revs-only", name]);
+        const treeAt = oid => git(["rev-parse", "--verify", `${oid}^{tree}`]);
+        const assertLease = async () => { await awaitLease.assertOwned(); await assertOwned(); };
+        let receipt = await readReleaseWorktreeRecord(receiptFile);
+        if (!receipt) {
+          if (commit) throw new Error("Pin the release source before pinning a build");
+          const tasks = [];
+          const pinnedTree = await treeAt(dev.headCommit);
+          let legacyCoverage;
+          for (const item of readReleaseTasks(workspaceId)) {
+            if (item.id === releaseTaskId || item.status === "done"
+                || !["testing", "awaiting_implementation"].includes(item.workflowStatus)) continue;
+            const result = item.gitReferences.find(value => samePath(value.projectRoot, root));
+            if (!result) continue;
+            let verified;
+            let historical;
+            try {
+              const { results } = readTaskDevHistory(item.id, root);
+              verified = await verifyDevResult(git, { head: dev.headCommit, tree: pinnedTree,
+                resultCommit: result.resultCommit, results });
+            } catch (error) {
+              if (item.workflowStatus === "awaiting_implementation"
+                  && ["TASK_DEV_RESULT_MISSING", "TASK_DEV_RESULT_CONFLICT"].includes(error.code)) {
+                legacyCoverage ??= await this.#readLegacyDevCoverage(git, {
+                  root, workspaceId, head: dev.headCommit, tree: pinnedTree,
+                }) ?? false;
+                historical = legacyCoverage?.results?.find(saved => saved.taskId === item.id
+                  && saved.taskRevision === item.releaseRevision && saved.resultCommit === result.resultCommit);
+              }
+              if (!historical) {
+                throw new Error(`Pinned dev does not verify the current result for ${item.taskNumber || item.id}: ${error.message}`, { cause: error });
+              }
+            }
+            tasks.push({ taskId: item.id, taskNumber: item.taskNumber, title: item.title,
+              workflowStatus: item.workflowStatus, resultCommit: result.resultCommit,
+              ...(verified ? { integrationOperationId: verified.integrationOperationId }
+                : { legacyAcceptance: { activationDigest: legacyCoverage.digest, manifestHash: legacyCoverage.manifestHash } }),
+            });
+          }
+          tasks.sort((a, b) => a.taskId.localeCompare(b.taskId));
+          const source = { workspaceId, releaseTaskId, projectRoot: root, mainCommit: dev.mainCommit,
+            commit: dev.headCommit, tree: pinnedTree, tasks };
+          await assertLease();
+          await mkdir(directory, { recursive: true });
+          receipt = { source, digest: migrationDigest(source) };
+          await writeJsonAtomic(receiptFile, receipt);
+        }
+        const { source, digest } = receipt;
+        if (migrationDigest(source) !== digest || source.workspaceId !== workspaceId || source.releaseTaskId !== releaseTaskId
+            || !samePath(source.projectRoot, root) || await treeAt(source.commit) !== source.tree) {
+          throw new Error("Pinned dev release identity changed");
+        }
+        const present = await readRef(sourceRef);
+        if (!present) {
+          await assertLease();
+          await git(["update-ref", "--stdin"], { input:
+            `create ${sourceRef} ${source.commit}\ncreate ${releaseRef} ${source.commit}\n` });
+        } else if (present !== source.commit) throw new Error("Pinned release source ref changed");
+        const ensureCheckout = async (target, checkoutReason, start, detached) => {
+          await assertPlainIsolationPath(target);
+          await mkdir(path.dirname(target), { recursive: true });
+          if (!await fileExists(path.join(target, ".git"))) {
+            await assertLease();
+            await git(["worktree", "add", ...(detached ? ["--detach"] : []),
+              "--lock", "--reason", checkoutReason, target, start]);
+          }
+          await assertOwnedLinkedCheckout({ root: target, primaryRoot: root, commonDir, reason: checkoutReason, gitAt });
+        };
+        await ensureCheckout(sourceRoot, reason, releaseRef.replace(/^refs\/heads\//u, ""), false);
+        if (!commit) return { ...receipt, releaseRoot: sourceRoot, retainedRef: sourceRef };
+        const buildRef = build.ref;
+        const pin = await readRef(buildRef);
+        if (await treeAt(commit) !== tree || await git(["merge-base", source.commit, commit]) !== source.commit
+            || await git(["rev-list", "-1", "--min-parents=2", commit, `^${source.commit}`])) {
+          throw new Error("Build candidate must retain the pinned dev history with linear release preparation commits");
+        }
+        if (!pin) {
+          const checklistLinks = new Set(task.checklist.map(item => item.linkedTaskId ?? item.releaseReference?.taskId));
+          if (source.tasks.some(item => !checklistLinks.has(item.taskId))) {
+            throw new Error("Link the pinned dev Tasks in the release Task checklist before building");
+          }
+          if (await gitAt(sourceRoot, ["symbolic-ref", "HEAD"]) !== releaseRef
+              || await gitAt(sourceRoot, ["rev-parse", "HEAD^{commit}"]) !== commit || await gitAt(sourceRoot, clean)) {
+            throw new Error("Build input is not the exact clean release checkout");
+          }
+          await assertLease();
+          await git(["update-ref", "--stdin"], { input: `verify ${releaseRef} ${commit}\ncreate ${buildRef} ${commit}\n` });
+        } else if (pin !== commit) throw new Error("Build ref changed");
+        const buildRoot = build.root;
+        await ensureCheckout(buildRoot, build.reason, commit, true);
+        if (await gitAt(buildRoot, ["rev-parse", "HEAD^{commit}"]) !== commit
+            || await gitAt(buildRoot, ["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] })
+            || await gitAt(buildRoot, clean)) throw new Error("Pinned build checkout changed");
+        return { ...receipt, releaseRoot: buildRoot, commit, tree, retainedRef: buildRef };
+      }));
+  }
+
+  async retireLegacyPreRelease({ projectRoot, workspaceId, expectedDigest = null, migrationTaskId = null,
+    migrationOperationId = null, readAwaitResults, readTaskDevHistory, readMigrationTask } = {}) {
+    return this.withAwaitTransition(workspaceId, awaitLease => this.#repositoryOwner
+      .withDevReleaseOwned(projectRoot, async ({ root, dev, assertOwned, gitAt }) => {
+        const git = (args, options) => gitAt(root, args, options);
+        const active = await activeReleaseWorktree(this.dataDir, root);
+        const receiptFile = path.join(this.releaseRepositoriesRoot, taskRepositoryKey(root), "dev-activation.json");
+        const prior = await readReleaseWorktreeRecord(receiptFile);
+        const live = await git(["rev-parse", "--revs-only", PRERELEASE_REF]);
+        const old = live || prior?.plan?.legacyCommit;
+        if (!old) return { status: "absent" };
+        if (!active || active.receipt.plan.workspaceId !== workspaceId) {
+          throw new Error("Cannot retire a Git ref outside the verified legacy Workspace checkout");
+        }
+        await assertSharedReleaseWorktree(active, gitAt);
+        const archiveRef = `refs/agent-hub/legacy-prerelease/${old}`;
+        const archive = await git(["rev-parse", "--revs-only", archiveRef]);
+        if (!live) {
+          if (!prior || migrationDigest(prior.plan) !== prior.digest || archive !== old
+              || (expectedDigest && prior.digest !== expectedDigest)) {
+            throw new Error("Legacy ref retirement cannot be verified");
+          }
+          return { ...prior, status: "retired" };
+        }
+        const journal = await readReleaseWorktreeRecord(path.join(active.root, "native-preparation.json"));
+        if (journal && !["completed", "rolled_back"].includes(journal.phase)) {
+          throw new Error("Resolve the original legacy Accept operation before retiring its branch");
+        }
+        const currentHead = await gitAt(active.releaseRoot, ["rev-parse", "HEAD^{commit}"]);
+        const currentRef = await gitAt(active.releaseRoot, ["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] });
+        const clean = await gitAt(active.releaseRoot, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"]);
+        if (clean || currentHead !== old || (currentRef && currentRef !== PRERELEASE_REF)) {
+          throw new Error("Retirement requires the exact clean owned legacy checkout");
+        }
+        const detached = !currentRef;
+        if (detached && (!expectedDigest || prior?.digest !== expectedDigest || !prior.plan
+            || migrationDigest(prior.plan) !== expectedDigest || prior.plan.workspaceId !== workspaceId
+            || !samePath(prior.plan.projectRoot, root) || prior.plan.legacyCommit !== old
+            || prior.plan.archiveRef !== archiveRef || prior.plan.migrationDigest !== active.receipt.digest)) {
+          throw new Error("Detached legacy retirement requires the original confirmed intent");
+        }
+        const awaitResults = await readAwaitResults(workspaceId, root);
+        const devTree = await git(["rev-parse", `${dev.headCommit}^{tree}`]);
+        const needsLegacyProof = [];
+        for (const result of awaitResults) {
+          if (await git(["rev-list", "-1", result.resultCommit, `^${old}`])) {
+            throw new Error(`Legacy Await result ${result.taskId} is outside the archived history`);
+          }
+          try {
+            await verifyDevResult(git, { head: dev.headCommit, tree: devTree,
+              resultCommit: result.resultCommit, results: readTaskDevHistory(result.taskId, root).results });
+          } catch (error) {
+            if (!["TASK_DEV_RESULT_MISSING", "TASK_DEV_RESULT_CONFLICT"].includes(error.code)) throw error;
+            needsLegacyProof.push({ taskId: result.taskId, taskRevision: result.taskRevision, resultCommit: result.resultCommit });
+          }
+        }
+        if (await git(["rev-list", "--objects", "--quiet", "--missing=print", old])) {
+          throw new Error("Legacy Git objects are missing");
+        }
+        const legacyTree = await git(["rev-parse", `${old}^{tree}`]);
+        let comparison = await this.#legacyDevTreeComparison(git, {
+          head: dev.headCommit, tree: devTree, legacyCommit: old,
+        });
+        let legacyCoverage = null;
+        const projectMigration = migrationTaskId !== null || migrationOperationId !== null;
+        if (projectMigration || (needsLegacyProof.length && !comparison.uniquePaths && !comparison.conflicts.length)) {
+          const candidate = await this.#readFrozenCandidate(root, {
+            detachedRetirementDigest: detached ? expectedDigest : null,
+          });
+          if (candidate.preReleaseHead !== old || candidate.tree !== legacyTree || candidate.manifest.workspaceId !== workspaceId
+              || needsLegacyProof.some(result => !candidate.manifest.tasks.some(item =>
+                item.taskId === result.taskId && item.taskRevision === result.taskRevision
+                && item.resultCommit === result.resultCommit))) {
+            throw new Error("The verified legacy candidate does not cover the superseded Await results");
+          }
+          let legacyCommit = old;
+          let migration = null;
+          if (projectMigration) {
+            const task = readMigrationTask?.(migrationTaskId);
+            const reference = task?.gitReferences.find(item => samePath(item.projectRoot, root));
+            const receipt = task && readTaskDevHistory(task.id, root).results.at(-1);
+            if (task?.workspaceId !== workspaceId || !["testing", "awaiting_implementation"].includes(task.workflowStatus)
+                || !reference || !migrationOperationId || receipt?.operationId !== migrationOperationId
+                || receipt.resultCommit !== reference.resultCommit) {
+              throw new Error("Activation requires the exact current migration Integrate receipt for this Workspace");
+            }
+            await verifyDevResult(git, { head: dev.headCommit, tree: devTree,
+              resultCommit: reference.resultCommit, results: [receipt] });
+            const [effect] = await devResultEffects(git, { head: dev.headCommit, results: [receipt] });
+            if (!effect) throw new Error("Migration Integrate did not record a new dev effect");
+            legacyCommit = await this.#projectLegacyDevTree(git, {
+              legacyCommit: old, baseCommit: candidate.baseCommit, ...effect,
+            });
+            migration = { taskId: task.id, operationId: receipt.operationId,
+              resultCommit: reference.resultCommit, ...effect, projectedTree: legacyCommit };
+          }
+          comparison = await this.#legacyDevTreeComparison(git, {
+            head: dev.headCommit, tree: devTree, legacyCommit, baseCommit: candidate.baseCommit,
+          });
+          legacyCoverage = { manifestHash: candidate.manifestHash, baseCommit: candidate.baseCommit,
+            results: needsLegacyProof, ...(migration ? { migration } : {}) };
+        }
+        const { mergedTree, conflicts, uniquePaths } = comparison;
+        const plan = { workspaceId, projectRoot: root, legacyCommit: old, legacyTree, archiveRef,
+          devCommit: dev.headCommit, devTree, mergedTree, uniquePaths, conflicts,
+          awaitResults: awaitResults.map(({ taskId, taskRevision, resultCommit }) => ({ taskId, taskRevision, resultCommit })),
+          ...(legacyCoverage ? { legacyCoverage } : {}),
+          migrationDigest: active.receipt.digest };
+        const digest = migrationDigest(plan);
+        if (!expectedDigest) return { status: uniquePaths || conflicts.length ? "unique-work" : "ready", plan, digest };
+        if (expectedDigest !== digest || uniquePaths || conflicts.length) {
+          throw new Error("Legacy retirement evidence changed or the legacy tree has unique work. Resolve and verify that work in dev before retrying.");
+        }
+        if (archive && archive !== old) throw new Error("Legacy archive ref changed");
+        await awaitLease.assertOwned();
+        await assertOwned();
+        if (!detached) {
+          await writeJsonAtomic(receiptFile, { plan, digest });
+          await gitAt(active.releaseRoot, ["checkout", "--detach", "--no-overwrite-ignore", old]);
+        }
+        await awaitLease.assertOwned();
+        await assertOwned();
+        await git(["update-ref", "--stdin"], { input: `verify refs/heads/${dev.branch} ${dev.headCommit}\n`
+          + `${archive ? "verify" : "create"} ${archiveRef} ${old}\ndelete ${PRERELEASE_REF} ${old}\n` });
+        return { status: "retired", plan, digest };
+      }));
   }
 
   async pinPreReleaseBuild({ projectRoot, workspaceId, commit, tree } = {}) {
@@ -3380,10 +3671,12 @@ export class TaskIntegrationGitService {
     return this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent });
   }
 
-  async #readFrozenCandidate(projectRoot, { changelogContent = undefined, allowAbsent = false, verifySharedContents = true } = {}) {
+  async #readFrozenCandidate(projectRoot, {
+    changelogContent = undefined, allowAbsent = false, verifySharedContents = true, detachedRetirementDigest = null,
+  } = {}) {
     const authority = this.#readPreparationAuthority(canonicalPath(projectRoot));
     if (authority && !preparationGitIsolationActive()) return withPreparationGitIsolation(authority.isolation.dataDir,
-      () => this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent, verifySharedContents }));
+      () => this.#readFrozenCandidate(projectRoot, { changelogContent, allowAbsent, verifySharedContents, detachedRetirementDigest }));
     const primary = await primarySnapshot(projectRoot, { includeDirty: false });
     const layout = await this.#layout(primary.root);
     const checkpoint = await readJson(layout.checkpointFile);
@@ -3418,8 +3711,17 @@ export class TaskIntegrationGitService {
         throw new Error(`release checkpoint has an unfinished Git operation: ${operation}`);
       }
     }
+    const retirement = layout.shared
+      ? await readReleaseWorktreeRecord(path.join(layout.legacyRoot, "dev-activation.json")) : null;
+    const liveLegacy = await gitMaybe(["rev-parse", "--verify", `${PRERELEASE_REF}^{commit}`], { cwd: marker.releaseRoot });
+    const retirementMatches = retirement?.plan && migrationDigest(retirement.plan) === retirement.digest
+      && samePath(retirement.plan.projectRoot, primary.root) && retirement.plan.legacyCommit === checkpoint.preReleaseHead
+      && retirement.plan.archiveRef === `refs/agent-hub/legacy-prerelease/${checkpoint.preReleaseHead}`;
+    const archived = !liveLegacy && retirementMatches;
+    const resumingRetirement = liveLegacy === checkpoint.preReleaseHead && retirementMatches
+      && detachedRetirementDigest === retirement.digest;
     const [branchHead, mainHead] = await Promise.all([
-      runGit(["rev-parse", `refs/heads/${RELEASE_BRANCH}^{commit}`], { cwd: marker.releaseRoot }),
+      runGit(["rev-parse", `${archived ? retirement.plan.archiveRef : PRERELEASE_REF}^{commit}`], { cwd: marker.releaseRoot }),
       runGit(["rev-parse", "refs/heads/main^{commit}"], { cwd: marker.releaseRoot }),
     ]);
     if (branchHead !== String(checkpoint.preReleaseHead)) {
@@ -3453,7 +3755,8 @@ export class TaskIntegrationGitService {
         && (await readFile(file)).equals(Buffer.from(changelogContent)));
     }
     const pendingMetadata = [];
-    if (releaseBranch !== expectedCheckout || releaseHead !== branchHead || (releaseDirty && !authorizedNotes && !pendingMetadata.length)) {
+    if (releaseBranch !== (archived || resumingRetirement ? null : expectedCheckout) || releaseHead !== branchHead
+        || (releaseDirty && !authorizedNotes && !pendingMetadata.length)) {
       throw new Error(`release checkpoint clone is not an exact clean ${expectedCheckout} checkout for phase ${checkpointPhase}`);
     }
     if (manifest.schemaVersion !== 2

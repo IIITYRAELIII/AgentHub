@@ -38,9 +38,9 @@ export async function runtimeMaintenance(action, input) {
   if (action === "install") return installPreparedRuntime(input);
   if (action === "package-install") return installReadyPackage(input);
   if (action === "terminal-outbox-payload") return rewriteTerminalOutboxPayloadPage(input.runtimeRoot, input);
-  if (action === "prerelease-worktree-migrate" || action === "prerelease-build-pin") {
+  if (["dev-release-pin", "dev-build-pin", "dev-release-activate"].includes(action)) {
     if (typeof input.projectRoot !== "string" || !path.isAbsolute(input.projectRoot)) {
-      throw new Error("PreRelease maintenance requires an absolute registered project root");
+      throw new Error("Dev release maintenance requires an absolute registered project root");
     }
     const dataDir = path.join(input.runtimeRoot, "data");
     const databaseFile = path.join(dataDir, "journal.sqlite");
@@ -49,7 +49,7 @@ export async function runtimeMaintenance(action, input) {
       await catalog.load();
       const workspace = catalog.workspace(input.workspaceId);
       if (workspace?.archivedAtMs != null || workspace?.settings?.releaseWorkflowEnabled !== true) {
-        throw new Error("PreRelease maintenance requires the release-enabled Workspace for this project");
+        throw new Error("Dev release maintenance requires the release-enabled Workspace for this project");
       }
       let configuredRoot = String(workspace.settings.workingDirectory ?? "").trim();
       if (!configuredRoot) {
@@ -57,7 +57,7 @@ export async function runtimeMaintenance(action, input) {
         configuredRoot = config.projectRoot;
       }
       if (!configuredRoot || !samePath(configuredRoot, input.projectRoot)) {
-        throw new Error("PreRelease maintenance requires the release-enabled Workspace for this project");
+        throw new Error("Dev release maintenance requires the release-enabled Workspace for this project");
       }
       const projectRoot = canonicalPath(configuredRoot);
       const tasks = new TaskBoardStore({ databaseFile, readOnly: true });
@@ -65,9 +65,15 @@ export async function runtimeMaintenance(action, input) {
         const owner = new TaskIntegrationGitService({ dataDir,
           readPreparationAuthority: root => catalog.preparationIsolationAuthority(root),
           readAcceptedAwaitOutcome: id => tasks.lifecycleOutcome(id) });
-        if (action === "prerelease-build-pin") return await owner.pinPreReleaseBuild({ ...input, projectRoot });
-        return await owner.migratePreReleaseWorktree({ ...input, projectRoot,
-          readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root) });
+        if (action === "dev-release-activate") return await owner.retireLegacyPreRelease({ ...input, projectRoot,
+          readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root),
+          readTaskDevHistory: (id, root) => tasks.taskDevHistory(id, root),
+          readMigrationTask: id => tasks.task(id) });
+        if (action === "dev-build-pin" && (!input.commit || !input.tree)) throw new Error("Exact build commit and tree are required");
+        return await owner.pinDevRelease({ ...input, projectRoot,
+          ...(action === "dev-release-pin" ? { commit: null, tree: null } : {}),
+          readReleaseTask: id => tasks.task(id), readReleaseTasks: id => tasks.releaseTasksSnapshot(id),
+          readTaskDevHistory: (id, root) => tasks.taskDevHistory(id, root) });
       } finally { tasks.close(); }
     } finally { catalog.close(); }
   }

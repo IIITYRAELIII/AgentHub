@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
-import { taskReleasePlanRevision } from "../../src/domain/task-release-snapshot.mjs";
 import { normalizedTaskSquashTransfer } from "../../src/domain/task-squash-transfer.mjs";
 
 function lifecycleFixture({ synchronousFence = false, stableFence = false } = {}) {
@@ -269,11 +268,13 @@ test("Complete and Delete retain squash absorption evidence through cleanup", as
   });
 });
 
-test("absorption validates under Await then Task and dev ownership and binds confirmation to composition", async () => {
+test("absorption validates under Await then Task and dev ownership and binds confirmation to dev", async () => {
   const { service, calls, task } = lifecycleFixture();
   Object.assign(task, { workflowStatus: "in_progress", status: "open" });
-  const target = { ...task, id: "survivor", revision: 5, workflowStatus: "testing" };
+  const reference = { projectRoot: "D:/project", resultCommit: "a".repeat(40), branch: "HUB-1" };
+  const target = { ...task, id: "survivor", revision: 5, workflowStatus: "testing", gitReferences: [reference] };
   service.taskBoard.task = (id) => structuredClone(id === target.id ? target : task);
+  service.taskBoard.selectedCompositionForRelease = () => null;
   const held = [];
   const taskLease = { async assertOwned() {} };
   const devLease = { ...taskLease, repositoryLockKeys: new Set(["repo"]) };
@@ -297,19 +298,20 @@ test("absorption validates under Await then Task and dev ownership and binds con
     assert.deepEqual(held, ["Await", "Tasks"]);
     return scope("dev", () => operation({ taskId: target.id, repositories: [] }, devLease));
   };
-  let planRevision = "first-plan";
-  service.releasePreflight.prepareAwaitSet = async (options) => {
+  let devCommit = "first-integration";
+  service.taskBoard.taskDevHistory = () => ({ results: ["existing-proof"] });
+  service.taskGitWorkspaces.acceptDevResultOwned = async (options, operation) => {
     assert.deepEqual(held, ["Await", "Tasks", "dev"]);
     assert.equal(options.lease, devLease);
-    assert.equal(options.validateOnly, true);
-    assert.deepEqual(options.acceptingTask, { id: target.id, revision: target.revision });
-    return { planRevision, taskIds: [target.id], releaseCandidates: [{ baseCommit: "base", tree: "tree" }] };
+    assert.deepEqual(options.reference, reference);
+    assert.equal(options.taskId, target.id);
+    return operation({ devCommit, resultCommit: reference.resultCommit });
   };
   const request = { taskId: task.id, absorbedIntoTaskId: target.id, operationId: "absorb" };
   const preview = await service.complete(request);
   assert.equal(calls.begin, 0);
   assert.equal(target.workflowStatus, "testing");
-  planRevision = "changed-selection";
+  devCommit = "changed-integration";
   await assert.rejects(service.complete({ ...request, confirmCleanup: true,
     expectedCleanupToken: preview.cleanupToken }), /confirmation is stale/);
   assert.equal(calls.begin, 0);
@@ -447,7 +449,7 @@ test("published duplicate closure binds Done publication proof, preserves Git an
   await assert.rejects(service.complete({ ...request, operationId: "wrong-workspace" }), /same Workspace/u);
 });
 
-test("Await composes PreRelease before it commits acceptance and keeps the prior candidate on refusal", async () => {
+test("Await verifies the exact dev integration before it commits acceptance", async () => {
   const previousReference = {
     projectRoot: "D:/project", branch: "HUB-159", resultCommit: "a".repeat(40),
   };
@@ -457,14 +459,11 @@ test("Await composes PreRelease before it commits acceptance and keeps the prior
     gitReferences: [previousReference],
   };
   const calls = [];
-  const candidateBytes = { head: "old-candidate", tree: "old-tree" };
-  const existingAwait = {
-    id: "existing-await", revision: 3, releaseRevision: 3,
-    gitReferences: [{ projectRoot: "D:/project", branch: "HUB-100", resultCommit: "b".repeat(40) }],
-  };
-  const oldCandidatePlanRevision = taskReleasePlanRevision("workspace-1", [existingAwait]);
+  const acceptance = { taskId: task.id, resultCommit: previousReference.resultCommit,
+    devCommit: "d".repeat(40), devTree: "e".repeat(40) };
   const taskBoard = {
     task: () => task,
+    taskDevHistory: () => ({ results: ["committed integration"] }),
     lifecycleTransition: () => null,
     beginLifecycleTransition: () => { calls.push("begin"); return { phase: "pending_git" }; },
     commitWorkflowTransition: () => {
@@ -493,7 +492,16 @@ test("Await composes PreRelease before it commits acceptance and keeps the prior
     },
     taskGitWorkspaces: {
       withTaskLock: (_taskId, operation) => operation(lease),
-      withTaskRepositoryRecoveryLock: () => assert.fail("Ordinary Await must not lock dev"),
+      acceptDevResultOwned: async (options, operation) => {
+        calls.push("verify dev");
+        if (calls.filter(name => name === "verify dev").length === 2) throw new Error("exact dev integration changed");
+        assert.equal(task.workflowStatus, "testing");
+        assert.equal(options.taskId, task.id);
+        assert.deepEqual(options.reference, previousReference);
+        assert.deepEqual(options.results, ["committed integration"]);
+        assert.equal(options.lease, lease);
+        return operation(acceptance);
+      },
       prepareOwned: async () => ({ projectRoot: "D:/managed/task", branch: "HUB-174" }),
       snapshotAndMergeOwned: async () => { throw new Error("Await must not ingest bytes after Test"); },
       cleanupOwned: async () => ({ removed: 0 }),
@@ -506,29 +514,7 @@ test("Await composes PreRelease before it commits acceptance and keeps the prior
         calls.push(`lock:${workspaceId}`);
         return operation();
       },
-      prepareAwaitAcceptance: async (options) => {
-        calls.push("validate");
-        if (calls.filter((name) => name === "validate").length === 2) {
-          throw new Error("exact dev integration changed");
-        }
-        calls.push("prepare");
-        assert.equal(task.workflowStatus, "testing", "composition precedes the acceptance CAS");
-        assert.deepEqual(options.acceptingTask, { id: task.id, revision: task.revision });
-        assert.equal(options.operationId === "await-transition" || options.operationId === "retry-await-transition", true);
-        assert.equal(options.lease, lease);
-        assert.equal(options.committedDev, true);
-        const prepared = {
-          workspaceId: "workspace-1",
-          planRevision: "prospective-plan",
-          taskIds: [task.id],
-          task: { taskId: task.id, resultCommit: previousReference.resultCommit },
-          releaseCandidates: [{ preReleaseHead: "new-candidate", manifestHash: "new-manifest" }],
-        };
-        const committed = await options.commitPrepared(prepared);
-        candidateBytes.head = "new-candidate";
-        candidateBytes.tree = "new-tree";
-        return committed;
-      },
+      prepareAwaitAcceptance: () => assert.fail("Ordinary Await must not prepare a release"),
     },
   });
   const result = await service.updateWorkflowStatus({
@@ -552,21 +538,13 @@ test("Await composes PreRelease before it commits acceptance and keeps the prior
   });
 
   assert.deepEqual(calls, [
-    "lock:workspace-1", "begin", "validate", "prepare", "commit",
-    "lock:workspace-1", "begin", "validate", "fail",
-    "lock:workspace-1", "begin", "validate", "prepare", "commit",
+    "lock:workspace-1", "begin", "verify dev", "commit",
+    "lock:workspace-1", "begin", "verify dev", "fail",
+    "lock:workspace-1", "begin", "verify dev", "commit",
   ]);
   assert.equal(task.workflowStatus, "awaiting_implementation");
-  assert.equal(result.releaseCandidate.status, "prepared");
-  assert.equal(result.releaseCandidate.planRevision, "prospective-plan");
-  assert.equal(retry.releaseCandidate.status, "prepared");
-  assert.equal(result.releaseIntegration.resultCommit, previousReference.resultCommit);
-  // The refused attempt never composed, so its candidate bytes stayed put.
-  assert.deepEqual(candidateBytes, { head: "new-candidate", tree: "new-tree" });
-  assert.notEqual(
-    taskReleasePlanRevision("workspace-1", [existingAwait, task]),
-    oldCandidatePlanRevision,
-  );
+  assert.deepEqual(result.devAcceptance, acceptance);
+  assert.deepEqual(retry.devAcceptance, acceptance);
   assert.deepEqual(task.gitReferences, [previousReference]);
 });
 

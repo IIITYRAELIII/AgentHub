@@ -2,15 +2,13 @@
 
 ## Nonblocking integration variable advisory (HUB-354)
 
-Ordinary dev/Test and prepared PreRelease/Await return a bounded
-`integrationAdvisory` to the executor and retain it in the same canonical
-lifecycle outcome `evidence.response`. It compares the immutable target before
-and after the operation, analyzing complete changed JavaScript files and reporting
-new unresolved uses in successfully compared files. Integrate uses the native
-dev journal boundary. Accept uses the previous PreRelease ref, or the selected
-published target for the first preparation. Exact Task, original operation,
-stage, before and after commit/tree accompany relative file/line/identifier
-diagnostics. See ADR-0354.
+Ordinary dev/Test returns a bounded `integrationAdvisory` to the executor.
+The owner's canonical lifecycle outcome retains it in `evidence.response`.
+Integrate compares the exact before and after trees from the native journal,
+analyzes complete changed JavaScript files, and reports new unresolved uses in
+successfully compared files. Accept carries forward the diagnostic from the
+exact tested result when available. The original operation, stage, commits and
+trees remain alongside the file, line and identifier details. See ADR-0354.
 
 Warnings direct the executor to inspect the source Task and coordinate a removed
 or renamed declaration with its owner. They neither veto integration nor require
@@ -64,6 +62,66 @@ proof. Later accepts can advance PreRelease while that
 build retains the checked bytes. Publication stays separate and requires exact
 main and origin to match the verified build before manual delivery is confirmed.
 Legacy repositories continue using their existing ownership until migration.
+
+## Dev-based releases (ADR-HUB-751)
+
+The current release source is the exact integrated dev tree. An ordinary
+Accept authenticates the Task's committed Integrate and verifies its effect in
+the current dev tree. The owner records the tested result and dev identity
+with the Await CAS. Accept leaves Git refs and worktrees unchanged.
+
+An ordinary Defer reverses the Task's unpublished Integrate effects in reverse
+order. Each effect is the change between the actual dev parent and integrated
+dev tree, including manual resolutions. The owner applies the inverse to the
+current tree using a three-way merge. The Git commit preserves dev ancestry
+and later work. Conflicts use a separate resolution checkout bound to those
+exact inputs. No intermediate tree changes dev or Task status. The Task
+operation publishes the verified tree before committing Blocked and retains
+the Task branch, prior result and original receipts. A matching original may
+reconcile its own Git intent after an interrupted effect. Manual status
+continues to change only the displayed status.
+
+Integrate from In Progress or Blocked checks the base against recorded
+published main, including its source-only projection. A stale base produces a
+nonblocking advisory in the successful Integrate response and original
+receipt. It identifies the Task base and published main and recommends Task
+Rebase if needed. The ordinary Git merge and conflict paths still apply.
+Test-to-Test Integrate may update a correction.
+Integrate after Defer restores the effective dev change and applies the
+Task correction. Reachability of the original Task commit does not prove its
+effect is present after a Defer.
+
+The release Task pins the complete dev commit and tree. The result list includes
+Test and Await Tasks whose current Integrate effects pass the same tree proof
+as Accept. A reachable commit with a missing effect refuses the pin. The native
+linked checklist identifies
+the included Tasks. A release preparation checkout starts at the pinned
+commit. Each build owns a separate detached checkout and retained ref at
+the exact candidate SHA and tree. The pinned source and build survive later
+dev work. The existing installer, installed verification, main publication
+and Task completion boundaries still apply.
+
+The legacy branch retirement compares current Await results, available Git
+objects and the whole effective tree against dev. A conflicting merge or a
+clean merge that would change the dev tree requires proof that the unique work
+has been carried into dev before retirement. The old branch head is retained
+under its own archival ref before losing reachability. Existing receipts,
+historical checkout paths and archived build identities remain readable.
+If later legacy-approved work changed an individual Await effect, the
+confirmed legacy manifest can bind that exact Await revision to its whole
+prepared tree. Activation and release pinning prove that tree's effect from
+its original base in the proposed dev tree. An exact older receipt alone
+cannot attest the effect, and a new Test cannot use a legacy acceptance.
+If the migration changes paths of that composition, the preview can bind
+the migration Task and its exact Integrate operation. It verifies the old
+manifest's effective tree in dev immediately before Integrate, applies that
+operation's actual before/after delta to the old tree, and verifies the whole
+projected effect in the new dev tree. The activation digest binds the
+projection and both original trees. Later pins reconstruct that projection
+from the retained commits and verify its effect in the pinned dev tree.
+If retirement stops after detaching the managed checkout and before updating
+the refs, confirmation with the original digest revalidates the recorded intent
+and current Git and Await identities before continuing the ref transaction.
 
 ## Exact retained insertion (ADR-HUB-460)
 
@@ -386,10 +444,11 @@ creating a Task, inspect all Workspace Tasks and their results; continue matchin
 unfinished work, account for completed work, clarify contradictions, and link
 related results and differences for a new Task.
 
-Manual delivery pins the checked PreRelease composition without stopping
-executors: prepare version/common notes, build an installer, install FROM it,
-verify actual Ready/source/affected behavior, and correct failures directly in
-PreRelease before a new build/install. Only failed/affected checks repeat without
+Manual delivery pins the checked dev composition without stopping executors.
+Version and release notes are prepared in the release checkout. Installation
+uses the built installer and verifies the actual Ready state, source and
+affected behavior. Corrected candidates get a new build and installation.
+Only failed and affected checks repeat without
 another concrete reason. After success: exact checked main push, main-to-dev
 sync, GitHub Release only if Workspace rules require it, verification of all
 Workspace-required delivery stages, and Task Done/Complete. Cleanup and
@@ -507,7 +566,9 @@ must match the captured parents/stages, preserve automatic clean context and
 retain all earlier and new owned content. Integrate failure/unknown does not imply
 acceptance.
 
-Accept uses `TaskIntegrationService`, `TaskCompositionPlanService` and
+### Historical Accept compositions
+
+The previous Accept workflow used `TaskIntegrationService`, `TaskCompositionPlanService` and
 `TaskIntegrationGitService`. It reads the current selected Task set, canonical
 accepted results, full native history and live Git authority. It prepares and
 validates an isolated candidate, rereads authority at the existing promotion
@@ -688,8 +749,8 @@ installation mutex/native companions remain. A runtime `releaseId`,
 `releases/` directory or installation publication lock is an installation
 identity/primitive; it does not start a release workflow.
 
-Manual delivery finishes the code in PreRelease, builds an installer from that
-source, installs and verifies it, corrects failures if needed, then manually
+Manual delivery prepares the pinned dev composition in the release checkout,
+builds an installer from the exact candidate, installs and verifies it, then manually
 merges the verified result into main and pushes. This is a human-directed Git
 and packaging sequence, not a new application service. Task Accept does not mean
 installed/Done, and installation does not automatically finalize selected Tasks.

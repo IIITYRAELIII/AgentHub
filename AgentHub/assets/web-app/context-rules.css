@@ -28,6 +28,20 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   gap: 0.5rem;
 }
 .context-rules-head { justify-content: space-between; }
+.context-rules-heading { display: flex; align-items: center; gap: 0.5rem; }
+.context-rules-help {
+  box-sizing: border-box;
+  width: min(36rem, calc(100vw - 2rem));
+  max-height: 75dvh;
+  overflow: auto;
+  padding: 1rem 1.25rem;
+  background: var(--surface-1);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+.context-rules-help > :first-child { margin-top: 0; }
+.context-rules-help > :last-child { margin-bottom: 0; }
 .context-rules-sections button[aria-pressed="true"] {
   background: var(--accent-soft);
   border-color: var(--accent-line);

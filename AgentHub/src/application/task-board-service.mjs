@@ -640,6 +640,10 @@ export class TaskBoardService {
     return this.store.integrateReceiptForRelease(binding);
   }
 
+  taskDevHistory(taskId, projectRoot) {
+    return this.store.taskDevHistory(taskId, projectRoot);
+  }
+
   selectedCompositionForRelease(payload) {
     requiredMethod(this.store, "selectedCompositionForRelease");
     return this.store.selectedCompositionForRelease(payload);

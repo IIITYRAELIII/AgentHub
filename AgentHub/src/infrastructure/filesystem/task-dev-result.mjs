@@ -1,0 +1,97 @@
+import { taskSourceProjection } from "./task-source-projection.mjs";
+
+const oid = /^[a-f0-9]{40}$/u;
+
+export async function devTree(git, commit) {
+  const tree = await git(["rev-parse", "--verify", `${commit}^{tree}`]);
+  if (!oid.test(tree)) throw new Error("Exact dev tree is unavailable");
+  return tree;
+}
+
+export async function devCommit(git, tree, parents, message) {
+  return git(["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",
+    "commit-tree", tree, ...parents.flatMap(parent => ["-p", parent]), "-m", message]);
+}
+
+export async function devResultEffects(git, { head, main, results }) {
+  const effects = [];
+  const seen = new Set();
+  for (const result of results) {
+    if (result.alreadyIntegrated || seen.has(result.devCommit)) continue;
+    const [after, parent, side] = (await git(["rev-list", "--parents", "-n", "1",
+      result.devCommit])).split(" ");
+    const before = result.devBeforeCommit ?? parent;
+    if (after !== result.devCommit || !oid.test(before) || parent !== before
+        || (side !== result.resultCommit && !result.devBeforeCommit)) {
+      throw new Error("Integrate receipt does not identify the exact dev effect");
+    }
+    // A published effect cannot be removed by a Task operation.
+    if (main && !await git(["rev-list", "-1", after, `^${main}`])) continue;
+    if (await git(["merge-base", after, head]) !== after) {
+      throw new Error("Integrate receipt is outside the current dev history");
+    }
+    seen.add(after);
+    effects.push({ before, after });
+  }
+  return effects;
+}
+
+export async function composeDevTrees(git, { base, head, incoming, resolveConflict }) {
+  const output = await git(["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z",
+    `--merge-base=${base}`, head, incoming], { rawOutput: true, acceptableExitCodes: [1] });
+  const [tree, ...entries] = String(output).split("\0");
+  if (!oid.test(tree)) throw new Error("Git did not produce an exact composition tree");
+  const conflicts = entries.filter(Boolean);
+  if (!conflicts.length) return tree;
+  if (resolveConflict) return resolveConflict({ base, head, incoming, tree, conflicts });
+  throw Object.assign(new Error(`dev contains conflicting changes in ${conflicts.join(", ")}`), {
+    code: "TASK_DEV_RESULT_CONFLICT", conflicts,
+  });
+}
+
+export async function removeDevResult(git, { head, effects, resolveConflict }) {
+  if (!effects.length) throw new Error("Task has no unpublished dev effect to defer");
+  let tree = await devTree(git, head);
+  for (const effect of effects.toReversed()) {
+    tree = await composeDevTrees(git, {
+      base: effect.after, head: tree, incoming: effect.before, resolveConflict,
+    });
+  }
+  return tree;
+}
+
+export async function verifyDevResult(git, { head, tree, resultCommit, results }) {
+  const receipt = results.at(-1);
+  if (receipt?.resultCommit !== resultCommit || await git(["merge-base", resultCommit, head]) !== resultCommit) {
+    throw Object.assign(new Error("The current exact Integrate result is missing from dev"),
+      { code: "TASK_DEV_RESULT_MISSING" });
+  }
+  const effects = await devResultEffects(git, { head, results });
+  const latest = effects.at(-1);
+  let base;
+  if (effects.length === 1) base = latest.before;
+  else if (latest) base = await removeDevResult(git, { head: latest.after, effects });
+  else base = (await taskSourceProjection(git, { baseCommit: receipt.baseCommit, resultCommit }))?.base ?? receipt.baseCommit;
+  if (await composeDevTrees(git, { base, head, incoming: latest?.after ?? resultCommit }) !== tree) {
+    throw Object.assign(new Error("The tested integration is no longer represented in dev"),
+      { code: "TASK_DEV_RESULT_MISSING" });
+  }
+  return { resultCommit, integrationOperationId: receipt.operationId, devCommit: head, devTree: tree };
+}
+
+export async function restoreDevResult(git, { head, deferred, resultCommit, sourceBase, resolveConflict }) {
+  const tree = await composeDevTrees(git, {
+    base: deferred.afterDevCommit, head, incoming: deferred.beforeDevCommit, resolveConflict,
+  });
+  const related = await git(["merge-base", deferred.resultCommit, resultCommit]);
+  const base = related === deferred.resultCommit ? related : sourceBase;
+  if (base === related) {
+    return composeDevTrees(git, { base, head: tree, incoming: resultCommit, resolveConflict });
+  }
+  // A Task Rebase replaces its original commit IDs. Compare the old and new
+  // source effects on the new base before applying the correction to dev.
+  const priorTree = await composeDevTrees(git, {
+    base: deferred.baseCommit, head: sourceBase, incoming: deferred.resultCommit, resolveConflict,
+  });
+  return composeDevTrees(git, { base: priorTree, head: tree, incoming: resultCommit, resolveConflict });
+}

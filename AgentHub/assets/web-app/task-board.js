@@ -2333,7 +2333,7 @@
     const actions = [];
     const operations = [];
     if (task.bucket === "workspace" && task.status !== "done"
-        && ["in_progress", "testing", "awaiting_implementation"].includes(taskWorkflowStatus(task))) {
+        && ["in_progress", "blocked", "testing", "awaiting_implementation"].includes(taskWorkflowStatus(task))) {
       const rebase = detail?.taskRebase;
       const button = (text, action) => node("button", { type: "button", class: "task-card-action-button", text,
         onclick(event) {
@@ -2371,8 +2371,8 @@
       const phase = operation.cancellation ? "остановка запрошена"
         : operation.status === "unknown" ? "результат неизвестен" : "выполняется или ожидает";
       const stage = ({ workflow: "подготовка", "lock-native-acquire": "получение блокировки",
-        "lock-local-acquire": "ожидание ресурса", "release:await-owned": "сборка PreRelease",
-        "native:promotion-authority": "проверка состава PreRelease", "prepare-task": "рабочая копия",
+        "lock-local-acquire": "ожидание ресурса", "release:await-owned": "операция с составом выпуска",
+        "native:promotion-authority": "проверка состава выпуска", "prepare-task": "рабочая копия",
         "prepare-dev": "проверка Git", "sparse-worktree": "состав рабочей копии",
         "dependency-project": "зависимости проекта", "dependency-inventory": "проверка файлов зависимостей",
         "dependency-full-proof": "полная проверка установки", "dependency-installed-lock-proof": "проверка lockfile",
@@ -2416,6 +2416,22 @@
     }
     if (task.status !== "done") actions.push(destinationSelect(task));
     const lifecycleBusy = state.removingTaskId === task.id || state.completingTaskId === task.id;
+    if (task.status !== "done" && workspaceById(task.workspaceId)?.settings?.releaseWorkflowEnabled === true
+        && ["in_progress", "testing", "awaiting_implementation"].includes(task.releaseWorkflowStatus ?? taskWorkflowStatus(task))
+        && task.gitReferences?.length) {
+      actions.push(node("button", {
+        type: "button", class: "task-card-action-button", text: "Defer",
+        title: "Убрать результат задачи из dev и перевести задачу в Blocked",
+        disabled: lifecycleBusy || state.savingStatusTaskId != null ? "" : null,
+        onclick: () => {
+          if (state.savingStatusTaskId != null) return;
+          state.savingStatusTaskId = task.id;
+          renderOpenTaskCard();
+          emit("status", { id: task.id, status: "blocked", statusMode: "workflow",
+            expectedRevision: task.revision, expectedWorkflowStatus: task.releaseWorkflowStatus ?? taskWorkflowStatus(task) });
+        },
+      }));
+    }
     if (task.status !== "done") actions.push(node("button", {
       type: "button", class: "task-card-action-button", "data-task-archive-trigger": "",
       text: state.completingTaskId === task.id ? "Закрываю…" : "Закрыть в архив",

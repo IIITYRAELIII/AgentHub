@@ -368,6 +368,22 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
     ["Релизный процесс", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид", "Формат"]);
+  const sharedCard = view.locator("[data-context-shared-card]");
+  const help = sharedCard.locator("[data-context-shared-help]");
+  for (const [name, description] of [
+    ["Релизный процесс", /Defer убирает фактический результат/u],
+    ["Авто-ревью", /независимое ревью/u],
+    ["Роль: Релиз-менеджер", /Defer, Accept или "релизим как есть"/u],
+    ["Роль: Тим-лид", /распределяет задачи/u],
+  ]) {
+    await library.getByRole("button", { name, exact: true }).click();
+    await sharedCard.getByRole("heading", { name, exact: true }).waitFor();
+    await sharedCard.getByRole("button", { name: `Справка о правиле ${name}` }).click();
+    await help.waitFor();
+    assert.match(await help.innerText(), description);
+    await page.keyboard.press("Escape");
+    await help.waitFor({ state: "hidden" });
+  }
   await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
   const editor = view.locator("[data-context-shared]");
   const parentOnly = editor.getByRole("switch", { name: "Только для Workspace/папки" });
@@ -395,6 +411,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await page.setViewportSize({ width: 1280, height: 850 });
   await library.getByRole("button", { name: "Формат", exact: true }).click();
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor({ state: "hidden" });
+  assert.equal(await sharedCard.locator("[data-context-shared-help-button]").isVisible(), false);
   const confirmation = view.getByRole("dialog", { name: "Правило подключено к другим объектам" });
   for (const choice of ["Отмена", "Отключить правило"]) {
     await editor.getByText("Только для Workspace/папки", { exact: true }).click();

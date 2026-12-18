@@ -23,7 +23,9 @@ test("manual process restores complete Task requirements and publication identit
   assert.match(manager, /A Close command does not require publication evidence, a cleanup preview or a clean working tree/u);
   for (const rules of [workspace, manager]) {
     assert.ok(rules.includes(publishedBoundary));
-    assert.match(rules, /directly in PreRelease/u);
+    assert.match(rules, /directly in the release checkout/u);
+    assert.match(rules, /Defer, Accept or an explicit "релизим как есть"/u);
+    assert.doesNotMatch(rules, /PreRelease/u);
     assert.match(rules, /install.*from.*installer/iu);
     assert.match(rules, /synchroniz.*main into dev/u);
     assert.match(rules, /GitHub Release/u);
