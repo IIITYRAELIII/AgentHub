@@ -275,6 +275,63 @@ test("undated results keep their canonical neighbors and leave the displayed tim
   assert.deepEqual(f.store.chatResultPage([task]).links, links);
 });
 
+test("undated results follow the ordered Thread boundaries even when the anchor has no link", async t => {
+  const [old, gap, anchor, current] = ["old", "gap", "anchor", "current"].map(threadId =>
+    ({ ...task, threadId, streamId: "undated-with-empty-anchor" }));
+  function turn(id, minute, result = true) {
+    const value = legacyTurn(id, minute);
+    if (minute === undefined) delete value.startedAt;
+    if (result) value.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return value;
+  }
+  const references = [old, gap, anchor, current];
+  const f = await fixture(t, [
+    [old, [turn("old-1", "01"), turn("old-2", "02"), turn("undated-end-of-old")]],
+    [gap, [turn("undated-gap")]],
+    [anchor, [turn("date-without-link", "40", false)]],
+    [current, [turn("current-1", "20"), turn("current-2", "21"), turn("current-3", "22"),
+      turn("current-4", "23"), turn("undated-tail")]],
+  ], []);
+  const history = await f.store.readHistoryPage(references, { limit: 30, deferRecovery: true });
+  const expected = history.items.map(entry => entry.turn.id).filter(id => id !== "date-without-link");
+  assert.deepEqual(expected, ["old-1", "old-2", "current-1", "current-2", "current-3", "current-4",
+    "undated-tail", "undated-end-of-old", "undated-gap"]);
+  const newest = f.store.chatResultPage(references);
+  const older = f.store.chatResultPage(references, newest.nextBefore);
+  assert.deepEqual(newest.links.map(link => link.turnId), expected.slice(-7));
+  assert.deepEqual(older.links.map(link => link.turnId), expected.slice(0, -7));
+  assert.deepEqual(newest.links.filter(link => link.turnId.startsWith("undated")).map(link => link.time), [null, null, null]);
+  assert.equal(older.nextBefore, null);
+  await f.reopen();
+  assert.deepEqual(f.store.chatResultPage(references), newest);
+});
+
+test("the results cursor resumes within a Thread's undated tail when its anchor ties across Threads", async t => {
+  const first = { ...task, threadId: "first-dated" };
+  const last = { ...task, threadId: "last-dated" };
+  const marked = (id, dated) => {
+    const turn = legacyTurn(id);
+    if (!dated) delete turn.startedAt;
+    turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  };
+  const ids = Array.from({ length: 10 }, (_, index) => `undated-${index}`);
+  const references = [first, task, last];
+  const f = await fixture(t, [
+    [first, [marked("previous", true)]],
+    [task, [marked("same-thread", true), ...ids.map(id => marked(id, false))]],
+    [last, [marked("next", true)]],
+  ], []);
+  const canonical = await f.store.readHistoryPage(references, { limit: 30, deferRecovery: true });
+  const expected = ["previous", "same-thread", ...ids, "next"];
+  assert.deepEqual(canonical.items.map(item => item.turn.id), expected);
+  const newest = f.store.chatResultPage(references);
+  const older = f.store.chatResultPage(references, newest.nextBefore);
+  assert.deepEqual(newest.links.map(link => link.turnId), expected.slice(-7));
+  assert.deepEqual(older.links.map(link => link.turnId), expected.slice(0, -7));
+  assert.equal(older.nextBefore, null);
+});
+
 function legacyTurn(id, minute = "00") {
   return {
     id,

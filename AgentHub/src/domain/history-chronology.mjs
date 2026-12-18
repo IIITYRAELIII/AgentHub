@@ -9,14 +9,17 @@ export function historyTurnTimestamp(turn) {
 }
 
 // Keep an undated turn with the next dated turn in the source sequence.
-// Only the trailing undated turns inherit the last preceding date.
-export function historyChronologyAnchors(timestamps) {
-  const last = timestamps.findLast(time => time !== null) ?? null;
+// The results index leaves a trailing run open until the Stream's Thread order is known.
+export function historyChronologyAnchors(timestamps, trailingAnchor = timestamps.findLast(time => time !== null) ?? null) {
   const anchors = timestamps.slice();
-  let next = last;
+  let next = trailingAnchor;
   for (let index = anchors.length - 1; index >= 0; index -= 1) {
     next = anchors[index] ?? next;
     anchors[index] = next;
   }
   return anchors;
+}
+
+export function sqliteHistoryTimestamp(julianDay) {
+  return julianDay == null ? null : Math.round((julianDay - 2440587.5) * 86_400_000);
 }

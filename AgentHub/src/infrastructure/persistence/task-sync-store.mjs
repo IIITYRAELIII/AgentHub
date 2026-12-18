@@ -10,9 +10,9 @@ import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutat
 import { committedAnswerReferences } from "./ready-answer-index.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 import {
-  chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision,
+  chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision, writeChatResultThreadBounds,
 } from "./chat-result-index.mjs";
-import { historyChronologyAnchors, historyTurnTimestamp } from "../../domain/history-chronology.mjs";
+import { historyChronologyAnchors, historyTurnTimestamp, sqliteHistoryTimestamp } from "../../domain/history-chronology.mjs";
 
 import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
 import { MAX_MESSAGE_ATTACHMENTS } from "../../domain/attachment-files.mjs";
@@ -1551,7 +1551,7 @@ function rebuildHistoryOrder(database, task, positions = null) {
   if (!positions) database.prepare("DELETE FROM chat_turn_order WHERE provider = ? AND thread_id = ?").run(...keys);
   database.prepare(`INSERT OR REPLACE INTO chat_turn_order (provider, thread_id, position, sort_time, message_count)
     ${base} SELECT provider, thread_id, position, sort_time, message_count FROM base_turns`).run(...params);
-  database.prepare(`INSERT OR REPLACE INTO chat_thread_totals
+  const bounds = database.prepare(`INSERT OR REPLACE INTO chat_thread_totals
     (provider, thread_id, turns, messages, earliest, latest, undated, first_time, last_time)
     SELECT ?, ?, COUNT(*), COALESCE(SUM(message_count), 0), MIN(sort_time), MAX(sort_time),
       COUNT(*) - COUNT(sort_time),
@@ -1559,7 +1559,10 @@ function rebuildHistoryOrder(database, task, positions = null) {
         AND sort_time IS NOT NULL ORDER BY position LIMIT 1),
       (SELECT sort_time FROM chat_turn_order WHERE provider = ? AND thread_id = ?
         AND sort_time IS NOT NULL ORDER BY position DESC LIMIT 1)
-    FROM chat_turn_order WHERE provider = ? AND thread_id = ?`).run(...keys, ...keys, ...keys, ...keys);
+    FROM chat_turn_order WHERE provider = ? AND thread_id = ?
+    RETURNING first_time, last_time`).get(...keys, ...keys, ...keys, ...keys);
+  writeChatResultThreadBounds(database, ...keys,
+    sqliteHistoryTimestamp(bounds.first_time), sqliteHistoryTimestamp(bounds.last_time));
 }
 
 function configureHistoryOrder(database) {
@@ -2538,7 +2541,7 @@ export class LocalTaskSyncStore {
       batchTurnIds: new Set(turns.map(turn => turn.id)),
     }) : null;
     const resultChronology = writeResults && historyChronologyAnchors(turns.map(turn =>
-      provider === "codex" && isCodexAutoCompactionTurnId(turn.id) ? null : historyTurnTimestamp(turn)));
+      provider === "codex" && isCodexAutoCompactionTurnId(turn.id) ? null : historyTurnTimestamp(turn)), null);
     const knownAnswer = writeResults && this.#database.prepare(`
       SELECT 1 FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
@@ -2577,7 +2580,7 @@ export class LocalTaskSyncStore {
         threadId,
       }).messages;
       writeResults?.(provider, threadId, { ...turn, messages: durableMessages }, {
-        chronology: resultChronology[turnIndex] ?? 0,
+        chronology: resultChronology[turnIndex],
         knownAnswer: message => Boolean(knownAnswer.get(provider, threadId, turn.id, message.itemId,
           String(message.text ?? "").trim(), String(message.time ?? turn.completedAt ?? "").trim() || null)),
       });
