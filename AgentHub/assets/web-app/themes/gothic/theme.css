@@ -113,7 +113,6 @@ html[data-theme="gothic"] {
     linear-gradient(rgb(9 10 10 / 42%), rgb(5 6 6 / 56%)),
     var(--gothic-panel-texture-preview) center / 20rem 20rem;
   --shell-tab-active-border: 1px solid rgb(105 100 90 / 62%);
-  --shell-tab-active-padding: 0.42rem 0.94rem;
   --shell-tab-active-shadow: inset 0 -2px 0 #a14438;
   --shell-view-switch-background: transparent;
   --shell-view-switch-border: 0;
@@ -514,13 +513,14 @@ html[data-theme="gothic"] .composer-send {
    сохраняет углы и заклёпки, но не содержит центральных крестов и засветов. */
 @media (min-width: 860px) {
   html[data-theme="gothic"]:not([data-surface="mobile"]) {
+    --gothic-task-rail-width: 16.5rem;
     --shell-header-padding: 0;
-    --task-rail-width: 16.5rem;
+    --task-rail-width: var(--gothic-task-rail-width);
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"])
     .workspace:has(.stream-chat-columns[data-multi-stream]) {
-    --task-rail-width: 16.5rem;
+    --task-rail-width: var(--gothic-task-rail-width);
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail,
@@ -750,10 +750,11 @@ html[data-theme="gothic"] body::before {
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .app-header-inner {
     --gothic-header-menu-offset: clamp(1rem, 4vw, 3.925rem);
+    --gothic-header-activity-width: clamp(300px, 19vw, 340px);
     --gothic-header-control-width: clamp(
       2.2rem,
       calc(
-        (100vw - var(--task-rail-width) - var(--activity-rail-width) - var(--gothic-header-menu-offset) - 2rem) / 6
+        (100vw - var(--gothic-task-rail-width) - var(--gothic-header-activity-width) - var(--gothic-header-menu-offset) - 2rem) / 6
       ),
       6.7rem
     );
@@ -871,7 +872,7 @@ html[data-theme="gothic"] body::before {
   html[data-theme="gothic"]:not([data-surface="mobile"]) .connection-banner:not([hidden]) {
     height: 2rem !important;
     left: auto !important;
-    max-width: min(42rem, calc(100vw - var(--task-rail-width) - var(--activity-rail-width) - var(--gothic-toolbar-width) - 2rem)) !important;
+    max-width: min(42rem, calc(100vw - var(--gothic-task-rail-width) - var(--gothic-header-activity-width) - var(--gothic-toolbar-width) - 2rem)) !important;
     min-height: 2rem !important;
     overflow: hidden !important;
     position: absolute !important;
@@ -1522,7 +1523,7 @@ html[data-theme="gothic"] body::before {
   }
 
   html[data-theme="gothic"][data-surface]:not([data-surface="mobile"]) .app-header .view-tab,
-  html[data-theme="gothic"][data-view="chat"][data-surface]:not([data-surface="mobile"]) .app-header .refresh,
+  html[data-theme="gothic"][data-surface]:not([data-surface="mobile"]) .app-header .refresh,
   html[data-theme="gothic"][data-view="chat"][data-surface]:not([data-surface="mobile"]) .stream-tabs .stream-tab,
   html[data-theme="gothic"][data-view="chat"][data-surface]:not([data-surface="mobile"]) .stream-tabs-controls .stream-tab-utility {
     background-color: #15181b !important;

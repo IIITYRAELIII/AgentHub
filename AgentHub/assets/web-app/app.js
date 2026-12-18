@@ -2365,6 +2365,7 @@ function taskNavigationData(task) {
     workspaceFolder: window.AgentHubStreamTabs.normalizeWorkspaceFolderName(
       task.workspaceSettings?.catalogFolder,
     ),
+    folderActivity: task.workspaceSettings?.catalogFolder ? task.lastActivity : null,
     lastActivity: task.running ? task.startedAt ?? null : task.lastActivity ?? null,
     compactionStatus: context?.compaction?.status ?? null,
   };
@@ -4169,7 +4170,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
           ? "Null"
           : next === "server"
             ? "Server"
-            : next === "context" ? "Контекст" : "Диалоги";
+            : next === "context" ? "Context" : "Chat";
   }
   syncMobileNav();
   window.AgentHubTaskBoard?.syncVisibleProjection?.();
@@ -4336,7 +4337,6 @@ function renderTasksContent(activity) {
     } else {
       const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
         folderNames,
-        folderMembersByRelevance: true,
         standaloneByRelevance: true,
       });
       const entries = window.AgentHubStreamTabs.workspaceCatalogRows(
@@ -4794,9 +4794,9 @@ function renderActivityRail(activity) {
     return;
   }
   lastRecentWorkspaceIds = recent;
-  if (orderChanged) {
+  if (cameFromCatalog) {
     lastActivityWorkspaceOrder = activity.workspaceOrder;
-    window.AgentHubTaskBoard?.setWorkspaceActivityOrder(activity.workspaceOrder);
+    window.AgentHubTaskBoard?.setWorkspaceActivityOrder(activity.workspaceOrder, state.tasks);
   }
   const selectedTask = currentTask();
   window.AgentHubTaskBoard?.setSelectedContext({

@@ -543,7 +543,7 @@
       workspaces: Array.isArray(payload.workspaces) ? payload.workspaces : [],
       columnOrder: Array.isArray(payload.columnOrder) ? payload.columnOrder : [],
       notesComment: String(payload.notesComment ?? ""),
-      workspaceNavigation: Array.isArray(payload.workspaceNavigation) ? payload.workspaceNavigation : [],
+      workspaceNavigation: Array.isArray(payload.workspaceNavigation) ? payload.workspaceNavigation : current.workspaceNavigation ?? [],
       folderNames: Array.isArray(payload.folderNames) ? payload.folderNames : [],
       folderPlacements: Array.isArray(payload.folderPlacements) ? payload.folderPlacements : current.folderPlacements ?? [],
       selectedWorkspaceId: payload.selectedWorkspaceId ?? null,
@@ -3021,7 +3021,9 @@
       { id: "backlog", label: "Бэклог", count: modeTasks.filter(t => t.bucket === "backlog").length },
       { id: "notes", label: "Заметки", count: modeTasks.filter(t => t.bucket === "notes").length },
     ];
-    const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, state.workspaceNavigation);
+    const workspaceIds = new Set(state.workspaces.map(workspace => workspace.id));
+    const navigation = state.workspaceNavigation.filter(task => workspaceIds.has(task.workspaceId));
+    const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, navigation);
     const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
       folderNames: state.folderNames, standaloneByRelevance: true,
     });
@@ -3658,8 +3660,20 @@
       state.selectedWorkspaceId = nextWorkspaceId;
       renderWorkspacePanel();
     },
-    setWorkspaceActivityOrder(order) {
+    setWorkspaceActivityOrder(order, tasks) {
+      const navigation = tasks.map(task => ({
+        workspaceId: task.workspaceId,
+        workspaceName: task.workspaceName,
+        workspaceKind: task.workspaceKind,
+        workspaceSettings: { catalogFolder: task.workspaceSettings?.catalogFolder },
+        title: task.title,
+        lastActivity: task.lastActivity,
+        running: task.running,
+      }));
+      if (sameSnapshotValue(state.workspaceActivityOrder, order) &&
+          sameSnapshotValue(state.workspaceNavigation, navigation)) return;
       state.workspaceActivityOrder = order;
+      state.workspaceNavigation = navigation;
       boardScopeStripDirty = true;
       syncVisibleProjection();
     },

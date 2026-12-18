@@ -602,46 +602,14 @@ h1 {
   outline-offset: 2px;
 }
 
-/* На среднем десктопном окне все элементы шапки уже не помещаются в одну
-   строку, хотя рабочая область чата и двухколоночный журнал ещё удобны.
-   Переносим только toolbar, не включая мобильную навигацию и раскладку. */
-@media (min-width: 860px) and (max-width: 1119px) {
-  .app-header-inner {
-    flex-wrap: wrap;
-    gap: 0.45rem 0.75rem;
-    padding-bottom: 0.45rem;
-    padding-top: 0.45rem;
+/* Сохраняем полные подписи у нижней границы desktop-раскладки. */
+@media (min-width: 860px) and (max-width: 959px) {
+  html:not([data-surface="mobile"]) .view-switch {
+    --shell-tab-padding: 0.32rem 0.22rem;
   }
 
-  html[data-view="journal"] .toolbar {
-    flex: 1 0 100%;
-  }
-
-  html[data-view="chat"] .app-header-inner {
-    flex-wrap: nowrap;
-  }
-
-  html[data-view="chat"] .view-switch {
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  html[data-view="chat"] .view-tab {
-    padding-inline: 0.5rem !important;
-  }
-
-  html[data-view="chat"] .view-tab > span {
-    display: none;
-  }
-
-  html[data-view="chat"] .toolbar {
-    flex: 0 0 auto;
-    margin-left: 0;
-    width: auto;
-  }
-
-  html[data-view="chat"] .toolbar .view-settings {
-    padding-inline: 0.55rem !important;
+  html:not([data-surface="mobile"]) .view-tab {
+    gap: 0.22rem;
   }
 }
 
@@ -3090,9 +3058,7 @@ html[data-view="chat"] body {
   overflow: hidden;
 }
 
-/* В полноэкранном чате корневой документ не прокручивается. Стабильный gutter
-   здесь создавал пустую полосу только справа от верхней панели. */
-html[data-view="chat"] {
+html[data-view="chat"][data-surface="mobile"] {
   scrollbar-gutter: auto;
 }
 
@@ -6947,6 +6913,10 @@ html[data-surface="mobile"]
     width: 100% !important;
   }
 
+  html:not([data-surface="mobile"]) .brand-text {
+    inline-size: 4.75rem;
+  }
+
   html:not([data-surface="mobile"]) .view-switch {
     background: var(--shell-view-switch-background, var(--shell-control-background, var(--surface-1))) !important;
     border: var(--shell-view-switch-border, var(--shell-control-border, 1px solid var(--line))) !important;
@@ -6967,7 +6937,7 @@ html[data-surface="mobile"]
     border-radius: var(--shell-tab-radius, 3px) !important;
     box-shadow: var(--shell-tab-shadow, none) !important;
     min-height: 2rem !important;
-    padding: 0.32rem 0.75rem !important;
+    padding: var(--shell-tab-padding, 0.32rem 0.75rem) !important;
     transform: none !important;
   }
 
@@ -6981,7 +6951,6 @@ html[data-surface="mobile"]
     border: var(--shell-tab-active-border, 1px solid var(--accent-line)) !important;
     box-shadow: var(--shell-tab-active-shadow, none) !important;
     color: var(--shell-tab-active-color, var(--accent)) !important;
-    padding: var(--shell-tab-active-padding, 0.32rem 0.75rem) !important;
   }
 
   html:not([data-surface="mobile"]) .toolbar .view-settings {

@@ -4562,7 +4562,7 @@ test("explicit Workspace folders keep members together and empty folders visible
     name: entry.name,
     items: entry.items?.map((item) => item.id) ?? [],
   })))), [
-    { type: "folder", name: "Клиенты", items: ["calm", "urgent"] },
+    { type: "folder", name: "Клиенты", items: ["urgent", "calm"] },
     { type: "folder", name: "Пустая", items: [] },
   ]);
 });

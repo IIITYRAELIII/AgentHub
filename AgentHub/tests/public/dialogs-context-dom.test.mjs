@@ -227,7 +227,7 @@ for (const surface of surfaces) {
         assert.equal(longMetrics.oneLine, true); assert.equal(longMetrics.caretVisible, true); assert.equal(longMetrics.collision, false);
         await capture(page, `${surface.name}-long-opened`);
       } else {
-        assert.equal(await page.locator('[data-view-title]').innerText(), 'Диалоги');
+        assert.equal(await page.locator('[data-view-title]').innerText(), 'Chat');
         assert.equal((await page.locator('[data-view-button="chat"]').innerText()).trim(), 'Диалоги');
         assert.equal(await page.locator('[data-mobile-workspaces-open]').isVisible(), false);
         assert.equal(await page.locator('[data-stream-tabs]').isVisible(), surface.width >= 860);
