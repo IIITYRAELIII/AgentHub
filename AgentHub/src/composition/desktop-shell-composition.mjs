@@ -19,6 +19,7 @@ import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOp
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 import { readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 import { validClaudeModel } from "../domain/agent-runtime-settings.mjs";
+import { previewHubDeveloperInstructions } from "./hub-developer-instructions-composition.mjs";
 
 export function createDesktopShellComposition({
   config, server = {}, diagnostics, limits, models, state, catalog,
@@ -739,6 +740,21 @@ export function createDesktopShellComposition({
       submitProviderLoginCode: (params) => serverControlController.submitProviderLoginCode(params),
       cancelProviderLogin: (params) => serverControlController.cancelProviderLogin(params),
       readPreTurnInstructions: () => serverControlController.readPreTurnInstructions(),
+      setHubGuideSection: (params) => serverControlController.setHubGuideSection(params),
+      readContextRules: (params) => {
+        if (params.ruleId != null) return workspaceCatalogStore.contextSharedRule(params.ruleId);
+        if (params.scopeType != null) return workspaceCatalogStore.contextRuleTarget(params);
+        return workspaceCatalogStore.contextRulesCatalog();
+      },
+      previewContextRules: ({ streamId }) => previewHubDeveloperInstructions({
+        streamId, workspaceCatalogStore, preTurnInstructions: serverControlController.preTurnInstructions,
+      }),
+      saveContextRules: (params) => {
+        if (params.kind === "shared") return workspaceCatalogStore.saveContextSharedRule(params);
+        if (params.kind === "link") return workspaceCatalogStore.setContextRuleLink(params);
+        if (params.kind === "own") return workspaceCatalogStore.updateContextOwnRules(params);
+        throw new Error("Неизвестное действие с правилами контекста.");
+      },
       updateGlobalPreTurnInstructions: (params) => serverControlController.updateGlobalPreTurnInstructions(params),
       readRootAgents: () => serverControlController.readRootAgents(),
       updateRootAgents: (params) => serverControlController.updateRootAgents(params),

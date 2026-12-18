@@ -1,6 +1,7 @@
 const INSTRUCTION_SECTIONS = [
   ["hub-guide", "Hub Agent Guide", "agent_hub_guide"],
   ["global", "Global pre-turn instructions", "global_pre_turn_instructions"],
+  ["folder", "Правила папки", "workspace_folder_instructions"],
   ["workspace", "Правила Workspace", "workspace_instructions"],
   ["stream", "Правила Stream", "stream_instructions"],
   ["hub-context", "Контекст Agent Hub MCP", "agent_hub_context"],

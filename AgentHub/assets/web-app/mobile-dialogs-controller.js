@@ -160,7 +160,8 @@
     const mobileNav = node("div", { class: "mobile-dialogs-nav", "data-mobile-dialogs-nav": "" });
     for (const [label, glyph, view] of [
       ["Чат", "chats-circle", "chat"], ["Задачи", "squares-four", "dashboard"],
-      ["Журнал", "notebook", "journal"], ["Статистика", "chart-line-up", "statistics"],
+      ["Журнал", "notebook", "journal"], ["Контекст", "stack-simple", "context"],
+      ["Статистика", "chart-line-up", "statistics"],
       ["Ещё", "dots-three", "more"],
     ]) mobileNav.append(textButton(label, glyph, () => {
       if (view === "more") open(more);
@@ -545,7 +546,7 @@
         chatCreate.disabled = !workspaceId;
         renderEmpty(selected);
         for (const item of mobileNav.children) item.setAttribute("aria-pressed", String(
-          item.dataset.mobileDialogsTab === (view === "chat" ? "chat" : ["dashboard", "journal", "statistics"].includes(view) ? view : "more")));
+          item.dataset.mobileDialogsTab === (["chat", "dashboard", "journal", "context", "statistics"].includes(view) ? view : "more")));
         const model = JSON.stringify([workspaceId, state.tasks.map((task) => [
           task.id, task.streamId, task.streamName, task.streamDisplayName, task.workspaceId,
           task.running, task.unread, task.lastActivity, task.lastAnswer, task.agentLabel, task.modelLabel, listPresentation(task),

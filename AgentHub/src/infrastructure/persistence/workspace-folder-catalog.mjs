@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { commandFingerprint } from "../../domain/command-fingerprint.mjs";
+import { FolderRulesConflict, WorkspaceContextRules } from "./workspace-context-rules.mjs";
 
 export function workspaceFolderName(value) {
   return String(value ?? "").replace(/\s+/gu, " ").trim().slice(0, 80);
@@ -205,7 +206,12 @@ export class WorkspaceFolderCatalog {
       for (const name of payload.names) if (workspaceFolderName(name)) this.create(name,{ importing: true });
       return this.catalog();
     }
-    if (action === "update") return this.update(this.requireFolder(payload.folderId,payload.expectedRevision),payload.name,payload.comment);
+    if (action === "update") {
+      const folder = this.requireFolder(payload.folderId, payload.expectedRevision);
+      const result = this.update(folder, payload.name, payload.comment);
+      if (Object.hasOwn(payload, "rules")) new WorkspaceContextRules(this.db).applyFolderDraft(folder.id, payload.rules);
+      return result;
+    }
     if (action === "rename") return this.rename(this.requireFolder(payload.folderId,payload.expectedRevision),payload.name);
     if (action === "remove") {
       const preview = this.preview(payload.folderId);
@@ -257,7 +263,7 @@ export class WorkspaceFolderCatalog {
         const result = this.transaction(() => this.apply(action,payload));
         receipt = { requestId, argumentsHash, status: "succeeded", result };
       } catch (error) {
-        if (!(error instanceof WorkspaceFolderConflict)) throw error;
+        if (!(error instanceof WorkspaceFolderConflict || error instanceof FolderRulesConflict)) throw error;
         receipt = { requestId, argumentsHash, status: "rejected", error: { code: error.code, message: error.message, ...error.details } };
       }
       this.db.prepare("INSERT INTO hub_workspace_folder_operations(request_id,arguments_hash,receipt_json) VALUES(?,?,?)")

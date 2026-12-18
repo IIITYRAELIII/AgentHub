@@ -9,6 +9,7 @@
     "statistics",
     "background",
     "server",
+    "context",
   ]);
   const STANDALONE_NAVIGATION_TABS = new Set([
     "dashboard",
@@ -16,6 +17,7 @@
     "statistics",
     "background",
     "server",
+    "context",
   ]);
 
   function normalizeNavigationTab(value) {

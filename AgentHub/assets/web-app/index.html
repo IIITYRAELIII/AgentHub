@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/work-log.css">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/workspace-folders.css">
+  <link rel="stylesheet" href="/context-rules.css">
   <link rel="stylesheet" href="/backgrounds.css">
   <link rel="stylesheet" href="/stream-status.css">
   <link rel="stylesheet" href="/startup-screen.css">
@@ -82,6 +83,7 @@
   <script src="/directory-field.js" defer></script>
   <script src="/messages/composer-draft-reconciliation.js" defer></script>
   <script src="/workspace-folder-controller.js" defer></script>
+  <script src="/context-rules-controller.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/pre-turn-instructions-editor.js" defer></script>
   <script src="/root-agents-editor.js" defer></script>
@@ -176,6 +178,12 @@
               stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></line>
           </svg>
           <span>Журнал</span>
+        </button>
+        <button type="button" class="view-tab" data-view-button="context" aria-pressed="false">
+          <svg data-phosphor-icon="stack-simple" viewBox="0 0 256 256" aria-hidden="true">
+            <path fill="currentColor" d="M12,111l112,64a8,8,0,0,0,7.94,0l112-64a8,8,0,0,0,0-13.9l-112-64a8,8,0,0,0-7.94,0l-112,64A8,8,0,0,0,12,111ZM128,49.21,223.87,104,128,158.79,32.13,104ZM246.94,140A8,8,0,0,1,244,151L132,215a8,8,0,0,1-7.94,0L12,151A8,8,0,0,1,20,137.05l108,61.74,108-61.74A8,8,0,0,1,246.94,140Z"></path>
+          </svg>
+          <span>Контекст</span>
         </button>
         <button type="button" class="view-tab" data-view-button="statistics" aria-pressed="false">
           <svg data-phosphor-icon="chart-line-up" viewBox="0 0 256 256" aria-hidden="true">
@@ -556,52 +564,6 @@
                   <span class="switch-text">Автоподтверждение</span>
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
-                <div class="stream-role-setting stream-task-acceptance-setting">
-                  <span class="stream-role-setting-heading">
-                    <label class="setting-switch">
-                      <input type="checkbox" data-dialog-stream-task-acceptance
-                        aria-describedby="stream-task-acceptance-note">
-                      <span class="switch-text">Релиз-менеджер</span>
-                      <span class="switch-track" aria-hidden="true"></span>
-                    </label>
-                    <span class="stream-role-help-popover">
-                      <button type="button" class="stream-role-help" aria-label="Инструкция роли Релиз-менеджер"
-                        popovertarget="stream-task-acceptance-note">?</button>
-                      <div class="stream-role-tooltip" id="stream-task-acceptance-note" popover>
-                        <p>Роль позволяет потоку собрать, проверить и опубликовать выпуск Workspace из уже подготовленного PreRelease. Начинай текущий выпуск после явного разрешения пользователя. Обычный поток по такой команде выполняет Accept своей задачи.</p>
-                        <p>В начале выпуска создай или продолжи одну задачу "Релиз [версия]". Подготовь версию и общую запись CHANGELOG в PreRelease. Весь принятый состав перенеси в связанный чек-лист с названиями и краткими результатами задач; при повторе используй ту же задачу выпуска.</p>
-                        <p>Получи сведения из origin без изменения локальной main. Сравни последнюю проверенную публикацию, локальную main, origin/main и предлагаемую базу. Проверь входящие коммиты и их фактические изменения. При необходимости объедини их в рабочей ветке задачи. Покажи пользователю входящие изменения и общий результат. Получи его согласие до Integrate, принятия, внесения в PreRelease или публикации.</p>
-                        <p>Зафиксируй точную ревизию PreRelease, версию и общие notes. Проверь отсутствие непринятых коммитов и несохранённых изменений. Повтор использует ту же задачу релиза, состав и версию. Исполнителей, их задачи, ветки и рабочие папки не останавливай: они могут продолжать отдельно; поздние изменения не включай незаметно.</p>
-                        <p>После каждого изменения состава проверь по данным задач и Git, что PreRelease содержит весь точный принятый состав. При изменении main или согласованной базы повторно проверь базу и кандидат. Активируй переход на общий Git после сверки точного PreRelease и принятых результатов.</p>
-                        <p>Запускай проверки по затронутому поведению. Если итог операции неясен, прежде чем повторять её, сверяй сохранённое состояние и журналы.</p>
-                        <p>Собери установочный пакет из зафиксированной ревизии PreRelease в отдельном worktree для сборки, установи именно из него и проверь фактическую работающую версию и исходник, готовность и затронутое поведение. Сохрани основной каталог, его HEAD и индекс, путь восстановления и пользовательские данные.</p>
-                        <p>При проблемах используй полный отчёт о сбое и исправь все выявленные причины одним согласованным пакетом прямо в PreRelease, повторяй упавшие и затронутые проверки, заново собирай установочник с новым build и устанавливай его. Успешные незатронутые проверки без новой причины не повторяй; старые архивы и результаты попыток сохраняй. Изменения и исправления после уже опубликованного выпуска относятся к следующему выпуску; опубликованные исходники, файлы и первоначальные результаты сохраняй.</p>
-                        <p>Продолжай повторные попытки, пока релиз не завершится успешно или дальнейшему выполнению не помешает реальная внешняя блокировка. Повторные попытки, необходимые для завершения того же явно разрешённого релиза, не требуют дополнительного разрешения пользователя.</p>
-                        <p>После успешной установки и проверки перенеси ровно проверенную ревизию в main и выполни push, синхронизируй main в dev с сохранением поздней работы, затем опубликуй GitHub Release с проверенными установочными файлами и общими notes, только если этого требуют правила Workspace. Перед push проверь свежий origin/main; новые посторонние изменения разбери и согласуй.</p>
-                        <p>Подтверди все требуемые для Workspace этапы поставки: main содержит ровно проверенную ревизию и production-развёртывание исправно; если требуется публикация, она подтверждена и опубликованные файлы соответствуют установленной проверенной версии. Только после этого подтверди поставку, переведи включённые задачи в Done и закрой, сохранив карточки, историю, результаты и вложения.</p>
-                        <p>Закрывай вошедшие в релиз задачи обычным Close. При этом Hub удаляет рабочую папку целиком и ветку задачи, включая неопубликованные изменения. Ручной Close доступен в любое время и не требует подтверждённой публикации, предварительного просмотра очистки и чистой рабочей папки.</p>
-                        <p>Отдельно заверши чек-лист и закрой задачу релиза. Прочую очистку хранения и ротацию резервных копий выполняй через существующего владельца, сохраняя пользовательские данные. Сбой очистки не отменяет Done и не повторяет установку. Повторяй только незавершённые этапы. Следующий кандидат готовится при следующем Accept.</p>
-                        <p>Явное указание пользователя имеет приоритет над противоречащим правилом релизного процесса в пределах текущей работы. Ограничения безопасности и проверки полномочий Hub продолжают действовать.</p>
-                      </div>
-                    </span>
-                  </span>
-                </div>
-                <div class="stream-role-setting stream-team-lead-setting">
-                  <span class="stream-role-setting-heading">
-                    <label class="setting-switch">
-                      <input type="checkbox" data-dialog-stream-team-lead
-                        aria-describedby="stream-team-lead-note">
-                      <span class="switch-text">Тим-лид</span>
-                      <span class="switch-track" aria-hidden="true"></span>
-                    </label>
-                    <span class="stream-role-help-popover">
-                      <button type="button" class="stream-role-help" aria-label="Инструкция роли Тим-лид"
-                        popovertarget="stream-team-lead-note">?</button>
-                      <div class="stream-role-tooltip" id="stream-team-lead-note"
-                        data-stream-team-lead-tooltip popover></div>
-                    </span>
-                  </span>
-                </div>
               </div>
               <div class="quick-messages-editor prompt-template-editor-card" data-existing-stream-only>
                 <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
@@ -611,21 +573,44 @@
                 </button>
               </div>
             </section>
-            <section class="settings-section stream-agent-rules">
-              <h3 class="settings-section-title">Правила агента</h3>
-              <div class="settings-card agent-rules-card">
-                <label class="setting-stack agent-rules-field">
-                  <span class="setting-name">Собственные правила потока</span>
-                  <textarea rows="9" maxlength="32768" data-dialog-stream-rules
-                    placeholder="Дополнительные инструкции для этого потока"
-                    spellcheck="false"></textarea>
-                  <span class="agent-rules-meta">
-                    <span>Добавляются после правил Workspace.</span>
-                    <output data-dialog-stream-rules-count>0 / 32 КиБ</output>
-                  </span>
+            <fieldset class="settings-rule-fields stream-agent-rules">
+              <legend>Правила</legend>
+              <label class="setting-stack agent-rules-field">
+                <span class="setting-name">Собственные правила</span>
+                <textarea rows="9" maxlength="32768" data-dialog-stream-rules
+                  placeholder="Дополнительные инструкции для этого потока"
+                  spellcheck="false"></textarea>
+                <span class="agent-rules-meta">
+                  <span>Добавляются после правил Workspace.</span>
+                  <output data-dialog-stream-rules-count>0 / 32 КиБ</output>
+                </span>
+              </label>
+              <p>Подключённые правила</p>
+              <div class="settings-rule-links" role="group" aria-label="Подключённые правила">
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" data-dialog-release-workflow disabled>
+                  <span class="switch-text">Релизный процесс</span>
+                  <span class="switch-track" aria-hidden="true"></span>
                 </label>
+                <label class="setting-switch" data-dialog-auto-review-field>
+                  <input type="checkbox" role="switch" data-dialog-auto-review>
+                  <span class="switch-text">Авто-ревью</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch stream-task-acceptance-setting">
+                  <input type="checkbox" role="switch" data-dialog-stream-task-acceptance>
+                  <span class="switch-text">Роль: Релиз-менеджер</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch stream-team-lead-setting">
+                  <input type="checkbox" role="switch" data-dialog-stream-team-lead>
+                  <span class="switch-text">Роль: Тим-лид</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <div class="settings-card-rule-links"
+                  data-stream-rule-links hidden></div>
               </div>
-            </section>
+            </fieldset>
             <section class="settings-section stream-card-actions-section" data-existing-stream-only>
               <h3 class="settings-section-title">Действия</h3>
               <div class="settings-card stream-card-actions">
@@ -1241,16 +1226,6 @@
           <input type="text" maxlength="40" data-workspace-card-task-prefix
             placeholder="Например, HUB" autocomplete="off" spellcheck="false">
         </label>
-        <label class="agent-rules-field">
-          <span>Правила агента</span>
-          <textarea rows="8" maxlength="32768" data-workspace-card-rules
-            placeholder="Developer-инструкции для всех Streams и Threads этого Workspace"
-            spellcheck="false"></textarea>
-          <span class="agent-rules-meta">
-            <span>Наследуются всеми Streams Workspace.</span>
-            <output data-workspace-card-rules-count>0 / 32 КиБ</output>
-          </span>
-        </label>
         <div class="quick-messages-editor prompt-template-editor-card workspace-card-quick-messages">
           <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
             data-prompt-templates-open="workspace" data-workspace-card-quick-messages-entry aria-haspopup="dialog">
@@ -1258,38 +1233,38 @@
             <span class="setting-value" data-workspace-card-quick-messages-count>0 шаблонов</span>
           </button>
         </div>
-        <div class="workspace-task-workflow-setting">
-          <label class="setting-switch workspace-task-workflow-switch">
-            <input type="checkbox" data-workspace-task-workflow>
-            <span class="switch-text">Релизный процесс</span>
-            <span class="switch-track" aria-hidden="true"></span>
+        <fieldset class="settings-rule-fields">
+          <legend>Правила</legend>
+          <label class="agent-rules-field">
+            <span>Собственные правила</span>
+            <textarea rows="8" maxlength="32768" data-workspace-card-rules
+              placeholder="Developer-инструкции для всех Streams и Threads этого Workspace"
+              spellcheck="false"></textarea>
+            <span class="agent-rules-meta">
+              <span>Наследуются всеми Streams Workspace.</span>
+              <output data-workspace-card-rules-count>0 / 32 КиБ</output>
+            </span>
           </label>
-          <details class="workspace-task-workflow-help-popover">
-            <summary class="workspace-task-workflow-help"
-              aria-label="Что включает релизный процесс"
-              aria-describedby="workspace-task-workflow-tooltip">?</summary>
-            <div id="workspace-task-workflow-tooltip" class="workspace-task-workflow-tooltip"
-              data-workspace-task-workflow-tooltip role="tooltip"></div>
-          </details>
-        </div>
-        <div class="workspace-task-workflow-setting workspace-auto-review-setting">
-          <label class="setting-switch workspace-auto-review-switch">
-            <input type="checkbox" data-workspace-auto-review>
-            <span class="switch-text">Авто-ревью</span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <details class="workspace-task-workflow-help-popover">
-            <summary class="workspace-task-workflow-help"
-              aria-label="Что включает авто-ревью"
-              aria-describedby="workspace-auto-review-tooltip">?</summary>
-            <div id="workspace-auto-review-tooltip" class="workspace-task-workflow-tooltip"
-              data-workspace-auto-review-tooltip role="tooltip"></div>
-          </details>
-        </div>
-        <label>
-          <span>Порядковый номер в Дашборде</span>
-          <input type="number" min="1" step="1" data-workspace-card-order required>
-        </label>
+          <p>Подключённые правила</p>
+          <div class="settings-rule-links" role="group" aria-label="Подключённые правила">
+            <div class="workspace-task-workflow-setting">
+              <label class="setting-switch workspace-task-workflow-switch">
+                <input type="checkbox" role="switch" data-workspace-task-workflow>
+                <span class="switch-text">Релизный процесс</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="workspace-task-workflow-setting workspace-auto-review-setting" data-workspace-auto-review-field>
+              <label class="setting-switch workspace-auto-review-switch">
+                <input type="checkbox" role="switch" data-workspace-auto-review>
+                <span class="switch-text">Авто-ревью</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="settings-card-rule-links"
+              data-workspace-rule-links hidden></div>
+          </div>
+        </fieldset>
         <section class="settings-section workspace-card-actions-section">
           <h3 class="settings-section-title">Действия</h3>
           <div class="settings-card workspace-card-actions">
@@ -1910,48 +1885,6 @@
             </div>
           </section>
 
-          <details class="server-card root-agents-editor" data-agent-hub-guide>
-            <summary class="root-agents-summary">Hub Agent Guide</summary>
-            <div class="root-agents-body">
-              <p class="root-agents-note">Обязательные инструкции текущей версии Agent Hub. Обновляются вместе с релизом.</p>
-              <p class="root-agents-note"><a href="https://github.com/IIITYRAELIII/AgentHub/blob/main/AgentHub/docs/recurring-errors.md"
-                target="_blank" rel="noopener noreferrer">Реестр повторяющихся ошибок разработки Agent Hub</a></p>
-              <textarea class="root-agents-input" data-agent-hub-guide-input spellcheck="false"
-                aria-label="Hub Agent Guide" readonly disabled></textarea>
-              <div class="root-agents-actions">
-                <span class="root-agents-status" data-agent-hub-guide-status>Раскройте блок для загрузки.</span>
-              </div>
-            </div>
-          </details>
-
-          <details class="server-card root-agents-editor" data-global-pre-turn-editor>
-            <summary class="root-agents-summary">Global user instructions</summary>
-            <div class="root-agents-body">
-              <p class="root-agents-note">Глобальные инструкции Agent Hub, применяемые перед каждым новым ходом.</p>
-              <p class="root-agents-note"><strong>Порядок developer-слоёв Agent Hub:</strong> Guide &lt; Global &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</p>
-              <textarea class="root-agents-input" data-global-pre-turn-input spellcheck="false"
-                aria-label="Global user instructions" disabled></textarea>
-              <div class="root-agents-actions">
-                <button type="button" class="chip-button" data-global-pre-turn-save disabled>Сохранить</button>
-                <button type="button" class="chip-button ghost" data-global-pre-turn-discard disabled>Отменить</button>
-                <span class="root-agents-status" data-global-pre-turn-status>Раскройте редактор для загрузки.</span>
-              </div>
-            </div>
-          </details>
-
-          <details class="server-card root-agents-editor" data-root-agents-editor>
-            <summary class="root-agents-summary">AGENTS.md</summary>
-            <div class="root-agents-body">
-              <p class="root-agents-note">Корневые инструкции рабочего пространства для агентов.</p>
-              <textarea class="root-agents-input" data-root-agents-input spellcheck="false"
-                aria-label="Содержимое корневого AGENTS.md" disabled></textarea>
-              <div class="root-agents-actions">
-                <button type="button" class="chip-button" data-root-agents-save disabled>Сохранить</button>
-                <button type="button" class="chip-button ghost" data-root-agents-discard disabled>Отменить</button>
-                <span class="root-agents-status" data-root-agents-status>Раскройте редактор для загрузки.</span>
-              </div>
-            </div>
-          </details>
         </div>
 
         <div class="server-overview-column server-overview-side">
@@ -2010,6 +1943,151 @@
       </div>
 
     </div>
+  </main>
+
+
+  <main class="context-rules-view" data-context-rules-view aria-labelledby="context-rules-title">
+    <h1 id="context-rules-title">Управление контекстом</h1>
+    <div class="context-rules-sections" role="group" aria-label="Страницы контекста">
+      <button type="button" class="chip-button" data-context-section="edit" aria-pressed="true">Редактирование</button>
+      <button type="button" class="chip-button ghost" data-context-section="preview" aria-pressed="false">Предпросмотр</button>
+    </div>
+    <p class="root-agents-status" data-context-status role="status"></p>
+
+    <div class="context-rules-edit" data-context-panel="edit">
+      <div class="context-rules-global">
+        <details class="server-card root-agents-editor" data-agent-hub-guide>
+          <summary class="root-agents-summary">Hub Agent Guide</summary>
+          <div class="root-agents-body">
+            <p class="root-agents-note">Крайне рекомендуемые правила. Нужны для осознания агента внутри Agent Hub и корректного использования встроенных инструментов и возможностей. Но, вы можете отключить их на своё усмотрение.</p>
+            <div class="context-guide-sections" data-agent-hub-guide-sections></div>
+            <div class="root-agents-actions">
+              <span class="root-agents-status" data-agent-hub-guide-status role="status">Раскройте блок для загрузки.</span>
+            </div>
+          </div>
+        </details>
+
+        <details class="server-card root-agents-editor" data-global-pre-turn-editor>
+          <summary class="root-agents-summary">Global user instructions</summary>
+          <div class="root-agents-body">
+            <p class="root-agents-note">Глобальные инструкции Agent Hub, применяемые перед каждым новым ходом.</p>
+            <p class="root-agents-note"><strong>Порядок developer-слоёв Agent Hub:</strong> Guide &lt; Global &lt; Папка &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</p>
+            <textarea class="root-agents-input" data-global-pre-turn-input spellcheck="false"
+              aria-label="Global user instructions" disabled></textarea>
+            <div class="root-agents-actions">
+              <button type="button" class="chip-button" data-global-pre-turn-save disabled>Сохранить</button>
+              <button type="button" class="chip-button ghost" data-global-pre-turn-discard disabled>Отменить</button>
+              <span class="root-agents-status" data-global-pre-turn-status>Раскройте редактор для загрузки.</span>
+            </div>
+          </div>
+        </details>
+
+        <details class="server-card root-agents-editor" data-root-agents-editor>
+          <summary class="root-agents-summary">AGENTS.md</summary>
+          <div class="root-agents-body">
+            <p class="root-agents-note">Корневые инструкции рабочего пространства для агентов.</p>
+            <textarea class="root-agents-input" data-root-agents-input spellcheck="false"
+              aria-label="Содержимое корневого AGENTS.md" disabled></textarea>
+            <div class="root-agents-actions">
+              <button type="button" class="chip-button" data-root-agents-save disabled>Сохранить</button>
+              <button type="button" class="chip-button ghost" data-root-agents-discard disabled>Отменить</button>
+              <span class="root-agents-status" data-root-agents-status>Раскройте редактор для загрузки.</span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <details class="server-card context-rules-disclosure" data-context-catalog open>
+        <summary>Папки, воркспейсы и потоки</summary>
+        <div class="context-rules-columns" data-context-editor-content hidden>
+          <section class="server-card context-rules-sidebar" aria-label="Папки, воркспейсы и потоки">
+            <label>Найти объект
+              <input type="search" data-context-search placeholder="Папка, воркспейс или поток">
+            </label>
+            <div class="context-rules-tree" data-context-targets></div>
+          </section>
+          <section class="server-card" data-context-target-card aria-labelledby="context-target-title" hidden>
+            <header class="context-rules-head">
+              <h2 id="context-target-title" data-context-target-title></h2>
+              <button type="button" class="chip-button ghost" data-context-preview-target hidden>Предпросмотр</button>
+            </header>
+            <form data-context-own>
+              <label>Собственные правила
+                <textarea class="root-agents-input" name="content" spellcheck="false"></textarea>
+              </label>
+              <button class="chip-button" type="submit" disabled>Сохранить</button>
+              <button class="chip-button ghost" type="button" data-context-discard>Перечитать</button>
+            </form>
+            <h3 id="context-links-title">Подключённые правила</h3>
+            <ul class="context-rules-list" data-context-links aria-labelledby="context-links-title"></ul>
+            <div data-context-inherited></div>
+          </section>
+        </div>
+      </details>
+
+      <details class="server-card context-rules-disclosure" data-context-library-section>
+        <summary>Правила</summary>
+        <div class="context-rules-columns" data-context-editor-content hidden>
+          <section class="server-card context-rules-sidebar" aria-label="Список правил">
+            <button type="button" class="chip-button" data-context-new-rule>Создать правило</button>
+            <div class="context-rules-tree" data-context-library></div>
+          </section>
+          <section class="server-card" data-context-shared-card aria-labelledby="context-shared-title" hidden>
+            <h2 id="context-shared-title" data-context-shared-title>Правило</h2>
+            <form data-context-shared>
+              <div class="context-shared-head">
+                <label>Название
+                  <input name="name" required maxlength="160">
+                </label>
+                <div class="context-shared-actions">
+                  <button type="submit" class="chip-button">Сохранить</button>
+                  <button type="button" class="chip-button ghost" data-context-discard>Перечитать</button>
+                  <button type="button" class="chip-button ghost" data-context-restore hidden>Восстановить стандартное правило</button>
+                </div>
+              </div>
+              <div class="context-policy-switches">
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" name="workspaceOnly">
+                  <span class="switch-text">Только для Workspace/папки</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" name="streamOnly">
+                  <span class="switch-text">Только для потока</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <label>Текст правила
+                <textarea class="root-agents-input" name="content" required spellcheck="false"></textarea>
+              </label>
+            </form>
+          </section>
+        </div>
+      </details>
+    </div>
+
+    <section class="server-card context-rules-preview" data-context-panel="preview" hidden aria-label="Предпросмотр">
+      <div class="context-rules-inline">
+        <label>Воркспейс
+          <select data-context-preview-workspace aria-label="Воркспейс" disabled></select>
+        </label>
+        <label>Поток
+          <select data-context-preview-stream aria-label="Поток" disabled></select>
+        </label>
+        <button type="button" class="chip-button ghost" data-context-reload-preview>Обновить</button>
+      </div>
+      <p class="root-agents-note" data-context-preview-note hidden></p>
+      <pre class="context-rules-output" data-context-preview-output hidden></pre>
+    </section>
+    <dialog class="context-rule-confirm server-card" data-context-scope-confirm aria-labelledby="context-rule-confirm-title">
+      <form method="dialog">
+        <h2 id="context-rule-confirm-title">Правило подключено к другим объектам</h2>
+        <p>Смена области отключит правило в этих карточках:</p>
+        <ul data-context-scope-conflicts></ul>
+        <button type="submit" value="detach" class="chip-button">Отключить правило</button>
+        <button type="submit" value="cancel" class="chip-button ghost" autofocus>Отмена</button>
+      </form>
+    </dialog>
   </main>
 
   <dialog id="opencode-providers" class="opencode-providers-modal" data-opencode-providers
@@ -2117,6 +2195,12 @@
           stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></line>
       </svg>
       <span>Журнал</span>
+    </button>
+    <button type="button" class="mobile-tab" data-mobile-button="context" aria-pressed="false">
+      <svg data-phosphor-icon="stack-simple" viewBox="0 0 256 256" aria-hidden="true">
+        <path fill="currentColor" d="M12,111l112,64a8,8,0,0,0,7.94,0l112-64a8,8,0,0,0,0-13.9l-112-64a8,8,0,0,0-7.94,0l-112,64A8,8,0,0,0,12,111ZM128,49.21,223.87,104,128,158.79,32.13,104ZM246.94,140A8,8,0,0,1,244,151L132,215a8,8,0,0,1-7.94,0L12,151A8,8,0,0,1,20,137.05l108,61.74,108-61.74A8,8,0,0,1,246.94,140Z"></path>
+      </svg>
+      <span>Контекст</span>
     </button>
     <button type="button" class="mobile-tab" data-mobile-button="statistics" aria-pressed="false">
       <svg data-phosphor-icon="chart-line-up" viewBox="0 0 256 256" aria-hidden="true">

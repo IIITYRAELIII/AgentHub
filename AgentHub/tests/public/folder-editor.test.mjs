@@ -5,6 +5,35 @@ import { backendFixture,clientFixture,drain,mutations,cancel,save,DomEvent } fro
 const surfaces = [{ width:1280,host:"web" },{ width:390,host:"vscode" },{ width:520,host:"vscode" },
   ...[320,390,430].map(width => ({ width,host:"web",mobile:true }))];
 
+test("one folder save updates rules and metadata and a stale rule rejects the entire edit", async t => {
+  const backend = await backendFixture(t);
+  const h = await clientFixture(backend);
+  const id = h.controller.folder("Папка").id;
+  const folderScope = { scopeType: "folder", scopeId: id };
+  backend.raw.saveContextSharedRule({ ruleId: "report", name: "Формат отчёта", content: "Общий формат", expectedRevision: 0 });
+  backend.raw.updateContextOwnRules({ ...folderScope, expectedRevision: 0, content: "Изначально" });
+  h.open(id);
+  await drain(backend);
+  assert.equal(h.field("rules").value, "Изначально");
+  h.field("rules").value = "Черновик папки";
+  h.modal().querySelector('[data-folder-rules] input').checked = true;
+  h.field("name").value = "Новое имя";
+  h.field("comment").value = "Новый комментарий";
+  backend.raw.updateContextOwnRules({ ...folderScope, expectedRevision: 1, content: "Из другого окна" });
+  save(h);
+  await drain(backend);
+  assert.equal(backend.raw.workspaceFolderCatalog().folders.find(folder => folder.id === id).name, "Папка");
+  assert.deepEqual(backend.raw.contextRuleTarget(folderScope).target.links, []);
+  assert.equal(h.field("rules").value, "Черновик папки");
+  assert.match(h.modal().querySelector('[role="alert"]').textContent, /Правила папки изменились/u);
+  save(h);
+  await drain(backend);
+  assert.equal(h.modal(), null);
+  assert.equal(mutations(backend).length, 2);
+  assert.match(backend.raw.developerRulesForStream("stream").folder.content, /Черновик папки\n\nОбщий формат/u);
+  assert.equal(backend.raw.workspaceFolderCatalog().folders.find(folder => folder.id === id).comment, "Новый комментарий");
+});
+
 for (const surface of surfaces) test(`folder editor shared shell and atomic comment-only/clear: ${JSON.stringify(surface)}`, async t => {
   const backend = await backendFixture(t), h = await clientFixture(backend,surface);
   const id = h.controller.folder("Папка").id;
@@ -13,16 +42,12 @@ for (const surface of surfaces) test(`folder editor shared shell and atomic comm
   assert.equal(h.document.activeElement,h.field("name"));
   const reference = await h.reference();
   assert.equal(h.modal().className,reference.className);
-  assert.deepEqual(h.modal().querySelector("form").children.map(node=>node.tagName),reference.querySelector("form").children.map(node=>node.tagName));
   assert.equal(h.modal().querySelector("section").className,reference.querySelector(".workspace-card-fields").className);
   assert.equal(h.field("name").maxLength,80); assert.equal(h.field("comment").maxLength,1000);
   assert.equal(h.field("comment").rows,reference.querySelector("[data-workspace-card-comment]").rows);
-  assert.deepEqual(h.modal().querySelectorAll("button,input,textarea").map(node=>node.tagName),["BUTTON","INPUT","TEXTAREA","BUTTON","BUTTON"]);
   assert.equal(h.field("comment").value,"");
-  assert.equal(h.modal().querySelectorAll("label").length,2);
-  assert.equal(h.modal().querySelectorAll("input,textarea").length,2);
   assert.equal(h.modal().getAttribute("aria-labelledby"),h.modal().querySelector("h2").id);
-  assert.deepEqual(h.modal().querySelectorAll("label").map(label=>label.querySelector("span").textContent),["Наименование","Комментарий"]);
+  assert.deepEqual(h.modal().querySelectorAll("label").map(label=>label.querySelector("span").textContent),["Наименование","Комментарий","Собственные правила"]);
   h.field("comment").value = "Комментарий папки"; save(h); await drain(backend);
   assert.equal(h.modal()===null,true);
   assert.equal(backend.raw.workspaceFolderCatalog().folders.find(folder=>folder.id===id).comment,"Комментарий папки");

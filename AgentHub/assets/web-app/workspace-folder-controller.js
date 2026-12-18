@@ -184,6 +184,7 @@
       modal.helper.textContent = `Проверка результата безопасна и не повторяет ${record.input.action === "remove" ? "удаление" : record.input.action === "update" ? "сохранение" : "перемещение"}.`;
       if (modal.editor) {
         for (const label of modal.labels) label.hidden = true;
+        modal.rules.fields.hidden = true;
         modal.summary.hidden = modal.helper.hidden = false;
         modal.close.disabled = false;
         modal.confirm.setAttribute("type","button");
@@ -301,6 +302,7 @@
         modal.cancel.disabled = true; modal.confirm.setAttribute("aria-disabled","true");
         if (modal.editor) {
           modal.name.disabled = modal.comment.disabled = modal.close.disabled = true;
+          modal.rules.fields.disabled = true;
           modal.confirm.disabled = true;
           modal.error.hidden = true;
         }
@@ -458,11 +460,54 @@
       current.title.textContent = "Редактирование папки";
       current.dialog.setAttribute("aria-busy","false");
       current.name.disabled = current.comment.disabled = current.close.disabled = current.cancel.disabled = false;
+      current.rules.fields.disabled = false;
+      current.rules.fields.hidden = !current.rules.base;
       current.confirm.disabled = false; current.confirm.removeAttribute("aria-disabled");
       current.confirm.setAttribute("type","submit"); current.confirm.onclick = null;
       current.summary.hidden = current.helper.hidden = true;
       for (const label of current.labels) label.hidden = false;
       current.confirm.textContent = "Сохранить"; current.cancel.textContent = "Отмена";
+    }
+    function folderRuleDraft({ rules }) {
+      if (!rules.base) return rules.restored;
+      const own = rules.input.value === rules.base.value ? null
+        : { expectedRevision: rules.base.revision, content: rules.input.value };
+      const links = [...rules.checks].filter(([id, input]) => input.checked !== rules.base.linked.has(id))
+        .map(([ruleId, input]) => ({ ruleId, enabled: input.checked }));
+      return own || links.length ? { ...(own ? { own } : {}), ...(links.length ? { links } : {}) } : null;
+    }
+    async function loadFolderRules(current, { preserveDraft = false } = {}) {
+      const state = current.rules;
+      const request = state.request = Symbol();
+      const result = await read("read-context-rules", { scopeType: "folder", scopeId: current.base.id, includeLibrary: true });
+      if (modal !== current || state.request !== request || current.mode !== "edit" || current.busy) return;
+      const draft = preserveDraft ? folderRuleDraft(current) : null;
+      if (result?.target?.id !== current.base.id || !Array.isArray(result.rules)) {
+        if (draft) throw new Error("Правила папки недоступны.");
+        return;
+      }
+      const { own, links, policies = [] } = result.target;
+      const linked = new Set([...links, ...policies.filter(rule => rule.direct)].map(rule => rule.id));
+      state.input.value = own?.content ?? "";
+      state.base = { revision: own?.revision ?? 0, value: state.input.value, linked };
+      if (draft?.own) state.input.value = draft.own.content;
+      const changes = new Map(draft?.links?.map(link => [link.ruleId, link.enabled]));
+      state.checks.clear();
+      const rules = [...policies, ...result.rules];
+      state.list.replaceChildren(...rules.map(rule => {
+        const check = node("input", "", { type: "checkbox", role: "switch" });
+        check.checked = changes.get(rule.id) ?? linked.has(rule.id);
+        check.disabled = rule.locked === true;
+        state.checks.set(rule.id, check);
+        const label = node("label", "", { class: "folder-rule-choice setting-switch" });
+        label.append(check, node("span", rule.name, { class: "switch-text" }),
+          node("span", "", { class: "switch-track", "aria-hidden": "true" }));
+        return label;
+      }));
+      state.list.hidden = !rules.length;
+      state.empty.hidden = rules.length > 0;
+      state.restored = null;
+      state.fields.hidden = false;
     }
     async function refreshEditor(current, rejection = null) {
       if (modal !== current || current.refreshing) return;
@@ -477,18 +522,24 @@
           current.mode = "absent";
           current.error.hidden = false; current.error.textContent = "Папка больше не существует";
           current.name.disabled = current.comment.disabled = current.confirm.disabled = true;
+          current.rules.fields.disabled = true;
           current.cancel.textContent = "Закрыть"; current.cancel.focus({ preventScroll: true });
           return;
         }
         if (!Number.isSafeInteger(latest.revision) || latest.revision < 1 || typeof latest.name !== "string") throw new Error("Invalid folder identity");
         const commentChanged = String(latest.comment ?? "") !== String(current.base.comment ?? "");
+        const rulesStale = rejection?.code === "FOLDER_RULES_STALE";
         const stale = latest.revision !== current.base.revision || ["FOLDER_STALE","FOLDER_ABSENT"].includes(rejection?.code);
         current.base = { ...latest, comment: String(latest.comment ?? "") };
+        if (folderRuleDraft(current) || rulesStale) await loadFolderRules(current, { preserveDraft: true });
+        else if (!current.rules.base) await loadFolderRules(current, { preserveDraft: true }).catch(() => {});
+        if (modal !== current) return;
         current.error.hidden = false;
-        current.error.textContent = stale ? "Папка изменилась в другом окне. Ваши значения сохранены. Проверьте их и нажмите „Сохранить изменения“ ещё раз." : rejection?.message || "Проверьте значения и сохраните изменения.";
+        current.error.textContent = rulesStale ? "Правила папки изменились. Проверьте черновик и сохраните изменения ещё раз."
+          : stale ? "Папка изменилась в другом окне. Ваши значения сохранены. Проверьте их и нажмите „Сохранить изменения“ ещё раз." : rejection?.message || "Проверьте значения и сохраните изменения.";
         current.summary.hidden = !stale; current.summary.textContent = `Сейчас: „${latest.name}“`;
         current.helper.hidden = !commentChanged; current.helper.textContent = commentChanged ? "Комментарий в каталоге также изменён." : "";
-        current.confirm.textContent = stale ? "Сохранить изменения" : "Сохранить"; current.confirm.disabled = false;
+        current.confirm.textContent = stale || rulesStale ? "Сохранить изменения" : "Сохранить"; current.confirm.disabled = false;
       } catch {
         if (modal !== current) return;
         current.error.hidden = false; current.error.textContent = "Не удалось обновить сведения о папке. Ваши значения сохранены.";
@@ -514,7 +565,7 @@
       const current = modal;
       editorReady(current);
       current.error.hidden = false; current.error.textContent = receipt.error.message;
-      if (restored || ["FOLDER_STALE","FOLDER_ABSENT"].includes(receipt.error.code)) await refreshEditor(current,receipt.error);
+      if (restored || ["FOLDER_STALE","FOLDER_ABSENT","FOLDER_RULES_STALE"].includes(receipt.error.code)) await refreshEditor(current,receipt.error);
       else if (["FOLDER_NAME_REQUIRED","FOLDER_NAME_EXISTS"].includes(receipt.error.code)) current.name.focus({ preventScroll: true });
       else if (receipt.error.code === "FOLDER_COMMENT_INVALID") current.comment.focus({ preventScroll: true });
     }
@@ -534,13 +585,21 @@
       nameLabel.append(node("span","Наименование"),name); commentLabel.append(node("span","Комментарий"),comment);
       const summary = node("p","",{ hidden: "" }), helper = node("p","",{ hidden: "" });
       const error = node("p","",{ role: "alert", "aria-atomic": "true", class: "folder-catalog-alert", hidden: "" });
-      content.append(nameLabel,commentLabel,error,summary,helper);
+      const fields = node("fieldset", "", { class: "settings-rule-fields", hidden: "", "data-folder-rules": "" });
+      const rulesLabel = node("label");
+      const rulesInput = node("textarea", "", { rows: "4", "data-folder-edit-rules": "", spellcheck: "false" });
+      rulesLabel.append(node("span", "Собственные правила"), rulesInput);
+      const links = node("div", "", { class: "settings-rule-links", role: "group", "aria-label": "Подключённые правила" });
+      const empty = node("p", "Общих правил пока нет.");
+      fields.append(node("legend", "Правила"), rulesLabel, node("p", "Подключённые правила"), links, empty);
+      content.append(nameLabel,commentLabel,error,summary,helper,fields);
       const footer = node("footer"), cancel = node("button","Отмена",{ type: "button", class: "board-task-quiet" });
       const confirm = node("button","Сохранить",{ type: "submit", class: "board-task-primary" });
       footer.append(cancel,confirm); form.append(header,content,footer); dialog.append(form);
       const base = { ...(restored?.base || folder), comment: String((restored?.base || folder).comment ?? "") };
       name.value = restored?.draft?.name ?? base.name; comment.value = restored?.draft?.comment ?? base.comment;
       const current = { dialog,form,title,content,summary,helper,error,cancel,confirm,close,name,comment,
+        rules: { fields, input: rulesInput, list: links, empty, checks: new Map(), restored: restored?.draft?.rules },
         labels: [nameLabel,commentLabel], base,origin,editor: true,mode: "edit",busy: false,record: null };
       modal = current;
       const closeEditor = () => closeModal();
@@ -553,17 +612,23 @@
       form.addEventListener("submit",event => {
         event.preventDefault();
         if (modal !== current || current.busy || current.refreshing || current.mode !== "edit" || current.confirm.disabled) return;
-        const draft = { name: name.value, comment: comment.value };
+        const rules = folderRuleDraft(current);
+        const draft = { name: name.value, comment: comment.value, ...(rules ? { rules } : {}) };
         const normalizedName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(draft.name);
         if (!normalizedName || draft.name.length > 80) { errorInModal("Введите наименование длиной не больше 80 символов."); name.focus(); return; }
         if (draft.comment.length > 1000) { errorInModal("Комментарий должен содержать не больше 1000 символов."); comment.focus(); return; }
-        if (normalizedName === current.base.name && draft.comment.trim() === current.base.comment) { closeEditor(); return; }
+        if (!rules && normalizedName === current.base.name && draft.comment.trim() === current.base.comment) { closeEditor(); return; }
         void submit("update",{ folderId: id, expectedRevision: current.base.revision, ...draft },{
           folderId: id, folderName: current.base.name, origin,keyboard: true,base: { ...current.base },draft,
           retainedRequestId: current.retainedRecord?.input.requestId,
         });
       });
       document.body.append(dialog); dialog.showModal(); name.focus();
+      if (!restored) void loadFolderRules(current).catch(error => {
+        if (modal === current && !current.busy && !/доступна владельцу/u.test(error.message)) {
+          errorInModal("Не удалось загрузить правила папки.");
+        }
+      });
     }
     function validTarget(event) {
       if (!drag || !event.dataTransfer?.types.includes(MIME)) return null;

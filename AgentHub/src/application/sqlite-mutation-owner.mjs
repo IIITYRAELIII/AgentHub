@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { assertTaskOperationExecuting } from "../ports/task-operation-execution-context.mjs";
 
 const WORKSPACE_MUTATIONS = new Set([
+  "updateContextOwnRules", "saveContextSharedRule", "setContextRuleLink",
   "ensureExperiments", "createWorkspace", "createWorkspaceWithStream", "renameWorkspace", "updateWorkspaceComment",
   "updateWorkspaceSettings",
   "workspaceFolderCommand", "previewWorkspaceFolderDeletion",
@@ -20,6 +21,7 @@ const WORKSPACE_MUTATIONS = new Set([
 ]);
 
 const WORKSPACE_READS = new Set([
+  "contextRulesCatalog", "contextRuleTarget", "contextSharedRule",
   "workspaceFolderCatalog", "workspaceFolderCommandResult",
   "archivedWorkspaces", "releaseWorkflowEnabledForThread", "workspaceDeveloperRules", "workspaceEvents", "findDeletePreviewForOriginal",
   "claimCustodyForOriginal", "claimCustodyForTask", "claimCustodyNamespaceForTask", "claimCustodyTaskSnapshot", "mcpOperation", "pendingMcpOperations", "mcpOperations", "interstreamOriginForClientMessage", "preparationIsolationAuthority",

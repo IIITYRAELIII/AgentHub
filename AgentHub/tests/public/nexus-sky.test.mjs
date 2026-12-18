@@ -69,7 +69,7 @@ test("Nexus Sky navigation keeps the same geometry and type on every page", asyn
       await nav.getByRole("button", { name: "Диалоги" }).click();
       const chat = await bounds();
       for (const [view, title] of [
-        ["dashboard", "Dash"], ["journal", "Log"], ["statistics", "Stats"],
+        ["dashboard", "Dash"], ["journal", "Log"], ["context", "Контекст"], ["statistics", "Stats"],
         ["background", "Null"], ["server", "Server"], ["chat", "Chat"],
       ]) {
         await nav.locator(`[data-view-button="${view}"]`).click();

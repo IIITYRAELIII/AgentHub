@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
-import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
+import { launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
 import { catalogFixture as sqliteCatalogFixture } from "./workspace-folder.fixture.mjs";
 
 const folders = [
@@ -561,7 +561,10 @@ test("A Dashboard opened directly shares the expanded Chat folder's activity ord
     Object.assign(data.tasks.find(task => task.workspaceId === "folder-a-3"),
       { lastActivity: fresh, lastAnswerAt: fresh, orderingActivityAtMs: Date.parse(fresh) });
     data.version = "fixture-folder-activity-update";
-    await applyFixtureSnapshot(page, data);
+    await page.evaluate(next => {
+      window.__agentHubFixture.snapshot = next;
+      document.querySelector("[data-provider-connection-retry]").click();
+    }, data);
     const changed = ["folder-a-3", ...initial.filter(id => id !== "folder-a-3")];
     await page.waitForFunction(() => document.querySelector(
       '[data-board-folder="folder:Alpha"] [data-board-scope^="workspace:"]'

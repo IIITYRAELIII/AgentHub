@@ -44,8 +44,8 @@ export class WorkspaceCatalogService {
     return this.#store.renameWorkspace(workspaceId, name);
   }
 
-  async updateWorkspaceSettings({ workspaceId, settings = {} } = {}) {
-    const workspace = await this.#store.updateWorkspaceSettings(workspaceId, settings);
+  async updateWorkspaceSettings({ workspaceId, settings = {}, mergeSettings = false } = {}) {
+    const workspace = await this.#store.updateWorkspaceSettings(workspaceId, settings, { mergeSettings });
     if (workspaceTaskPrefix(workspace.settings) && this.taskBoard?.assignWorkspaceTaskNumbers) {
       await this.taskBoard.assignWorkspaceTaskNumbers(workspaceId);
     }

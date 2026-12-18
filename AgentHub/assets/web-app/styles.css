@@ -5768,13 +5768,11 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   color: var(--danger);
 }
 
-/* Та же раскладка, что у переключателей ролей Stream: подпись слева,
-   пояснение следом, тумблер прижат к правому краю карточки. */
 .workspace-task-workflow-setting {
   align-items: center;
   display: grid;
   gap: 0.55rem;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   position: relative;
 }
 
@@ -5789,19 +5787,14 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   grid-area: 1 / 1;
 }
 
-.workspace-task-workflow-help-popover {
-  grid-area: 1 / 2;
-}
-
 .workspace-task-workflow-switch .switch-track,
 .workspace-auto-review-switch .switch-track {
-  grid-area: 1 / 3;
+  grid-area: 1 / 2;
   justify-self: end;
 }
 
-.workspace-task-workflow-help-popover {
-  position: static;
-}
+.workspace-task-workflow-setting[hidden],
+.setting-switch[data-dialog-auto-review-field][hidden] { display: none; }
 
 .github-account-heading {
   align-items: center;
@@ -5870,103 +5863,6 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 .workspace-task-workflow-help-popover[open] .workspace-task-workflow-tooltip,
 .workspace-task-workflow-help:focus-visible + .workspace-task-workflow-tooltip {
   display: grid;
-}
-
-.stream-role-setting {
-  display: grid;
-  gap: 0.35rem;
-}
-
-/* Подпись, знак вопроса и тумблер — ячейки одной строки, поэтому тумблеры
-   ролей стоят на той же вертикали, что «Автоподтверждение» над ними. */
-.stream-role-setting-heading {
-  align-items: center;
-  display: grid;
-  gap: 0.45rem;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-}
-
-.stream-role-setting-heading .setting-switch {
-  display: contents;
-}
-
-.stream-role-setting-heading .switch-text {
-  grid-area: 1 / 1;
-}
-
-.stream-role-setting-heading .stream-role-help-popover {
-  grid-area: 1 / 2;
-}
-
-.stream-role-setting-heading .switch-track {
-  grid-area: 1 / 3;
-  justify-self: end;
-}
-
-.stream-role-help-popover {
-  display: inline-flex;
-}
-
-.stream-role-help {
-  appearance: none;
-  align-items: center;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-line);
-  border-radius: 50%;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), var(--accent-glow);
-  color: var(--accent);
-  cursor: help;
-  display: inline-flex;
-  font-family: var(--font-body);
-  font-size: 0.72rem;
-  font-weight: 750;
-  height: 1.1rem;
-  justify-content: center;
-  line-height: 1;
-  min-width: 1.1rem;
-  padding: 0;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease;
-  width: 1.1rem;
-}
-
-.stream-role-help:hover {
-  background: color-mix(in srgb, var(--accent) 24%, var(--surface-2));
-  border-color: var(--accent);
-  color: var(--text);
-  transform: translateY(-1px);
-}
-
-.stream-role-help:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.stream-role-tooltip {
-  background: color-mix(in srgb, var(--bg) 94%, var(--accent));
-  border: 1px solid var(--accent-line);
-  border-radius: var(--radius-md);
-  box-shadow: 0 24px 64px -20px rgba(0, 0, 0, 0.9), var(--accent-glow);
-  color: var(--text);
-  gap: 0.45rem;
-  margin: auto;
-  max-height: min(28rem, 70vh);
-  max-width: calc(100vw - 2rem);
-  overflow: auto;
-  padding: 0.75rem;
-  width: min(42rem, calc(100vw - 2rem));
-  z-index: 8;
-}
-
-.stream-role-tooltip:popover-open {
-  display: grid;
-}
-
-.stream-role-tooltip::backdrop {
-  background: rgba(0, 0, 0, 0.45);
-}
-
-.stream-role-tooltip p {
-  margin: 0;
 }
 
 /* Короткие значения не растягиваются на всю карточку: поле по длине данных
@@ -8358,7 +8254,6 @@ html[data-surface="mobile"]
   margin-top: 0.45rem;
 }
 
-.stream-agent-rules,
 .stream-card-actions-section {
   padding-top: 0.9rem;
 }
@@ -8404,11 +8299,6 @@ html[data-surface="mobile"]
 .stream-card-move-option:focus-visible {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   outline: none;
-}
-
-.settings-card.agent-rules-card {
-  gap: 0;
-  padding-bottom: 0.5rem;
 }
 
 .stream-agent-rules textarea {
@@ -11668,6 +11558,16 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   transform: translateX(1.05rem);
 }
 
+.setting-switch input[role="switch"]:disabled ~ .switch-track {
+  background: var(--surface-3);
+  border-color: var(--line);
+  opacity: 0.6;
+}
+
+.setting-switch input[role="switch"]:disabled ~ .switch-track::after {
+  background: var(--text-muted);
+}
+
 .setting-switch input:focus-visible ~ .switch-track {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -14922,9 +14822,6 @@ html[data-view="server"] .server-view {
 
   .server-health-card { order: 1; }
   .server-card[aria-labelledby="server-config-title"] { order: 2; }
-  .root-agents-editor[data-agent-hub-guide] { order: 3; }
-  .root-agents-editor[data-global-pre-turn-editor] { order: 4; }
-  .root-agents-editor[data-root-agents-editor] { order: 5; }
   .server-card[aria-labelledby="server-components-title"] { order: 6; }
   .trusted-devices-panel { order: 7; }
 }

@@ -179,6 +179,47 @@ it is never a parallel catalog after the canonical snapshot is present.
 
 See [ADR-HUB-121](../decisions/ADR-HUB-121-workspace-folder-catalog.md).
 
+## Hub instruction management
+
+The Workspace catalog owns Folder, Workspace and Stream rule associations.
+Folder rule identity follows the canonical folder ID through rename; moves
+change inheritance on the next resolve, and folder deletion removes only its
+own context data. The existing Workspace and Stream revision history and rule
+commands remain valid. Context Management edits those same records with an
+expected revision. Shared rules retain their identities across edits, and
+association changes affect one exact rule and scope.
+
+The four predefined rules have stable identities and precede authored rules
+in the library. Their names and text can be edited or restored. Scope
+restrictions apply to direct connections. Narrowing the scope and detaching
+incompatible direct connections require confirmation of the exact connection
+set and commit in one transaction. Existing inherited connections stay active.
+Folder and Workspace release workflow and auto-review propagate downward.
+An inherited switch is read-only at lower levels. See
+[ADR-HUB-743](../decisions/ADR-HUB-743-context-management.md).
+
+The folder editor can submit its rule draft with the normal checked folder
+update. The owner commits metadata, changed text, exact connection changes and
+the original receipt in one catalog transaction. A stale text revision rolls
+back the whole edit. Local and paired domain owners share this path.
+
+Context has two pages. Editing groups the packaged Guide, Global instructions,
+root AGENTS.md, the Folder → Workspace → Stream tree, and common rules.
+The owner can toggle each Guide section. All are on by default. Toggle choices
+are saved with Hub data and the packaged Guide remains read-only.
+Preview selects a Workspace first, then a Stream in that Workspace.
+
+The provider instruction resolver and the owner preview use the same assembly
+for the enabled Guide sections, Global, Folder, Workspace, and Stream in that
+order. Within a scope, generated
+workflow policy comes first, then authored text and associated shared rules
+in connection order. A shared rule connected at several levels is sent once
+at the most specific level. Existing provider envelopes and per-turn context
+remain owned by dispatch. The preview creates no MCP capability and makes no
+provider request. The Global and root AGENTS.md editors retain their existing
+permissions and persistence. See
+[ADR-HUB-743](../decisions/ADR-HUB-743-context-management.md).
+
 ## Cards and menus
 
 - The new Stream form owns its draft until explicit save. The catalog commits
@@ -193,13 +234,14 @@ See [ADR-HUB-121](../decisions/ADR-HUB-121-workspace-folder-catalog.md).
   disables that action; catalog failure preserves the saved model and permits
   an explicit retry, including when no selectable catalog is available.
 
-- Workspace creation and editing show an independent **Авто-ревью** checkbox
-  immediately after **Релизный процесс**, with a separate help control.
-  `settings.autoReviewEnabled === true` injects the review policy into all
-  Workspace Stream contexts; absent or false leaves it out, independently of
-  release workflow. Settings updates that omit this field preserve its current
-  value. Generated instructions do not become authored Workspace rules.
-  The short Team Lead help describes delegation, not review forwarding.
+- Workspace creation and editing show independent release workflow and
+  auto-review switches. The Stream card shows effective release workflow as
+  read-only and supports directly enabled auto-review when its scope allows it.
+  The Workspace card sends only edited settings. The catalog merges those edits
+  into the current direct settings in the write transaction, so inherited
+  display values and changes from another window stay separate. Settings updates
+  that omit a direct flag preserve it. Built-in instructions
+  remain separate from authored Workspace rules.
 
 - Workspace and Stream cards use native click and double-click events without a
   click-delay timer. Double-click is accepted only for the original connected

@@ -282,6 +282,10 @@ export class ServerControlController {
     return this.preTurnInstructions.snapshot();
   }
 
+  async setHubGuideSection(params) {
+    return { sections: await this.preTurnInstructions.setGuideSection(params) };
+  }
+
   async updateGlobalPreTurnInstructions(params) {
     const document = await this.preTurnInstructions.updateGlobal(params?.content);
     return {
