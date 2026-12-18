@@ -22,6 +22,7 @@ import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { projectTaskSource, taskSourceProjection } from "./task-source-projection.mjs";
+import { composeDevTrees, devCommit, devResultEffects, devTree, removeDevResult, restoreDevResult } from "./task-dev-result.mjs";
 import { effectiveRebasedTaskBase, runManagedTaskRebase, taskRebaseRefPrefix } from "./managed-task-rebase.mjs";
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture, readRepeatedNativeTest } from "./native-release-merge.mjs";
 import { completedAgreedMainSyncTarget, readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
@@ -1838,7 +1839,7 @@ export class TaskGitWorkspaceService {
       return measureTaskOperation("test-dev-owned", () => operation(cutoverLease, () =>
         this.snapshotAndMergeOwned({ ...params, lease: cutoverLease, [ordinaryTestPreparation]: { snapshot, stage } })));
     });
-    if (params.expectedResultReferences?.length
+    if (params.expectedResultReferences?.length || params.deferredResult
         || await this.pendingNativeIntegrationOwned({ taskId, projectRoot: root, operationId, lease })) {
       // Prior result reuse and original recovery keep their exact owner path.
       return finish();
@@ -1866,6 +1867,7 @@ export class TaskGitWorkspaceService {
           );
         }
         await this.#importCustodySnapshotOwned(snapshot, reader);
+        if (params.requireFreshBase) await this.#assertCurrentIntegrateBase(snapshot, reader);
         const captured = await this.#prepareNativeIntegrationRecord(snapshot, dev, { operationId, lease: reader, proof });
         // Stop or restart before cutover keeps the original bound to its private stage.
         await lease.assertOwned();
@@ -1910,6 +1912,20 @@ export class TaskGitWorkspaceService {
         if (error !== staleOrdinaryTestStage) throw error;
         recordTaskOperationTiming("test-detached-stage-stale");
       }
+    }
+  }
+
+  async #assertCurrentIntegrateBase(snapshot, lease) {
+    const root = snapshot.repositoryRoot;
+    const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: root, lease });
+    const publication = await this.readPublication();
+    const baseline = publicationStateRepositories(publication ?? {}).find(entry => samePath(entry.root, root));
+    const localMain = await localMainCommit(root);
+    const published = baseline?.revision ?? localMain;
+    const currentBase = await projectTaskSource(git, published) ?? published;
+    if (![currentBase, published].includes(snapshot.baseCommit)) {
+      throw new TaskGitHistoryRejectedError(
+        `Task base ${snapshot.baseCommit} is behind published main ${published}. Run Task Rebase (hub_task_rebase), then repeat Integrate.`);
     }
   }
 
@@ -5754,7 +5770,8 @@ export class TaskGitWorkspaceService {
 
   async #mergeIntoDevOwned(snapshot, { lease, operationId = null, nativeAbsorptionInput = null,
     nativeAbsorptionHistory = null, expectedTaskRevision = null, validateAbsorption = null,
-    initialNativeTest = null, validateInitialNativeTest = null, ordinaryTestStage = null, validateOrdinaryTask = null }) {
+    initialNativeTest = null, validateInitialNativeTest = null, ordinaryTestStage = null, validateOrdinaryTask = null,
+    requireFreshBase = false }) {
     await requiredGuardLease(lease).assertOwned();
     await this.#assertNoProcessTreeGuard(snapshot.taskId);
     // Direct private Git callers also receive a stable content identity; public
@@ -5828,6 +5845,7 @@ export class TaskGitWorkspaceService {
       const sourceFence = async () => {
         await ownedLease.assertOwned();
         validateOrdinaryTask?.();
+        if (requireFreshBase) await this.#assertCurrentIntegrateBase(snapshot, ownedLease);
         if (record.nativeHistoryAuthority) {
           const proof = ordinaryTestStage?.proof;
           const historyAuthority = await this.#nativeHistoryAuthority(snapshot, dev, ownedLease,
@@ -5931,7 +5949,7 @@ export class TaskGitWorkspaceService {
       } catch (error) {
         throw Object.assign(new Error(`Native Integrate original Git effect requires readback: ${error.message}`), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
       }
-      return { integrated: true, alreadyIntegrated: record.before === record.target,
+      return { integrated: true, alreadyIntegrated: record.before === record.target, devBeforeCommit: record.before,
         nativeOperationId: operationId, dev: { ...dev, headCommit: record.target } };
     });
   }
@@ -5980,7 +5998,7 @@ export class TaskGitWorkspaceService {
     });
   }
 
-  async pendingWithdrawal({ projectRoot, taskId, operationId } = {}) {
+  async pendingWithdrawal({ projectRoot, taskId, operationId, includeRecord = false } = {}) {
     const repoRoot = await repositoryRoot(projectRoot);
     const record = await readFile(this.#withdrawalFile(repoRoot), "utf8").then(JSON.parse, (error) => {
       if (error.code === "ENOENT") return null;
@@ -5992,7 +6010,7 @@ export class TaskGitWorkspaceService {
         || !samePath(record.repositoryRoot, repoRoot)) {
       throw new Error("Task withdrawal recovery identity does not match");
     }
-    return true;
+    return includeRecord ? record : true;
   }
 
   async #assertTaskReleaseWait(taskId, repoRoot, { allowIntegratedDependency = false } = {}) {
@@ -6019,9 +6037,120 @@ export class TaskGitWorkspaceService {
     }
   }
 
+  async #resolveDevResultConflict({ taskId, repositoryRoot: repoRoot, lease, base, head, incoming, tree, conflicts }) {
+    const identity = { base, head, incoming, tree, conflicts };
+    const stage = path.join(this.dataDir, "dev-result-resolutions", taskRepositoryKey(repoRoot), taskId,
+      taskGitIdentityHash(identity));
+    const checkout = path.join(stage, "checkout");
+    const file = path.join(stage, "resolution.json");
+    await assertPlainIsolationPath(stage);
+    const gitAt = (cwd, args, options = {}) => this.#runOwned(args, {
+      ...options, cwd, lease, guardRepositoryRoot: repoRoot,
+    });
+    const git = (args, options) => gitAt(repoRoot, args, options);
+    const pending = () => Object.assign(new Error(
+      `Resolve the Git conflicts in ${checkout}, stage the resolved paths and commit the merge, then repeat the Task operation.`,
+    ), { code: "TASK_DEV_RESULT_CONFLICT", conflicts, nativeConflictRoot: checkout });
+    let record = await readFile(file, "utf8").then(JSON.parse, error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!record) {
+      await mkdir(stage, { recursive: true });
+      const ancestor = await devCommit(git, await devTree(git, base), [], "Task operation conflict base");
+      record = { identity,
+        ours: await devCommit(git, await devTree(git, head), [ancestor], "Current dev tree"),
+        theirs: await devCommit(git, await devTree(git, incoming), [ancestor], "Task effect tree") };
+      await writeSelectedRecord(file, record);
+    }
+    if (JSON.stringify(identity) !== JSON.stringify(record.identity)) throw new Error("Dev resolution identity changed");
+    const exists = await lstat(checkout).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+    if (!exists) await git(["worktree", "add", "--detach", checkout, record.ours]);
+    const local = (args, options) => gitAt(checkout, args, options);
+    if (!samePath(await worktreeRoot(checkout), checkout)
+        || !samePath(await repositoryRoot(checkout), repoRoot)) {
+      throw new Error("Dev resolution checkout ownership changed");
+    }
+    const commit = await local(["rev-parse", "HEAD"]);
+    const mergeHead = await gitMaybe(["rev-parse", "--verify", "MERGE_HEAD"], { cwd: checkout });
+    const dirty = await local(["status", "--porcelain", "--untracked-files=all", "-z"], { rawOutput: true });
+    if (commit === record.ours) {
+      if (!mergeHead && !String(dirty)) {
+        await local(["-c", "user.name=Agent Hub", "-c", "user.email=agent-hub@local.invalid",
+          "merge", "--no-commit", "--no-ff", "--no-edit", record.theirs], { acceptableExitCodes: [1] });
+      }
+      throw pending();
+    }
+    if (mergeHead || String(dirty)) throw pending();
+    const ancestry = await local(["rev-list", "--parents", "-n", "1", commit]);
+    if (ancestry !== `${commit} ${record.ours} ${record.theirs}`) throw new Error("Dev resolution must commit the captured merge");
+    const changed = String(await local(["diff-tree", "-r", "--no-renames", "--name-only", "-z",
+      tree, commit], { rawOutput: true })).split("\0").filter(Boolean);
+    if (changed.some(file => !conflicts.includes(file))) {
+      throw new Error("Dev resolution changed automatically merged paths");
+    }
+    return devTree(local, commit);
+  }
+
+  async acceptDevResultOwned({ taskId, projectRoot, reference, results, lease }, commitWorkflow) {
+    const root = await repositoryRoot(projectRoot);
+    return this.#withClearDevLock(root, lease, async owner => {
+      const git = (args, options) => this.#runOwned(args, { ...options, cwd: root, lease: owner });
+      const head = await git(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`]);
+      const main = await localMainCommit(root);
+      if (await git(["merge-base", reference.resultCommit, head]) !== reference.resultCommit
+          || results.at(-1)?.resultCommit !== reference.resultCommit) {
+        throw new Error("Accept requires the current exact Integrate result in dev");
+      }
+      const effects = await devResultEffects(git, { head, main, results });
+      const latest = effects.at(-1);
+      const tree = await devTree(git, head);
+      if ((!latest && await git(["merge-base", reference.resultCommit, main]) !== reference.resultCommit)
+          || latest && await composeDevTrees(git, {
+            base: await removeDevResult(git, { head: latest.after, effects }), head, incoming: latest.after,
+          }) !== tree) {
+        throw new Error("The tested integration is no longer represented in dev");
+      }
+      await owner.assertOwned();
+      if (await git(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`]) !== head) {
+        throw new Error("dev changed before recording Accept");
+      }
+      return commitWorkflow({ taskId, resultCommit: reference.resultCommit, integrationOperationId: results.at(-1).operationId,
+        repositoryRoot: root, devCommit: head, devTree: tree }, owner);
+    });
+  }
+
+  async withDevReleaseOwned(projectRoot, operation) {
+    const root = await repositoryRoot(projectRoot);
+    if (!samePath(root, projectRoot)) throw new Error("Dev release requires the registered primary root");
+    return this.#withClearDevLock(root, null, async lease => {
+      const dev = await this.inspectForwardPreparationDevOwned(root, { lease });
+      return operation({ root, dev, assertOwned: () => lease.assertOwned(),
+        gitAt: (cwd, args, options) => this.#runOwned(args, { ...options, cwd, lease, guardRepositoryRoot: root }),
+      });
+    });
+  }
+
+  async restoreDeferredResultOwned({ deferred, commitWorkflow, readWorkflowOutcome, ...input }) {
+    const pending = await this.pendingWithdrawal({ ...input, includeRecord: true });
+    const snapshot = pending?.sourceSnapshot ?? await this.snapshotOwned({ ...input, [ordinaryTestSnapshot]: true });
+    const root = snapshot.repositoryRoot;
+    return this.#withClearDevLock(root, input.lease, async lease => {
+      await this.#importCustodySnapshotOwned(snapshot, lease);
+      if (input.requireFreshBase) await this.#assertCurrentIntegrateBase(snapshot, lease);
+      return this.withdrawResultOwned({ ...input, projectRoot: root, resultCommit: snapshot.headCommit, lease,
+        devResult: { snapshot, deferred }, readWorkflowOutcome,
+        commitWorkflow: proof => commitWorkflow(snapshot, proof),
+      });
+    });
+  }
+
   async withdrawResultOwned({
     taskId, taskNumber = null, projectRoot, resultCommit, operationId, lease,
-    tasks = [], blockedBy = null, commitWorkflow, readWorkflowOutcome,
+    tasks = [], blockedBy = null, commitWorkflow, readWorkflowOutcome, devResult = null,
   } = {}) {
     const id = normalizedTaskId(taskId);
     const result = exactCommitId(resultCommit, "withdrawn Task result");
@@ -6054,14 +6183,41 @@ export class TaskGitWorkspaceService {
         if (!intent) {
           const dev = await this.#prepareDevOwned(repoRoot, repoRoot, ownedLease);
           const branch = taskBranchName(id, repoRoot, taskNumber);
-          const evidence = await this.releaseEvidence({ taskId: id, taskNumber, projectRoot: repoRoot, branch, resultCommit: result });
+          const evidence = devResult ? null
+            : await this.releaseEvidence({ taskId: id, taskNumber, projectRoot: repoRoot, branch, resultCommit: result });
           const isAncestor = async (a, b) => await gitMaybe(["merge-base", "--is-ancestor", a, b], { cwd: repoRoot }) !== null;
-          if (!await isAncestor(result, dev.headCommit)) throw new Error("Withdrawn Task result is not present in current dev");
+          if (!devResult?.snapshot && !await isAncestor(result, dev.headCommit)) {
+            throw new Error("Withdrawn Task result is not present in current dev");
+          }
           const published = await isAncestor(result, dev.mainCommit);
           const removed = [];
           const retained = [];
           let candidate = dev.mainCommit;
-          if (published) candidate = dev.headCommit;
+          if (devResult) {
+            const git = (args, options) => this.#runOwned(args, { ...options, cwd: repoRoot, lease: ownedLease });
+            const resolveConflict = input => this.#resolveDevResultConflict({
+              ...input, taskId: id, repositoryRoot: repoRoot, lease: ownedLease,
+            });
+            if (devResult.snapshot) {
+              const { snapshot, deferred } = devResult;
+              if (!samePath(snapshot.repositoryRoot, repoRoot) || snapshot.headCommit !== result
+                  || await git(["merge-base", deferred.afterDevCommit, dev.headCommit]) !== deferred.afterDevCommit) {
+                throw new Error("The deferred result or its current dev ancestry changed");
+              }
+              const prior = await taskSourceProjection(git, deferred.baseCommit, deferred.resultCommit);
+              const next = await taskSourceProjection(git, snapshot.baseCommit, result);
+              const tree = await restoreDevResult(git, { head: dev.headCommit,
+                deferred: { ...deferred, baseCommit: prior?.base ?? deferred.baseCommit }, resultCommit: result,
+                sourceBase: next?.base ?? snapshot.baseCommit, resolveConflict });
+              candidate = await devCommit(git, tree, [dev.headCommit, result], `Integrate deferred Task ${taskNumber ?? id}`);
+            } else {
+              if (published) throw new Error("A published Task result cannot be deferred");
+              const effects = await devResultEffects(git, { head: dev.headCommit, main: dev.mainCommit, results: devResult.results });
+              const tree = await removeDevResult(git, { head: dev.headCommit, effects, resolveConflict });
+              candidate = await devCommit(git, tree, [dev.headCommit], `Defer Task ${taskNumber ?? id}`);
+              removed.push(...effects.map(effect => effect.after));
+            }
+          } else if (published) candidate = dev.headCommit;
           else {
             const lineage = new Set(String(await this.#runOwned([
               "rev-list", "--first-parent", "--max-count=4097", result, `^${evidence.baseCommit}`, `^${dev.mainCommit}`,
@@ -6139,10 +6295,15 @@ export class TaskGitWorkspaceService {
             version: 1, operationId: operation, taskId: id, resultCommit: result, repositoryRoot: repoRoot,
             devRoot: dev.projectRoot, beforeDevCommit: dev.headCommit, afterDevCommit: candidate,
             waitRef, oldWait, newWait,
+            ...(devResult?.snapshot ? { sourceSnapshot: devResult.snapshot } : {}),
             evidence: {
-              outcome: published ? "already_published" : "withdrawn", taskId: id, resultCommit: result,
+              outcome: devResult?.snapshot ? "reintegrated" : published ? "already_published" : "withdrawn", taskId: id, resultCommit: result,
               beforeDevCommit: dev.headCommit, afterDevCommit: candidate,
               removedIntegrations: removed, retainedIntegrations: retained,
+              ...(devResult ? { baseCommit: devResult.snapshot?.baseCommit ?? devResult.results.at(-1).baseCommit,
+                beforeDevTree: await devTree(args => this.#runOwned(args, { cwd: repoRoot, lease: ownedLease }), dev.headCommit),
+                afterDevTree: await devTree(args => this.#runOwned(args, { cwd: repoRoot, lease: ownedLease }), candidate),
+              } : {}),
               ...(waiting ? { blockedBy: waiting } : {}),
             },
           };
@@ -6157,6 +6318,18 @@ export class TaskGitWorkspaceService {
             await rename(temporary, file);
           } finally { await unlink(temporary).catch((error) => { if (error.code !== "ENOENT") throw error; }); }
         }
+        const gitAtDev = (args, options) => this.#runOwned(args, { ...options, cwd: intent.devRoot, lease: ownedLease });
+        const moveCheckout = async commit => {
+          if (await gitAtDev(["rev-parse", "HEAD^{commit}"]) !== commit) {
+            await gitAtDev(["checkout", "--detach", "--no-overwrite-ignore", commit]);
+          }
+        };
+        const finishCheckout = async commit => {
+          if (intent.evidence.beforeDevTree) {
+            await moveCheckout(commit);
+            await gitAtDev(["symbolic-ref", "HEAD", `refs/heads/${this.devBranch}`]);
+          } else await gitAtDev(["reset", "--hard", commit]);
+        };
         const exchange = async (reverse = false) => {
           const from = reverse ? intent.afterDevCommit : intent.beforeDevCommit;
           const to = reverse ? intent.beforeDevCommit : intent.afterDevCommit;
@@ -6166,27 +6339,46 @@ export class TaskGitWorkspaceService {
           if (oldWait !== newWait) commands.push(newWait
             ? `update ${intent.waitRef} ${newWait} ${oldWait || "0".repeat(40)}`
             : `delete ${intent.waitRef} ${oldWait}`);
+          if (intent.evidence.beforeDevTree) await moveCheckout(to);
           await this.#runOwned(["update-ref", "--stdin"], {
             cwd: repoRoot, lease: ownedLease, input: `start\n${commands.join("\n")}\nprepare\ncommit\n`,
           });
-          await this.#runOwned(["reset", "--hard", to], { cwd: intent.devRoot, lease: ownedLease });
+          await finishCheckout(to);
         };
         const current = await this.#runOwned(["rev-parse", `refs/heads/${this.devBranch}^{commit}`], { cwd: repoRoot, lease: ownedLease });
         const currentWait = await gitMaybe(["rev-parse", "--verify", intent.waitRef], { cwd: repoRoot });
         const before = current === intent.beforeDevCommit && currentWait === intent.oldWait;
         const after = current === intent.afterDevCommit && currentWait === intent.newWait;
         if (!before && !after) throw new Error("dev or release wait moved outside the pending withdrawal");
+        if (intent.evidence.beforeDevTree) {
+          const index = await gitAtDev(["write-tree"]);
+          const headRef = await gitAtDev(["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] });
+          const head = await gitAtDev(["rev-parse", "HEAD^{commit}"]);
+          if ((headRef && headRef !== `refs/heads/${this.devBranch}`)
+              || ![intent.beforeDevCommit, intent.afterDevCommit].includes(head)
+              || ![intent.evidence.beforeDevTree, intent.evidence.afterDevTree].includes(index)
+              || await gitAtDev(["diff-files", "--name-only"]) || await gitAtDev(["ls-files", "--others", "--exclude-standard"])) {
+            throw new Error("Managed dev was edited during the Task operation; its changes have been preserved");
+          }
+          if (await devTree(gitAtDev, intent.afterDevCommit) !== intent.evidence.afterDevTree
+              || await devTree(gitAtDev, intent.beforeDevCommit) !== intent.evidence.beforeDevTree) {
+            throw new Error("Pending dev operation tree proof changed");
+          }
+        }
         const prior = await readWorkflowOutcome();
         if (prior?.status === "committed") {
           if (!after) throw new Error("Committed withdrawal does not match dev");
-          await this.#runOwned(["reset", "--hard", intent.afterDevCommit], { cwd: intent.devRoot, lease: ownedLease });
+          await finishCheckout(intent.afterDevCommit);
           await unlink(file);
           return { workflow: prior.result, withdrawal: intent.evidence };
         }
         if (prior?.status !== "not_committed") throw new Error("Task withdrawal lifecycle outcome is unknown");
         try {
           if (!after) await exchange();
-          else await this.#runOwned(["reset", "--hard", intent.afterDevCommit], { cwd: intent.devRoot, lease: ownedLease });
+          else await finishCheckout(intent.afterDevCommit);
+          if (intent.evidence.afterDevTree && await gitAtDev(["write-tree"]) !== intent.evidence.afterDevTree) {
+            throw new Error("Dev operation installed a different tree");
+          }
           await ownedLease.assertOwned();
           const workflow = await commitWorkflow(intent.evidence);
           await ownedLease.assertOwned();
@@ -6203,6 +6395,7 @@ export class TaskGitWorkspaceService {
             const head = await this.#runOwned(["rev-parse", `refs/heads/${this.devBranch}^{commit}`], { cwd: repoRoot, lease: ownedLease });
             if (head === intent.afterDevCommit) await exchange(true);
             else if (head !== intent.beforeDevCommit) throw new Error("Task withdrawal rollback found an unrelated dev revision", { cause: error });
+            else if (intent.evidence.beforeDevTree) await finishCheckout(intent.beforeDevCommit);
             await unlink(file);
           }
           throw error;
@@ -6301,7 +6494,7 @@ export class TaskGitWorkspaceService {
       nativeAbsorptionHistory: params.nativeAbsorptionHistory,
       initialNativeTest: params.initialNativeTest, validateInitialNativeTest: params.validateInitialNativeTest,
       validateAbsorption: params.validateAbsorption, ordinaryTestStage: prepared?.stage,
-      validateOrdinaryTask: params.validateOrdinaryTask });
+      validateOrdinaryTask: params.validateOrdinaryTask, requireFreshBase: params.requireFreshBase });
     if (integration.integrated) {
       await params.lease.assertOwned();
       await this.#withClearDevLock(snapshot.repositoryRoot, params.lease, (ownedLease) => (
@@ -8292,6 +8485,12 @@ export class TaskGitWorkspaceService {
         delivery = await withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(root)}`)],
           releaseLease => this.#readManualDeliveryForOperation(root, input, sourceCommits, combinedLease(lease, releaseLease), operationProofs),
           { signal: taskOperationExecution()?.signal });
+      }
+      const releaseSource = delivery.publishedRepository?.devReleaseSource;
+      if (releaseSource && task.id !== releaseSource.releaseTaskId
+          && (releaseSource.workspaceId !== task.workspaceId
+            || !releaseSource.tasks.some(item => item.taskId === task.id && results.includes(item.resultCommit)))) {
+        throw Error("The current Task result is outside the pinned dev release");
       }
       deliveries.push({ repositoryRoot: root, delivery, ...(!references.length ? { sourceKind: "owned-managed-source-without-test-ref" } : {}) });
     }

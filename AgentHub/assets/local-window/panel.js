@@ -13,7 +13,7 @@ const phases = {
 };
 const actions = { "restart-now": "Перезапуск", "stop-now": "Остановка Hub", "launch-branch": "Запуск ветки",
   "launch-branch-after-turns": "Запуск ветки после ходов", reconcile: "Проверка результата" };
-const branchOrder = ["origin/main", "main", "PreRelease", "dev"];
+const branchOrder = ["origin/main", "main", "dev"];
 const branchCollator = new Intl.Collator("en", { numeric: true });
 const settled = new Set(["ready", "stopped", "failed", "superseded", "interrupted"]);
 const branchList = byId("branch");
@@ -120,13 +120,6 @@ function render() {
   byId("launch").disabled = !canLaunch || !chosen;
   byId("launch-after-turns").disabled = !canLaunch || !chosen || status.state === "running";
   byId("selection").textContent = chosen ? chosen.commit : "";
-  let preparedMessage = "";
-  if (chosen?.kind === "manual-pre-release" && chosen.preparedCommit !== chosen.commit) {
-    preparedMessage = chosen.preparedCommit
-      ? "Подготовленный канал указывает на " + chosen.preparedCommit.slice(0, 12) + ". Будет запущен выбранный коммит, указанный выше."
-      : "Для этого коммита нет подготовленной контрольной точки. Будет запущен коммит, указанный выше.";
-  }
-  showMessage("prerelease-notice", preparedMessage);
   showMessage("branch-warning", branchWarning);
   byId("branches").disabled = loadingBranches;
   branchList.disabled = loadingBranches || !branches.length;

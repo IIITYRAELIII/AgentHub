@@ -1,0 +1,23 @@
+# ADR-HUB-751 — Build from pinned dev and defer Task effects
+
+The tested integration can contain edits introduced by the actual dev
+conflict resolution. Preparing another branch by merging Task heads can lose
+those edits. Release preparation now starts from a pinned dev commit and exact
+tree. The receipt belongs to the release Task and records the included Test
+and Await results at the pin. The build remains independent of the preparation
+checkout and later integrations.
+
+Accept reads the verified dev result under the existing Task and repository
+ownership, and persists the acceptance with the status change. Defer uses
+the inverse of each retained before/after integration pair. It appends the
+resulting tree so commits, receipts and the histories of other Tasks remain
+reachable. Restoring a Defer reapplies its effective change before applying
+the new source correction. Review of a conflict resolution is bound to the
+captured Git inputs and cannot alter paths Git composed automatically.
+
+Legacy ref retirement is an explicit activation action. Preview uses the
+exact old commit, dev commit, current Await results and merged tree. A unique
+legacy change stays in its existing branch until it is represented in dev.
+Successful activation retains the old head at a historical archive ref.
+Old checkouts, evidence and publication identities keep their original paths
+and IDs. The preview and activation have no installation or publication effect.

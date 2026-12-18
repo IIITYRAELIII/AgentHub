@@ -44,6 +44,47 @@ export function releaseBuildWorktree(layout, commit) {
   };
 }
 
+export function devReleaseWorktrees(dataDir, primaryRoot, releaseTaskId, commit = null) {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(releaseTaskId ?? "")) {
+    throw new Error("Dev release requires the exact release Task ID");
+  }
+  const directory = path.join(dataDir, "release-repositories", taskRepositoryKey(primaryRoot), "dev-releases", releaseTaskId);
+  const ref = `refs/agent-hub/dev-releases/${releaseTaskId}`;
+  const reason = `Agent Hub dev release ${releaseTaskId}`;
+  return {
+    directory, reason,
+    sourceRoot: path.join(directory, "repository"),
+    receiptFile: path.join(directory, "source.json"),
+    releaseRef: `refs/heads/hub-release/${releaseTaskId}`,
+    sourceRef: `${ref}/source`,
+    ...(commit ? { build: { root: path.join(directory, "builds", commit),
+      ref: `${ref}/builds/${commit}`, reason: `${reason} build ${commit}` } } : {}),
+  };
+}
+
+export async function readPinnedDevBuild({ dataDir, primaryRoot, revision, gitAt }) {
+  const git = (args, options) => gitAt(primaryRoot, args, options);
+  const refs = await git(["for-each-ref", "--format=%(objectname) %(refname)", "refs/agent-hub/dev-releases"]);
+  const matches = refs.split(/\r?\n/u).flatMap(line => {
+    const [oid, ref] = line.split(" ");
+    const match = /^refs\/agent-hub\/dev-releases\/([^/]+)\/builds\/([a-f0-9]{40})$/u.exec(ref ?? "");
+    return oid === revision && match?.[2] === revision ? [match[1]] : [];
+  });
+  if (!matches.length) return null;
+  if (matches.length !== 1) throw new Error("Dev build revision is bound to more than one release Task");
+  const layout = devReleaseWorktrees(dataDir, primaryRoot, matches[0], revision);
+  const receipt = await readReleaseWorktreeRecord(layout.receiptFile);
+  const { source } = receipt ?? {};
+  if (!source || migrationDigest(source) !== receipt.digest || source.releaseTaskId !== matches[0]
+      || !sameReleasePath(source.projectRoot, primaryRoot)
+      || await git(["rev-parse", `${layout.sourceRef}^{commit}`]) !== source.commit
+      || await git(["rev-parse", `${source.commit}^{tree}`]) !== source.tree
+      || await git(["merge-base", source.commit, revision]) !== source.commit) {
+    throw new Error("Dev build source receipt changed");
+  }
+  return { ...layout, ...receipt, commonDir: await git(["rev-parse", "--path-format=absolute", "--git-common-dir"]) };
+}
+
 export async function activeReleaseWorktree(dataDir, primaryRoot) {
   const managedRoot = path.join(dataDir, "release-repositories");
   const layout = sharedReleaseLayout(path.join(managedRoot, taskRepositoryKey(primaryRoot)));

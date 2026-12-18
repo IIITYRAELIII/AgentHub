@@ -1,6 +1,49 @@
 # REL-001 — Task Git integration
 
-## Shared Git PreRelease (ADR-HUB-592)
+## Dev-based releases (ADR-HUB-751)
+
+The current release source is the exact integrated dev tree. An ordinary
+Accept authenticates the Task's committed Integrate and verifies its effect in
+the current dev tree. The owner records the tested result and dev identity
+with the Await CAS. Accept leaves Git refs and worktrees unchanged.
+
+An ordinary Defer reverses the Task's unpublished Integrate effects in reverse
+order. Each effect is the change between the actual dev parent and integrated
+dev tree, including manual resolutions. The owner applies the inverse to the
+current tree using a three-way merge. The Git commit preserves dev ancestry
+and later work. Conflicts use a separate resolution checkout bound to those
+exact inputs. No intermediate tree changes dev or Task status. The Task
+operation publishes the verified tree before committing Blocked and retains
+the Task branch, prior result and original receipts. A matching original may
+reconcile its own Git intent after an interrupted effect. Manual status
+continues to change only the displayed status.
+
+Integrate from In Progress or Blocked checks the base against recorded
+published main, including its source-only projection. A stale base is an
+actionable Rebase refusal. Test-to-Test Integrate may update a correction.
+Integrate after Defer restores the effective dev change and applies the
+Task correction. Reachability of the original Task commit does not prove its
+effect is present after a Defer.
+
+The release Task pins the complete dev commit and tree, including the Test
+and Await results in that snapshot. Its native linked checklist identifies
+the included Tasks. A release preparation checkout starts at the pinned
+commit. Each build owns a separate detached checkout and retained ref at
+the exact candidate SHA and tree. The pinned source and build survive later
+dev work. The existing installer, installed verification, main publication
+and Task completion boundaries still apply.
+
+The legacy branch retirement compares current Await results, available Git
+objects and the whole effective tree against dev. A conflicting merge or a
+clean merge that would change the dev tree requires proof that the unique work
+has been carried into dev before retirement. The old branch head is retained
+under its own archival ref before losing reachability. Existing receipts,
+historical checkout paths and archived build identities remain readable.
+
+## Historical shared Git PreRelease (ADR-HUB-592)
+
+The following protocol describes the original evidence retained for releases
+and Accept operations before the Dev-based workflow.
 
 The Release Manager can preview and confirm a one-time migration of the actual
 standalone PreRelease. The preview binds the request, registered repository,

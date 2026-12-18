@@ -103,6 +103,90 @@ async function fixture(t, { recordTiming = () => {}, maintenance = false, isolat
   return { root, primary, origin, databaseFile, catalogStore, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces, releasePlanner, releasePreflight, lifecycle, testedTask, workspace, publication, environment };
 }
 
+test("dev workflow accepts without editing Git and defers the effective result across repeated Integrate", async t => {
+  const f = await fixture(t);
+  const a = await f.testedTask("First", "a.txt", "first\n");
+  const b = await f.testedTask("Later", "b.txt", "later\n");
+  const worktree = (await f.taskGitWorkspaces.describe(a.id))[0].projectRoot;
+  await writeFile(path.join(worktree, "a.txt"), "second\n");
+  const status = (task, value, suffix) => f.lifecycle.updateWorkflowStatus({
+    taskId: task.id, status: value, operationId: `${task.id}-${suffix}`,
+  });
+  const corrected = await status(a, "testing", "correction");
+  const sourceCommit = corrected.task.gitReferences[0].resultCommit;
+  const refs = await git(f.primary, "show-ref");
+  const accepted = await status(a, "awaiting_implementation", "accept");
+  assert.equal(accepted.task.workflowStatus, "awaiting_implementation");
+  assert.equal(accepted.devAcceptance.resultCommit, sourceCommit);
+  assert.equal(await git(f.primary, "show-ref"), refs);
+
+  const deferred = await status(a, "blocked", "defer");
+  assert.equal(deferred.task.workflowStatus, "blocked");
+  assert.equal(deferred.gitWithdrawal.removedIntegrations.length, 2);
+  assert.equal(await git(f.primary, "rev-parse", "dev^{tree}"), deferred.gitWithdrawal.afterDevTree);
+  assert.equal(await git(worktree, "rev-parse", "HEAD"), sourceCommit);
+  assert.equal(await git(f.primary, "ls-tree", "dev", "a.txt"), "");
+  assert.equal(await git(f.primary, "show", "dev:b.txt"), "later");
+  await git(f.primary, "merge-base", "--is-ancestor", sourceCommit, "dev");
+  assert.equal(f.store.lifecycleOutcome(`${a.id}-defer`).result.evidence.devWithdrawal.afterDevCommit,
+    deferred.gitWithdrawal.afterDevCommit);
+
+  const restored = await status(a, "testing", "restore");
+  assert.equal(restored.task.workflowStatus, "testing");
+  assert.equal(restored.task.gitReferences[0].resultCommit, sourceCommit);
+  assert.equal(await git(f.primary, "show", "dev:a.txt"), "second");
+  assert.equal(await git(f.primary, "show", "dev:b.txt"), "later");
+  assert.equal(f.store.task(b.id).workflowStatus, "testing");
+  assert.equal((await status(a, "blocked", "second-defer")).gitWithdrawal.removedIntegrations.length, 1);
+  assert.equal(await git(f.primary, "ls-tree", "dev", "a.txt"), "");
+});
+
+test("dev Defer conflict leaves dev and Test intact and retries a committed Git resolution", async t => {
+  const f = await fixture(t);
+  const task = await f.testedTask("Deferred edit", "app.txt", "first\n");
+  const dev = await f.taskGitWorkspaces.readDev(f.primary);
+  await writeFile(path.join(dev.projectRoot, "app.txt"), "edited afterwards\n");
+  await commit(dev.projectRoot, "later edit");
+  const before = await git(f.primary, "rev-parse", "dev");
+  const defer = request => f.lifecycle.updateWorkflowStatus({
+    taskId: task.id, status: "blocked", operationId: request,
+  });
+  let resolution;
+  await assert.rejects(defer("defer-conflict"), error => {
+    resolution = error.nativeConflictRoot;
+    return error.code === "TASK_DEV_RESULT_CONFLICT" && !!resolution;
+  });
+  assert.equal(await git(f.primary, "rev-parse", "dev"), before);
+  assert.equal(f.store.task(task.id).workflowStatus, "testing");
+  await writeFile(path.join(resolution, "app.txt"), "later work without the deferred edit\n");
+  await commit(resolution, "resolve removal");
+  assert.equal((await defer("resolved-defer")).task.workflowStatus, "blocked");
+  assert.equal(await git(f.primary, "show", "dev:app.txt"), "later work without the deferred edit");
+});
+
+test("release pins Test and Await results and builds their exact dev tree after dev advances", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const accepted = await f.testedTask("Accepted", "accepted.txt", "accepted\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: accepted.id, status: "awaiting_implementation", operationId: "accept-pinned" });
+  const tested = await f.testedTask("Test only", "tested.txt", "tested\n");
+  const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
+  const task = { ...release, checklist: [{ linkedTaskId: accepted.id }, { linkedTaskId: tested.id }] };
+  const input = { projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id,
+    readReleaseTask: () => task, readReleaseTasks: id => f.store.releaseTasksSnapshot(id) };
+  const pinned = await f.releaseGitWorkspaces.pinDevRelease(input);
+  assert.deepEqual(new Set(pinned.source.tasks.map(item => item.taskId)), new Set([accepted.id, tested.id]));
+  await f.testedTask("Later", "later.txt", "later\n");
+  await writeFile(path.join(pinned.releaseRoot, "CHANGELOG.md"), "release notes\n");
+  await commit(pinned.releaseRoot, "release notes");
+  const buildInput = { ...input, commit: await git(pinned.releaseRoot, "rev-parse", "HEAD"),
+    tree: await git(pinned.releaseRoot, "rev-parse", "HEAD^{tree}") };
+  const build = await f.releaseGitWorkspaces.pinDevRelease(buildInput);
+  assert.equal(await git(build.releaseRoot, "rev-parse", "HEAD^{tree}"), buildInput.tree);
+  assert.equal(await git(build.releaseRoot, "ls-tree", "HEAD", "later.txt"), "");
+  assert.equal(await git(f.primary, "show", "dev:later.txt"), "later");
+  assert.deepEqual(await f.releaseGitWorkspaces.pinDevRelease(buildInput), build);
+});
+
 // A successful Await already carries its prepared candidate: the accepted
 // result is composed into PreRelease before the lifecycle CAS.
 async function acceptAndPrepare(fixture, task, operationId) {

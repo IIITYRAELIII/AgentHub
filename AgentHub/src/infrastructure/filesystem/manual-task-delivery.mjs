@@ -10,7 +10,7 @@ import { RUNTIME_HOST_SOURCE_INPUTS, runtimeHostSourceHash } from "../process/ru
 import { callDesktopControl, readDesktopControlEndpoint } from "../process/desktop-control.mjs";
 import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 import { parseGitHubRemote } from "../persistence/github-publication-baseline.mjs";
-import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, releaseBuildWorktree,
+import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, readPinnedDevBuild, releaseBuildWorktree,
   sameReleasePath } from "./release-worktree.mjs";
 
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -19,10 +19,13 @@ const sha = value => createHash("sha256").update(value).digest("hex");
 // The primary remains the registered Task/dev repository and is read-only here.
 export async function readManualPublishedRepository({ dataDir, repositoryRoot, revision, gitAt, verifyOrigin = true }) {
   const primaryRoot = path.resolve(repositoryRoot);
-  const active = await activeReleaseWorktree(dataDir, primaryRoot);
-  if (active) {
-    const owner = await assertSharedReleaseWorktree(active, gitAt);
-    const build = releaseBuildWorktree(active, revision);
+  const pinnedDev = await readPinnedDevBuild({ dataDir, primaryRoot, revision, gitAt });
+  const active = pinnedDev ? null : await activeReleaseWorktree(dataDir, primaryRoot);
+  if (pinnedDev || active) {
+    const owner = pinnedDev
+      ? { primaryGitCommonDir: pinnedDev.commonDir, markerFile: pinnedDev.receiptFile }
+      : await assertSharedReleaseWorktree(active, gitAt);
+    const build = pinnedDev?.build ?? releaseBuildWorktree(active, revision);
     const gitDir = await assertOwnedLinkedCheckout({ root: build.root, primaryRoot,
       commonDir: owner.primaryGitCommonDir, reason: build.reason, gitAt });
     const git = (args, options) => gitAt(build.root, args, options);
@@ -42,7 +45,7 @@ export async function readManualPublishedRepository({ dataDir, repositoryRoot, r
     }
     return { root: build.root, primaryRoot, primaryMain: main, revision, sharedGitCommonDir: owner.primaryGitCommonDir,
       gitDir, retainedRef: build.ref, markerSha256: sha(await readFile(owner.markerFile)),
-      originIdentitySha256: sha(originUrl) };
+      originIdentitySha256: sha(originUrl), ...(pinnedDev ? { devReleaseSource: pinnedDev.source } : {}) };
   }
   const managedRoot = path.join(dataDir, "release-repositories");
   const root = path.join(managedRoot, taskRepositoryKey(primaryRoot), "repository");

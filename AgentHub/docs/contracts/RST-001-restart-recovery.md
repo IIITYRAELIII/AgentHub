@@ -89,11 +89,9 @@ original outcome before admitting the next command. Interrupted turns and durabl
 the existing recovery semantics. Ordinary restart keeps its drain policy.
 Branch preparation uses the selected connected Git reference and exact commit,
 a detached source checkout, and the pinned external builder. Preparation
-precedes retirement. Manual PreRelease shows the existing managed branch and
-its exact commit even when the prepared checkpoint is missing or names another
-commit. The panel explains the difference and leaves the checkpoint intact.
-A local launch uses the selected ref and commit. The displayed checkpoint
-does not validate the candidate for publication. A selected branch is recorded in the
+precedes retirement. The panel lists the current connected development and
+publication branches. Archived preparation refs and release-owned working
+branches remain under their release owners. A selected branch is recorded in the
 verified runtime manifest closure and kept through normal restart.
 Existing installation ownership publishes the candidate.
 For a package declaring an essential runtime dependency, the recipient and

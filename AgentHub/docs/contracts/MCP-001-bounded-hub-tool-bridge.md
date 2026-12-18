@@ -301,11 +301,13 @@ ID, raw receipt replacement or transfer of a separate claim's UNKNOWN occurs.
 
 ## Native Git Task integration (ADR-HUB-463)
 
-The public Task claim/Integrate/Accept/conflict/return/cleanup and original-operation
+The public Task claim/Integrate/Accept/Defer/conflict/return/cleanup and original-operation
 readback remain. Their Task-only owners retain current selected content, native
-Git history, source/custody/actor/revision bindings and CAS. Accept prepares the
-prospective PreRelease before committing acceptance. A failed or partial
-composition cannot advance the Task or replace the last accepted candidate.
+Git history, source/custody/actor/revision bindings and CAS. Ordinary
+`hub_task_status_update` with `awaiting_implementation` accepts the exact
+tested dev result. Ordinary `blocked` defers an integrated result from dev.
+The Desktop Defer action uses the same operation owner. Failed compositions
+preserve the prior Task state and dev. The manual mode changes display status.
 No release operation, release API, worker or automatic finalization is present.
 See REL-001 for exact Task integration and historical read-only proof boundaries.
 

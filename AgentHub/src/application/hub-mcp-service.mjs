@@ -863,7 +863,7 @@ export class HubMcpService {
         operation_request_id: { type: "string", description: "Original rebase request ID for read, continue or cancel." },
         expected_arguments_hash: { type: "string", description: "Original rebase arguments hash for read, continue or cancel." },
       }, ["task_id", "expected_task_revision", "action"]),
-      tool("hub_task_status_update", "Change Task workflow status. Use status_mode=manual only for an explicit user instruction to set the status without Git or release effects. With the mode omitted, Integrate, Accept and verified Done use their existing Git and release evidence.", {
+      tool("hub_task_status_update", "Change Task workflow status. With the mode omitted, testing integrates into dev, awaiting_implementation accepts the exact tested dev result, and blocked defers an integrated result from dev. Use status_mode=manual to set the display status without Git or workflow effects.", {
         task_id: { type: "string" },
         status_mode: { type: "string", enum: ["manual"], description: "Explicit user-selected workflow status. Cannot be combined with integration or delivery evidence." },
         manual_delivery: { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], description: "Confirmed manual release identity for Done with exact Task/status CAS; does not create an Integrate reference.", properties: {

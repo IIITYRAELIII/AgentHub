@@ -6389,7 +6389,7 @@ document.addEventListener("agenthub:board-action", (event) => {
     if (!action) return;
     const { type: _type, ...params } = detail;
     if (moveTraceId) params.clientTraceId = moveTraceId;
-    if (detail.type === "status") params.statusMode = "manual";
+    if (detail.type === "status") params.statusMode ??= "manual";
     if (lastSnapshot && ["move", "status"].includes(detail.type)) params.responseView = "task-board";
     let result = await control(action, params);
     while (["complete", "remove"].includes(detail.type) && result.lifecycleResult?.confirmationRequired) {

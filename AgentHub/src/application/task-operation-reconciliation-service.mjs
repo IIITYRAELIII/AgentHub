@@ -337,12 +337,12 @@ function exactCommittedEvidence(committed, evidence, projectRoot, targetWorkflow
     .find((item) => samePath(item.projectRoot, projectRoot));
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(resultCommit)
       || reference?.resultCommit !== resultCommit) return false;
-  if (evidence?.outcome === "withdrawn_result") {
-    const withdrawal = evidence.withdrawal;
+  if (["withdrawn_result", "deferred"].includes(evidence?.outcome)) {
+    const withdrawal = evidence.devWithdrawal ?? evidence.withdrawal;
     const priorReferences = normalizedTaskGitReferences(priorTask?.gitReferences)
       .filter((item) => samePath(item.projectRoot, projectRoot));
     return ["new", "in_progress", "blocked"].includes(targetWorkflowStatus)
-      && ["testing", "awaiting_implementation"].includes(priorTask?.workflowStatus)
+      && ["testing", "awaiting_implementation", "in_progress"].includes(priorTask?.workflowStatus)
       && priorReferences.length === 1
       && priorReferences[0].branch === reference.branch
       && priorReferences[0].resultCommit === resultCommit
@@ -685,9 +685,10 @@ export class TaskOperationReconciliationService {
       selected,
       sourceTaskId: squash?.squash_source_task_id
         ?? selectedAbsorptionHandoff(selected?.selected_absorption_handoff)?.declaration.sourceTaskId ?? null,
-      withdrawal: state === "succeeded" && outcome?.result?.evidence?.outcome === "withdrawn_result"
+      withdrawal: state === "succeeded" && (["withdrawn_result", "deferred"].includes(outcome?.result?.evidence?.outcome)
+          || !!outcome?.result?.evidence?.devRestoration)
         || state === "pending" && ["new", "in_progress", "blocked"].includes(targetWorkflowStatus)
-          && ["testing", "awaiting_implementation"].includes(task.workflowStatus)
+          && ["testing", "awaiting_implementation", "in_progress"].includes(task.workflowStatus)
           && sameTaskState(task, transition?.priorTask)
           && normalizedTaskGitReferences(task.gitReferences)
             .filter((reference) => samePath(reference.projectRoot, root)).length === 1,

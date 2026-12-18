@@ -51,7 +51,7 @@ const TASK_MANAGED_EFFECTS = new Set(["deliverChecklistEvents"]);
 const TASK_READS = new Set([
   "task", "list", "retentionTasks", "pendingTriage", "orderedColumnIds", "notesComment", "claimedTaskForTurn", "latestTaskClaimForThread",
   "claimBindingForOperation", "assignmentOutcome",
-  "assertTaskWorkOpen", "lifecycleTransition", "lifecycleOutcome", "releaseTasks", "releaseTasksSnapshot", "integrateReceiptForRelease", "captureEnabled", "mutationDiagnostics", "close",
+  "assertTaskWorkOpen", "lifecycleTransition", "lifecycleOutcome", "releaseTasks", "releaseTasksSnapshot", "integrateReceiptForRelease", "taskDevHistory", "captureEnabled", "mutationDiagnostics", "close",
   "selectedCompositionForRelease",
   "committedNativeTestForDev",
   "returnedNativeTestPriorResult",

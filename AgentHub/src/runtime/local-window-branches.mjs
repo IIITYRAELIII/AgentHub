@@ -4,8 +4,6 @@ import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { taskRepositoryKey } from "../domain/task-git-reference.mjs";
-import { assertReleaseCloneForPublication } from "../infrastructure/filesystem/task-integration-git.mjs";
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { readRuntimeManifest } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
@@ -60,7 +58,7 @@ async function localSources(runtimeRoot) {
 }
 
 export async function listLocalBranches(runtimeRoot) {
-  const { config, candidates } = await localSources(runtimeRoot);
+  const { candidates } = await localSources(runtimeRoot);
   const repositories = new Set();
   for (const candidate of candidates) {
     const root = await git(candidate, "rev-parse", "--show-toplevel").then(realpath, () => null);
@@ -78,39 +76,17 @@ export async function listLocalBranches(runtimeRoot) {
     }
     for (const row of contents.split(/\r?\n/u)) {
       const [commit, ref, symbolic] = row.split("\t");
-      if (!symbolic && ref !== upstreamMain && allowedRef.test(ref) && exactCommit.test(commit)) {
+      if (!symbolic && ref !== upstreamMain && ref !== preReleaseRef
+          && !ref?.startsWith("refs/heads/hub-release/") && allowedRef.test(ref) && exactCommit.test(commit)) {
         choices.push({ repository, ref, commit });
       }
     }
     return choices;
   }))).flat();
-  const primary = config.localWindow?.repository ?? config.projectRoot;
-  if (typeof primary === "string" && path.isAbsolute(primary)) {
-    const root = await git(primary, "rev-parse", "--show-toplevel").then(realpath, () => null);
-    if (root) {
-      const releaseSlot = path.join(runtimeLayout(runtimeRoot).dataDir, "release-repositories", taskRepositoryKey(root));
-      const managed = path.join(releaseSlot, "repository");
-      const marker = await assertReleaseCloneForPublication({ repositoryRoot: managed }).catch(() => null);
-      if (marker && samePath(marker.primaryRoot, root) && samePath(marker.releaseRoot, managed)) {
-        const commit = await git(managed, "--no-replace-objects", "rev-parse", "--verify", preReleaseRef + "^{commit}").catch(() => "");
-        if (exactCommit.test(commit)) {
-          // Checkpoint status is explanatory. The selected Git ref still owns
-          // the local build and does not inherit prepared release authority.
-          const checkpoint = await readFile(path.join(releaseSlot, "checkpoint.json"), "utf8")
-            .then(JSON.parse).catch(() => null);
-          const preparedCommit = ["prepared", "frozen"].includes(checkpoint?.phase)
-            && exactCommit.test(checkpoint?.preReleaseHead) ? checkpoint.preReleaseHead : null;
-          return sortBranches([...branches.filter(branch => branch.ref !== preReleaseRef),
-            { repository: managed, ref: preReleaseRef, commit, kind: "manual-pre-release", preparedCommit }]);
-        }
-      }
-    }
-  }
   return sortBranches(branches);
 }
 
-const samePath = (left, right) => path.relative(left, right) === "";
-const names = ["origin/main", "main", "PreRelease", "dev"];
+const names = ["origin/main", "main", "dev"];
 const collator = new Intl.Collator("en", { numeric: true });
 export const branchName = branch => branch.ref.replace(/^refs\/(?:heads|remotes)\//u, "");
 function launchBranchFor(subject) {

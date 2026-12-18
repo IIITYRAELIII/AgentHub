@@ -3697,6 +3697,39 @@ export class TaskBoardStore {
     });
   }
 
+  taskDevHistory(taskId, projectRoot) {
+    return this.#withDatabase(database => {
+      const rows = database.prepare(`SELECT operation_id, result_json FROM hub_task_lifecycle_outcomes
+        WHERE task_id = ? AND kind = 'workflow'
+          AND (json_extract(result_json, '$.evidence.outcome') = 'integrated'
+            OR json_extract(result_json, '$.evidence.outcome') = 'deferred')
+        ORDER BY CAST(json_extract(result_json, '$.task.revision') AS INTEGER), operation_id`).iterate(taskId);
+      let deferred = null;
+      const results = [];
+      for (const row of rows) {
+        const { task, evidence } = JSON.parse(row.result_json);
+        const ref = task.gitReferences?.find(item => sameResolvedPath(item.projectRoot, projectRoot));
+        if (!ref) continue;
+        if (evidence.outcome === "deferred") {
+          if (evidence.devWithdrawal?.resultCommit !== ref.resultCommit) throw new Error("Defer receipt has a different result");
+          deferred = evidence.devWithdrawal;
+          results.length = 0;
+          continue;
+        }
+        if (task.workflowStatus !== "testing" || evidence.resultCommit !== ref.resultCommit) continue;
+        const workspace = evidence.response?.gitWorkspace;
+        const integration = evidence.response?.gitIntegration;
+        if (integration?.integrated !== true || workspace?.headCommit !== ref.resultCommit
+            || integration.devHeadCommit !== evidence.devHeadCommit) continue;
+        results.push({ operationId: row.operation_id, resultCommit: ref.resultCommit, baseCommit: workspace.baseCommit,
+          devCommit: evidence.devHeadCommit, devBeforeCommit: evidence.devBeforeCommit,
+          alreadyIntegrated: integration.alreadyIntegrated === true });
+        deferred = null;
+      }
+      return { results, deferred };
+    });
+  }
+
   integrateReceiptForRelease({ taskId, workspaceId, projectRoot, branch, resultCommit, operationId = null } = {}) {
     return this.#withDatabase(database => {
       const outcomes = operationId ? database.prepare(`
