@@ -242,6 +242,42 @@ test("chat results page through the Stream, reuse file preview and focus the exa
     assert.ok(alpha > 0 && alpha < 255);
   };
 
+  await t.test("collapsed Results button touches the light chat header", async () => {
+    const measurements = [];
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      const { page, context, errors } = await openChat(viewport, "nexus-sky");
+      try {
+        const toggle = page.getByRole("button", { name: "Результаты", exact: true });
+        for (const zoom of [1, 0.9]) {
+          await page.evaluate(zoom => { document.documentElement.style.zoom = zoom; }, zoom);
+          const bounds = await toggle.evaluate(button => {
+            const header = button.ownerDocument.querySelector("[data-stream-chat-header]");
+            const { right, bottom } = header.getBoundingClientRect();
+            const rect = button.getBoundingClientRect();
+            return { gap: rect.top - bottom, insetRight: right - rect.right, x: rect.x, bottom };
+          });
+          measurements.push({ width: viewport.width, zoom, gap: bounds.gap, insetRight: bounds.insetRight });
+          if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+            const x = Math.max(0, Math.floor(bounds.x) - 56);
+            const clip = { x, y: Math.floor(bounds.bottom) - 34,
+              width: Math.min(viewport.width - x, 230), height: 67 };
+            await page.screenshot({ clip, path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR,
+              `collapsed-${viewport.width}-${Math.round(zoom * 100)}.png`) });
+          }
+        }
+        await checkResultToggleTint(page);
+        assert.deepEqual(errors, []);
+      } finally {
+        await context.close();
+      }
+    }
+    t.diagnostic(JSON.stringify(measurements));
+    for (const { width, zoom, gap, insetRight } of measurements) {
+      assert.ok(Math.abs(gap) < 0.05, `Gap below header at ${width}px, zoom ${zoom}: ${gap} CSS px`);
+      assert.ok(insetRight >= 0 && insetRight < 20);
+    }
+  });
+
   await t.test("wide chat, file parity, pagination and exact retained focus", async () => {
     const { page, context, errors } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
     try {
@@ -254,7 +290,6 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const closed = await scroll.boundingBox();
       const toggle = page.getByRole("button", { name: "Результаты", exact: true });
       const toggleBounds = await toggle.boundingBox();
-      assert.ok(Math.abs(toggleBounds.y - closed.y) < 2);
       assert.ok(closed.x + closed.width - toggleBounds.x - toggleBounds.width < 20);
       assert.equal(await inChat.locator("strong").textContent(), fileLabel);
       assert.equal(await inChat.getAttribute("title"), expectedPath);
