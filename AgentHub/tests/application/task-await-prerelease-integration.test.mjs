@@ -27,7 +27,7 @@ import { readManualPublishedRepository } from "../../src/infrastructure/filesyst
 import { assertNativeMergedResults as assertReviewedNativeContent, nativeIntegrationRecordFile } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import * as reviewedPublicationState from "../../src/infrastructure/persistence/publication-state.mjs";
 import { installLegacyAcceptFixture } from "../fixtures/legacy-release-candidate-fixture.mjs";
-import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
+import { runtimeMaintenance as devMaintenance } from "../../runtime-maintenance.mjs";
 
 
 const exec = promisify(execFile);
@@ -230,17 +230,17 @@ test("dev migration projects its exact Integrate onto the legacy Await compositi
       "merge", "--no-ff", result, "-m", "Exact legacy Task dependency"));
   const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id,
     migrationTaskId: migration.id, migrationOperationId: `test-${migration.id}` };
-  await assert.rejects(runtimeMaintenance("dev-release-activate", { ...input, migrationOperationId: `test-${task.id}` }),
+  await assert.rejects(devMaintenance("dev-release-activate", { ...input, migrationOperationId: `test-${task.id}` }),
     /exact current migration Integrate receipt/u);
   const withoutMigration = await f.releaseGitWorkspaces.retireLegacyPreRelease(scope);
   assert.equal(withoutMigration.status, "unique-work");
-  const migrated = await runtimeMaintenance("dev-release-activate", input);
+  const migrated = await devMaintenance("dev-release-activate", input);
   assert.equal(migrated.status, "ready");
   assert.equal(migrated.plan.legacyCoverage.migration.operationId, input.migrationOperationId);
   const projection = migrated.plan.legacyCoverage.migration.projectedTree;
   assert.equal(await git(f.primary, "show", `${projection}:accepted.txt`), "migrated accepted bytes");
   await assert.rejects(git(f.primary, "show", `${projection}:unrelated-test.txt`));
-  const retired = await runtimeMaintenance("dev-release-activate", { ...input, expectedDigest: migrated.digest });
+  const retired = await devMaintenance("dev-release-activate", { ...input, expectedDigest: migrated.digest });
   assert.equal(await git(f.primary, "show", `${retired.plan.archiveRef}:accepted.txt`), "accepted bytes");
   assert.equal(f.store.task(task.id).releaseRevision, historical.releaseRevision);
 
@@ -737,7 +737,7 @@ test("Await refuses a missing native runtime import before promotion and accepts
 
 // The legacy command is exercised via the retained Git owner using the
 // original fixture database, without exposing it through current maintenance.
-async function historicalRuntimeMaintenance(action, { runtimeRoot, ...input }) {
+async function runtimeMaintenance(action, { runtimeRoot, ...input }) {
   assert.equal(action, "prerelease-worktree-migrate");
   const dataDir = path.join(runtimeRoot, "data");
   const tasks = new TaskBoardStore({ databaseFile: path.join(dataDir, "journal.sqlite"), readOnly: true });
@@ -751,8 +751,8 @@ async function historicalRuntimeMaintenance(action, { runtimeRoot, ...input }) {
 // their assertions and cleanup instead of cancelling the scenario by wall time.
 async function activateCommonPreRelease(f, requestId) {
   const input = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, requestId };
-  const preview = await historicalRuntimeMaintenance("prerelease-worktree-migrate", input);
-  const result = await historicalRuntimeMaintenance("prerelease-worktree-migrate", { ...input, expectedDigest: preview.digest });
+  const preview = await runtimeMaintenance("prerelease-worktree-migrate", input);
+  const result = await runtimeMaintenance("prerelease-worktree-migrate", { ...input, expectedDigest: preview.digest });
   assert.equal(result.phase, "succeeded");
 }
 
