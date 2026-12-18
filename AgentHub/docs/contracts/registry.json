@@ -677,6 +677,8 @@
         "src/infrastructure/persistence/release-operation-legacy-import.mjs",
         "src/infrastructure/persistence/release-publication-verifier.mjs",
         "src/infrastructure/filesystem/task-git-workspace.mjs",
+        "src/infrastructure/filesystem/task-dev-result.mjs",
+        "tests/application/task-dev-workflow.test.mjs",
         "src/infrastructure/filesystem/task-worktree-dependencies.mjs",
         "src/infrastructure/filesystem/managed-task-rebase.mjs",
         "tests/infrastructure/filesystem/managed-task-rebase.test.mjs",

@@ -356,9 +356,14 @@ function exactCommittedEvidence(committed, evidence, projectRoot, targetWorkflow
   if (evidence?.outcome === "accepted_existing_result") {
     const priorReferences = normalizedTaskGitReferences(priorTask?.gitReferences)
       .filter((item) => samePath(item.projectRoot, projectRoot));
+    const acceptance = evidence.devAcceptance;
     return priorReferences.length === 1
       && priorReferences[0].branch === reference.branch
-      && priorReferences[0].resultCommit === reference.resultCommit;
+      && priorReferences[0].resultCommit === reference.resultCommit
+      && (evidence.acceptInDev !== true || (acceptance?.taskId === committed.id
+        && acceptance.resultCommit === reference.resultCommit && samePath(acceptance.repositoryRoot, projectRoot)
+        && [acceptance.devCommit, acceptance.devTree].every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))
+        && JSON.stringify(canonicalValue(evidence.response?.devAcceptance)) === JSON.stringify(canonicalValue(acceptance))));
   }
   return reference?.resultCommit === resultCommit
     && String(evidence?.response?.gitWorkspace?.headCommit ?? "").trim().toLowerCase() === resultCommit

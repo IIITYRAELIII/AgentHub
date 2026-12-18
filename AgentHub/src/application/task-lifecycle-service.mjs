@@ -998,6 +998,7 @@ export class TaskLifecycleService {
     admissionReceipt = null, manualDelivery = null,
 
     initialNativeTestSource = null, initialNativeTestRecovery = false, nativeAwaitRecovery = null,
+    legacyAwaitRecovery = false, legacyWithdrawalRecovery = false,
   } = {}, { releaseWorkflow = false, lease = {}, ordinaryTest = false } = {}) {
       const task = this.#workflowTask(taskId);
       if (task.status === "done") throw Error("Closed Tasks are an archive");
@@ -1018,7 +1019,7 @@ export class TaskLifecycleService {
       const snapshotsResult = releaseWorkflow && workflowStatus === "testing";
       const withdrawsResult = releaseWorkflow && ["new", "in_progress", "blocked"].includes(workflowStatus)
         && ["testing", "awaiting_implementation"].includes(task.workflowStatus);
-       const defersResult = releaseWorkflow && workflowStatus === "blocked"
+       const defersResult = releaseWorkflow && !legacyWithdrawalRecovery && workflowStatus === "blocked"
          && ["in_progress", "testing", "awaiting_implementation"].includes(task.workflowStatus)
          && task.gitReferences?.length > 0;
       const acceptsExistingResult = releaseWorkflow
@@ -1091,6 +1092,10 @@ export class TaskLifecycleService {
         }
         [acceptedReference] = references;
       }
+       if (defersResult) operationEvidence = { ...(operationEvidence ?? {}), deferInDev: true };
+       if (releaseWorkflow && workflowStatus === "awaiting_implementation" && !nativeAwaitRecovery && !legacyAwaitRecovery) {
+         operationEvidence = { ...(operationEvidence ?? {}), acceptInDev: true };
+       }
       await this.#assertOwned(lease);
       try {
         await this.#mutation(() => this.taskBoard.beginLifecycleTransition({
@@ -1204,7 +1209,7 @@ export class TaskLifecycleService {
         if (!snapshotsResult) {
           if (manualProof && JSON.stringify(await readManual()) !== JSON.stringify(manualProof)) throw Error("Manual delivery changed before Done");
           if (releaseWorkflow && workflowStatus === "awaiting_implementation") {
-             if (!nativeAwaitRecovery) {
+             if (!nativeAwaitRecovery && !legacyAwaitRecovery) {
                const { results } = this.taskBoard.taskDevHistory(task.id, acceptedReference.projectRoot);
                return await this.taskGitWorkspaces.acceptDevResultOwned({
                  taskId: task.id, projectRoot: acceptedReference.projectRoot, reference: acceptedReference, results, lease,
@@ -1231,6 +1236,8 @@ export class TaskLifecycleService {
                });
              }
             requiredMethod(this.releasePreflight, "prepareAwaitAcceptance");
+             nativeAwaitRecovery ??= await this.#failedArchivedAwaitSuccessor({ task, operationId,
+               projectRoot: selectedProjectRoot, lease });
             // Guard-based recovery arrives with its repository owner already held.
             const committedDev = !nativeAwaitRecovery && !lease.repositoryLockKeys?.size;
             const prepareAcceptance = (repositoryLease) => this.releasePreflight.prepareAwaitAcceptance({
@@ -1519,6 +1526,8 @@ export class TaskLifecycleService {
     const task = this.#task(taskId);
     if (transition?.targetWorkflowStatus === "awaiting_implementation"
         && typeof this.releasePreflight?.pendingNativeAwaitRecovery === "function") {
+      if (transition.evidence?.acceptInDev === true && transition.taskId === task.id
+          && transition.phase === "pending_git" && transition.expectedRevision === task.revision) return true;
       return Boolean(await this.#pendingNativeAwaitRecovery({ taskId, operationId, projectRoot, lease }));
     }
     if (transition?.taskId !== task.id || transition.operationId !== operationId
@@ -1527,7 +1536,7 @@ export class TaskLifecycleService {
         || (transition.expectedRevision !== task.revision
           && !(allowMetadataRecovery && nativeTestMetadataDrift(task, transition)))
         || !this.taskGitWorkspaces?.pendingNativeIntegrationOwned) return false;
-    if (task.workflowStatus === "blocked") {
+    if (["blocked", "in_progress"].includes(task.workflowStatus)) {
       const pending = await this.taskGitWorkspaces.pendingWithdrawal?.({ taskId, operationId, projectRoot, includeRecord: true });
       if (pending?.sourceSnapshot) return true;
     }
@@ -1881,7 +1890,7 @@ export class TaskLifecycleService {
           || transition.kind !== "workflow" || transition.expectedRevision !== current.revision) {
         throw new Error("Native Integrate original lifecycle identity changed");
       }
-       const restored = current.workflowStatus === "blocked" && await this.taskGitWorkspaces.pendingWithdrawal({
+       const restored = ["blocked", "in_progress"].includes(current.workflowStatus) && await this.taskGitWorkspaces.pendingWithdrawal({
          taskId, projectRoot, operationId, includeRecord: true,
        });
        const native = !restored && await this.taskGitWorkspaces.pendingNativeIntegrationOwned({ taskId, projectRoot, operationId, lease });
@@ -1894,6 +1903,8 @@ export class TaskLifecycleService {
     }
      const pendingWithdrawal = ["new", "in_progress", "blocked"].includes(transition?.targetWorkflowStatus)
        && ["testing", "awaiting_implementation", "in_progress"].includes(current.workflowStatus);
+     const acceptInDev = transition?.targetWorkflowStatus === "awaiting_implementation"
+       && transition.evidence?.acceptInDev === true;
     if (
       transition?.operationId !== operationId
       || transition.taskId !== current.id
@@ -1901,14 +1912,16 @@ export class TaskLifecycleService {
       || transition.phase !== "pending_git"
       || (!pendingWithdrawal && transition.targetWorkflowStatus !== "awaiting_implementation")
       || transition.expectedRevision !== current.revision
-      || (!pendingWithdrawal && current.workflowStatus !== "testing")
+       || (!pendingWithdrawal && current.workflowStatus !== "testing" && !(acceptInDev && current.workflowStatus === "awaiting_implementation"))
     ) {
       throw new Error("Unknown workflow reconciliation identity or Task CAS does not match");
     }
-    const nativeAwaitRecovery = !pendingWithdrawal && !guardId
+     const nativeAwaitRecovery = !pendingWithdrawal && !acceptInDev && !guardId
       && typeof this.releasePreflight?.pendingNativeAwaitRecovery === "function"
       ? await this.#pendingNativeAwaitRecovery({ taskId, operationId, projectRoot, lease }) : null;
-    if (!pendingWithdrawal && !guardId && !nativeAwaitRecovery) throw new Error("Pending Accept recovery requires its process-tree guard");
+     if (!pendingWithdrawal && !acceptInDev && !guardId && !nativeAwaitRecovery) {
+       throw new Error("Pending Accept recovery requires its process-tree guard");
+     }
     const recovery = guardId ? await this.taskGitWorkspaces.recoverProcessTreeGuard(current.id, {
       repositoryRoot: projectRoot,
       guardId,
@@ -1923,6 +1936,8 @@ export class TaskLifecycleService {
       projectRoot,
       operationEvidence: transition.evidence,
       nativeAwaitRecovery,
+       legacyAwaitRecovery: !pendingWithdrawal && !acceptInDev,
+       legacyWithdrawalRecovery: pendingWithdrawal && transition.evidence?.deferInDev !== true,
     }, { releaseWorkflow: true, lease });
     return {
       result: result?.releaseCandidate?.status === "invalidated"
