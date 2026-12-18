@@ -1237,6 +1237,16 @@ html[data-view="chat"][data-surface][data-theme] {
   opacity: 0.55;
 }
 
+&[data-surface="mobile"] .msg-actions > .msg-action {
+  justify-content: center;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+}
+
+&[data-surface="mobile"] .msg-actions > .msg-action > span {
+  display: none;
+}
+
 .msg[data-pin-highlight] {
   animation: message-pin-highlight 1.2s ease-out 2;
   outline: 2px solid var(--dialog-accent);

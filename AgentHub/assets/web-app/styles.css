@@ -9101,7 +9101,14 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   color: var(--text-soft);
   font-size: 0.8rem;
   overflow-wrap: anywhere;
-  white-space: pre-wrap;
+}
+
+.queue-text > :first-child {
+  margin-block-start: 0;
+}
+
+.queue-text > :last-child {
+  margin-block-end: 0;
 }
 
 .queue-annotation-list {

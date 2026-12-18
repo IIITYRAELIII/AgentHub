@@ -132,8 +132,10 @@ export class DeferredInputService {
     const fingerprint = String(messageFingerprint ?? "").trim();
     const addressedClientQueue = destination === "queued"
       && Boolean(normalizedClientUserMessageId && fingerprint);
+    const waitsInQueue = destination === "queued"
+      && ["queue-backlog", "task-running", "final-answer-active"].includes(conflictKind);
     const usesDurableIntake = (addressedClientQueue || ["message-intake", "message-steer"].includes(conflictKind)
-      || (conflictKind === "runtime-restart" && Boolean(normalizedClientUserMessageId)))
+      || (Boolean(normalizedClientUserMessageId) && (conflictKind === "runtime-restart" || waitsInQueue)))
       && typeof d.persistIntake === "function";
     if (usesDurableIntake) {
       d.commandTrace?.recordBestEffort?.({

@@ -547,14 +547,17 @@ export class DeferredInputController {
       } catch (error) {
         const unconfirmed = isUnconfirmedDeferredLaunchError(error);
         const retryable = !unconfirmed && this.isRetryableLaunchError(error, item);
-        dispatchSpan?.finish({
-          outcome: unconfirmed ? "unknown" : retryable ? "queued" : "failed",
-          queueDepth: this.queuedInputs.size,
-          metadata: { errorCode: safeDeferredError(error).code },
-        });
         const waitReason = retryable
           ? deferredLaunchWaitReason(error) ?? "provider-temporarily-unavailable"
           : null;
+        dispatchSpan?.finish({
+          outcome: unconfirmed ? "unknown" : retryable ? "queued" : "failed",
+          queueDepth: this.queuedInputs.size,
+          metadata: {
+            errorCode: safeDeferredError(error).code,
+            ...(waitReason ? { waitReason } : {}),
+          },
+        });
         if (retryable) {
           if (waitReason === "provider-thread-active") {
             await this.pauseForDeferredActivity(item, { error, waitReason, attempted: true });

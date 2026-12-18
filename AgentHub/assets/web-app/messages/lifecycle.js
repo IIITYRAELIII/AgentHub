@@ -1373,16 +1373,18 @@ function queuedCommandRequiresAttention(deferredInput) {
 
 function queuedCommandUsesQueue(deferredInput, messageReceipts = []) {
   const state = String(deferredInput?.state ?? "").trim();
-  if (queuedCommandRequiresAttention(deferredInput) || ["paused", "unknown"].includes(state)) return true;
+  if (queuedCommandRequiresAttention(deferredInput) || state === "unknown"
+    || (state === "paused" && deferredInput?.manualPaused !== false)) return true;
   const receipt = deferredInputReceipt(deferredInput, messageReceipts);
   const receiptProjection = receipt ? queueHistoryReceiptProjection(receipt) : null;
   if (receiptProjection?.providerAccepted
     || ["completed", "failed", "cancelled"].includes(receiptProjection?.projectionState)) return false;
+  if (state === "paused") return true;
   if (String(deferredInput?.waitReason ?? "").trim()) return true;
-  if (receiptProjection) return receiptProjection.ownsDeferredQueue;
   const conflictKind = String(deferredInput?.conflictKind ?? "").trim();
   if (conflictKind && conflictKind !== "message-intake"
     && ["pending", "queued", "dispatching", "steering"].includes(state)) return true;
+  if (receiptProjection) return receiptProjection.ownsDeferredQueue;
   const projectionIntent = clientProjectionIntent(deferredInput?.clientProjectionIntent);
   if (projectionIntent === "conversation") return false;
   if (projectionIntent === "queue") return true;
@@ -1405,8 +1407,9 @@ function queuedCommandDeliveryState(deferredInput, messageReceipts = []) {
   if (state === "dispatching") return "sending";
   if (state === "steering") return "steering";
   const receipt = deferredInputReceipt(deferredInput, messageReceipts);
-  return queueHistoryReceiptProjection(receipt).deliveryState
-    ?? (state === "queued" ? "queued" : "deferred");
+  const projection = queueHistoryReceiptProjection(receipt);
+  if (state === "queued" && projection.ownsOptimisticConversation) return "queued";
+  return projection.deliveryState ?? (state === "queued" ? "queued" : "deferred");
 }
 
 function queuedCommandClientUserMessageIds(deferredInputs, messageReceipts = []) {

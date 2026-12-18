@@ -324,11 +324,16 @@
     return { text, successMessage: "Блок скопирован" };
   }
 
+  function deferredQueueIsAutomaticallyWaiting(entry) {
+    return entry?.state === "paused" && entry.manualPaused !== true
+      && ["provider-thread-active", "provider-temporarily-unavailable"].includes(entry.waitReason);
+  }
+
   function deferredQueueCounts(entries) {
     const counts = { pending: 0, starting: 0, queued: 0, paused: 0 };
     for (const entry of Array.isArray(entries) ? entries : []) {
       if (entry?.state === "pending") counts.pending += 1;
-      else if (entry?.state === "paused") counts.paused += 1;
+      else if (entry?.state === "paused" && !deferredQueueIsAutomaticallyWaiting(entry)) counts.paused += 1;
       else if (["dispatching", "steering"].includes(entry?.state)) counts.starting += 1;
       else counts.queued += 1;
     }
@@ -924,6 +929,7 @@
     createDeferredDisclosureController,
     deferredUserMessagePreview,
     deferredQueueCounts,
+    deferredQueueIsAutomaticallyWaiting,
     extractTechnicalTails,
     messageTechnicalContent,
     messageCopyRequest,

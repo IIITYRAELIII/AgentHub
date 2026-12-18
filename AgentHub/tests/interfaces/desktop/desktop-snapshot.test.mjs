@@ -2328,6 +2328,22 @@ test("desktopSnapshot hides a legacy active-writer error behind a wait reason", 
   assert.equal(snapshot.deferredInputs[0].lastError, null);
 });
 
+test("desktopSnapshot marks old idle-intent intake waiting in the same lane", async () => {
+  const lane = { provider: "codex", threadId: "thread-1", streamId: "stream-1" };
+  const first = { ...lane, id: "first", paused: true, manualPaused: true, waitReason: "provider-thread-active" };
+  const follower = {
+    ...lane, id: "follower", clientProjectionIntent: "conversation", conflictKind: "message-intake",
+  };
+  const otherLane = { ...follower, id: "other", threadId: "thread-2" };
+  const { desktopSnapshot } = fixture({ queued: [first, follower, otherLane] });
+  const entries = new Map((await desktopSnapshot()).deferredInputs.map((entry) => [entry.id, entry]));
+  assert.equal(entries.get(first.id).manualPaused, true);
+  assert.equal(entries.get(first.id).waitReason, "provider-thread-active");
+  assert.equal(entries.get(follower.id).waitReason, "queue-backlog");
+  assert.equal(entries.get(follower.id).clientProjectionIntent, "conversation");
+  assert.equal(entries.get(otherLane.id).waitReason, undefined);
+});
+
 test("desktopRunSnapshot preserves a subagent message role and model", () => {
   const { desktopRunSnapshot, run } = fixture();
   run.userMessages.push({
