@@ -488,3 +488,9 @@ export async function resolveCodexExecutable({
   if (platform !== "win32") return "codex";
   return path.join(environment.USERPROFILE ?? "", ".codex", ".sandbox-bin", "codex.exe");
 }
+
+export async function isCodexExecutablePathMissing(executable) {
+  try { await stat(executable); }
+  catch (error) { return installPathMissing(error); }
+  return false;
+}

@@ -543,15 +543,17 @@ test("candidate identity is verified again after canary before Hub startup", asy
 
 test("manual path and non-Windows PATH compatibility bypass automatic discovery", async (context) => {
   const stateFile = await fixture(context);
+  const manualPath = path.join(path.dirname(stateFile), "codex.exe");
+  await writeFile(manualPath, "");
   let discoveries = 0;
   const manual = new CodexExecutableUpdateService({
     stateFile,
-    requestedExecutable: "D:/operator/codex.exe",
+    requestedExecutable: manualPath,
     platform: "win32",
     discover: async () => { discoveries += 1; return { candidates: [], rejected: [] }; },
     runCanary: async () => ({ ok: true }),
   });
-  assert.equal(await manual.selectForStart(), "D:/operator/codex.exe");
+  assert.equal(await manual.selectForStart(), manualPath);
   assert.equal(manual.diagnostics().policy, "manual-override");
   assert.equal(manual.diagnostics().selected.source, "manual-override");
 
@@ -568,21 +570,93 @@ test("manual path and non-Windows PATH compatibility bypass automatic discovery"
 
 test("manual path is an explicit recovery boundary when automatic state is corrupt", async (context) => {
   const stateFile = await fixture(context);
+  const manualPath = path.join(path.dirname(stateFile), "codex.exe");
+  await writeFile(manualPath, "");
   await writeFile(stateFile, "{not-json", "utf8");
   const manual = new CodexExecutableUpdateService({
     stateFile,
-    requestedExecutable: "D:/operator/recovery/codex.exe",
+    requestedExecutable: manualPath,
     platform: "win32",
     discover: async () => { throw new Error("must not discover"); },
     runCanary: async () => { throw new Error("must not canary"); },
   });
-  assert.equal(await manual.selectForStart(), "D:/operator/recovery/codex.exe");
+  assert.equal(await manual.selectForStart(), manualPath);
   await manual.markStartupSuccess();
   assert.equal(await manual.markStartupFailure(new Error("ignored manual failure")), false);
   assert.equal(manual.diagnostics().status, "manual-override");
 
   const automatic = service(stateFile, { candidates: [candidate("0.152.1")] });
   await assert.rejects(automatic.selectForStart(), /Cannot read Codex executable state/u);
+});
+
+test("a missing manual executable uses a verified installed version and respects an exact version pin", async context => {
+  const stateFile = await fixture(context);
+  const requestedExecutable = path.join(path.dirname(stateFile), "removed-extension", "codex.exe");
+  const pinned = candidate("0.151.0");
+  const newest = candidate("0.152.0");
+  await writeFile(stateFile, JSON.stringify({
+    schemaVersion: 1,
+    lastKnownGood: { ...pinned, path: requestedExecutable },
+  }));
+  const canaries = [];
+  const owner = new CodexExecutableUpdateService({
+    stateFile, requestedExecutable, platform: "win32", versionPin: pinned.version,
+    verifyRecorded: async recorded => {
+      if (recorded.path === requestedExecutable) throw Object.assign(new Error("Removed"), { code: "ENOENT" });
+      return recorded;
+    },
+    discover: async () => ({ candidates: [newest, pinned], rejected: [] }),
+    runCanary: async entry => { canaries.push(entry.version); return { ok: true }; },
+  });
+  assert.equal(await owner.selectForStart(), pinned.path);
+  assert.deepEqual(canaries, [pinned.version]);
+  assert.equal(await owner.verifySelectedForLaunch(pinned.path), pinned.path);
+  await owner.markStartupSuccess();
+  assert.deepEqual(owner.diagnostics().manualOverride, { path: requestedExecutable, status: "missing" });
+  assert.equal(owner.diagnostics().active.path, pinned.path);
+  assert.equal(owner.requestedExecutable, requestedExecutable);
+  await mkdir(path.dirname(requestedExecutable));
+  await writeFile(requestedExecutable, "");
+  assert.equal(await owner.selectForStart(), requestedExecutable);
+  assert.deepEqual(owner.diagnostics().manualOverride, { path: requestedExecutable, status: "selected" });
+});
+
+test("a missing override with no trusted candidate reports how to correct the path", async context => {
+  const stateFile = await fixture(context);
+  const requestedExecutable = path.join(path.dirname(stateFile), "removed", "codex.exe");
+  const owner = new CodexExecutableUpdateService({
+    stateFile, requestedExecutable, platform: "win32",
+    discover: async () => ({ candidates: [], rejected: [] }),
+    runCanary: async () => assert.fail("No trusted candidate"),
+  });
+  await assert.rejects(owner.selectForStart(), error => {
+    assert.ok(error.message.includes(requestedExecutable));
+    assert.match(error.message, /No trusted installed official Codex/u);
+    assert.match(error.message, /codexExecutable/u);
+    return true;
+  });
+});
+
+test("only spawn ENOENT with the selected manual file gone requests startup recovery", async context => {
+  const stateFile = await fixture(context);
+  const requestedExecutable = path.join(path.dirname(stateFile), "codex.exe");
+  const next = candidate("0.152.0");
+  const owner = new CodexExecutableUpdateService({
+    stateFile, requestedExecutable, platform: "win32",
+    discover: async () => ({ candidates: [next], rejected: [] }),
+    verifyRecorded: async recorded => recorded,
+    runCanary: async () => ({ ok: true }),
+  });
+  await writeFile(requestedExecutable, "");
+  assert.equal(await owner.selectForStart(), requestedExecutable);
+  const missing = Object.assign(new Error("spawn ENOENT"), {
+    code: "ENOENT", syscall: `spawn ${requestedExecutable}`, path: requestedExecutable,
+  });
+  assert.equal(await owner.markStartupFailure(missing), false, "ENOENT can mean the child cwd is gone");
+  await unlink(requestedExecutable);
+  assert.equal(await owner.markStartupFailure(Object.assign(new Error("RPC ENOENT"), { code: "ENOENT" })), false);
+  assert.equal(await owner.markStartupFailure(missing), true);
+  assert.equal(await owner.selectForStart(), next.path);
 });
 
 test("failed background canary keeps last-known-good and blocks identical bytes across reload", async (context) => {

@@ -28,6 +28,7 @@ export function createCodexLifecycleComposition({
     autoUpdateEnabled: config.codexExecutableAutoUpdate,
     versionPin: config.codexExecutableVersionPin,
     activeRuns: runtimeDependencies.activeRuns,
+    getLaunchDirectory: runtimeDependencies.getActiveProjectRoot,
     executableArgs: config.codexExecutableArgs,
     rpcTimeoutMs,
     canRecoverUnavailableSelection: () => !runtime.running,

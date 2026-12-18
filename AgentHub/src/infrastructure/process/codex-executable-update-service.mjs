@@ -9,6 +9,7 @@ import {
   CODEX_CANDIDATE_MISSING,
   codexExecutableRejectionMessage,
   discoverOfficialCodexExecutables,
+  isCodexExecutablePathMissing,
   isCodexExecutableSignatureRejectionMessage,
   summarizeCodexExecutableRejections,
   verifyRecordedCodexExecutable,
@@ -85,6 +86,7 @@ export class CodexExecutableUpdateService {
   #loadPromise = null;
   #state = initialState();
   #selection = null;
+  #missingManualPath = null;
   #selectionCanary = null;
   #startupSelection = null;
   #verifiedCandidates = [];
@@ -101,6 +103,7 @@ export class CodexExecutableUpdateService {
   constructor({
     stateFile,
     requestedExecutable = "",
+    getLaunchDirectory = () => process.cwd(),
     autoUpdateEnabled = true,
     versionPin = "",
     discover = discoverOfficialCodexExecutables,
@@ -125,6 +128,7 @@ export class CodexExecutableUpdateService {
     Object.assign(this, {
       stateFile,
       requestedExecutable: String(requestedExecutable ?? "").trim(),
+      getLaunchDirectory,
       autoUpdateEnabled: autoUpdateEnabled !== false,
       versionPin: String(versionPin ?? "").trim(),
       discover,
@@ -360,34 +364,60 @@ export class CodexExecutableUpdateService {
       return command;
     } catch (error) {
       selection.outcome = "failed";
+      if (this.#missingManualPath) {
+        const message = `Настроенный Codex не найден: ${this.#missingManualPath}. ${error.message}. Укажи доступный codexExecutable в настройках.`;
+        this.#state.lastError = message;
+        throw new Error(message, { cause: error });
+      }
       throw error;
     } finally {
       selection.durationMs = Math.round(performance.now() - startedAt);
     }
   }
 
-  async #selectRecorded(candidate, { status, reason, prepared, measure }) {
+  #manualOverrideIsPath() {
+    return this.platform === "win32" && /[\\/]|^[a-z]:/iu.test(this.requestedExecutable);
+  }
+
+  async #selectManualOverride(measure) {
+    const requested = this.requestedExecutable;
+    const explicitPath = this.#manualOverrideIsPath();
+    const command = explicitPath ? path.resolve(this.getLaunchDirectory(), requested) : requested;
+    const missing = explicitPath && await measure("manualPathMs", () => isCodexExecutablePathMissing(command));
+    this.#missingManualPath = missing ? command : null;
+    if (missing) {
+      this.#selection = null;
+      this.#recoverUnavailable = this.canRecoverUnavailableSelection() === true;
+      return null;
+    }
+    this.#selection = { path: command, version: null, sha256: null, source: "manual-override" };
+    this.#state.status = "manual-override";
+    this.#state.reason = "codexExecutable";
+    return command;
+  }
+
+  async #selectRecorded(candidate, { status, reason, prepared, measure, onUnavailable }) {
     let held;
     try {
       const verified = await measure("recordedMs", () => this.#usableRecorded(candidate, {
         prepared, measure, retainCustody: custody => { held = custody; },
       }));
-      if (!verified) return null;
-      const outcome = typeof status === "function" ? status() : status;
-      const retainedCustody = held;
-      held = null;
-      return await this.#select(verified, outcome, reason, { measure, retainedCustody });
+      if (verified) {
+        const outcome = typeof status === "function" ? status() : status;
+        const retainedCustody = held;
+        held = null;
+        return await this.#select(verified, outcome, reason, { measure, retainedCustody });
+      }
     } finally {
       if (held) await measure("inspectionReleaseMs", () => held.release());
     }
+    return onUnavailable?.() ?? null;
   }
 
   async #selectForStart(measure) {
     if (this.requestedExecutable) {
-      this.#selection = { path: this.requestedExecutable, version: null, sha256: null, source: "manual-override" };
-      this.#state.status = "manual-override";
-      this.#state.reason = "codexExecutable";
-      return this.requestedExecutable;
+      const manual = await this.#selectManualOverride(measure);
+      if (manual) return manual;
     }
     await measure("stateReadMs", () => this.#load());
     if (this.platform !== "win32") {
@@ -422,7 +452,9 @@ export class CodexExecutableUpdateService {
     if (validIdentity(lastKnownGood) && this.#matchesPin(lastKnownGood)) {
       const command = await this.#selectRecorded(lastKnownGood, { measure, status: () => !this.autoUpdateEnabled ? "disabled"
         : this.#hasActiveCodexRuns() && prepared ? "deferred-active-runs"
-          : this.versionPin ? "pinned" : "current" });
+          : this.versionPin ? "pinned" : "current",
+        onUnavailable: this.#missingManualPath ? () => this.#bootstrapSelection(measure) : undefined,
+      });
       if (command) return command;
       this.#recoverUnavailable = this.canRecoverUnavailableSelection() === true;
     }
@@ -674,6 +706,12 @@ export class CodexExecutableUpdateService {
 
   async markStartupFailure(error) {
     await this.releaseUnboundSelection();
+    if (this.#selection?.source === "manual-override" && this.#manualOverrideIsPath()) {
+      const command = this.#selection.path;
+      const failedSpawn = [error, error?.cause].some(cause => cause?.code === "ENOENT"
+        && cause.syscall === `spawn ${command}` && cause.path === command);
+      return failedSpawn && await isCodexExecutablePathMissing(command);
+    }
     if (!validIdentity(this.#selection)) return false;
     await this.#load();
     const lost = [error, error?.cause].some(unavailableRecordedIdentity);
@@ -708,6 +746,12 @@ export class CodexExecutableUpdateService {
         ? "manual-override"
         : this.autoUpdateEnabled ? (this.versionPin ? "version-pin" : "automatic") : "disabled",
       versionPin: this.versionPin || null,
+      ...(this.requestedExecutable ? {
+        manualOverride: {
+          path: this.requestedExecutable,
+          status: this.#missingManualPath ? "missing" : this.#selection?.source === "manual-override" ? "selected" : "configured",
+        },
+      } : {}),
       status: this.#state.status,
       reason: this.#state.reason,
       active: this.#state.active,
