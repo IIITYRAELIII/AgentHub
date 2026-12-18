@@ -6933,7 +6933,7 @@ html[data-surface="mobile"]
   }
 
   html:not([data-surface="mobile"]) .brand-text {
-    inline-size: 4.75rem;
+    inline-size: 5.5rem;
   }
 
   html:not([data-surface="mobile"]) .view-switch {
