@@ -109,6 +109,13 @@ confirmed legacy manifest can bind that exact Await revision to its whole
 prepared tree. Activation and release pinning prove that tree's effect from
 its original base in the proposed dev tree. An exact older receipt alone
 cannot attest the effect, and a new Test cannot use a legacy acceptance.
+If the migration changes paths of that composition, the preview can bind
+the migration Task and its exact Integrate operation. It verifies the old
+manifest's effective tree in dev immediately before Integrate, applies that
+operation's actual before/after delta to the old tree, and verifies the whole
+projected effect in the new dev tree. The activation digest binds the
+projection and both original trees. Later pins reconstruct that projection
+from the retained commits and verify its effect in the pinned dev tree.
 
 ## Exact retained insertion (ADR-HUB-460)
 

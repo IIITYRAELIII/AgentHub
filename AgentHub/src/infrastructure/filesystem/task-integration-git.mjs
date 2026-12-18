@@ -31,7 +31,7 @@ import { publicationStateFile, publicationStateRepositories, readPublicationStat
 import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
   assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, readReviewedIntegrateMain,
   mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY, existingNativeMergeCapture, withCompositionObjects } from "./native-release-merge.mjs";
-import { verifyDevResult } from "./task-dev-result.mjs";
+import { composeDevTrees, devResultEffects, verifyDevResult } from "./task-dev-result.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, devReleaseWorktrees, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -1432,6 +1432,19 @@ export class TaskIntegrationGitService {
     return { mergedTree, conflicts, uniquePaths: mergedTree === tree ? "" : await git(["diff", "--name-only", tree, mergedTree]) };
   }
 
+  async #projectLegacyDevTree(git, { legacyCommit, baseCommit, before, after }) {
+    const beforeTree = await git(["rev-parse", `${before}^{tree}`]);
+    const retained = await this.#legacyDevTreeComparison(git, {
+      head: before, tree: beforeTree, legacyCommit, baseCommit,
+    });
+    if (retained.conflicts.length || retained.mergedTree !== beforeTree) {
+      throw new Error("The confirmed legacy composition was missing before the migration Integrate");
+    }
+    // Apply just the verified migration delta to the legacy tree, without bringing
+    // other Test work in the preceding dev tree into the legacy Await evidence.
+    return composeDevTrees(git, { base: before, head: legacyCommit, incoming: after });
+  }
+
   async #readLegacyDevCoverage(git, { root, workspaceId, head, tree }) {
     const file = path.join(this.releaseRepositoriesRoot, taskRepositoryKey(root), "dev-activation.json");
     const receipt = await readReleaseWorktreeRecord(file);
@@ -1445,9 +1458,15 @@ export class TaskIntegrationGitService {
         || await git(["rev-parse", `${plan.legacyCommit}^{tree}`]) !== plan.legacyTree) {
       throw new Error("Legacy dev activation source identity changed");
     }
-    const comparison = await this.#legacyDevTreeComparison(git, {
-      head, tree, legacyCommit: plan.legacyCommit, baseCommit: plan.legacyCoverage.baseCommit,
-    });
+    const { baseCommit, migration } = plan.legacyCoverage;
+    let legacyCommit = plan.legacyCommit;
+    if (migration) {
+      if (await git(["merge-base", migration.after, head]) !== migration.after) return null;
+      legacyCommit = await this.#projectLegacyDevTree(git, { legacyCommit, baseCommit,
+        before: migration.before, after: migration.after });
+      if (legacyCommit !== migration.projectedTree) throw new Error("Legacy migration projection changed");
+    }
+    const comparison = await this.#legacyDevTreeComparison(git, { head, tree, legacyCommit, baseCommit });
     if (comparison.conflicts.length || comparison.mergedTree !== tree) return null;
     return { ...plan.legacyCoverage, digest: receipt.digest };
   }
@@ -1566,7 +1585,8 @@ export class TaskIntegrationGitService {
       }));
   }
 
-  async retireLegacyPreRelease({ projectRoot, workspaceId, expectedDigest = null, readAwaitResults, readTaskDevHistory } = {}) {
+  async retireLegacyPreRelease({ projectRoot, workspaceId, expectedDigest = null, migrationTaskId = null,
+    migrationOperationId = null, readAwaitResults, readTaskDevHistory, readMigrationTask } = {}) {
     return this.withAwaitTransition(workspaceId, awaitLease => this.#repositoryOwner
       .withDevReleaseOwned(projectRoot, async ({ root, dev, assertOwned, gitAt }) => {
         const git = (args, options) => gitAt(root, args, options);
@@ -1618,25 +1638,47 @@ export class TaskIntegrationGitService {
           throw new Error("Legacy Git objects are missing");
         }
         const legacyTree = await git(["rev-parse", `${old}^{tree}`]);
-        const { mergedTree, conflicts, uniquePaths } = await this.#legacyDevTreeComparison(git, {
+        let comparison = await this.#legacyDevTreeComparison(git, {
           head: dev.headCommit, tree: devTree, legacyCommit: old,
         });
         let legacyCoverage = null;
-        if (needsLegacyProof.length && !uniquePaths && !conflicts.length) {
+        const projectMigration = migrationTaskId !== null || migrationOperationId !== null;
+        if (projectMigration || (needsLegacyProof.length && !comparison.uniquePaths && !comparison.conflicts.length)) {
           const candidate = await this.#readFrozenCandidate(root);
           if (candidate.preReleaseHead !== old || candidate.tree !== legacyTree || candidate.manifest.workspaceId !== workspaceId
               || needsLegacyProof.some(result => !candidate.manifest.tasks.some(item =>
-                item.taskId === result.taskId && item.resultCommit === result.resultCommit))) {
+                item.taskId === result.taskId && item.taskRevision === result.taskRevision
+                && item.resultCommit === result.resultCommit))) {
             throw new Error("The verified legacy candidate does not cover the superseded Await results");
           }
-          const retained = await this.#legacyDevTreeComparison(git, {
-            head: dev.headCommit, tree: devTree, legacyCommit: old, baseCommit: candidate.baseCommit,
-          });
-          if (retained.conflicts.length || retained.mergedTree !== devTree) {
-            throw new Error("The confirmed legacy composition is no longer represented in dev");
+          let legacyCommit = old;
+          let migration = null;
+          if (projectMigration) {
+            const task = readMigrationTask?.(migrationTaskId);
+            const reference = task?.gitReferences.find(item => samePath(item.projectRoot, root));
+            const receipt = task && readTaskDevHistory(task.id, root).results.at(-1);
+            if (task?.workspaceId !== workspaceId || !["testing", "awaiting_implementation"].includes(task.workflowStatus)
+                || !reference || !migrationOperationId || receipt?.operationId !== migrationOperationId
+                || receipt.resultCommit !== reference.resultCommit) {
+              throw new Error("Activation requires the exact current migration Integrate receipt for this Workspace");
+            }
+            await verifyDevResult(git, { head: dev.headCommit, tree: devTree,
+              resultCommit: reference.resultCommit, results: [receipt] });
+            const [effect] = await devResultEffects(git, { head: dev.headCommit, results: [receipt] });
+            if (!effect) throw new Error("Migration Integrate did not record a new dev effect");
+            legacyCommit = await this.#projectLegacyDevTree(git, {
+              legacyCommit: old, baseCommit: candidate.baseCommit, ...effect,
+            });
+            migration = { taskId: task.id, operationId: receipt.operationId,
+              resultCommit: reference.resultCommit, ...effect, projectedTree: legacyCommit };
           }
-          legacyCoverage = { manifestHash: candidate.manifestHash, baseCommit: candidate.baseCommit, results: needsLegacyProof };
+          comparison = await this.#legacyDevTreeComparison(git, {
+            head: dev.headCommit, tree: devTree, legacyCommit, baseCommit: candidate.baseCommit,
+          });
+          legacyCoverage = { manifestHash: candidate.manifestHash, baseCommit: candidate.baseCommit,
+            results: needsLegacyProof, ...(migration ? { migration } : {}) };
         }
+        const { mergedTree, conflicts, uniquePaths } = comparison;
         const plan = { workspaceId, projectRoot: root, legacyCommit: old, legacyTree, archiveRef,
           devCommit: dev.headCommit, devTree, mergedTree, uniquePaths, conflicts,
           awaitResults: awaitResults.map(({ taskId, taskRevision, resultCommit }) => ({ taskId, taskRevision, resultCommit })),

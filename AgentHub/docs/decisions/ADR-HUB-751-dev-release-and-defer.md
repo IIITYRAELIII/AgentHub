@@ -28,3 +28,11 @@ that basis. Legacy Await results superseded within a verified earlier
 composition retain the exact approved selection, archived tree and original
 base. They can be carried forward only when a replay from that base proves
 that the approved effect is still present in the pinned dev tree.
+
+The migration can itself update a previously accepted path. When activation
+identifies that exact Integrate, Git first proves that the original legacy
+composition was present in the preceding dev tree. It projects only the
+verified migration delta onto the archived composition and checks the result
+against the current dev tree. The retained original archive and the
+reproducible projection let subsequent pins verify the exact Await results
+independently of other Test work.

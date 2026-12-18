@@ -67,7 +67,8 @@ export async function runtimeMaintenance(action, input) {
           readAcceptedAwaitOutcome: id => tasks.lifecycleOutcome(id) });
         if (action === "dev-release-activate") return await owner.retireLegacyPreRelease({ ...input, projectRoot,
           readAwaitResults: (workspaceId, root) => tasks.acceptedReleaseResults(workspaceId, root),
-          readTaskDevHistory: (id, root) => tasks.taskDevHistory(id, root) });
+          readTaskDevHistory: (id, root) => tasks.taskDevHistory(id, root),
+          readMigrationTask: id => tasks.task(id) });
         if (action === "dev-build-pin" && (!input.commit || !input.tree)) throw new Error("Exact build commit and tree are required");
         return await owner.pinDevRelease({ ...input, projectRoot,
           ...(action === "dev-release-pin" ? { commit: null, tree: null } : {}),
