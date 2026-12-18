@@ -332,6 +332,32 @@ test("the results cursor resumes within a Thread's undated tail when its anchor 
   assert.equal(older.nextBefore, null);
 });
 
+test("the results keep dated anchors after eviction and update them on authoritative saves", async t => {
+  function marked(id, minute) {
+    const turn = legacyTurn(id, minute);
+    if (minute === undefined) delete turn.startedAt;
+    turn.messages[2].text = `[Result](/D:/${id}.txt "hub-result")`;
+    return turn;
+  }
+  const first = marked("first-dated", "10");
+  const last = marked("last-dated", "20");
+  const tail = Array.from({ length: 8 }, (_, index) => marked(`undated-${index}`));
+  const f = await fixture(t, [[task, [first, last, ...tail]]], [], { historyLimit: 3 });
+  assert.equal(f.store.historyTurn({ ...task, turnId: first.id }), null);
+  assert.equal(f.store.historyTurn({ ...task, turnId: last.id }), null);
+  const firstPage = () => f.store.chatResultPage([task]).links.map(link => link.turnId);
+  assert.deepEqual(firstPage(), tail.slice(-7).map(turn => turn.id));
+  const correctedFirst = marked(first.id, "30");
+  await f.store.recordHistory(task, [correctedFirst, ...tail]);
+  // Updating the first anchor must not replace the later anchor's date.
+  assert.deepEqual(firstPage(), [...tail.slice(-6).map(turn => turn.id), first.id]);
+  await f.store.recordHistory(task, [correctedFirst, marked(last.id), ...tail]);
+  // The explicitly cleared last date falls back to the corrected first date.
+  assert.deepEqual(firstPage(), tail.slice(-7).map(turn => turn.id));
+  await f.reopen();
+  assert.deepEqual(firstPage(), tail.slice(-7).map(turn => turn.id));
+});
+
 function legacyTurn(id, minute = "00") {
   return {
     id,

@@ -33,16 +33,20 @@ export function configureChatResultIndex(database) {
       WHERE turn_id <> '';
   `);
   // A reserved empty turn ID stores Thread boundaries in the results index.
-  // Copy only the existing history summary on upgrade. There are no links to import here.
+  // Copy only the dated boundaries on upgrade. There are no links to import here.
   if (!existed) database.exec(`
     INSERT OR IGNORE INTO task_chat_result_links (
       provider, thread_id, turn_id, turn_position, message_position, link_position,
       item_id, markdown, attachments_json, first_dated_ms, last_dated_ms
     )
-    SELECT provider, thread_id, '', 0, -1, -1, '', '', '[]',
-      ROUND((first_time - 2440587.5) * 86400000),
-      ROUND((last_time - 2440587.5) * 86400000)
-    FROM chat_thread_totals WHERE first_time IS NOT NULL
+    SELECT t.provider, t.thread_id, '', 0, -1, -1, '', '', '[]',
+      (SELECT dated_ms FROM task_chat_result_chronology d
+        WHERE d.provider = t.provider AND d.thread_id = t.thread_id AND dated_ms IS NOT NULL
+        ORDER BY position, turn_id LIMIT 1),
+      (SELECT dated_ms FROM task_chat_result_chronology d
+        WHERE d.provider = t.provider AND d.thread_id = t.thread_id AND dated_ms IS NOT NULL
+        ORDER BY position DESC, turn_id DESC LIMIT 1)
+    FROM (SELECT DISTINCT provider, thread_id FROM task_chat_result_chronology WHERE dated_ms IS NOT NULL) t
   `);
 }
 

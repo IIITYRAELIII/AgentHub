@@ -10,8 +10,9 @@ import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutat
 import { committedAnswerReferences } from "./ready-answer-index.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 import {
-  chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision, writeChatResultThreadBounds,
+  chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision,
 } from "./chat-result-index.mjs";
+import { configureChatResultChronology, writeChatResultChronology } from "./chat-result-chronology.mjs";
 import { historyChronologyAnchors, historyTurnTimestamp, sqliteHistoryTimestamp } from "../../domain/history-chronology.mjs";
 
 import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
@@ -1337,6 +1338,7 @@ function configure(database) {
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(String(TASK_SCHEMA_VERSION));
   configureHistoryOrder(database);
+  configureChatResultChronology(database);
   configureChatResultIndex(database);
 }
 
@@ -1545,13 +1547,13 @@ function hasHistoryTotals(database, { provider, threadId }) {
     .get(provider, threadId));
 }
 
-function rebuildHistoryOrder(database, task, positions = null) {
+function rebuildHistoryOrder(database, task, positions = null, projectResultDates = true) {
   const keys = [task.provider, task.threadId];
   const { base, params } = historyPageQuery([{ ...task, sourceOrder: 0 }], CHAT_HISTORY_VISIBILITY, positions);
   if (!positions) database.prepare("DELETE FROM chat_turn_order WHERE provider = ? AND thread_id = ?").run(...keys);
   database.prepare(`INSERT OR REPLACE INTO chat_turn_order (provider, thread_id, position, sort_time, message_count)
     ${base} SELECT provider, thread_id, position, sort_time, message_count FROM base_turns`).run(...params);
-  const bounds = database.prepare(`INSERT OR REPLACE INTO chat_thread_totals
+  database.prepare(`INSERT OR REPLACE INTO chat_thread_totals
     (provider, thread_id, turns, messages, earliest, latest, undated, first_time, last_time)
     SELECT ?, ?, COUNT(*), COALESCE(SUM(message_count), 0), MIN(sort_time), MAX(sort_time),
       COUNT(*) - COUNT(sort_time),
@@ -1559,10 +1561,18 @@ function rebuildHistoryOrder(database, task, positions = null) {
         AND sort_time IS NOT NULL ORDER BY position LIMIT 1),
       (SELECT sort_time FROM chat_turn_order WHERE provider = ? AND thread_id = ?
         AND sort_time IS NOT NULL ORDER BY position DESC LIMIT 1)
-    FROM chat_turn_order WHERE provider = ? AND thread_id = ?
-    RETURNING first_time, last_time`).get(...keys, ...keys, ...keys, ...keys);
-  writeChatResultThreadBounds(database, ...keys,
-    sqliteHistoryTimestamp(bounds.first_time), sqliteHistoryTimestamp(bounds.last_time));
+    FROM chat_turn_order WHERE provider = ? AND thread_id = ?`).run(...keys, ...keys, ...keys, ...keys);
+  if (projectResultDates) {
+    const datedTurns = database.prepare(`
+      SELECT t.id, o.sort_time FROM chat_turn_order o
+      JOIN task_read_model_turns t USING (provider, thread_id, position)
+      WHERE o.provider = ? AND o.thread_id = ?
+      ORDER BY o.position
+    `).all(...keys);
+    writeChatResultChronology(database, ...keys, datedTurns.map(row => ({
+      id: row.id, datedMs: sqliteHistoryTimestamp(row.sort_time),
+    })));
+  }
 }
 
 function configureHistoryOrder(database) {
@@ -2333,7 +2343,9 @@ export class LocalTaskSyncStore {
     );
   }
 
-  #writeHistory(task, history, positions = null, { rebuildOrder = true, removePositions = positions } = {}) {
+  #writeHistory(task, history, positions = null, {
+    rebuildOrder = true, removePositions = positions, projectResultDates = true,
+  } = {}) {
     const provider = task.provider;
     const threadId = task.threadId;
     const indexedPositions = rebuildOrder && positions && hasHistoryTotals(this.#database, task) ? positions : null;
@@ -2422,7 +2434,7 @@ export class LocalTaskSyncStore {
         );
       });
     });
-    if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions);
+    if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions, projectResultDates);
   }
 
   #searchDocumentWriter({ replace = true } = {}) {
@@ -2540,8 +2552,12 @@ export class LocalTaskSyncStore {
       projectAttachments: cleanAttachments,
       batchTurnIds: new Set(turns.map(turn => turn.id)),
     }) : null;
-    const resultChronology = writeResults && historyChronologyAnchors(turns.map(turn =>
-      provider === "codex" && isCodexAutoCompactionTurnId(turn.id) ? null : historyTurnTimestamp(turn)), null);
+    const resultDates = writeResults && turns.map(turn => ({
+      id: turn.id,
+      datedMs: provider === "codex" && isCodexAutoCompactionTurnId(turn.id) ? null : historyTurnTimestamp(turn),
+    }));
+    const resultChronology = resultDates && historyChronologyAnchors(resultDates.map(row => row.datedMs), null);
+    if (resultDates) writeChatResultChronology(this.#database, provider, threadId, resultDates);
     const knownAnswer = writeResults && this.#database.prepare(`
       SELECT 1 FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
@@ -3164,7 +3180,7 @@ export class LocalTaskSyncStore {
       this.#transaction(() => {
         if (metadataChanged || historyChanged) this.#writeTask(next);
         if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint, { saveResults: true });
-        if (historyChanged) this.#writeHistory(next, cleanedHistory);
+        if (historyChanged) this.#writeHistory(next, cleanedHistory, null, { projectResultDates: !searchChanged });
         this.#prune();
       });
       if (timing) timing.committedAt = performance.now();
