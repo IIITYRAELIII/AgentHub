@@ -9,6 +9,8 @@ const MUTATION_ACTIONS = Object.freeze([
   "save-provider-model-default",
   "resolve-approval", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "set-autostart",
   "update-server-configuration", "update-root-agents", "update-global-pre-turn-instructions", "compact-context", "create-device-pairing",
+  "save-context-rules",
+  "set-hub-guide-section",
   "revoke-device", "submit-bug-report",
   "rename-workspace", "update-workspace-settings", "move-workspace-to-folder", "rename-workspace-folder", "update-workspace-rules", "create-workspace", "archive-workspace", "restore-workspace", "delete-archived-workspace", "create-workspace-from-stream", "merge-workspaces", "rename-stream",
   "archive-stream", "update-stream-settings", "update-stream-rules", "move-stream",
@@ -25,11 +27,14 @@ const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
   "refresh-model-catalog", "submit-bug-report",
   "save-provider-model-default",
+  "save-context-rules",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
   "reconcile-terminal-commands",
 ]);
 
 const OWNER_ACTIONS = Object.freeze([
+  "read-context-rules", "preview-context-rules", "save-context-rules",
+  "set-hub-guide-section",
   "restart-package",
   "resume-package",
   "update-server-configuration",
@@ -190,7 +195,14 @@ export function createDesktopApplicationRouter({
         if (!handlers.cancelProviderLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
         return handlers.cancelProviderLogin(params);
       },
-      "read-pre-turn-instructions": handlers.readPreTurnInstructions,
+      "read-pre-turn-instructions": async (params, context) => ({
+        ...await handlers.readPreTurnInstructions(params),
+        canEditGuide: hasHubOwnerAccess(context),
+      }),
+      "set-hub-guide-section": handlers.setHubGuideSection,
+      "read-context-rules": handlers.readContextRules,
+      "preview-context-rules": handlers.previewContextRules,
+      "save-context-rules": handlers.saveContextRules,
       "update-global-pre-turn-instructions": handlers.updateGlobalPreTurnInstructions,
       "read-root-agents": handlers.readRootAgents,
       "update-root-agents": handlers.updateRootAgents,
@@ -220,7 +232,12 @@ export function createDesktopApplicationRouter({
       "workspace-folder-catalog": (params, context) => dispatch("workspace.folder.catalog", params, context),
       "workspace-folder-preview": (params, context) => dispatch("workspace.folder.preview", params, context),
       "workspace-folder-result": (params, context) => dispatch("workspace.folder.result", params, context),
-      "mutate-workspace-folder": (params, context) => dispatch("workspace.folder.command", params, context),
+      "mutate-workspace-folder": (params, context) => {
+        if (Object.hasOwn(params.payload ?? {}, "rules") && !hasHubOwnerAccess(context)) {
+          throw new Error("Команда доступна владельцу Agent Hub");
+        }
+        return dispatch("workspace.folder.command", params, context);
+      },
       "rename-workspace-folder": (params, context) => dispatch("workspace.folder.rename", params, context),
       "update-workspace-rules": (params, context) => dispatch("workspace.developer-rules.update", params, context),
       "create-workspace": (params, context) => dispatch("workspace.create", params, context),

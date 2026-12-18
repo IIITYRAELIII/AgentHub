@@ -6177,9 +6177,16 @@ agentHub.on("workspace:create", ({
   applySnapshot(snapshot);
   resolve?.();
 }, reject));
+async function saveCardRuleLinks(scopeType, scopeId, links = [], linkCommitted) {
+  for (const { ruleId, enabled } of links) {
+    await control("save-context-rules", { kind: "link", scopeType, scopeId, ruleId, enabled });
+    linkCommitted?.(ruleId, enabled);
+  }
+}
+
 agentHub.on("workspace:update", ({
   workspaceId, name, folderName, folderTarget, sourceFolderId, folderChangedByUser, comment, workingDirectory, taskPrefix, rules, releaseWorkflowEnabled, autoReviewEnabled,
-  beforeColumnId, changed, committed, resolve, reject, clientTraceId,
+  changed, ruleLinks, linkCommitted, committed, resolve, reject, clientTraceId,
 }) => runAction(async () => {
   if (!lastSnapshot?.boardLayout) {
     throw new Error("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
@@ -6187,20 +6194,18 @@ agentHub.on("workspace:update", ({
   const workspace = (lastSnapshot.workspaces ?? []).find((item) => item.id === workspaceId);
   if (!workspace) throw new Error("Workspace больше не доступен.");
   const edited = (key) => !changed || changed.includes(key);
-  const nextSettings = {
-    ...workspace.settings,
-    ...(edited("workingDirectory") ? { workingDirectory: String(workingDirectory ?? "").trim() } : {}),
-    ...(edited("taskPrefix") ? { taskPrefix: String(taskPrefix ?? "").trim() } : {}),
-    ...(edited("releaseWorkflowEnabled") ? { releaseWorkflowEnabled: releaseWorkflowEnabled === true } : {}),
+  const settings = {
+    ...(edited("workingDirectory") && workingDirectory !== undefined ? { workingDirectory: String(workingDirectory ?? "").trim() } : {}),
+    ...(edited("taskPrefix") && taskPrefix !== undefined ? { taskPrefix: String(taskPrefix ?? "").trim() } : {}),
+    ...(edited("releaseWorkflowEnabled") && releaseWorkflowEnabled !== undefined ? { releaseWorkflowEnabled: releaseWorkflowEnabled === true } : {}),
     ...(edited("autoReviewEnabled") && autoReviewEnabled !== undefined ? { autoReviewEnabled: autoReviewEnabled === true } : {}),
   };
   const moveTarget = folderTarget;
   const folderChanged = folderChangedByUser === true;
-  const settingsChanged = ["workingDirectory", "taskPrefix", "releaseWorkflowEnabled", "autoReviewEnabled"]
-    .some((key) => nextSettings[key] !== workspace.settings?.[key]);
-  if (settingsChanged) {
-    applySnapshot(await control("update-workspace-settings", { workspaceId, settings: nextSettings }));
-    committed?.("workingDirectory", "taskPrefix", "releaseWorkflowEnabled", "autoReviewEnabled");
+  const changedSettings = Object.keys(settings);
+  if (changedSettings.length) {
+    applySnapshot(await control("update-workspace-settings", { workspaceId, settings, mergeSettings: true }));
+    committed?.(...changedSettings);
   }
   if (edited("name") && workspace.kind !== "system" && name !== workspace.name) {
     await commitCatalogChange("rename-workspace", { workspaceId, name, clientTraceId });
@@ -6218,14 +6223,7 @@ agentHub.on("workspace:update", ({
     applySnapshot(await control("update-workspace-rules", { workspaceId, content: String(rules ?? "") }));
     committed?.("rules");
   }
-  const columnId = `workspace:${workspaceId}`;
-  const currentOrder = lastSnapshot.boardLayout?.columnOrder ?? [];
-  const currentIndex = currentOrder.indexOf(columnId);
-  const currentBeforeColumnId = currentIndex < 0 ? null : currentOrder[currentIndex + 1] ?? null;
-  if (edited("order") && beforeColumnId !== currentBeforeColumnId) {
-    applySnapshot(await control("board-column-move", { columnId, beforeColumnId }));
-    committed?.("order");
-  }
+  await saveCardRuleLinks("workspace", workspaceId, ruleLinks, linkCommitted);
   if (folderChanged && (!folderName || moveTarget)) {
     const receipt = await agentHub.workspaceFolders.submit("move", {
       workspaceId, sourceFolderId,
@@ -6638,7 +6636,7 @@ agentHub.on("stream:create-card", ({
   }, reject, clientTraceId);
 });
 agentHub.on("stream:save-card", ({
-  streamId, name, settings, rules, committed, resolve, reject, clientTraceId,
+  streamId, name, settings, rules, ruleLinks, linkCommitted, committed, resolve, reject, clientTraceId,
 }) => runAction(async () => {
   if (settings) {
     applySnapshot(await control("update-stream-settings", { streamId, settings, mergeSettings: true }));
@@ -6652,6 +6650,7 @@ agentHub.on("stream:save-card", ({
     await commitCatalogChange("rename-stream", { streamId, name, clientTraceId });
     committed?.("name");
   }
+  await saveCardRuleLinks("stream", streamId, ruleLinks, linkCommitted);
   resolve?.();
 }, reject));
 
@@ -8445,6 +8444,24 @@ agentHub.on("server:config-update", ({ key, value, changes }) => runAction(async
   // leaving the switch visually changed after the error toast.
   if (result == null) agentHub.setServerStatus(lastSnapshot?.server ?? null);
 }));
+const cardRuleLists = {
+  workspace: window.AgentHubContextRules.createCardRuleList(
+    document.querySelector("[data-workspace-rule-links]"), control, hubErrorMessage),
+  stream: window.AgentHubContextRules.createCardRuleList(
+    document.querySelector("[data-stream-rule-links]"), control, hubErrorMessage),
+};
+agentHub.on("context-card:open", detail => void cardRuleLists[detail.scopeType]?.(detail));
+
+const contextRulesView = document.querySelector("[data-context-rules-view]");
+const contextRules = contextRulesView && window.AgentHubContextRules.create(contextRulesView, async (action, params) => {
+  const result = await control(action, params);
+  if (action === "save-context-rules" && params.ruleId?.startsWith("builtin-") && !result.conflicts) {
+    void runAction(async () => applySnapshot(await control("snapshot")));
+  }
+  return result;
+}, hubErrorMessage);
+agentHub.on("context:shown", () => void contextRules?.activate());
+
 document.addEventListener("agenthub:root-agents-read", () => void (async () => {
   const editor = window.AgentHubRootAgentsEditor;
   try {
@@ -8454,13 +8471,30 @@ document.addEventListener("agenthub:root-agents-read", () => void (async () => {
     agentHub.toast(hubErrorMessage(error));
   }
 })());
-document.addEventListener("agenthub:pre-turn-instructions-read", () => void (async () => {
+document.addEventListener("agenthub:pre-turn-instructions-read", (event) => void (async () => {
+  const editor = window.AgentHubPreTurnInstructionsEditor;
+  const { guideVisit } = event.detail;
+  try {
+    const snapshot = await control("read-pre-turn-instructions");
+    if (guideVisit) editor?.finishGuideRead(guideVisit, { snapshot });
+    else editor?.setGlobalDocument(snapshot.global);
+  } catch (error) {
+    const message = hubErrorMessage(error);
+    if (guideVisit) editor?.finishGuideRead(guideVisit, { error: message });
+    else {
+      editor?.setError(message);
+      agentHub.toast(message);
+    }
+  }
+})());
+document.addEventListener("agenthub:hub-guide-section-update", (event) => void (async () => {
   const editor = window.AgentHubPreTurnInstructionsEditor;
   try {
-    editor?.setSnapshot(await control("read-pre-turn-instructions"));
+    const result = await control("set-hub-guide-section", event.detail);
+    editor?.finishGuideSave({ sections: result.sections });
+    contextRules?.refreshPreview();
   } catch (error) {
-    editor?.setError(hubErrorMessage(error));
-    agentHub.toast(hubErrorMessage(error));
+    editor?.finishGuideSave({ error: hubErrorMessage(error) });
   }
 })());
 document.addEventListener("agenthub:global-pre-turn-update", (event) => void (async () => {
@@ -8470,6 +8504,7 @@ document.addEventListener("agenthub:global-pre-turn-update", (event) => void (as
       content: String(event.detail?.content ?? ""),
     });
     editor?.setGlobalDocument(result?.document ?? {});
+    contextRules?.refreshPreview();
     agentHub.toast(result?.message ?? "Global pre-turn instructions сохранены");
   } catch (error) {
     editor?.setError(hubErrorMessage(error));

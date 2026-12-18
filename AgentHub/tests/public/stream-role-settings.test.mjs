@@ -44,26 +44,3 @@ test("Stream Team Lead is an independent persisted boolean", async () => {
     { provider: "claude", teamLead: false },
   );
 });
-
-test("Stream Team Lead tooltip replaces stale paragraphs without duplication", async () => {
-  const settings = await roleSettingsApi();
-
-  let children = [{ textContent: "Stale tooltip" }];
-  const container = {
-    ownerDocument: {
-      createElement: (tagName) => ({ tagName, textContent: "" }),
-    },
-    replaceChildren: (...values) => { children = values; },
-  };
-  assert.ok(settings.teamLeadTooltip.length > 0);
-  assert.equal(settings.renderTeamLeadTooltip(container), true);
-  assert.deepEqual(children.map((item) => item.textContent), [...settings.teamLeadTooltip]);
-  assert.ok(children.every((item) => item.tagName === "p"));
-  const help = children.map((item) => item.textContent).join("\n");
-  assert.match(help, /сам только по прямому поручению пользователя/u);
-  assert.match(help, /Не пересылай обычные запросы на ревью, замечания и исправления/u);
-  assert.match(help, /недоступен[^\n]+замену[^\n]+открытые замечания/u);
-  assert.match(help, /ограничения провайдера и модели[^\n]+только если пользователь прямо назвал поток/iu);
-  assert.equal(settings.renderTeamLeadTooltip(container), true);
-  assert.deepEqual(children.map((item) => item.textContent), [...settings.teamLeadTooltip]);
-});

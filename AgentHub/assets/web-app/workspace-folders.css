@@ -24,6 +24,13 @@
 .folder-catalog-content li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-catalog-content select { width: 100%; min-width: 0; max-width: 100%; }
 .folder-catalog-alert { color: var(--text); border-inline-start: 2px solid var(--accent); padding-inline-start: 0.5rem; }
+.workspace-card-fields .folder-rule-choice {
+  align-items: center;
+  display: flex;
+  gap: 0.55rem;
+  min-height: 2rem;
+  overflow-wrap: anywhere;
+}
 .folder-catalog-dialog > section > .folder-catalog-alert { color: var(--text); font-size: 0.85rem; }
 .folder-catalog-dialog #folder-catalog-helper { color: var(--text-soft); }
 .folder-catalog-dialog [hidden] { display: none; }
@@ -48,4 +55,6 @@ html[data-surface="mobile"] .folder-catalog-dialog .eyebrow { display: block; }
 @media (max-width: 959px) {
   .task-workspace-item, .task-workspace-folder-summary { min-height: 44px; box-sizing: border-box; }
   .workspace-card-modal[data-folder-dialog="edit"] :is(button, input, textarea) { min-height: 44px; }
+  .workspace-card-fields .folder-rule-choice { min-height: 44px; }
+  .workspace-card-modal[data-folder-dialog="edit"] .folder-rule-choice input { min-height: 0; }
 }

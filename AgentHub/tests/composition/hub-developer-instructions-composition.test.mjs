@@ -15,13 +15,22 @@ test("generic annotation Guide editor snapshot composes the canonical rule for C
     const document=await store.loadGuide();
     const storage='Reuse installed dependencies when the lockfile, runtime and platform requirements match; do not create a copy per Task. After successful transfer and verification, remove temporary Git bundles and copies through their owning cleanup mechanism; preserve unique work and required evidence.';
     assert.equal(document.content.split(storage).length,2);
-    assert.ok(document.content.indexOf(storage)>document.content.indexOf('## Task workflow statuses'));
-    assert.ok(document.content.indexOf(storage)<document.content.indexOf('## Closed Tasks are an archive'));
     const rule='When answering a comment from <response-annotations>, add :agent-annotation{index="N"}, where N is the item\'s 1-based index. This lets the user clearly see which comment you are answering.';
-    const closed="Closed Tasks and Tasks at workflow Done are archives. Read their evidence,\nbut do not reactivate or change them without the user's explicit request\nto resume that exact Task. Check current state before acting.\n\nTrack new fixes in a separate Task linked to the archive.\nPreserve the original result and history.";
-    assert.ok(document.content.includes(rule)); assert.ok(document.content.includes(closed));
+    const closed="- Closed Tasks and Tasks at workflow Done are archives. Read their evidence, but do not reactivate or change them without the user's explicit request to resume that exact Task. Check current state before acting.\n- Track new fixes in a separate Task linked to the archive. Preserve the original result and history.";
+    const snapshot = await store.snapshot();
+    assert.deepEqual(snapshot.guideSections.map(({ title }) => title),
+      ["Об Agent Hub", "Hub tasks", "Inter-Stream interaction", "Agent browser"]);
+    const [about, tasks] = snapshot.guideSections;
+    assert.match(about.content, /### Final responses[\s\S]*### File links/u);
+    assert.match(about.content, /copy the address of "Открыть ход" in the Journal\. For a link to one message/u);
+    assert.match(about.content, /\[Открыть ход\]\([^\n]+\)\n {4}\[Открыть сообщение\]/u);
+    assert.ok(tasks.content.indexOf(storage) > tasks.content.indexOf("### Task workflow statuses"));
+    assert.ok(tasks.content.indexOf(storage) < tasks.content.indexOf("### Closed Tasks are an archive"));
+    assert.match(tasks.content, /### Closed Tasks are an archive[\s\S]*### Task references in messages/u);
+    assert.ok(tasks.content.includes(rule));
+    assert.ok(tasks.content.includes(closed));
     assert.equal(document.content.includes(':codex-annotation'),false);
-    assert.deepEqual((await store.snapshot()).guide,document);
+    assert.deepEqual(snapshot.guide,document);
     const copy=store.guide(); copy.content='modified editor copy'; assert.equal(store.guide().content,document.content);
     for(const provider of ['codex','claude']) {
       const result=await resolveHubDeveloperInstructions({provider,threadId:null,streamId:null,
@@ -30,6 +39,9 @@ test("generic annotation Guide editor snapshot composes the canonical rule for C
       assert.equal(result.split(rule).length,2); assert.ok(result.includes(closed));
       assert.equal(result.split(storage).length,2);
     }
+    await store.setGuideSection({ id: tasks.id, enabled: false });
+    assert.ok(store.guide().content.includes(about.content));
+    assert.ok(!store.guide().content.includes(closed));
   } finally {await rm(temp,{recursive:true,force:true});}
 });
 

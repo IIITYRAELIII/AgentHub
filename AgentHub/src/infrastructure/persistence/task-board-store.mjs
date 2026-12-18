@@ -1,4 +1,5 @@
 import { assertNoPendingTaskInterruption } from "./task-operation-interruption-fence.mjs";
+import { workspaceReleaseWorkflowEnabled } from "./workspace-context-rules.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
@@ -3340,7 +3341,7 @@ export class TaskBoardStore {
         || current.workflow_status !== "in_progress" || current.status !== "started" || (!returned && Number(refs.count))
         || current.workspace_id !== authority.workspaceId || current.stream_id !== authority.streamId
         || stream?.workspace_id !== workspace?.id || !root || !sameResolvedPath(root, projectRoot)
-        || parsedSettings(workspace.settings_json).releaseWorkflowEnabled !== true
+        || !workspaceReleaseWorkflowEnabled(database, parsedSettings(workspace.settings_json))
         || thread?.provider !== authority.provider || thread?.provider_thread_id !== authority.threadId) {
       throw new Error("Initial native Integrate current SQL caller, assignment, Task or repository changed");
     }
@@ -3464,7 +3465,7 @@ export class TaskBoardStore {
               || String(current.stream_id ?? "") !== streamId
               || !workspace
               || (streamId && (!stream || String(stream.workspace_id ?? "") !== workspaceId))
-              || parsedSettings(workspace.settings_json).releaseWorkflowEnabled !== true
+              || !workspaceReleaseWorkflowEnabled(database, parsedSettings(workspace.settings_json))
               || !expectedRoot
               || !currentRoot
               || !sourceMatches

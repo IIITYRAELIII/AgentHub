@@ -17,7 +17,7 @@ function router(calls, { omit = [], overrides = {} } = {}) {
     "snapshot", "runtimeHealth", "retryStartup", "taskHistory", "rateLimitHistory", "usageHistory", "search", "workspaceMessageSearch", "markTaskRead",
     "openTask", "openTurn", "workspaceMessageOpen", "sendMessage", "taskDiff", "deferredInput",
     "statusDetails", "speakLastAnswer", "restartServer", "setAutostart", "refreshModelCatalog",
-    "updateServerConfiguration", "readPreTurnInstructions", "updateGlobalPreTurnInstructions",
+    "updateServerConfiguration", "readPreTurnInstructions", "updateGlobalPreTurnInstructions", "setHubGuideSection",
     "readRootAgents", "updateRootAgents", "compactContext", "openAttachment", "uploadAttachment", "browseDirectory", "submitBugReport", "reportDiagnostic",
     "trustedDevices", "createDevicePairing", "revokeDevice",
     "messagePinSet", "messagePinsClear",
@@ -337,14 +337,24 @@ test("Desktop application router exposes the local directory picker", async () =
   assert.equal(result.params.initialPath, "D:\\projects");
 });
 
-test("Desktop application router exposes pre-turn instructions read and Global update", async () => {
+test("Desktop application router exposes pre-turn instructions and reserves Guide switches for the owner", async () => {
   const control = router([]);
   assert.equal((await control.handleDesktopControl({
     action: "read-pre-turn-instructions", params: {},
-  })).params.constructor, Object);
+  })).canEditGuide, false);
   assert.equal((await control.handleDesktopControl({
     action: "update-global-pre-turn-instructions", params: { content: "Rules" },
   })).params.content, "Rules");
+  const context = { source: "desktop-control" };
+  assert.equal((await control.handleDesktopControl({
+    action: "read-pre-turn-instructions", params: {}, context,
+  })).canEditGuide, true);
+  const params = { id: "tools", enabled: false };
+  const result = await control.handleDesktopControl({
+    action: "set-hub-guide-section", params, context,
+  });
+  assert.equal(result.params.id, params.id);
+  assert.equal(result.params.enabled, params.enabled);
 });
 
 test("Desktop application router exposes runtime health without a Web server", async () => {
