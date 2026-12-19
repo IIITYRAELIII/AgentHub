@@ -614,6 +614,15 @@ for (const { status, terminalFailureCode, detail } of [
       const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: pending });
       await page.locator("[data-chat-live]").getByText(answer).waitFor();
       const tab = id => page.locator(`.stream-tab[data-stream-task-id="${id}"]`).first();
+      const rail = id => page.locator(`[data-activity-task-id="${id}"]`);
+      const marker = (card, name) => card.getByRole("img", { name, exact: true });
+      const expectAttentionIcon = async (card, name) => {
+        const icon = marker(card, name);
+        await icon.waitFor();
+        assert.equal(await icon.evaluate(node => node instanceof SVGSVGElement), true);
+        const { width, height } = await icon.boundingBox();
+        assert.deepEqual({ width, height }, { width: 14, height: 14 });
+      };
       const question = tab("stream-b");
       await question.click();
       const complete = structuredClone(initial);
@@ -631,18 +640,22 @@ for (const { status, terminalFailureCode, detail } of [
         messages: [user, { role: "agent", itemId: "answer-partial",
           phase: status === "failed" ? "commentary" : "final", text: answer }],
       }] };
-      const failureMarker = tab("stream-a").getByRole("img", { name: "Ошибка хода" });
       await applyFixtureSnapshot(page, complete);
       if (detail) {
-        await failureMarker.waitFor();
-        assert.equal(await failureMarker.evaluate(node => getComputedStyle(node, "::before").content), '"!"');
+        await expectAttentionIcon(tab("stream-a"), "Ошибка хода");
+        await expectAttentionIcon(rail("stream-a"), "Ошибка хода");
       } else {
         await page.waitForFunction(() => document.querySelector(".stream-tab[data-stream-task-id='stream-a']")
           ?.hasAttribute("data-answer-ready"));
-        assert.equal(await failureMarker.count(), 0);
+        assert.equal(await marker(tab("stream-a"), "Ошибка хода").count(), 0);
+        assert.equal(await marker(rail("stream-a"), "Ошибка хода").count(), 0);
       }
-      assert.equal(await question.locator(".stream-tab-title").evaluate(node => getComputedStyle(node, "::before").content), '"?"');
-      assert.equal(await question.getByRole("img", { name: "Ошибка хода" }).count(), 0);
+      for (const card of [question, rail("stream-b")]) {
+        await expectAttentionIcon(card, "Открытый вопрос");
+        assert.equal(await marker(card, "Ошибка хода").count(), 0);
+      }
+      await expectAttentionIcon(page.locator(".task-workspace-item[data-workspace-id='workspace-1']"), "Открытый вопрос");
+      assert.equal(await marker(tab("stream-a"), "Открытый вопрос").count(), 0);
       await tab("stream-a").click();
       const liveStatus = page.locator("[data-chat-log] [data-turn-status='failed']");
       if (detail) {
@@ -680,6 +693,53 @@ for (const { status, terminalFailureCode, detail } of [
     } finally { await browser.close(); }
   });
 }
+
+test("an open question updates an existing Stream tab independently of its unread failure", {
+  timeout: 25_000,
+}, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4000);
+    const initial = snapshot();
+    const failed = {
+      provider: "codex", threadId: "thread-a", turnId: "failed-turn",
+      revision: 1, status: "failed", completedAt: new Date().toISOString(),
+    };
+    Object.assign(initial.tasks[0], { unread: true, selected: false, latestFinal: failed, readyAnswers: [failed] });
+    initial.tasks[1].selected = true;
+    initial.selected = initial.tasks[1];
+    const approval = { key: "question-a", kind: "async-user-input", state: "pending",
+      provider: "codex", threadId: "thread-a", streamId: "stream-a",
+      questions: [{ id: "q", question: "Продолжить?" }] };
+    initial.pendingApprovals = [approval];
+    const errors = await openFixture(page, { fixtureSnapshot: initial, expectedTaskId: "stream-b" });
+    const tab = page.locator("[data-stream-tabs-track] [data-stream-tab-id='stream-a']");
+    const rail = page.locator("[data-activity-task-id='stream-a']");
+    const overflow = page.locator("[data-stream-tabs-overflow-menu] [data-stream-tab-id='stream-a']");
+    const question = card => card.getByRole("img", { name: "Открытый вопрос", exact: true });
+    const failure = card => card.getByRole("img", { name: "Ошибка хода", exact: true });
+
+    async function checkQuestion(expected) {
+      const state = expected ? "visible" : "detached";
+      await question(rail).waitFor({ state });
+      assert.equal(await question(tab).count(), Number(expected), "question on the existing tab");
+      assert.equal(await overflow.locator("svg[aria-label='Открытый вопрос']").count(),
+        Number(expected), "question in overflow");
+      for (const card of [tab, rail]) assert.equal(await failure(card).count(), 1);
+      assert.equal(await overflow.locator("svg[aria-label='Ошибка хода']").count(), 1);
+    }
+
+    await checkQuestion(true);
+    await applyFixtureSnapshot(page, { ...initial, version: "question-closed", pendingApprovals: [] });
+    await checkQuestion(false);
+    await applyFixtureSnapshot(page, {
+      ...initial, version: "question-reopened", pendingApprovals: [{ ...approval, key: "next-question-a" }],
+    });
+    await checkQuestion(true);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
 
 test("compact failed revisions preserve commentary and hand the same revision's reason to history", {
   timeout: 30_000,

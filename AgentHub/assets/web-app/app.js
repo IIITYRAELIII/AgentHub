@@ -4534,7 +4534,10 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId,
     title: "ПКМ — редактировать Workspace",
   }, [
     ...streamEffectLayers(reusableWorkspaceCards.get(id)),
-    el("span", { class: "task-workspace-name", text: name }),
+    el("span", { class: "task-workspace-name" }, [
+      tasks.some(task => task.openQuestion) ? openQuestionIcon() : null,
+      document.createTextNode(name),
+    ]),
     el("span", {
       class: "task-workspace-time",
       text: formatRelativeTime(lastActivity),
@@ -4615,11 +4618,37 @@ function streamPresentation(task) {
   return { provider, agentLabel, running, answerReady, time, statusLabel };
 }
 
-function streamAttentionTitle(className, title, task) {
+function streamAttentionIcon(kind, label, geometry) {
+  return svgEl("svg", {
+    class: `stream-attention-icon stream-attention-${kind}`,
+    role: "img", "aria-label": label, viewBox: "0 0 24 24",
+    fill: "none", stroke: "currentColor", "stroke-width": 2,
+    "stroke-linecap": "round", "stroke-linejoin": "round",
+  }, geometry);
+}
+
+// Lucide circle-x and message-circle-question-mark. See THIRD_PARTY_NOTICES.md.
+function openQuestionIcon() {
+  return streamAttentionIcon("question", "Открытый вопрос", [
+    svgEl("path", { d: "M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" }),
+    svgEl("path", { d: "M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5" }),
+    svgEl("path", { d: "M12 17h.01" }),
+  ]);
+}
+
+function streamAttentionTitle(title, task) {
   const error = window.AgentHubStreamTabs.streamHasFailedTurn(task)
-    ? el("span", { class: "stream-turn-failure", role: "img", "aria-label": "Ошибка хода" })
+    ? streamAttentionIcon("failure", "Ошибка хода", [
+      svgEl("circle", { cx: 12, cy: 12, r: 10 }),
+      svgEl("path", { d: "m15 9-6 6" }),
+      svgEl("path", { d: "m9 9 6 6" }),
+    ])
     : null;
-  return el("span", { class: className }, [error, document.createTextNode(title)]);
+  return el("span", { class: "stream-tab-title" }, [
+    task?.openQuestion ? openQuestionIcon() : null,
+    error,
+    document.createTextNode(title),
+  ]);
 }
 
 function streamEffectAttributes(tasks) {
@@ -4628,7 +4657,6 @@ function streamEffectAttributes(tasks) {
   return {
     "data-interstream-run": active.length && active.every(task => task.interstreamRun) ? "" : null,
     "data-interstream-ready": ready.length && ready.every(task => (task.readyFinal ?? task.latestFinal)?.interstreamOnly) ? "" : null,
-    "data-open-question": tasks.some(task => task?.openQuestion) ? "" : null,
   };
 }
 
@@ -4689,7 +4717,7 @@ function renderStreamStatusCard(task, title, presentation) {
     }),
     el("span", { class: "stream-tab-body" }, [
       el("span", { class: "stream-tab-title-row" }, [
-        streamAttentionTitle("stream-tab-title", title, task),
+        streamAttentionTitle(title, task),
         el("span", {
           class: "task-time",
           text: presentation.time,
@@ -5050,7 +5078,7 @@ function renderStreamTabs() {
     };
     const lastActivity = task?.lastActivity;
     const answerIdentity = cardAnswerIdentity(task ? [task] : []);
-    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity]);
+    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity, Boolean(task?.openQuestion)]);
     const oldGroup = retainLayout ? existingTrack.children[index] : null;
     const oldButton = oldGroup?.querySelector(".stream-tab");
     if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
@@ -5073,7 +5101,7 @@ function renderStreamTabs() {
         "push-pin-simple",
         "stream-tab-pin-icon",
       ) : null,
-      streamAttentionTitle("stream-tab-title", streamName, task),
+      streamAttentionTitle(streamName, task),
       el("span", {
         class: `task-time${statusState === "failed" ? " is-failed" : ""}`,
         text: time,
