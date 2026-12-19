@@ -694,6 +694,53 @@ for (const { status, terminalFailureCode, detail } of [
   });
 }
 
+test("an open question updates an existing Stream tab independently of its unread failure", {
+  timeout: 25_000,
+}, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4000);
+    const initial = snapshot();
+    const failed = {
+      provider: "codex", threadId: "thread-a", turnId: "failed-turn",
+      revision: 1, status: "failed", completedAt: new Date().toISOString(),
+    };
+    Object.assign(initial.tasks[0], { unread: true, selected: false, latestFinal: failed, readyAnswers: [failed] });
+    initial.tasks[1].selected = true;
+    initial.selected = initial.tasks[1];
+    const approval = { key: "question-a", kind: "async-user-input", state: "pending",
+      provider: "codex", threadId: "thread-a", streamId: "stream-a",
+      questions: [{ id: "q", question: "Продолжить?" }] };
+    initial.pendingApprovals = [approval];
+    const errors = await openFixture(page, { fixtureSnapshot: initial, expectedTaskId: "stream-b" });
+    const tab = page.locator("[data-stream-tabs-track] [data-stream-tab-id='stream-a']");
+    const rail = page.locator("[data-activity-task-id='stream-a']");
+    const overflow = page.locator("[data-stream-tabs-overflow-menu] [data-stream-tab-id='stream-a']");
+    const question = card => card.getByRole("img", { name: "Открытый вопрос", exact: true });
+    const failure = card => card.getByRole("img", { name: "Ошибка хода", exact: true });
+
+    async function checkQuestion(expected) {
+      const state = expected ? "visible" : "detached";
+      await question(rail).waitFor({ state });
+      assert.equal(await question(tab).count(), Number(expected), "question on the existing tab");
+      assert.equal(await overflow.locator("svg[aria-label='Открытый вопрос']").count(),
+        Number(expected), "question in overflow");
+      for (const card of [tab, rail]) assert.equal(await failure(card).count(), 1);
+      assert.equal(await overflow.locator("svg[aria-label='Ошибка хода']").count(), 1);
+    }
+
+    await checkQuestion(true);
+    await applyFixtureSnapshot(page, { ...initial, version: "question-closed", pendingApprovals: [] });
+    await checkQuestion(false);
+    await applyFixtureSnapshot(page, {
+      ...initial, version: "question-reopened", pendingApprovals: [{ ...approval, key: "next-question-a" }],
+    });
+    await checkQuestion(true);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("compact failed revisions preserve commentary and hand the same revision's reason to history", {
   timeout: 30_000,
 }, async () => {
