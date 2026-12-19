@@ -587,3 +587,96 @@ test("two exact batches survive a terminal history handoff and sparse same-revis
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+for (const { status, terminalFailureCode, detail } of [
+  { status: "failed", terminalFailureCode: "cyber_policy", detail: "Codex отклонил запрос по правилам кибербезопасности." },
+  { status: "failed", detail: "Провайдер завершил ход с ошибкой без подробностей." },
+  { status: "aborted" },
+  { status: "completed" },
+]) {
+  test(`terminal chat distinguishes ${terminalFailureCode ?? status} through live, Stream switching and reload`, {
+    timeout: 30_000,
+  }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      page.setDefaultTimeout(4000);
+      const initial = activeSnapshot("failure-baseline");
+      const active = initial.tasks[0];
+      const turnId = active.run.turnId;
+      const user = active.run.userMessages[0];
+      const answer = "Промежуточный текст";
+      Object.assign(active.run, { response: answer, responseItemId: "answer-partial", responsePhase: "commentary" });
+      initial.pendingApprovals = [{ key: "question-b", kind: "async-user-input", state: "pending",
+        provider: "codex", threadId: "thread-b", streamId: "stream-b", questions: [{ id: "q", question: "Продолжить?" }] }];
+      const pending = { ...finalHistory, version: "failure-pending",
+        items: [{ id: turnId, active: true, messages: [user] }] };
+      const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: pending });
+      await page.locator("[data-chat-live]").getByText(answer).waitFor();
+      const tab = id => page.locator(`.stream-tab[data-stream-task-id="${id}"]`).first();
+      const question = tab("stream-b");
+      await question.click();
+      const complete = structuredClone(initial);
+      complete.version = "failure-terminal";
+      const task = complete.tasks[0];
+      const final = {
+        provider: "codex", threadId: "thread-a", turnId, revision: 1,
+        completedAt: new Date().toISOString(), status, terminalFailureCode,
+      };
+      Object.assign(task, { running: false, run: null, lastAnswer: status === "failed" ? "" : answer,
+        lastAnswerTurnId: turnId, lastAnswerRevision: 1, latestFinal: final, readyAnswers: [final], unread: true });
+      complete.selected = complete.tasks[1];
+      const history = { ...finalHistory, version: "failure-durable", items: [{
+        id: turnId, status, terminalFailureCode, completed: true, terminalRevision: 1,
+        messages: [user, { role: "agent", itemId: "answer-partial",
+          phase: status === "failed" ? "commentary" : "final", text: answer }],
+      }] };
+      const failureMarker = tab("stream-a").getByRole("img", { name: "Ошибка хода" });
+      await applyFixtureSnapshot(page, complete);
+      if (detail) {
+        await failureMarker.waitFor();
+        assert.equal(await failureMarker.evaluate(node => getComputedStyle(node, "::before").content), '"!"');
+      } else {
+        await page.waitForFunction(() => document.querySelector(".stream-tab[data-stream-task-id='stream-a']")
+          ?.hasAttribute("data-answer-ready"));
+        assert.equal(await failureMarker.count(), 0);
+      }
+      assert.equal(await question.locator(".stream-tab-title").evaluate(node => getComputedStyle(node, "::before").content), '"?"');
+      assert.equal(await question.getByRole("img", { name: "Ошибка хода" }).count(), 0);
+      await tab("stream-a").click();
+      const liveStatus = page.locator("[data-chat-log] [data-turn-status='failed']");
+      if (detail) {
+        await liveStatus.waitFor();
+        await page.locator("[data-chat-log]").getByText(detail, { exact: true }).waitFor();
+      }
+      await page.evaluate(value => { window.__agentHubFixture.history = value; }, history);
+      await question.click();
+      await tab("stream-a").click();
+      async function checkChat() {
+        const log = page.locator("[data-chat-log]");
+        await log.getByText(answer, { exact: true }).waitFor();
+        assert.equal(await log.getByText(answer, { exact: true }).count(), 1);
+        if (detail) {
+          await log.getByText(detail, { exact: true }).waitFor();
+          assert.equal(await liveStatus.count(), 1);
+          assert.equal(await liveStatus.textContent(), "Ошибка");
+        } else {
+          assert.equal(await liveStatus.count(), 0);
+          if (status === "aborted") await log.getByText("Остановлен", { exact: true }).waitFor();
+        }
+      }
+      await checkChat();
+      const cold = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      complete.selected = task;
+      const coldErrors = await openFixture(cold, { fixtureSnapshot: complete, fixtureHistory: history });
+      await cold.reload();
+      await cold.evaluate(() => window.AgentHub.showSelectedTask());
+      const coldLog = cold.locator("[data-chat-log]");
+      await coldLog.getByText(answer, { exact: true }).waitFor();
+      assert.equal(await coldLog.locator("[data-turn-status='failed']").count(), detail ? 1 : 0);
+      if (detail) await coldLog.getByText(detail, { exact: true }).waitFor();
+      if (status === "aborted") await coldLog.getByText("Остановлен", { exact: true }).waitFor();
+      assert.deepEqual([...errors, ...coldErrors], []);
+    } finally { await browser.close(); }
+  });
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,6 +12,9 @@ import { mergeActiveTaskHistory } from "../../src/application/task-history.mjs";
 import { createInterstreamMessage } from "../../src/domain/interstream-message.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { ProviderRunTerminalStore } from "../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
+import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { readCodexTurnUsage } from "../../src/providers/codex/codex-turn-usage.mjs";
+import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { PersistentDeliveryOutbox } from "../../src/infrastructure/persistence/delivery-outbox.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 
@@ -863,4 +866,82 @@ test("startup skips active intents, inconsistent receipt occupancy and an interv
   assert.equal((await readRevision(active)).commandAcknowledged, false);
   assert.equal((await readRevision(late)).terminalRevision, 2);
   assert.equal(correction.terminal.status, "failed");
+});
+
+test("a typed Codex task_complete reaches the canonical terminal, ready snapshot and reopened history", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-failure-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const opts = { filePath: path.join(dataDir, "legacy.json"), databaseFile: path.join(dataDir, "history.sqlite") };
+  const history = new LocalTaskSyncStore(opts);
+  await history.load();
+  const terminal = new TerminalTurnCommitService({ store });
+  const managed = new ManagedRunHistoryService({
+    taskSyncStore: history, terminalCommits: terminal, mergeActiveHistory: mergeActiveTaskHistory,
+    nowMs: () => Date.now(), nowIso: () => new Date().toISOString(),
+  });
+  const delivery = new TurnEndDeliveryService({
+    terminalCommits: terminal, notifications: { markDelivered() {} },
+    persistHistory: (...args) => managed.persist(...args),
+    projectTurn: async () => ({}), rememberLastMessage() {}, rememberSeenTurn() {}, saveState: async () => {},
+  });
+
+  const thread = { provider: "codex", threadId: "synthetic-thread", projectRoot: dataDir };
+  const startedAt = "2026-12-19T19:50:40.000Z";
+  const completedAt = "2026-12-19T19:51:18.210Z";
+  const message = "synthetic-private-provider-detail";
+  const rolloutPath = path.join(dataDir, "rollout.jsonl");
+  const event = (timestamp, type, fields) => ({ timestamp, type: "event_msg", payload: { type, ...fields } });
+  for (const [turnId, rawError, code] of [
+    ["typed", { codex_error_info: "cyber_policy", message }, "cyber_policy"],
+    ["untyped", { codex_error_info: message, message }, undefined],
+    ["success", undefined, undefined],
+  ]) {
+    const identity = { ...thread, turnId };
+    const events = [
+      event(startedAt, "task_started", { turn_id: turnId }),
+      event(completedAt, "task_complete", { turn_id: turnId, last_agent_message: null, error: rawError }),
+    ];
+    await writeFile(rolloutPath, events.map(value => JSON.stringify(value)).join("\n") + "\n");
+    const activity = await readCodexRolloutActivity(rolloutPath, { fresh: true });
+    assert.equal(activity.terminalFailureCodesByTurnId?.[turnId], code);
+    const completion = await readCodexTurnUsage(rolloutPath, turnId);
+    assert.equal(completion.status, rawError ? "failed" : "completed");
+    const answer = "Полученный текст";
+    const run = { ...identity, promptPreview: "Пользовательский запрос", responseText: answer,
+      responseItemId: "commentary", startedAt };
+    const committed = await terminal.commit({ ...identity, status: completion.status,
+      terminalFailureCode: completion.terminalFailureCode, finalAnswer: answer, startedAt, completedAt }, { run });
+    assert.equal(committed.terminal.payload.completion.terminalFailureCode, code);
+    assert.equal(JSON.stringify(committed.terminal).includes(message), false);
+    if (code) {
+      const sparse = await terminal.commit({ ...identity, status: completion.status,
+        finalAnswer: answer, startedAt, completedAt }, { run });
+      assert.equal(sparse.created, false);
+      assert.equal(sparse.terminal.payload.completion.terminalFailureCode, code);
+    }
+    assert.equal((await delivery.deliverOutbox(committed.outbox, { projectionOnly: true })).projection, true);
+  }
+  await history.close();
+  const reopened = new LocalTaskSyncStore(opts);
+  const read = new TaskReadStateStore({ dataDir });
+  try {
+    await reopened.load();
+    for (const [turnId, status, code] of [
+      ["typed", "failed", "cyber_policy"], ["untyped", "failed", undefined], ["success", "completed", undefined],
+    ]) {
+      const turn = reopened.historyTurn({ ...thread, turnId });
+      assert.equal(turn.status, status);
+      assert.equal(turn.terminalFailureCode, code);
+      assert.equal(turn.answer, "Полученный текст");
+    }
+    await read.initialize();
+    const ready = read.readyAnswers(thread.provider, thread.threadId);
+    assert.equal(ready.find(value => value.turnId === "typed")?.terminalFailureCode, "cyber_policy");
+    assert.equal(ready.find(value => value.turnId === "untyped")?.status, "failed");
+    assert.equal(ready.find(value => value.turnId === "success")?.status, undefined);
+  } finally {
+    await read.close();
+    await reopened.close();
+  }
 });

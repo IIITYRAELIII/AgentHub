@@ -1438,6 +1438,7 @@ export function createDesktopTaskHistoryFactory({
         answer: completed.text,
         completedAt: completed.updatedAt,
         status: completed.status,
+        terminalFailureCode: completed.terminalFailureCode,
         terminalRevision: completed.terminalRevision,
         ...(committedOpenCodeTurn ? { responseItemId: completed.responseItemId || syntheticItemId,
           responseAnnotationReferences: completed.responseAnnotationReferences } : {}),
@@ -1448,7 +1449,7 @@ export function createDesktopTaskHistoryFactory({
         } : {}),
       }, {
         matchSingleActive: !committedOpening && !hasCitationProjection && !unrelatedActiveTurnVisible,
-        ...(hasCitationProjection || committedOpenCodeTurn ? { preserveCommentary: true } : {}),
+        ...(hasCitationProjection || committedOpenCodeTurn || completed.status === "failed" ? { preserveCommentary: true } : {}),
       });
     }
 
@@ -1644,6 +1645,7 @@ export function createDesktopTaskHistoryFactory({
           promptRequest: String(item.promptRequest ?? ""),
           answer: answer.slice(0, maxAnswerChars),
           status: String(item.status ?? ""),
+          ...(item.status === "failed" && item.terminalFailureCode ? { terminalFailureCode: item.terminalFailureCode } : {}),
           active: item.active === true,
           completed: item.completed === true,
           terminalRevision: Number.isSafeInteger(terminalRevision) && terminalRevision > 0 ? terminalRevision : null,

@@ -17,6 +17,7 @@ import {
 import { addTokenUsage, captureMeasuredTokenUsage, emptyTokenUsage, isGpt62UsageModel,
   normalizeTokenUsage } from "../../domain/token-usage.mjs";
 import { mergeUsageLimitSamples } from "../../domain/usage-facts.mjs";
+import { codexTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
 import { displayUserPrompt } from "../../application/task-history.mjs";
 
 const rolloutPathIndexes = new Map();
@@ -661,6 +662,7 @@ function createTurnAccumulator(turnId) {
   let prompt = "";
   const prompts = [];
   let status = "";
+  let terminalFailureCode = null;
   let workspaceRoot = "";
   let latestModel = "";
   let latestServiceTier = "default";
@@ -709,6 +711,7 @@ function createTurnAccumulator(turnId) {
         terminal = true;
         completedAt ||= String(entry?.timestamp ?? "");
         status = lifecycleTerminalStatus(lifecycle, entry.payload);
+        terminalFailureCode = codexTerminalFailureCode(entry.payload, status);
         const terminalProjection = codexAssistantResponseProjection(entry.payload?.last_agent_message);
         const terminalAnswer = terminalProjection.text.trim();
         if (terminalAnswer && !finalAnswer) {
@@ -850,6 +853,7 @@ function createTurnAccumulator(turnId) {
         : finalTokenIndex > finalAnswerIndex,
       startedAt,
       completedAt,
+      ...(terminalFailureCode ? { terminalFailureCode } : {}),
       prompt,
       prompts,
       changedFiles: [...changedFiles],
@@ -1447,6 +1451,9 @@ export async function scanCodexHistoricalRollout(transcriptPath, {
       turn.terminal = true;
       turn.completedAt = timestamp || turn.completedAt;
       turn.status = lifecycleTerminalStatus(lifecycle, entry.payload);
+      const failureCode = codexTerminalFailureCode(entry.payload, turn.status);
+      if (failureCode) turn.terminalFailureCode = failureCode;
+      else delete turn.terminalFailureCode;
       touch(turn, timestamp);
     }
     if (lifecycle === "patch_apply_end" && lifecycleTurnId) {

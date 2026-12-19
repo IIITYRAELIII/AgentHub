@@ -72,6 +72,7 @@ export class RunJournalService {
 
   rememberLastMessage(run, text, {
     updatedAt = null, terminalRevision = null, removeTurnId = false, responseAnnotationReferences: terminalReferences,
+    terminalFailureCode = null,
   } = {}) {
     const value = String(text ?? "").trim();
     if (!run?.threadId) return false;
@@ -109,8 +110,11 @@ export class RunJournalService {
       && (!Number(terminalRevision) || Number(terminalRevision) === Number(current.terminalRevision));
     const responseAnnotationReferences = references.length ? references
       : sameAnswer ? current.responseAnnotationReferences : null;
+    const failureCode = terminalStatus === "failed"
+      ? terminalFailureCode ?? (sameTurn ? current.terminalFailureCode : null) : null;
     const next = {
       text: value,
+      ...(failureCode ? { terminalFailureCode: failureCode } : {}),
       ...(responseAnnotationReferences?.length ? { responseAnnotationReferences } : {}),
       ...(isInterstreamOnlyTurn(run)
         || (sameTurn && !run.messageOrigin && !run.userMessages && current?.interstreamOnly)
@@ -144,6 +148,7 @@ export class RunJournalService {
       && current.interstreamOnly === next.interstreamOnly
       && current.text === next.text
       && current.status === next.status
+      && current.terminalFailureCode === next.terminalFailureCode
       && current.provider === next.provider
       && current.threadId === next.threadId
       && current.updatedAt === next.updatedAt

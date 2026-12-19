@@ -234,9 +234,13 @@ export class TaskReadStateStore {
   }
 
   readyAnswers(provider, threadId, cursor) {
-    const projection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
-        NULL AS last_message_json, NULL AS payload_json
+    const failure = `t.status, CASE WHEN t.status='failed'
+      THEN json_extract(t.last_message_json, '$.terminalFailureCode') END AS failure_code`;
+    const projection = (withTerminal = false) => `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
+        NULL AS last_message_json, NULL AS payload_json, ${withTerminal ? failure : "NULL AS status, NULL"}
       FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+      ${withTerminal ? `LEFT JOIN provider_turn_terminals t ON t.provider=i.provider AND t.thread_id=i.thread_id
+        AND t.turn_id=i.turn_id AND t.terminal_revision=i.revision` : ""}
       WHERE i.provider=$provider AND i.thread_id=$threadId`;
     const indexed = select => `${select} AND i.completed_ms >= $at
       UNION ALL ${select} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
@@ -244,16 +248,16 @@ export class TaskReadStateStore {
     // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
-      const current = `${projection} AND NOT EXISTS (SELECT 1 FROM stale_ready_answer s
+      const current = `${projection(true)} AND NOT EXISTS (SELECT 1 FROM stale_ready_answer s
         WHERE s.provider=i.provider AND s.thread_id=i.thread_id AND s.turn_id=i.turn_id)`;
       // Older writers could deliver a newer terminal without updating its ready entry.
       // Serve its canonical projection until the post-Ready migration repairs the index.
       statement = this.#readyWithPending = this.#database.prepare(`${indexed(current)}
-        UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json
+        UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json,${failure}
         FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
         WHERE s.provider=$provider AND s.thread_id=$threadId AND t.provider=s.provider
           AND t.thread_id=s.thread_id AND t.turn_id=s.turn_id
-        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
+        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL,${failure}
         FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
         JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
@@ -261,7 +265,7 @@ export class TaskReadStateStore {
           AND o.state IN ('pending','projecting')
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=p.provider
             AND i.thread_id=p.thread_id AND i.turn_id=p.turn_id)
-        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json
+        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json, ${failure}
         FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn JOIN provider_turn_terminals AS t
           USING(provider, thread_id, turn_id, terminal_revision)
         WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
@@ -270,7 +274,7 @@ export class TaskReadStateStore {
           AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
             AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)`);
     }
-    statement ??= this.#readyStatement ??= this.#database.prepare(indexed(projection));
+    statement ??= this.#readyStatement ??= this.#database.prepare(indexed(projection()));
     const rows = statement.all({ provider, threadId, at: cursor?.answerAtMs ?? 0,
       turnId: cursor?.answerTurnId ?? "", revision: cursor?.answerRevision ?? 0 });
     const answers = [];
@@ -284,6 +288,8 @@ export class TaskReadStateStore {
       const title = fields.interstream ? "" : readyAnswerTitle(prefix ?? message?.text);
       answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
         completedAt: new Date(fields.completed_ms).toISOString(), ...(title ? { title } : {}),
+        ...(row.status === "failed" ? { status: "failed",
+          ...(row.failure_code ? { terminalFailureCode: row.failure_code } : {}) } : {}),
         ...(fields.interstream ? { interstreamOnly: true } : {}) });
     }
     return answers;

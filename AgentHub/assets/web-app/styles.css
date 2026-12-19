@@ -8576,6 +8576,13 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   font-weight: 620;
 }
 
+.msg-head:has(.msg-turn-failure-reason) { flex-wrap: wrap; }
+.msg-turn-failure-reason { flex-basis: 100%; }
+.msg-turn-status[data-turn-status="failed"] {
+  color: #ff9d9d;
+  font-weight: 700;
+}
+
 .msg-head:has(.msg-upload-actions) { flex-wrap: wrap; }
 .msg-upload-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; width: 100%; }
 .msg-upload-actions button { white-space: normal; }

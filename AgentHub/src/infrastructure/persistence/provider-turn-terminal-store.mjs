@@ -769,12 +769,20 @@ export class ProviderTurnTerminalStore {
             ON CONFLICT(provider, thread_id, turn_id) DO NOTHING
           `).run(key.provider, key.threadId, key.turnId, JSON.stringify(value.attachmentRecovery));
         }
+        const retainedFailureCode = current?.status === status && status === "failed"
+          ? current.payload?.completion?.terminalFailureCode : null;
+        if (retainedFailureCode && completion && !completion.terminalFailureCode) {
+          completion.terminalFailureCode = retainedFailureCode;
+          if (lastMessage) lastMessage.terminalFailureCode = retainedFailureCode;
+        }
         const hash = contentHash({
           status,
           finalAnswer,
           usageIdentity,
           lastMessageText: String(lastMessage?.text ?? "").trim(),
           responseAttachments: basePayload?.completion?.responseAttachments ?? [],
+          ...(basePayload?.completion?.terminalFailureCode
+            ? { terminalFailureCode: basePayload.completion.terminalFailureCode } : {}),
           telegramIntent,
           ...([basePayload?.completion, basePayload?.history].some((part) => (
             text(part?.operationKind) && text(part.operationKind) !== "user-turn"

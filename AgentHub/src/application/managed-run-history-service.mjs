@@ -32,6 +32,7 @@ export class ManagedRunHistoryService {
   async persist(run, {
     answer = "",
     status = "inProgress",
+    terminalFailureCode = null,
     active = true,
     turnId = run?.turnId,
     terminalRevision = null,
@@ -127,6 +128,8 @@ export class ManagedRunHistoryService {
         current.active = active;
         current.completed = !active;
         current.status = status;
+        if (!active && status === "failed" && terminalFailureCode) current.terminalFailureCode = terminalFailureCode;
+        else if (status !== "failed") delete current.terminalFailureCode;
         current.answer = projection.text.trim();
         current.activities = Array.isArray(run.activities)
           ? run.activities.map((item) => ({ ...item }))

@@ -77,7 +77,7 @@ test("ready answers notify and play once in the current chat and in the backgrou
       document.dispatchEvent(new Event("visibilitychange"));
     });
     const task = initial.tasks[index];
-    task.latestFinal = final(turnId, task);
+    task.latestFinal = { ...final(turnId, task), ...(index ? { status: "failed" } : {}) };
     task.readyAnswers = [task.latestFinal];
     initial.version = turnId;
     await publish();
@@ -87,7 +87,7 @@ test("ready answers notify and play once in the current chat and in the backgrou
   initial.version = "duplicate";
   await publish();
   const result = await page.evaluate(() => ({ notices: window.replyNotices, sounds: window.replySounds }));
-  assert.deepEqual(result.notices.map(n => n.title), ["Ответ готов · Workspace - Stream A", "Ответ готов · Workspace - Stream B"]);
+  assert.deepEqual(result.notices.map(n => n.title), ["Ответ готов · Workspace - Stream A", "Ошибка хода · Workspace - Stream B"]);
   assert.equal(result.sounds.length, 2);
   assert.ok(result.notices.every(notice => notice.silent));
   assert.ok(result.sounds.every(url => url.endsWith("/sounds/ocean-reply.wav")));

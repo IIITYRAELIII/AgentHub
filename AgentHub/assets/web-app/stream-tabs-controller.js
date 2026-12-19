@@ -374,6 +374,7 @@
       activityUnknown: Boolean(task?.activityUnknown),
       unread: Boolean(task?.unread),
       openQuestion: Boolean(task?.openQuestion),
+      failedTurn: streamHasFailedTurn(task),
       compacting: task?.context?.compaction?.status === "running",
       maintenanceReason: maintenanceTitles.has(reason) ? reason : "",
       maintenancePhase: maintenanceTitles.has(reason) ? phase ?? "" : "",
@@ -582,6 +583,12 @@
     return { workspaceTasks, unassignedTasks };
   }
 
+  function streamHasFailedTurn(task) {
+    return task?.unread === true && (Array.isArray(task.readyAnswers)
+      ? task.readyAnswers.some(final => final.status === "failed")
+      : (task.readyFinal ?? task.latestFinal)?.status === "failed");
+  }
+
   function streamStatusPresentation(task) {
     const running = Boolean(task?.running) && task?.activityUnknown !== true;
     const answerReady = Boolean(task?.unread);
@@ -590,7 +597,7 @@
       task?.activityUnknown ? "Состояние уточняется" : "",
       task?.preparing ? "Подготовка хода" : "",
       running ? "Ход выполняется" : "",
-      answerReady ? "Ответ готов" : "",
+      streamHasFailedTurn(task) ? "Ошибка хода" : answerReady ? "Ответ готов" : "",
     ].filter(Boolean).join(" · ") || String(task?.statusLabel ?? "");
     return { running, answerReady, statusLabel };
   }
@@ -1635,6 +1642,7 @@
     restoreStatusEffect,
     saveStatusEffect,
     streamStatusPresentation,
+    streamHasFailedTurn,
     streamStatusState,
     streamsAreDraggable,
     setQuickMessagesForScope,

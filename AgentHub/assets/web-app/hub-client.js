@@ -353,15 +353,15 @@ async function playAnswerSound(kind, settings) {
 const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
   finalIdentity: readMarker.finalIdentity,
   questionsForTask: projectedTaskApprovals,
-  async notify(kind, task, key) {
+  async notify(kind, task, key, { failed = false } = {}) {
     const settings = noticePreferences.get();
     if (!settings.enabled || !settings[kind]) return;
     const stream = [task.workspaceName, task.streamName].filter(Boolean).join(" - ") || taskDisplayTitle(task);
     const titles = { reply: "Ответ готов", question: "Вопрос агента", interstream: "Межпоточный ответ" };
-    const label = `${titles[kind]} · ${stream}`;
+    const label = `${failed ? "Ошибка хода" : titles[kind]} · ${stream}`;
     const playing = playAnswerSound(kind, settings);
     if (!settings.system) return;
-    if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind });
+    if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind, ...(failed ? { failed: true } : {}) });
     else if (notifications?.permission === "granted") {
       const started = await playing;
       const current = noticePreferences.get();
@@ -1363,6 +1363,7 @@ function reconciledMessages(taskIdValue) {
       turnId,
       answer: overlay.answer,
       requireAgent: Boolean(overlay.answer),
+      failedTerminal: final?.projectionState === "failed" ? final : null,
     });
     const slot = final?.responseAnnotationReferences?.length
       ? canonicalTerminalCitationSlot(durableMessages, final, overlay.answer, Number(final.terminalRevision)) : -1;
@@ -1804,7 +1805,8 @@ function exactSnapshotFinal(selected, incomingTurnId) {
   const turnId = String(final.turnId).trim();
   const answerTurnId = String(selected.lastAnswerTurnId ?? "").trim();
   if (String(final.provider).trim().toLowerCase() !== provider || String(final.threadId).trim() !== threadId
-    || turnId === String(incomingTurnId ?? "").trim() || (answerTurnId && answerTurnId !== turnId)) return null;
+    || turnId === String(incomingTurnId ?? "").trim()
+    || (final.status !== "failed" && answerTurnId && answerTurnId !== turnId)) return null;
   return { provider, threadId, turnId, time: final.completedAt };
 }
 
@@ -1826,6 +1828,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
     turnId: completion.turnId,
     answer: completion.answer,
     requireAgent: true,
+    failedTerminal: completion.status === "failed" ? { ...completion, terminalRevision: completion.revision } : null,
   })) return boundaryChanged;
   const overlays = completionOverlaysByTask.get(taskIdValue) ?? new Map();
   const existing = overlays.get(completion.turnId);
@@ -1849,14 +1852,16 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       role: "agent",
       operationKind: "user-turn",
       projectionAuthority: "terminal",
-      projectionState: "completed",
+      projectionState: replacement.status ?? "completed",
+      ...(replacement.status === "failed" ? { terminalFailureCode: replacement.terminalFailureCode } : {}),
       terminalRevision: replacement.revision || 1,
       ...(selected?.latestFinal?.migrationGuard
         ? { terminalRevisionMigrationGuard: String(selected.latestFinal.migrationGuard) }
         : {}),
       author: providerLabels[replacement.provider] ?? "Codex",
-      phase: "final",
+      phase: replacement.status === "failed" ? (existingAgent?.phase || "commentary") : "final",
       text: replacement.answer,
+      traceOnly: !replacement.answer,
       ...(replacement.references ? { responseAnnotationReferences: replacement.references } : {}),
       time: replacement.time,
       activities: Array.isArray(existingAgent?.activities) ? existingAgent.activities : [],
@@ -2041,7 +2046,7 @@ function answerTarget(messages, final) {
   return messages.findLast(message => message.provider === final.provider
   && message.threadId === final.threadId && message.turnId === final.turnId
   && message.role === "agent" && message.kind !== "subagent" && (!final.revision || Number(message.terminalRevision) === final.revision)
-  && (message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
+  && (message.projectionState === "failed" || message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
     || (!message.phase && (!final.revision || ["completed", "failed", "cancelled"].includes(message.projectionState)))))
   ?? (!final.revision && messages.find(message => message.turnId === final.turnId
     && message.threadId === final.threadId && message.role === "user"));
