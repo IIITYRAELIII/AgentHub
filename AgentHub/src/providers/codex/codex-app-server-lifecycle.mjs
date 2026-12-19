@@ -38,6 +38,7 @@ export class CodexAppServerLifecycle {
     let phaseStartedAt = performance.now();
     const selection = this.#manualSelection;
     this.#manualSelection = null;
+    this.#checkLaunchLifetime(selection?.signal);
     const selectedCommand = await d.resolveExecutable(selection?.candidate);
     this.#startupTimings.selectionMs = Math.round(performance.now() - phaseStartedAt);
     phaseStartedAt = performance.now();
@@ -55,15 +56,18 @@ export class CodexAppServerLifecycle {
       : selectedCommand;
     this.#startupTimings.verificationMs = Math.round(performance.now() - phaseStartedAt);
     phaseStartedAt = performance.now();
-    if (this.#updateFlight) this.#checkUpdateLifetime(selection?.signal);
-    d.logger.error(`Starting Codex: ${command}`);
     const environment = githubAgentEnvironment();
-    const child = (d.spawnProcess ?? spawn)(command, [...d.executableArgs, ...githubCodexEnvironmentArguments(environment), ...mcp.args, ...args], {
+    const launchArgs = [...d.executableArgs, ...githubCodexEnvironmentArguments(environment), ...mcp.args, ...args];
+    const options = {
       cwd: d.projectRoot(),
       env: environment,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-    });
+    };
+    // Executable verification may finish after the runtime closes admission.
+    this.#checkLaunchLifetime(selection?.signal);
+    d.logger.error(`Starting Codex: ${command}`);
+    const child = (d.spawnProcess ?? spawn)(command, launchArgs, options);
     try { d.bindSpawnedProcess?.(child); }
     catch (error) {
       // Spawn already created this exact owned child. A custody bind failure
@@ -152,7 +156,7 @@ export class CodexAppServerLifecycle {
     return this.#start();
   }
 
-  #checkUpdateLifetime(signal) {
+  #checkLaunchLifetime(signal) {
     signal?.throwIfAborted();
     if (this.#d.isStopping()) throw new DOMException("Hub is stopping", "AbortError");
   }
@@ -162,15 +166,17 @@ export class CodexAppServerLifecycle {
       await this.transport.start();
       this.#startedWithRollback = false;
     } catch (error) {
-      if (this.#updateFlight && this.#d.isStopping()) throw error;
+      if (this.#d.isStopping()) throw error;
       const rollback = await this.#d.onStartupFailure?.(error);
       if (!rollback) throw error;
+      this.#checkLaunchLifetime();
       this.#d.logger.error(`Codex process start failed; retrying once with last-known-good: ${error.message}`);
       await this.transport.stop();
       try {
         await this.transport.start();
         this.#startedWithRollback = true;
       } catch (rollbackError) {
+        if (this.#d.isStopping()) throw rollbackError;
         await this.#d.onStartupFailure?.(rollbackError);
         throw new AggregateError(
           [error, rollbackError],
@@ -204,8 +210,8 @@ export class CodexAppServerLifecycle {
   }
 
   async #initialize({ attachSelectedThread = true, request = null, signal, switching = false } = {}) {
-    const checkCommit = switching ? () => this.#checkUpdateLifetime(signal) : undefined;
-    const checkRollback = switching ? () => this.#checkUpdateLifetime() : undefined;
+    const checkCommit = switching ? () => this.#checkLaunchLifetime(signal) : undefined;
+    const checkRollback = switching ? () => this.#checkLaunchLifetime() : undefined;
     const initializeOnce = async (checkLifetime) => {
       const phaseStartedAt = performance.now();
       const initialized = await this.transport.initialize({
@@ -233,13 +239,14 @@ export class CodexAppServerLifecycle {
       // when reporting the failure or reading the rollback state later fails.
       if (switching) {
         await this.transport.stop();
-        if (this.#d.isStopping()) throw error;
       }
+      if (this.#d.isStopping()) throw error;
       const rollback = await this.#d.onStartupFailure?.(error);
       if (!rollback) throw error;
+      this.#checkLaunchLifetime();
       this.#d.logger.error(`Codex startup failed; retrying once with last-known-good: ${error.message}`);
       if (!switching) await this.transport.stop();
-      checkRollback?.();
+      this.#checkLaunchLifetime();
       try {
         await this.transport.start();
         const initialized = await initializeOnce(checkRollback);
@@ -249,8 +256,8 @@ export class CodexAppServerLifecycle {
       } catch (rollbackError) {
         if (switching) {
           await this.transport.stop();
-          if (this.#d.isStopping()) throw rollbackError;
         }
+        if (this.#d.isStopping()) throw rollbackError;
         await this.#d.onStartupFailure?.(rollbackError);
         throw new AggregateError(
           [error, rollbackError],
