@@ -1685,7 +1685,9 @@ export class LocalTaskSyncStore {
   #taskLimit;
   #canonicalizeProjectRoot;
   #canonicalizeValue;
-  #mutations = new AsyncSqliteMutationQueue();
+  #mutations = new AsyncSqliteMutationQueue({
+    canOvertake: (interactive, background) => this.#independentHistoryMutations(interactive, background),
+  });
   #writeHistoryInWorker;
   #historyWriter;
   #mutationTimeoutMs;
@@ -3043,7 +3045,27 @@ export class LocalTaskSyncStore {
     return true;
   }
 
-  recordHistory(task, history, snapshot = null, nowMs = Date.now(), { onTiming = null } = {}) {
+  #independentHistoryMutations(interactive, background) {
+    const key = ({ provider, threadId }) => JSON.stringify([
+      cleanText(provider, 20).toLowerCase(), cleanText(threadId, 100),
+    ]);
+    const interactiveKeys = new Set(interactive.references.map(key));
+    const skipped = background.flatMap(({ references }) => references);
+    if (skipped.some(reference => interactiveKeys.has(key(reference)))) return false;
+
+    // Whole-Thread writes can insert a task, and pruning can then affect any
+    // Thread. Check the possible inserts at dequeue, after earlier writes.
+    const possibleInserts = new Map(
+      [...skipped, ...(interactive.insertsTask ? interactive.references : [])]
+        .map(reference => [key(reference), reference]),
+    );
+    const count = Number(this.#database.prepare("SELECT COUNT(*) AS count FROM task_read_model_tasks").get().count);
+    if (count + possibleInserts.size <= this.#taskLimit) return true;
+    const missing = [...possibleInserts.values()].filter(reference => !this.#taskRow(reference)).length;
+    return count + missing <= this.#taskLimit;
+  }
+
+  recordHistory(task, history, snapshot = null, nowMs = Date.now(), { onTiming = null, historyPriority = null } = {}) {
     const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
@@ -3059,6 +3081,9 @@ export class LocalTaskSyncStore {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
       yieldBeforeExecute: !this.#writeHistoryInWorker,
+      ...(historyPriority ? { scheduling: {
+        priority: historyPriority, references: [capturedTask], insertsTask: true,
+      } } : {}),
       ...(timing ? { onTiming: (queueTiming) => onTiming({ ...queueTiming, ...timing }) } : {}),
     });
   }
@@ -3514,7 +3539,7 @@ export class LocalTaskSyncStore {
     this.#rolloutRetryAfter.set(key, Date.now() + RETAINED_ROLLOUT_RETRY_MS);
   }
 
-  #repairHistoryIdentities(candidates, timing, { retryContention = true } = {}) {
+  #repairHistoryIdentities(candidates, timing, { retryContention = true, interactiveRecovery = false } = {}) {
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
       this.#recoverTerminalCommandIdentities(candidates, timing)
     ), timing), {
@@ -3522,11 +3547,12 @@ export class LocalTaskSyncStore {
       retryContention,
       requestId: "task-sync:page-terminal-recovery",
       onTiming: timing?.sqliteMutation?.("history-terminal-identity-repair-sqlite"),
+      ...(interactiveRecovery ? { scheduling: { priority: "interactive", references: candidates } } : {}),
     });
     return timing ? timing.measure("history-terminal-identity-repair", repair) : repair();
   }
 
-  #repairRetainedRolloutUsers(item, timing) {
+  #repairRetainedRolloutUsers(item, timing, interactiveRecovery = false) {
     if (!this.#needsRetainedRolloutProof(item)) return false;
     const key = this.#retainedRolloutKey(item);
     const inFlight = this.#retainedRolloutRepairs.get(key);
@@ -3540,7 +3566,7 @@ export class LocalTaskSyncStore {
       if (Array.isArray(users) && terminalRolloutUserBindings(retainedUsers, users).size) {
         const repaired = await this.#repairHistoryIdentities([{
           provider, threadId, turnId, rolloutUsers: users, rolloutRevision: completedAtRevision,
-        }], timing, { retryContention: false });
+        }], timing, { retryContention: false, interactiveRecovery });
         if (repaired) return true;
       }
       this.#deferRetainedRolloutRetry(key);
@@ -3605,7 +3631,9 @@ export class LocalTaskSyncStore {
     }], timing, { retryContention: false });
   }
 
-  async readHistoryPage(references, { deferRecovery = false, reportRecovery = false, ...options } = {}) {
+  async readHistoryPage(references, {
+    deferRecovery = false, reportRecovery = false, interactiveRecovery = false, ...options
+  } = {}) {
     const { timing } = options;
     const read = () => this.historyPage(references, options);
     const readPage = () => timing ? timing.sync("history-sqlite-page", read) : read();
@@ -3627,9 +3655,9 @@ export class LocalTaskSyncStore {
     const candidates = page.items.filter(needsIdentityRecovery)
       .map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
     if (!candidates.length && !rolloutCandidates.length) return page;
-    if (candidates.length) await this.#repairHistoryIdentities(candidates, timing);
+    if (candidates.length) await this.#repairHistoryIdentities(candidates, timing, { interactiveRecovery });
     for (const item of rolloutCandidates) {
-      await this.#repairRetainedRolloutUsers(item, timing);
+      await this.#repairRetainedRolloutUsers(item, timing, interactiveRecovery);
     }
     // SQLite counts writes on this connection even outside #transaction.
     // data_version covers commits by other connections while recovery waits.

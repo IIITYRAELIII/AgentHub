@@ -2,6 +2,8 @@ import { performance } from "node:perf_hooks";
 import { setImmediate as yieldToIo } from "node:timers/promises";
 
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+// Make room for a chat's replay and repair, then give the bypassed write its turn.
+const MAX_BYPASSES = 2;
 
 export function sqliteContention(error) {
   const primaryCode = Number(error?.errcode) & 0xff;
@@ -11,26 +13,68 @@ export function sqliteContention(error) {
 }
 
 export class AsyncSqliteMutationQueue {
-  #tail = Promise.resolve();
+  #waiting = new Set();
   #pending = new Set();
+  #draining = false;
+  #canOvertake;
   #diagnostics = {
     queued: 0, retries: 0, exhausted: 0, lastWaitMs: 0, lastAt: null,
     completed: 0, failed: 0, maxDepth: 0,
     lastQueueWaitMs: 0, maxQueueWaitMs: 0, lastExecutionMs: 0, lastTotalMs: 0,
   };
 
+  constructor({ canOvertake = null } = {}) {
+    this.#canOvertake = canOvertake;
+  }
+
+  #next() {
+    const first = this.#waiting.values().next().value;
+    if (!this.#canOvertake || first.scheduling?.priority !== "background") return first;
+    const bypassed = [];
+    for (const entry of this.#waiting) {
+      if (entry.scheduling?.priority === "interactive") {
+        try {
+          if (this.#canOvertake(entry.scheduling, bypassed.map(({ scheduling }) => scheduling))) {
+            entry.overtook = bypassed.length;
+            for (const previous of bypassed) previous.timesOvertaken++;
+            return entry;
+          }
+        } catch { /* If independence cannot be established, retain admission order. */ }
+        break;
+      }
+      if (entry.scheduling?.priority !== "background" || entry.timesOvertaken >= MAX_BYPASSES) break;
+      bypassed.push(entry);
+    }
+    return first;
+  }
+
+  #start() {
+    if (this.#draining) return;
+    this.#draining = true;
+    queueMicrotask(async () => {
+      while (this.#waiting.size) {
+        const entry = this.#next();
+        this.#waiting.delete(entry);
+        await entry.execute().then(entry.resolve, entry.reject);
+      }
+      this.#draining = false;
+    });
+  }
+
   async run(operation, { timeoutMs = 2_000, requestId = null, retryContention = true,
     contentionStartsAtFirstFailure = false, yieldBeforeExecute = false, onTiming = null,
-    recordMutationTiming = null } = {}) {
+    recordMutationTiming = null, scheduling = null } = {}) {
     if (typeof operation !== "function") throw new TypeError("SQLite mutation operation is required");
-    const entry = { enqueuedAt: performance.now(), queueWaitMs: 0, executionMs: 0, retries: 0, exhausted: false };
-    // Count the pending writes ahead of this one at admission.
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const entry = { enqueuedAt: performance.now(), queueWaitMs: 0, executionMs: 0, retries: 0, exhausted: false,
+      scheduling, overtook: 0, timesOvertaken: 0, promise, resolve, reject };
+    // Count outstanding writes at admission, including the executing write.
     const queueDepth = this.#pending.size;
     let failure = null;
     this.#pending.add(entry);
     this.#diagnostics.queued += 1;
     this.#diagnostics.maxDepth = Math.max(this.#diagnostics.maxDepth, this.#diagnostics.queued);
-    const execute = async () => {
+    entry.execute = async () => {
       if (yieldBeforeExecute) await yieldToIo();
       const startedAt = performance.now();
       let attempts = 0, persistenceMs = 0, contentionWaitMs = 0, outcome = "ok";
@@ -38,7 +82,7 @@ export class AsyncSqliteMutationQueue {
       this.#diagnostics.lastQueueWaitMs = startedAt - entry.enqueuedAt;
       this.#diagnostics.maxQueueWaitMs = Math.max(this.#diagnostics.maxQueueWaitMs, this.#diagnostics.lastQueueWaitMs);
       // timeoutMs bounds contention after dequeue. It never cancels a queued
-      // accepted write or allows a subsequent operation to overtake it.
+      // write or releases the executing slot before that write settles.
       // Some callbacks validate external evidence before their first SQL write.
       // Those owners can reserve the same budget from the first observed busy error.
       const contentionBudget = Math.max(1, Number(timeoutMs) || 2_000);
@@ -78,15 +122,17 @@ export class AsyncSqliteMutationQueue {
         this.#diagnostics.lastExecutionMs = performance.now() - startedAt;
         try {
           const recorded = onTiming?.({ queueDepth, queueWaitMs: startedAt - entry.enqueuedAt,
-            executionMs: performance.now() - startedAt, persistenceMs, contentionWaitMs, attempts, outcome });
+            executionMs: performance.now() - startedAt, persistenceMs, contentionWaitMs, attempts, outcome,
+            ...(scheduling ? { mutationPriority: scheduling.priority,
+              overtook: entry.overtook, timesOvertaken: entry.timesOvertaken } : {}) });
           recorded?.catch?.(() => {});
         } catch { /* Timing never owns persistence or its outcome. */ }
       }
     };
-    const queued = this.#tail.catch(() => {}).then(execute);
-    this.#tail = queued.catch(() => {});
+    this.#waiting.add(entry);
+    this.#start();
     try {
-      const result = await queued;
+      const result = await promise;
       this.#diagnostics.completed += 1;
       return result;
     } catch (error) {
@@ -118,6 +164,6 @@ export class AsyncSqliteMutationQueue {
   // A shutdown/snapshot fence only. Every writer must still await its own run()
   // result: this fence does not turn a failed mutation into a durable success.
   idle() {
-    return this.#tail;
+    return Promise.allSettled([...this.#pending].map(entry => entry.promise)).then(() => {});
   }
 }

@@ -372,11 +372,14 @@ export class TurnEndDeliveryService {
     return { rawCompletion, completion, history, body, recoveredCompletedAt };
   }
 
-  async #persistTerminalHistory(history, completion, body, { historyOnly = false, onHistoryWriteTiming } = {}) {
+  async #persistTerminalHistory(history, completion, body, {
+    historyOnly = false, historyPriority = null, onHistoryWriteTiming,
+  } = {}) {
     const result = await this.persistHistory(history, {
       answer: body, status: completion.status, active: false,
       turnId: completion.turnId, terminalRevision: completion.terminalRevision, completedAt: completion.completedAt,
       ...(historyOnly ? { historyOnly: true } : {}),
+      ...(historyPriority ? { historyPriority } : {}),
       ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
     });
     if (result?.failed) {
@@ -388,7 +391,7 @@ export class TurnEndDeliveryService {
     return result;
   }
 
-  async restoreMissingHistoryTurn(identity, { timing } = {}) {
+  async restoreMissingHistoryTurn(identity, { timing, interactiveRecovery = false } = {}) {
     if (await this.readHistoryProjection?.(identity)) return;
     const readTerminal = () => this.readHistoryTerminal?.(identity);
     const terminal = timing ? await timing.measure("history-missing-turn-terminal-read", readTerminal)
@@ -401,6 +404,7 @@ export class TurnEndDeliveryService {
     if (await this.readHistoryProjection?.(identity)) return;
     const projected = await this.#persistTerminalHistory(history, completion, body, {
       historyOnly: true,
+      historyPriority: interactiveRecovery ? "interactive" : null,
       onHistoryWriteTiming: timing?.sqliteMutation?.("history-missing-turn-replay-sqlite"),
     });
     return projected?.turn;
@@ -430,7 +434,9 @@ export class TurnEndDeliveryService {
     });
   }
 
-  async deliverOutbox(item, { waitForProjection = null, projectionOnly = false, startupTraceId = null } = {}) {
+  async deliverOutbox(item, {
+    waitForProjection = null, projectionOnly = false, startupTraceId = null, backgroundRecovery = false,
+  } = {}) {
     if (!item || !this.terminalCommits) return false;
     const key = turnEndKey(item);
     const deliveryKey = `${key}\0${item.terminalRevision}`;
@@ -473,7 +479,9 @@ export class TurnEndDeliveryService {
           // The Journal and chat are independent projections, including during retry.
           if (historyMissing || !journalCurrent || sparseTime || preservesReportedUsage(projection?.record, completion)) {
             await measure("terminal-history-persist", claimed,
-              () => this.#persistTerminalHistory(history, completion, notificationBody, { historyOnly: Boolean(historyMissing) }));
+              () => this.#persistTerminalHistory(history, completion, notificationBody, {
+                historyOnly: Boolean(historyMissing), historyPriority: backgroundRecovery ? "background" : null,
+              }));
             // The exact final is already durable and readable by task-history.
             // Publish its existing last-message projection before accounting or
             // the global journal index can stall. This is not an outbox ACK:
@@ -551,7 +559,9 @@ export class TurnEndDeliveryService {
             // The history owner merges existing journal records. Publish the corrected date
             // again after the record and its derived projections have been verified.
             await measure("terminal-history-persist", claimed,
-              () => this.#persistTerminalHistory(history, completion, notificationBody));
+              () => this.#persistTerminalHistory(history, completion, notificationBody, {
+                historyPriority: backgroundRecovery ? "background" : null,
+              }));
           }
           this.rememberCompletion(completion, notificationBody);
           this.legacy.markProjected(completion);
@@ -937,7 +947,7 @@ export class TurnEndDeliveryService {
     }
     for (const item of pending) {
       signal?.throwIfAborted();
-      await this.deliverOutbox(item, { projectionOnly: true, startupTraceId }).catch((error) => {
+      await this.deliverOutbox(item, { projectionOnly: true, startupTraceId, backgroundRecovery: true }).catch((error) => {
         this.logger.error(
           `Cannot project terminal revision ${item.terminalRevision} for ${item.turnId}:`,
           error.message,
@@ -977,6 +987,7 @@ export class TurnEndDeliveryService {
       const staged = new Promise((resolve) => { arrive = resolve; });
       const delivery = this.deliverOutbox(item, {
         projectionOnly: true,
+        backgroundRecovery: true,
         startupTraceId,
         waitForProjection: (completion) => new Promise((resolve, reject) => {
           prepared.push({ index, completion, resolve, reject, delivery });
