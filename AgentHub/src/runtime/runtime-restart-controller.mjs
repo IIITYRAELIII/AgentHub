@@ -40,6 +40,7 @@ export class RuntimeRestartController {
     launchReplacement,
     recoverPrevious,
     abortRestart,
+    failUnjoinedClose = null,
     finishSuccessfulReplacement,
     isStopping = () => false,
     logger = console,
@@ -59,7 +60,7 @@ export class RuntimeRestartController {
       getRequest, updateOffset, hasBlockingWork, setWaiting, updateMessage, saveState,
       resources, beginStopping, stopTimers, stopMedia, resumeAfterAbort, launchReplacement,
       recoverPrevious, abortRestart, finishSuccessfulReplacement, isStopping, logger,
-      captureException, measure, packageHandoff, checkManualCutover,
+      captureException, measure, packageHandoff, checkManualCutover, failUnjoinedClose,
     });
   }
 
@@ -178,11 +179,27 @@ export class RuntimeRestartController {
 
     let lockReleased = false;
     try {
-      const close = await measure("close", () => this.resources.close({
-        label: "Restart close failed",
-        reason: "restart",
-      }));
-      if (failed(close)) throw lifecycleFailure("close", close);
+      await measure("close", async () => {
+        const close = await this.resources.close({ label: "Restart close failed", reason: "restart", measure });
+        if (failed(close)) throw lifecycleFailure("close", close);
+      });
+    } catch (error) {
+      if (timedOut(error) && this.failUnjoinedClose) {
+        // Close may still be running. Replacement was never authorized.
+        const result = this.#halt(error, "close");
+        try {
+          await measure("settle-unjoined-close", () => this.failUnjoinedClose(request, error));
+          return { ...result, restartStateSettled: true };
+        } catch (settlementError) {
+          this.#capture(settlementError, "settle-unjoined-close");
+          this.logger.error("Cannot persist failed restart close:", settlementError.message);
+          return { ...result, settlementError };
+        }
+      }
+      if (timedOut(error)) return this.#halt(error, "close");
+      return this.#recover(error, "close", { lockReleased, request });
+    }
+    try {
       const release = await measure("release-lock", () => this.resources.releaseLock({ label: "Restart lock release failed" }));
       if (failed(release)) throw lifecycleFailure("releaseLock", release);
       lockReleased = true;

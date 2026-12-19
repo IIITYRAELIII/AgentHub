@@ -57,6 +57,9 @@ class MemoryOperationStore {
   }
 
   migrateLegacyRestart() { return null; }
+  latestSettledRestart() {
+    return [...this.items.values()].reverse().find(item => ["succeeded", "failed"].includes(item.status)) ?? null;
+  }
 }
 
 function fixture({ blockingCount = 0, processingId = null, stopping = false } = {}) {
@@ -188,8 +191,9 @@ test("repeated desktop restart re-arms a pending request after work becomes idle
 });
 
 test("repeated desktop restart does not schedule a second cutover while stopping", async () => {
-  const state = fixture({ stopping: true });
+  const state = fixture({ blockingCount: 1 });
   await state.service.fromDesktop();
+  state.service.isStopping = () => true;
   state.events.length = 0;
 
   const result = await state.service.fromDesktop();
@@ -220,6 +224,29 @@ test("a restart timeout remains unknown until authoritative reconciliation", asy
   assert.equal(operation.outcome, "unknown");
   assert.deepEqual(operation.blockers, ["authoritative-state-unknown"]);
   assert.equal(state.request().waitingForRuns, false);
+});
+
+test("a proven pre-launch failure retains the original terminal receipt during lagging projection", async () => {
+  const state = fixture({ blockingCount: 1 });
+  const admitted = await state.service.fromDesktop();
+  state.service.isStopping = () => true;
+  const laggedWrite = Promise.withResolvers();
+  state.service.saveState = () => laggedWrite.promise;
+  state.service.performRestart = async (operationId) => {
+    await state.service.fail(operationId, new Error("Codex close timed out"), { restartCloseFailure: true });
+    return { status: "failed", phase: "close", restartStateSettled: true };
+  };
+  assert.equal((await state.service.performScheduled(admitted.operationId)).status, "failed");
+  assert.equal(state.request(), null);
+  const original = state.operationStore.get(admitted.operationId);
+  assert.equal(original.status, "failed");
+  assert.equal(original.metadata.restartCloseFailure, true);
+  assert.equal(original.metadata.error, "Codex close timed out");
+  const replay = await state.service.fromDesktop();
+  assert.equal(replay.accepted, false);
+  assert.equal(replay.operationId, admitted.operationId);
+  assert.equal(state.operationStore.items.size, 1);
+  laggedWrite.resolve();
 });
 
 test("an unknown restart is not replayed before authoritative reconciliation", async () => {

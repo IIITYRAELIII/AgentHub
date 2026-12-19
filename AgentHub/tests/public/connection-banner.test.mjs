@@ -39,6 +39,18 @@ test("restart connection state trusts current blockers over a stale request flag
   });
 });
 
+test("a settled close failure asks for native recovery instead of waiting or showing online", async () => {
+  const { snapshotConnectionState } = await connectionBannerApi();
+  assert.equal(snapshotConnectionState({
+    restartPending: false,
+    restartFailure: { operationId: "original", requiresRecovery: true },
+  }).status, "restart-recovery");
+  assert.equal(snapshotConnectionState({
+    restartPending: false,
+    restartFailure: { operationId: "original" },
+  }).status, "online");
+});
+
 test("one transient failure keeps a healthy snapshot online through the grace period", async () => {
   const { transientFailureDecision } = await connectionBannerApi();
   assert.equal(transientFailureDecision({

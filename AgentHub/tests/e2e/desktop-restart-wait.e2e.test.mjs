@@ -16,7 +16,10 @@ import { launchBrowser, openFixture, snapshot } from "../public/composer-product
 const app = path.resolve(import.meta.dirname, "../..");
 const execute = promisify(execFile);
 
-test("the Configuration button and safe-restart script wait for one durable final and one Ready", { timeout: 90_000 }, async t => {
+for (const closeFault of [null, "live-provider", "open-stdio"]) {
+test(closeFault ? `signed Desktop keeps the failed close, queue and writer fence (${closeFault})`
+  : "the Configuration button and safe-restart script wait for one durable final and one Ready",
+{ timeout: 90_000 }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-desktop-restart-"));
   const environment = { ...process.env, LOCALAPPDATA: path.join(root, "local"), XDG_STATE_HOME: path.join(root, "state"),
     USERPROFILE: path.join(root, "home"), APPDATA: path.join(root, "appdata"), CODEX_HOME: path.join(root, "codex"),
@@ -24,6 +27,12 @@ test("the Configuration button and safe-restart script wait for one durable fina
     AGENT_HUB_LAUNCHER: "", AGENT_HUB_DISABLE_SECRET_ACL: "1" };
   delete environment.NODE_OPTIONS;
   delete environment.AGENT_HUB_RESTART_OPERATION_ID;
+  const preloads = [process.env.AGENT_HUB_TEST_DEPENDENCY_PRELOAD,
+    closeFault && path.join(app, "tests/fixtures/restart-close-unjoined.cjs")].filter(Boolean);
+  if (closeFault) environment.AGENT_HUB_TEST_RESTART_CLOSE_FAULT = closeFault;
+  if (preloads.length) {
+    environment.NODE_OPTIONS = preloads.map(file => `--require="${file.replaceAll("\\", "/")}"`).join(" ");
+  }
   const runtimeRoot = defaultRuntimeRoot({ environment });
   const dataDir = path.join(runtimeRoot, "data");
   const projectRoot = path.join(runtimeRoot, "project");
@@ -91,13 +100,16 @@ test("the Configuration button and safe-restart script wait for one durable fina
     let acknowledgement;
     let restartCalls = 0;
     let restartParams;
+    let restartCommandId;
     await page.route("**/api/control", async route => {
       const { action, params, commandId } = route.request().postDataJSON();
       if (action !== "restart-server") return route.fallback();
       restartCalls += 1;
       restartParams = params;
+      restartCommandId = commandId;
       try {
         acknowledgement = await callDesktopControl(action, params, { runtimeRoot, commandId });
+        if (closeFault) return route.abort("connectionreset");
         const { restartPending, restartWaiting, restartBlockingCount } = await control("snapshot");
         const waiting = { ...snapshot(), restartPending, restartWaiting, restartBlockingCount };
         await route.fulfill({ json: { ok: true, id: commandId, result: { ...acknowledgement, snapshot: waiting } } });
@@ -106,17 +118,23 @@ test("the Configuration button and safe-restart script wait for one durable fina
       }
     });
     await page.locator('[data-view-button="server"]').click();
-    const [response] = await Promise.all([
-      page.waitForResponse(response => response.url().endsWith("/api/control")
-        && response.request().postDataJSON().action === "restart-server"),
-      page.getByRole("button", { name: "Перезапустить", exact: true }).click(),
-    ]);
-    assert.ok(response.ok(), await response.text());
+    const restartButton = page.getByRole("button", { name: "Перезапустить", exact: true });
+    if (closeFault) {
+      await restartButton.click();
+      await waitFor(() => acknowledgement, "Desktop accepted before browser lost the reply");
+    } else {
+      const [response] = await Promise.all([
+        page.waitForResponse(response => response.url().endsWith("/api/control")
+          && response.request().postDataJSON().action === "restart-server"),
+        restartButton.click(),
+      ]);
+      assert.ok(response.ok(), await response.text());
+    }
     assert.equal(acknowledgement.waiting, true, acknowledgement.message);
     assert.equal(restartCalls, 1);
     assert.deepEqual(Object.keys(restartParams).filter(key => !["clientTraceId", "clientTiming"].includes(key)), []);
     const waitingText = "Перезапуск запрошен. Hub дождётся завершения активных ходов.";
-    await page.waitForFunction(text => window.__toastHistory.includes(text), waitingText);
+    if (!closeFault) await page.waitForFunction(text => window.__toastHistory.includes(text), waitingText);
     const operationId = acknowledgement.operationId;
     assert.equal(operations.getReadonly(operationId).phase, "waiting-for-work");
     const waitingSnapshot = await control("snapshot");
@@ -130,6 +148,60 @@ test("the Configuration button and safe-restart script wait for one durable fina
     assert.equal((await json(stateFile)).requestCounts["turn/interrupt"] ?? 0, 0);
 
     await writeFile(releaseTurn, "");
+    if (closeFault) {
+      await waitFor(async () => operations.getReadonly(operationId)?.phase === "cutover",
+        "exact original enters cutover");
+      const queued = { provider: "codex", threadId, streamId: selected.streamId,
+        text: "queued during failed close", clientUserMessageId: "restart-close-queued" };
+      await control("send-message", queued);
+      const failure = await waitFor(async () => {
+        const operation = operations.getReadonly(operationId);
+        return operation?.status === "failed" ? operation : null;
+      }, "exact terminal close failure");
+      assert.equal(failure.metadata.restartCloseFailure, true);
+      assert.match(failure.metadata.error, /Codex App Server timed out/u);
+      await waitFor(async () => (await json(lockFile)).ready === false, "old Ready evidence withdrawn");
+      const lock = await json(lockFile);
+      assert.equal(lock.pid, original.pid);
+      assert.equal(lock.instanceToken, original.instanceToken);
+      assert.equal((await control("runtime-health")).ready, false);
+      assert.equal(child.exitCode, null);
+      const retry = await callDesktopControl("restart-server", restartParams, { runtimeRoot, commandId: restartCommandId });
+      assert.equal(retry.operationId, operationId);
+      const fresh = await control("restart-server");
+      assert.equal(fresh.operationId, operationId);
+      assert.equal(fresh.accepted, false);
+      const failedSnapshot = await control("snapshot");
+      assert.equal(failedSnapshot.restartPending, false);
+      assert.equal(failedSnapshot.restartFailure.operationId, operationId);
+      assert.equal(failedSnapshot.restartFailure.requiresRecovery, true);
+      assert.equal(failedSnapshot.deferredInputs.filter(item => item.clientUserMessageId === queued.clientUserMessageId).length, 1);
+      assert.equal((await json(stateFile)).threads[0].turns.filter(turn => turn.prompt === queued.text).length, 0);
+      await page.route("**/api/snapshot?*", route => route.fulfill({ json: {
+        ...snapshot(), version: "failed-close", restartPending: failedSnapshot.restartPending,
+        restartFailure: failedSnapshot.restartFailure,
+      } }));
+      await page.reload();
+      await page.locator('[data-restart-banner]').filter({ hasText: "Для восстановления" }).waitFor();
+      assert.equal(operations.getReadonly(operationId).revision, failure.revision);
+      const stages = await waitFor(() => {
+        const traces = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+        try {
+          const rows = traces.prepare(`SELECT stage, outcome, round(monotonic_duration_ms) AS ms
+            FROM command_trace_spans WHERE command_id = ? ORDER BY sequence`).all(operationId);
+          return rows.some(row => row.stage === "restart-settle-unjoined-close" && row.outcome === "succeeded") && rows;
+        } finally { traces.close(); }
+      }, "persisted restart trace under the original operationId");
+      const recorded = (stage, outcome) => stages.some(row => row.stage === `restart-${stage}` && row.outcome === outcome);
+      assert.equal(recorded("close", "failed"), true);
+      assert.equal(recorded("codex-process-tree-stop", "succeeded"), true);
+      assert.equal(recorded("codex-process-exit", "succeeded"), closeFault === "open-stdio");
+      assert.equal(recorded("codex-stdio-close", "started"), closeFault === "open-stdio");
+      assert.equal(recorded("codex-stdio-close", "succeeded"), false);
+      assert.equal(recorded("release-lock", "started"), false);
+      t.diagnostic(JSON.stringify({ operationId, stages: stages.filter(row => row.stage.startsWith("restart-")) }));
+      return;
+    }
     const replacement = await waitFor(async () => {
       const lock = await json(lockFile);
       return lock.ready && lock.pid !== original.pid && lock;
@@ -166,3 +238,4 @@ test("the Configuration button and safe-restart script wait for one durable fina
     await cleanupE2eTemporaryRoot(root);
   }
 });
+}

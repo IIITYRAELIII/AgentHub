@@ -22,6 +22,7 @@
   }
 
   function snapshotConnectionState(snapshot, idleStatus = "online") {
+    if (!snapshot?.restartPending && snapshot?.restartFailure?.requiresRecovery === true) return { status: "restart-recovery", blockingCount: 0 };
     const hasDetailedCount = snapshot?.restartBlockingCount != null;
     const blockingCount = Math.max(
       0,

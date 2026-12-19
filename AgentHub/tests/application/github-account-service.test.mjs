@@ -256,6 +256,7 @@ test("two separate Stream processes and internal Hub snapshot share profile, pre
         process.stdout.write(JSON.stringify({id:message.id,result:{accepted:true}})+'\\n');
       });`);
     let spawned;
+    let stopping = false;
     const lifecycle = new CodexAppServerLifecycle({ resolveExecutable: async () => process.execPath,
       executableArgs: [codexScript], projectRoot: () => root, unavailableMcpOverrides: async () => ({ disabled: [], args: [] }),
       spawnProcess: (command, args, options) => {
@@ -264,11 +265,11 @@ test("two separate Stream processes and internal Hub snapshot share profile, pre
         assert.equal(Object.values(options.env).includes(token), false);
         return spawn(command, args, options);
       },
-      logger: { log() {}, error() {} }, rpcTimeoutMs: 5000, isStopping: () => true,
+      logger: { log() {}, error() {} }, rpcTimeoutMs: 5000, isStopping: () => stopping,
       bindSpawnedProcess: child => { spawned = child; }, stopProcessTree: async () => { spawned.kill(); }, onMessage() {} });
     await lifecycle.start();
     try { assert.equal((await lifecycle.request("turn/start", { threadId: "stream-a" })).accepted, true); }
-    finally { await lifecycle.stop(); }
+    finally { stopping = true; await lifecycle.stop(); }
     assert.equal(await git("show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD"), "Connected User <connected@example.invalid>|Connected User <connected@example.invalid>");
     const claudeScript = path.join(f.directory, "claude-fixture.cjs");
     await writeFile(claudeScript, "require('node:child_process').execFileSync('git',['-c','commit.gpgsign=false','commit','--allow-empty','-m','stream-b'],{stdio:'pipe'});");

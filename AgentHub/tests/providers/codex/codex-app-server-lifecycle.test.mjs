@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { AGENT_HUB_VERSION } from "../../../src/infrastructure/filesystem/agent-hub-package.mjs";
 import { CodexAppServerLifecycle } from "../../../src/providers/codex/codex-app-server-lifecycle.mjs";
+import { RuntimeResourceRegistry } from "../../../src/runtime/runtime-resource-registry.mjs";
 
 function deferred() {
   let resolve;
@@ -140,10 +141,72 @@ test("a custody bind failure after spawn closes only the newly created child bef
   const runtime = new CodexAppServerLifecycle({ resolveExecutable: async () => "fixture",
     unavailableMcpOverrides: async () => ({ disabled: [], args: [] }), executableArgs: [], projectRoot: () => process.cwd(),
     spawnProcess: () => child, bindSpawnedProcess: () => { throw new Error("custody disappeared"); },
-    logger: { error() {} }, rpcTimeoutMs: 1000 });
+    logger: { error() {} }, isStopping: () => false, rpcTimeoutMs: 1000 });
   await assert.rejects(runtime.start(), /custody disappeared/u);
   assert.equal(kills, 1); assert.equal(runtime.running, false);
 });
+
+for (const phase of ["executable verification", "last-known-good decision"]) {
+  test(`restart close fences app-server launch during ${phase}`, async () => {
+    const entered = deferred();
+    const release = deferred();
+    const waitsForVerification = phase === "executable verification";
+    let stopping = false;
+    let spawned = 0;
+    let selections = 0;
+    let failureCallbacks = 0;
+    const logger = { error() {} };
+    const lifecycle = new CodexAppServerLifecycle({
+      async resolveExecutable() {
+        selections += 1;
+        if (!waitsForVerification && selections === 1) throw new Error("fixture candidate unavailable");
+        return "fixture";
+      },
+      async verifyExecutableForLaunch(command) {
+        if (waitsForVerification) {
+          entered.resolve();
+          await release.promise;
+        }
+        return command;
+      },
+      async onStartupFailure() {
+        failureCallbacks += 1;
+        if (!waitsForVerification) {
+          entered.resolve();
+          await release.promise;
+        }
+        return !waitsForVerification;
+      },
+      isStopping: () => stopping,
+      unavailableMcpOverrides: async () => ({ disabled: [], args: [] }),
+      executableArgs: [],
+      projectRoot: () => process.cwd(),
+      spawnProcess: () => {
+        spawned += 1;
+        return spawnableChild();
+      },
+      logger,
+    });
+    const start = lifecycle.start();
+    const finished = start.then(() => null, error => error);
+    await entered.promise;
+    stopping = true;
+    const resources = new RuntimeResourceRegistry({
+      logger,
+      phaseTimeoutMs: waitsForVerification ? 10 : 1000,
+      close: [{ name: "Codex App Server", run: measure => lifecycle.stop({ measure }) }],
+    });
+    const close = await resources.close({ reason: "restart", measure: (_stage, action) => action() });
+    release.resolve();
+    assert.equal(close.ok, !waitsForVerification);
+    if (waitsForVerification) assert.equal(close.failures[0].error.name, "LifecycleOperationTimeoutError");
+    assert.match((await finished)?.message ?? "", /Hub is stopping/u);
+    assert.equal(selections, 1);
+    assert.equal(failureCallbacks, waitsForVerification ? 0 : 1);
+    assert.equal(spawned, 0);
+    assert.equal(lifecycle.running, false);
+  });
+}
 
 test("Codex App Server lifecycle owns crash recovery", async () => {
   const { lifecycle, events } = fixture();

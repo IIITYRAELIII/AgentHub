@@ -21,6 +21,7 @@ test("ordinary initialize then updater cleanup cannot remove the helper or dupli
   const candidate = { path: executable, version: "0.164.0-alpha.11.1", sha256: files[0].sha256,
     publisher: "CN=OpenAI OpCo, LLC", source: "desktop", bundle };
   let child;
+  let stopping = false;
   const updates = new CodexExecutableUpdateService({ stateFile: path.join(root, "state.json"), platform: "win32",
     discover: async () => ({ candidates: [candidate], rejected: [] }), verifyRecorded: async identity => identity,
     runCanary: async () => ({ ok: true, evidence: { safeToolCount: 1 } }) });
@@ -34,10 +35,11 @@ test("ordinary initialize then updater cleanup cannot remove the helper or dupli
         env: { ...process.env, HUB348_FIXTURE_HELPER: helper }, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       }); return child;
     }, stopProcessTree: async () => { child.kill(); }, onMessage() {}, rpcTimeoutMs: 3000,
-    isStopping: () => true, providerSelected: () => true, activeRuns: () => [], attachSelectedThread: async () => {},
+    isStopping: () => stopping, providerSelected: () => true, activeRuns: () => [], attachSelectedThread: async () => {},
     logger: { log() {}, error() {} },
   });
   context.after(async () => {
+    stopping = true;
     await runtime.stop(); await updates.releaseUnboundSelection?.(); await updates.waitForCustodyRelease?.();
     await rm(root, { recursive: true, force: true });
   });

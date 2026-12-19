@@ -27,6 +27,10 @@ test("single-instance guard rejects a concurrent owner and releases cleanly", as
   assert.equal(await readInstanceLockOwner(dataDir), lock.instanceToken);
   await first.markReady();
   assert.equal(JSON.parse(await readFile(path.join(dataDir, "bot.lock"), "utf8")).ready, true);
+  await first.markNotReady();
+  assert.equal(JSON.parse(await readFile(path.join(dataDir, "bot.lock"), "utf8")).ready, false);
+  assert.equal(await readInstanceLockOwner(dataDir), lock.instanceToken);
+  await assert.rejects(() => second.acquire(), /already running/);
   await first.release();
   assert.equal(await readInstanceLockOwner(dataDir), null);
   assert.equal(await instanceLockIsHeld(dataDir), false);

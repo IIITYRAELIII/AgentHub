@@ -176,7 +176,10 @@ export function createDesktopShellComposition({
   };
   const currentThread = (streamId) => workspaceCatalogStore.activeThread(streamId);
 
-  const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
+  const recentRestartFailure = createRecentRestartFailure({
+    operations: maintenanceOperations,
+    isStopping: () => hostState.stopping,
+  });
 
   const visibleThreadsForStream = (streamId) => {
     const background = workspaceCatalogStore.backgroundVisibility?.();

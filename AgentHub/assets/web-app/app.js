@@ -15432,7 +15432,7 @@ const AgentHub = {
   },
   /** Состояние соединения и отложенного перезапуска Agent Hub. */
   setConnection(status, details = {}) {
-    const value = ["online", "connecting", "restart-waiting", "restarting", "offline"].includes(status)
+    const value = ["online", "connecting", "restart-waiting", "restart-recovery", "restarting", "offline"].includes(status)
       ? status
       : "offline";
     const blockingCount = Math.max(0, Number(details.blockingCount) || 0);
@@ -15450,6 +15450,7 @@ const AgentHub = {
     const messages = {
       connecting: "Подключение к Agent Hub…",
       "restart-waiting": window.AgentHubConnectionBanner.restartWaitingMessage(blockingCount),
+      "restart-recovery": "Перезапуск остановлен. Для восстановления открой независимую панель Agent Hub.",
       restarting: "Agent Hub перезапускается…",
       offline: "Нет связи с Agent Hub.",
     };

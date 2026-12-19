@@ -156,6 +156,7 @@ function coalesceHydrationMessages(messages, { liveDrain = false } = {}) {
 
 export class CodexAppServerTransport {
   #childRetirement = null;
+  #childLifetime = null;
   #releasedThreads = new Map();
 
   constructor({
@@ -277,6 +278,15 @@ export class CodexAppServerTransport {
     }
 
     this.child = child;
+    const exited = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const lifetime = { exited: exited.promise, closed: closed.promise, didExit: false };
+    child.once("exit", () => {
+      lifetime.didExit = true;
+      exited.resolve();
+    });
+    child.once("close", () => closed.resolve());
+    this.#childLifetime = lifetime;
     this.generation += 1;
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (data) => this.onStderr(String(data).trimEnd()));
@@ -338,8 +348,21 @@ export class CodexAppServerTransport {
     return child;
   }
 
-  stop() {
+  stop({ measure } = {}) {
+    if (measure && this.startPromise) {
+      return measure("codex-start-join", () => this.startPromise.catch(() => {}))
+        .then(() => this.stop({ measure }));
+    }
     const child = this.child;
+    const lifetime = this.#childLifetime;
+    if (measure && lifetime) {
+      const processExit = measure("codex-process-exit", () => lifetime.exited);
+      const stdioClose = lifetime.exited.then(() => measure("codex-stdio-close", () => lifetime.closed));
+      const stop = child
+        ? this.#stopChild(child, "owner-stop", new Error("stopped by Hub owner"), { measure, lifetime })
+        : this.#childRetirement?.promise;
+      return Promise.all([processExit, stdioClose, stop]);
+    }
     if (child) return this.#stopChild(child, "owner-stop", new Error("stopped by Hub owner"));
     return this.#childRetirement?.promise ?? Promise.resolve();
   }
@@ -349,20 +372,24 @@ export class CodexAppServerTransport {
     return this.#childRetirement ??= Promise.withResolvers();
   }
 
-  #stopChild(child, signal, cause) {
+  #stopChild(child, signal, cause, { measure = (_stage, action) => action(), lifetime } = {}) {
     if (this.child !== child) return Promise.resolve();
     if (this.stopOperation?.child === child) return this.stopOperation.promise;
     this.#beginChildRetirement(child);
     const stopping = async () => {
       const outputClosed = this.lines?.close?.();
       try {
-        if (!child.pid || typeof this.stopProcessTree !== "function") {
-          child.kill();
-        } else {
-          try { await this.stopProcessTree(child.pid); } catch { child.kill(); }
-        }
+        await measure("codex-process-tree-stop", async () => {
+          if (lifetime?.didExit || child.exitCode != null || child.signalCode != null) return;
+          if (!child.pid || typeof this.stopProcessTree !== "function") {
+            child.kill();
+          } else {
+            try { await this.stopProcessTree(child.pid); } catch { child.kill(); }
+          }
+        });
+        if (lifetime) await lifetime.closed;
       } finally {
-        await this.#handleExit(child, null, signal, cause, outputClosed);
+        await measure("codex-output-worker-join", () => this.#handleExit(child, null, signal, cause, outputClosed));
       }
     };
     const operation = { child, promise: null };

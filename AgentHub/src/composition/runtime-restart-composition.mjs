@@ -14,6 +14,9 @@ import {
 import { readFile } from "node:fs/promises";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
 import { armPackageRestart, packageCheckpoint, preflightPackageRestart } from "../runtime/runtime-package-handoff.mjs";
+import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
+
+const unmeasured = (_stage, action) => action();
 
 export function createRuntimeRestartComposition({
   getRestartRequest,
@@ -111,9 +114,9 @@ export function createRuntimeRestartComposition({
       { name: "failed updates", run: () => failedUpdateStore.waitForWrites() },
     ],
     close: [
-      { name: "Codex App Server", run: async (...args) => {
-        await providerLogin?.close?.();
-        return stopCodexAppServerTree(...args);
+      { name: "Codex App Server", run: async (measure) => {
+        await (measure ?? unmeasured)("provider-sign-in-close", () => providerLogin?.close?.());
+        return stopCodexAppServerTree(measure ? { measure } : undefined);
       } },
       { name: "Shared Dashboard bot", run: () => miniAppLifecycle.closeSharedDashboardBot?.() },
       { name: "Mini App publisher", run: () => miniAppLifecycle.closePublisher() },
@@ -238,6 +241,20 @@ export function createRuntimeRestartComposition({
       await failRestartOperation(error, evidence, request.operationId);
       void restartNotifications.update(
         `⚠️ Перезапуск отменён: ${error.message}\n\nAgent Hub продолжает работу.`,
+        {},
+        request,
+      ).catch(() => {});
+    },
+    failUnjoinedClose: async (request, error) => {
+      const cause = error.failures.find(failure => failure.error?.name === "LifecycleOperationTimeoutError")?.error ?? error;
+      agentHubRuntimeHealth.setCapability("runtime-restart", { critical: true, state: "failed", error: cause.message });
+      const hideReady = Promise.resolve().then(() => instanceGuard.markNotReady()).catch(lockError => {
+        console.error("Cannot update Ready evidence after failed restart close:", lockError.message);
+      });
+      await failRestartOperation(cause, { restartCloseFailure: true }, request.operationId);
+      await hideReady;
+      void restartNotifications.update(
+        `⚠️ Перезапуск остановлен: ${cause.message}\n\nДля восстановления открой независимую панель Agent Hub.`,
         {},
         request,
       ).catch(() => {});

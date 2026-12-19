@@ -128,13 +128,15 @@ export function createCodexLifecycleComposition({
   };
 
   async function start() {
+    if (runtimeDependencies.isStopping()) throw new Error("Hub is stopping");
     await runtime.start();
   }
 
-  async function stop() {
-    await runtime.stop();
-    await executableUpdates.releaseUnboundSelection();
-    await executableUpdates.waitForCustodyRelease();
+  async function stop(options) {
+    const measure = options?.measure ?? ((_stage, action) => action());
+    await runtime.stop(options);
+    await measure("codex-custody-unbound-release", () => executableUpdates.releaseUnboundSelection());
+    await measure("codex-custody-join", () => executableUpdates.waitForCustodyRelease());
   }
 
   async function restartAfterCrash() {
