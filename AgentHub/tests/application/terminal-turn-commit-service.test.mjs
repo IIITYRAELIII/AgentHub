@@ -895,6 +895,7 @@ test("a typed Codex task_complete reaches the canonical terminal, ready snapshot
   for (const [turnId, rawError, code] of [
     ["typed", { codex_error_info: "cyber_policy", message }, "cyber_policy"],
     ["untyped", { codex_error_info: message, message }, undefined],
+    ["empty-failed", { message }, undefined],
     ["success", undefined, undefined],
   ]) {
     const identity = { ...thread, turnId };
@@ -907,7 +908,7 @@ test("a typed Codex task_complete reaches the canonical terminal, ready snapshot
     assert.equal(activity.terminalFailureCodesByTurnId?.[turnId], code);
     const completion = await readCodexTurnUsage(rolloutPath, turnId);
     assert.equal(completion.status, rawError ? "failed" : "completed");
-    const answer = "Полученный текст";
+    const answer = turnId === "empty-failed" ? "" : "Полученный текст";
     const run = { ...identity, promptPreview: "Пользовательский запрос", responseText: answer,
       responseItemId: "commentary", startedAt };
     const committed = await terminal.commit({ ...identity, status: completion.status,
@@ -928,17 +929,19 @@ test("a typed Codex task_complete reaches the canonical terminal, ready snapshot
   try {
     await reopened.load();
     for (const [turnId, status, code] of [
-      ["typed", "failed", "cyber_policy"], ["untyped", "failed", undefined], ["success", "completed", undefined],
+      ["typed", "failed", "cyber_policy"], ["untyped", "failed", undefined],
+      ["empty-failed", "failed", undefined], ["success", "completed", undefined],
     ]) {
       const turn = reopened.historyTurn({ ...thread, turnId });
       assert.equal(turn.status, status);
       assert.equal(turn.terminalFailureCode, code);
-      assert.equal(turn.answer, "Полученный текст");
+      assert.equal(turn.answer, turnId === "empty-failed" ? "Ход завершился с ошибкой." : "Полученный текст");
     }
     await read.initialize();
     const ready = read.readyAnswers(thread.provider, thread.threadId);
     assert.equal(ready.find(value => value.turnId === "typed")?.terminalFailureCode, "cyber_policy");
     assert.equal(ready.find(value => value.turnId === "untyped")?.status, "failed");
+    assert.equal(ready.find(value => value.turnId === "empty-failed")?.status, "failed");
     assert.equal(ready.find(value => value.turnId === "success")?.status, undefined);
   } finally {
     await read.close();

@@ -1593,7 +1593,7 @@ test("a delivered replacement opens and acknowledges the same revision even when
   await terminal.acknowledge(await terminal.claim(replacement.outbox));
   const withdrawn = { ...original, turnId: "withdrawn" };
   await terminal.commit(withdrawn);
-  const empty = await terminal.commit({ ...withdrawn, finalAnswer: "", status: "failed" });
+  const empty = await terminal.commit({ ...withdrawn, finalAnswer: "" });
   await terminal.acknowledge(await terminal.claim(empty.outbox));
   db.prepare("INSERT INTO ready_answer_index VALUES (?, ?, ?, 1, ?, 0)")
     .run(original.provider, original.threadId, withdrawn.turnId, Date.parse(original.completedAt));
@@ -1684,7 +1684,7 @@ test("pending legacy answers keep exact labels and cursors without decoding term
     const heading = i === 0 ? "a".repeat(511) + String.fromCodePoint(0x1f600) : "Title " + i;
     await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body }));
   }
-  const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "", status: "failed" }));
+  const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "" }));
   const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
   try {
     db.exec("DELETE FROM ready_answer_index; UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2'");
@@ -1709,7 +1709,7 @@ test("pending legacy answers keep exact labels and cursors without decoding term
     assert.deepEqual(visible(), before);
     assert.deepEqual(reader.get(id), cursor);
     spy.mock.restore();
-    const corrected = await terminal.commit(completion({ turnId: "old-3", status: "failed", finalAnswer: "" }));
+    const corrected = await terminal.commit(completion({ turnId: "old-3", finalAnswer: "" }));
     assert.equal(corrected.terminal.terminalRevision, 2);
     assert.equal(visible().some(a => a.turnId === "old-3"), false);
     assert.equal(await reader.markRead({ ...id, answerAtMs: cursor.answerAtMs, answerTurnId: "old-3", answerRevision: 1 }), null);
