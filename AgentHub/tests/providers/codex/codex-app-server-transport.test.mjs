@@ -509,6 +509,34 @@ test("CodexAppServerTransport owns notifications, responses and process-tree sto
   assert.equal(transport.diagnostics().hubOwnedProcessTrees, undefined);
 });
 
+test("restart joins the exact exited child and still-open inherited stdio", async () => {
+  const child = fakeChild();
+  let processTreeCalls = 0;
+  const transport = new CodexAppServerTransport({
+    spawnProcess: () => child,
+    stopProcessTree: async () => { processTreeCalls += 1; },
+    onStderr: () => {},
+  });
+  await transport.start();
+  child.emit("exit", 0, null);
+
+  const stdioStarted = Promise.withResolvers();
+  let settled = false;
+  const stop = transport.stop({
+    measure: async (stage, action) => {
+      if (stage === "codex-stdio-close") stdioStarted.resolve();
+      return action();
+    },
+  }).then(() => { settled = true; });
+  await stdioStarted.promise;
+  assert.equal(settled, false);
+  assert.equal(processTreeCalls, 0);
+  assert.equal(child.killed, false);
+  child.emit("close", 0, null);
+  await stop;
+  assert.equal(transport.running, false);
+});
+
 test("CodexAppServerTransport reports startup failures without becoming active", async () => {
   const transport = new CodexAppServerTransport({
     spawnProcess: async () => { throw new Error("spawn blocked"); },

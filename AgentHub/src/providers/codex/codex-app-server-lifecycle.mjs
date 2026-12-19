@@ -179,9 +179,12 @@ export class CodexAppServerLifecycle {
       }
     }
   }
-  async stop() {
-    await this.#updateCompletion?.catch(() => {});
-    await this.transport.stop();
+  async stop(options) {
+    if (this.#updateCompletion) {
+      const join = () => this.#updateCompletion?.catch(() => {});
+      await (options?.measure ? options.measure("codex-update-join", join) : join());
+    }
+    await this.transport.stop(options);
   }
   request(method, params = {}, options = {}) {
     return this.#updateFlight ? this.#updateFlight.then(() => this.transport.request(method, params, options))

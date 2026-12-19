@@ -219,6 +219,7 @@ export function restartFailureProjection(operation) {
     operationId: restored.operationId,
     error: String(restored.metadata?.error ?? "").trim() || null,
     failedAt: restored.completedAt ?? restored.updatedAt ?? null,
+    ...(restored.metadata?.restartCloseFailure === true ? { requiresRecovery: true } : {}),
   };
 }
 

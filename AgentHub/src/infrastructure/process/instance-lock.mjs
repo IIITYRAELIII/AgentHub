@@ -261,6 +261,11 @@ export class SingleInstanceGuard {
     return this;
   }
 
+  async markNotReady() {
+    await this.#writeLock(false);
+    return this;
+  }
+
   async release() {
     await this.#handle?.close().catch(() => {});
     this.#handle = null;

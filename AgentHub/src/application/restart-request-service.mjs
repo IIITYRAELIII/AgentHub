@@ -103,6 +103,11 @@ export class RestartRequestService {
         && existing?.status === MAINTENANCE_OPERATION_STATUSES.RECONCILING
         && currentReleaseId && expectedReleaseId && expectedReleaseId !== currentReleaseId;
       if (existing && !previousRelease) return { operation: existing, created: false };
+      if (this.isStopping() && !existing) {
+        const failed = this.operationStore.latestSettledRestart?.();
+        if (failed?.metadata?.restartCloseFailure === true) return { operation: failed, created: false };
+        throw new Error("Agent Hub уже останавливается");
+      }
       const blockingCount = notification.blockingCount;
       const operation = this.operationStore.create({
         operationId,
@@ -171,7 +176,7 @@ export class RestartRequestService {
       await this.fail(operationId, error);
       return { status: "aborted", error };
     }
-    if (result?.status === "failed") {
+    if (result?.status === "failed" && result.restartStateSettled !== true) {
       const operation = await this.#transition(operationId, {
         status: MAINTENANCE_OPERATION_STATUSES.RECONCILING,
         phase: "reconciling",
@@ -262,10 +267,19 @@ export class RestartRequestService {
       succeeded: false,
       phase: "failed",
       metadata: { error: String(error?.message ?? error ?? "").slice(0, 1_000) || null,
+        ...(evidence?.restartCloseFailure === true ? { restartCloseFailure: true } : {}),
         ...(proof ? { packagePreStopFailure: proof } : {}) },
     }); }, operationId);
     if (this.getRequest()?.operationId === operationId) this.setRequest(null);
-    await this.saveState();
+    if (evidence?.restartCloseFailure === true) {
+      // The canonical receipt is committed. The legacy projection has no
+      // settlement authority and cannot hold the failure reply.
+      void Promise.resolve().then(() => this.saveState()).catch(error => {
+        this.logger.error("Cannot save legacy restart projection:", error);
+      });
+    } else {
+      await this.saveState();
+    }
     return operation;
   }
 
@@ -283,6 +297,10 @@ export class RestartRequestService {
     const operation = acquired.operation;
     const existing = acquired.created ? null : operation;
     if (existing) {
+      if (maintenanceOperationIsTerminal(existing)) return {
+        accepted: false, waiting: false, operationId: existing.operationId,
+        message: "Перезапуск остановлен. Для восстановления открой независимую панель Agent Hub.",
+      };
       const blockingCount = this.blockingWorkCount(existing.metadata ?? null);
       const stopping = this.isStopping();
       this.#project(existing);
@@ -413,6 +431,7 @@ export class RestartRequestService {
     let operation = acquired.operation;
     const existing = acquired.created ? null : operation;
     if (existing) {
+      if (maintenanceOperationIsTerminal(existing)) return { accepted: false, operationId: existing.operationId };
       this.#project(existing);
       await this.sendTelegram(existing.blockers.includes("active-work")
         ? "Перезапуск уже ожидает завершения выполняющихся потоков."
