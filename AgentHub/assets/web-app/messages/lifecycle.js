@@ -335,6 +335,10 @@ function latestAnswerTransition(previous, current) {
   if (String(previous.provider ?? "") !== String(current.provider ?? "")
     || String(previous.threadId ?? "") !== String(current.threadId ?? "")) return false;
   if (Number(current.lastAnswerRevision) > Number(previous.lastAnswerRevision)) return true;
+  const final = current.latestFinal;
+  if (final?.provider === current.provider && final?.threadId === current.threadId && final?.turnId
+    && (final.turnId !== previous.latestFinal?.turnId
+      || Number(final.revision) > (Number(previous.latestFinal?.revision) || 0))) return true;
   return Boolean(previous.running && !current.running)
     || Boolean(supersededActiveTurnId(previous, current))
     || String(previous.lastAnswerAt ?? "") !== String(current.lastAnswerAt ?? "")

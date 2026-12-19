@@ -182,7 +182,6 @@ export class DesktopReadModelService {
       running: userRunning,
       activityUnknown: !terminalAbsorbsRun
         && (task?.activityUnknown === true || (task?.running === true && operation.kind === "unknown")),
-      lastAnswerRevision: latestFinal?.revision ?? null,
       run: userRunning ? {
         ...run,
         operationKind: operation.kind,
