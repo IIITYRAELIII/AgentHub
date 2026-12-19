@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { normalizeTerminalFailureCode, retainedTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 import { stat } from "node:fs/promises";
@@ -72,6 +73,7 @@ export class RunJournalService {
 
   rememberLastMessage(run, text, {
     updatedAt = null, terminalRevision = null, removeTurnId = false, responseAnnotationReferences: terminalReferences,
+    terminalFailureCode = null,
   } = {}) {
     const value = String(text ?? "").trim();
     if (!run?.threadId) return false;
@@ -109,8 +111,13 @@ export class RunJournalService {
       && (!Number(terminalRevision) || Number(terminalRevision) === Number(current.terminalRevision));
     const responseAnnotationReferences = references.length ? references
       : sameAnswer ? current.responseAnnotationReferences : null;
+    const failureCode = normalizeTerminalFailureCode(
+      terminalFailureCode ?? (sameTurn ? retainedTerminalFailureCode(current, Number(terminalRevision)) : null),
+      terminalStatus,
+    );
     const next = {
       text: value,
+      ...(failureCode ? { terminalFailureCode: failureCode } : {}),
       ...(responseAnnotationReferences?.length ? { responseAnnotationReferences } : {}),
       ...(isInterstreamOnlyTurn(run)
         || (sameTurn && !run.messageOrigin && !run.userMessages && current?.interstreamOnly)
@@ -144,6 +151,7 @@ export class RunJournalService {
       && current.interstreamOnly === next.interstreamOnly
       && current.text === next.text
       && current.status === next.status
+      && current.terminalFailureCode === next.terminalFailureCode
       && current.provider === next.provider
       && current.threadId === next.threadId
       && current.updatedAt === next.updatedAt

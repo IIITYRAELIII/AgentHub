@@ -43,7 +43,7 @@
           if (!key || seen.has(key)) continue;
           seen.add(key);
           if (!initial && Date.parse(final.completedAt) >= startedAt) {
-            notify(final.interstreamOnly ? "interstream" : "reply", task, key);
+            notify(final.interstreamOnly ? "interstream" : "reply", task, key, { failed: final.status === "failed" });
           }
         }
         if (!snapshot.pendingApprovals?.length) continue;

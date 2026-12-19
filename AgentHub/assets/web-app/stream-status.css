@@ -73,7 +73,8 @@
 }
 
 [data-open-question] .stream-tab-title::before,
-[data-open-question] > .task-workspace-name::before {
+[data-open-question] > .task-workspace-name::before,
+.stream-turn-failure::before {
   content: "?";
   display: inline-block;
   margin-inline-end: .3em;
@@ -83,6 +84,8 @@
   background: var(--text);
   font-weight: bold;
 }
+
+.stream-turn-failure::before { content: "!"; }
 
 @keyframes stream-answer-arrival {
   from { transform: scaleX(.45); }

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { normalizeTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
 
 import {
   codexAssistantResponseProjection,
@@ -161,6 +162,7 @@ export function normalizedCompletion(value) {
     }];
   });
   const answerProjection = codexAssistantResponseProjection(value.finalAnswer, value.responseAnnotationReferences);
+  const terminalFailureCode = normalizeTerminalFailureCode(value.terminalFailureCode, value.status);
   return {
     ...base,
     turnId,
@@ -168,6 +170,7 @@ export function normalizedCompletion(value) {
     taskTitle: String(value.taskTitle ?? "").trim(),
     chatId: Number(value.chatId),
     status: String(value.status ?? "completed").trim() || "completed",
+    ...(terminalFailureCode ? { terminalFailureCode } : {}),
     usage: normalizeTokenUsage(value.usage),
     usageReported,
     estimatedCredits,
@@ -316,6 +319,9 @@ export class TurnEndNotificationRegistry {
     completion.projectRoot = incoming.projectRoot || completion.projectRoot;
     completion.chatId = Number.isSafeInteger(incoming.chatId) ? incoming.chatId : completion.chatId;
     completion.status = incoming.status || completion.status;
+    const failureCode = normalizeTerminalFailureCode(incoming.terminalFailureCode, completion.status);
+    if (failureCode) completion.terminalFailureCode = failureCode;
+    else delete completion.terminalFailureCode;
     completion.provisional = incoming.provisional === true;
     completion.completedAt = completion.completedAt || incoming.completedAt;
     completion.startedAt = completion.startedAt || incoming.startedAt;

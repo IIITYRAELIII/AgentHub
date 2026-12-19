@@ -88,6 +88,8 @@ export class DesktopReadModelService {
       turnId,
       revision,
       completedAt,
+      ...(lastMessage?.status === "failed" ? { status: "failed",
+        ...(lastMessage.terminalFailureCode ? { terminalFailureCode: lastMessage.terminalFailureCode } : {}) } : {}),
       ...(title ? { title } : {}),
       ...(lastMessage?.interstreamOnly ? { interstreamOnly: true } : {}),
       ...(terminalRevision > 0 ? {} : { migrationGuard: "legacy-terminal-revision" }),
@@ -180,7 +182,6 @@ export class DesktopReadModelService {
       running: userRunning,
       activityUnknown: !terminalAbsorbsRun
         && (task?.activityUnknown === true || (task?.running === true && operation.kind === "unknown")),
-      lastAnswerRevision: latestFinal?.revision ?? null,
       run: userRunning ? {
         ...run,
         operationKind: operation.kind,

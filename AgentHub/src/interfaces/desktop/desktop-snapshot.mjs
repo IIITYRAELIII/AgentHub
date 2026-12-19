@@ -743,6 +743,7 @@ export function createDesktopSnapshotFactory({
       }),
     );
     const lastAnswer = compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "";
+    const answerRevision = Number(lastMessage?.terminalRevision);
     const chatResultRevision = tasks.chatResultRevision?.(entry);
     return {
       workspaceId: entry.workspaceId ?? null,
@@ -785,6 +786,7 @@ export function createDesktopSnapshotFactory({
         : {}),
       lastAnswerAt: lastMessage?.updatedAt ?? null,
       lastAnswerTurnId: lastMessage?.turnId ?? null,
+      ...(Number.isSafeInteger(answerRevision) && answerRevision > 0 ? { lastAnswerRevision: answerRevision } : {}),
       ...(chatResultRevision ? { chatResultRevision } : {}),
       unread,
       maintenance: backgroundThread ? null : maintenance.entryFor?.(task) ?? null,

@@ -4615,6 +4615,13 @@ function streamPresentation(task) {
   return { provider, agentLabel, running, answerReady, time, statusLabel };
 }
 
+function streamAttentionTitle(className, title, task) {
+  const error = window.AgentHubStreamTabs.streamHasFailedTurn(task)
+    ? el("span", { class: "stream-turn-failure", role: "img", "aria-label": "Ошибка хода" })
+    : null;
+  return el("span", { class: className }, [error, document.createTextNode(title)]);
+}
+
 function streamEffectAttributes(tasks) {
   const active = tasks.filter(task => task?.running);
   const ready = tasks.filter(task => task?.unread);
@@ -4682,7 +4689,7 @@ function renderStreamStatusCard(task, title, presentation) {
     }),
     el("span", { class: "stream-tab-body" }, [
       el("span", { class: "stream-tab-title-row" }, [
-        el("span", { class: "stream-tab-title", text: title }),
+        streamAttentionTitle("stream-tab-title", title, task),
         el("span", {
           class: "task-time",
           text: presentation.time,
@@ -5066,7 +5073,7 @@ function renderStreamTabs() {
         "push-pin-simple",
         "stream-tab-pin-icon",
       ) : null,
-      el("span", { class: "stream-tab-title", text: streamName }),
+      streamAttentionTitle("stream-tab-title", streamName, task),
       el("span", {
         class: `task-time${statusState === "failed" ? " is-failed" : ""}`,
         text: time,
@@ -5196,7 +5203,8 @@ function renderAnswerQueue(list, task) {
     const batch = answers.slice(count, count + 32);
     count += batch.length;
     list.append(...batch.map(final => {
-      const label = final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
+      const label = final.status === "failed" ? "Ошибка хода"
+        : final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
       const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
         title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
         "data-ready-turn": final.turnId });
@@ -9821,7 +9829,7 @@ function syncMessagePinActions() {
 
 function syncAnswerEnd(article, message) {
   const isFinal = message.role === "agent" && message.kind !== "subagent" && message.terminalRevision > 0
-    && (message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
+    && (message.projectionState === "failed" || message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
       || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
   const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
   if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
