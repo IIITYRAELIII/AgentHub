@@ -4150,6 +4150,7 @@ function setView(view, { persist = true, activate = true } = {}) {
 function setViewContent(view, { persist = true, activate = true } = {}) {
   const next = navigationTabs.isStandaloneNavigationTab(view) ? view : "chat";
   const enteringChat = next === "chat" && root.dataset.view !== "chat";
+  if (next !== root.dataset.view) cancelPendingAttachmentViewer();
   if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   const leavingJournal = next !== "journal" && root.dataset.view === "journal";
   root.dataset.view = next;
@@ -4187,6 +4188,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
 
 function setPane(pane, { persist = true } = {}) {
   const showingChat = pane === "chat" && root.dataset.pane !== "chat" && root.dataset.view === "chat";
+  if (pane !== root.dataset.pane) cancelPendingAttachmentViewer();
   root.dataset.pane = pane === "chat" ? "chat" : "tasks";
   syncMobileNav();
   if (persist) persistNavigationTab();
@@ -7100,6 +7102,9 @@ function renderChat({ preserveStreamTabs = false } = {}) {
 function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
   const historyBinding = chatBinding(task);
+  if (activeChatId !== (task?.id ?? null) || activeChatHistoryBinding !== historyBinding) {
+    cancelPendingAttachmentViewer();
+  }
   if (chatResultsControl) chatResultsControl.hidden = !task?.threadId;
   if (chatResults && chatResults.binding !== historyBinding) {
     discardChatResults();
@@ -7352,7 +7357,7 @@ function pinChatToBottom() {
   });
 }
 
-let attachmentViewerOpen = false;
+let attachmentViewerState = "closed";
 let attachmentViewerFile = null;
 let attachmentViewerGallery = [];
 let attachmentViewerIndex = 0;
@@ -7370,7 +7375,7 @@ function attachmentViewerLoadAuthority({
   generation = attachmentViewerGeneration,
   index = attachmentViewerIndex,
 } = {}) {
-  const current = attachmentViewerOpen
+  const current = attachmentViewerState !== "closed"
     && generation === attachmentViewerGeneration
     && index === attachmentViewerIndex;
   const remainingMs = current
@@ -7445,12 +7450,17 @@ function setAttachmentViewerLoading(message = "Загрузка…", error = fal
 }
 
 function settleAttachmentViewerLoad({ generation, index, loaded, message = "", failureKind = "error" }) {
-  if (!attachmentViewerOpen
+  if (attachmentViewerState === "closed"
     || generation !== attachmentViewerGeneration
     || index !== attachmentViewerIndex) return false;
   const loadedInTime = loaded && performance.now() <= attachmentViewerDeadlineAt;
   const attempt = finishAttachmentViewerTrace(loadedInTime ? "succeeded" : "failed",
     loadedInTime ? undefined : loaded ? "timeout" : failureKind);
+  if (attachmentViewerState === "pending") {
+    closeAttachmentViewer();
+    showToast(message || "Файл не загрузился вовремя");
+    return true;
+  }
   if (!loadedInTime) disposeAttachmentViewerResource(generation);
   clearAttachmentViewerLoad();
   if (loadedInTime) {
@@ -7515,8 +7525,10 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
   return true;
 }
 
-function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction, file = null } = {}) {
-  if (!attachmentViewerOpen) attachmentViewerReturnFocus = document.activeElement;
+function openAttachmentViewer({
+  dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction, file = null, deferUntilDocument = false,
+} = {}) {
+  if (deferUntilDocument && attachmentViewerState === "open") closeAttachmentViewer();
   disposeAttachmentViewerResource();
   attachmentViewerFile = file;
   attachmentViewerDocument.replaceChildren();
@@ -7533,8 +7545,21 @@ function openAttachmentViewer({ dataUrl = "", name = "Изображение", g
   attachmentViewerGeneration += 1;
   const generation = attachmentViewerGeneration;
   attachmentViewerDeadlineAt = performance.now() + ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS;
-  attachmentViewerOpen = true;
   startAttachmentViewerTrace(interaction);
+  if (deferUntilDocument) attachmentViewerState = "pending";
+  else revealAttachmentViewer();
+  loadAttachmentViewerSource({
+    source: selectedDataUrl,
+    name: selected.name ?? name,
+    generation,
+    index: attachmentViewerIndex,
+  });
+  return generation;
+}
+
+function revealAttachmentViewer() {
+  if (attachmentViewerState !== "open") attachmentViewerReturnFocus = document.activeElement;
+  attachmentViewerState = "open";
   attachmentViewer.hidden = false;
   if (!attachmentViewer.open) {
     if (typeof attachmentViewer.showModal === "function") attachmentViewer.showModal();
@@ -7545,13 +7570,6 @@ function openAttachmentViewer({ dataUrl = "", name = "Изображение", g
   syncAttachmentViewerControls();
   root.dataset.overlay = "attachment";
   attachmentViewer.focus({ preventScroll: true });
-  loadAttachmentViewerSource({
-    source: selectedDataUrl,
-    name: selected.name ?? name,
-    generation,
-    index: attachmentViewerIndex,
-  });
-  return generation;
 }
 
 function showAttachmentViewer({
@@ -7561,8 +7579,8 @@ function showAttachmentViewer({
   generation = attachmentViewerGeneration,
   transient = false,
 } = {}) {
-  if (!attachmentViewerOpen) {
-    if (generation !== attachmentViewerGeneration) return false;
+  if (attachmentViewerState !== "open") {
+    if (attachmentViewerState === "pending" || generation !== attachmentViewerGeneration) return false;
     generation = openAttachmentViewer({ name, index });
   }
   if (!attachmentViewerLoadAuthority({ generation, index }).owned) return false;
@@ -7582,6 +7600,7 @@ function showAttachmentViewer({
 
 function showAttachmentViewerDocument({ content, generation, index = 0 }) {
   if (!attachmentViewerFile || !attachmentViewerLoadAuthority({ generation, index }).owned) return false;
+  if (attachmentViewerState === "pending") revealAttachmentViewer();
   attachmentViewerDocument.classList.toggle("is-pdf", Boolean(content.pdfUrl));
   if (content.pdfUrl) {
     const frame = el("iframe", {
@@ -7625,7 +7644,7 @@ function failAttachmentViewer({
 }
 
 function moveAttachmentViewer(direction, event) {
-  if (!attachmentViewerOpen) return false;
+  if (attachmentViewerState !== "open") return false;
   const nextIndex = resourceInteractions.moveGalleryIndex(
     attachmentViewerIndex,
     direction,
@@ -7657,11 +7676,13 @@ function moveAttachmentViewer(direction, event) {
 }
 
 function closeAttachmentViewer() {
-  if (!attachmentViewerOpen) return false;
-  modalOverlays?.deactivateOverlay(attachmentViewerStage);
-  modalOverlays?.deactivateOverlay(attachmentViewer);
+  if (attachmentViewerState === "closed") return false;
+  if (attachmentViewerState === "open") {
+    modalOverlays?.deactivateOverlay(attachmentViewerStage);
+    modalOverlays?.deactivateOverlay(attachmentViewer);
+  }
   disposeAttachmentViewerResource();
-  attachmentViewerOpen = false;
+  attachmentViewerState = "closed";
   attachmentViewerGeneration += 1;
   attachmentViewerDeadlineAt = 0;
   clearAttachmentViewerLoad();
@@ -7681,6 +7702,10 @@ function closeAttachmentViewer() {
   attachmentViewerReturnFocus = null;
   if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
   return true;
+}
+
+function cancelPendingAttachmentViewer() {
+  if (attachmentViewerState === "pending") closeAttachmentViewer();
 }
 
 function navigateBack() {
@@ -7726,8 +7751,8 @@ modalOverlays?.installScrimDismiss({
   close: closeAttachmentViewer,
 });
 window.addEventListener("keydown", (event) => {
-  if (!attachmentViewerOpen) return;
-  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+  if (attachmentViewerState === "closed") return;
+  if (attachmentViewerState === "open" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
     event.preventDefault();
     event.stopPropagation();
     moveAttachmentViewer(event.key === "ArrowLeft" ? -1 : 1);
@@ -10057,6 +10082,7 @@ document.addEventListener("click", (event) => {
   const taskReferenceLink = event.target.closest("a[data-agent-hub-task-reference]");
   if (taskReferenceLink) {
     event.preventDefault();
+    cancelPendingAttachmentViewer();
     TaskReferences.open({ taskId: taskReferenceLink.dataset.agentHubTaskReference });
     return;
   }
@@ -10065,6 +10091,7 @@ document.addEventListener("click", (event) => {
   const localPath = link.dataset.agentHubLocalLink;
   const ordinaryClick = !event.defaultPrevented && event.button === 0 && !event.altKey
     && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+  if (ordinaryClick) cancelPendingAttachmentViewer();
   if (ordinaryClick && link.hasAttribute("data-agent-hub-turn-link")) {
     const turn = window.AgentHubNavigationTabs.parseChatTurnRoute(link.hash);
     if (turn) {
@@ -13166,6 +13193,7 @@ function closeResourceContextMenu() {
 }
 
 function openResourceContextMenu(event, resource) {
+  cancelPendingAttachmentViewer();
   pendingResource = resource;
   pendingResourceOpener = event?.target?.closest?.("button, a") ?? document.activeElement;
   const actions = new Set(resourceInteractions.resourceActions(resource, {
@@ -16269,6 +16297,7 @@ const AgentHub = {
   showAttachmentViewerDocument,
   failAttachmentViewer,
   closeAttachmentViewer,
+  cancelPendingAttachmentViewer,
   openStream(workspaceId, streamId) {
     const normalizedWorkspaceId = String(workspaceId ?? "").trim();
     const normalizedStreamId = String(streamId ?? "").trim();
