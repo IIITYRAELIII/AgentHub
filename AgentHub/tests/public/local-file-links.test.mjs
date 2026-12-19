@@ -398,7 +398,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         assert.equal(await held.evaluate(async current => (await current.received).status), status);
         assert.equal(await viewer.isVisible(), false);
         await supersede();
-        assert.equal(await held.evaluate(async current => (await current.received).signal.aborted), true);
+        return await held.evaluate(async current => (await current.received).signal.aborted);
       } finally {
         await held.evaluate(async current => {
           current.release();
@@ -408,13 +408,14 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       }
     }
     const menu = page.locator('[data-resource-action="save"]');
-    await holdDocumentResponse(unsupported, "photo.TIFF", 415, () => page.keyboard.press("Escape"));
+    assert.equal(await holdDocumentResponse(unsupported, "photo.TIFF", 415,
+      () => page.keyboard.press("Escape")), true);
     assert.equal(await viewerOpenings.evaluate(read => read()), 0);
     assert.equal(await menu.isVisible(), false);
-    await holdDocumentResponse(unsupported, "photo.TIFF", 415, async () => {
+    assert.equal(await holdDocumentResponse(unsupported, "photo.TIFF", 415, async () => {
       await page.getByRole("link", { name: "file-1", exact: true }).click();
       await image.waitFor();
-    });
+    }), true);
     assert.equal(await viewerOpenings.evaluate(read => read()), 1);
     assert.equal(await image.evaluate(node => node.naturalWidth), 1);
     assert.equal(await menu.isVisible(), false);
@@ -422,6 +423,28 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     await viewer.waitFor({ state: "hidden" });
     const preview = viewer.locator("[data-attachment-viewer-document]");
     const documentLink = name => page.getByRole("link", { name, exact: true });
+    for (const [firstLink, file, status] of [
+      [unsupported, "photo.TIFF", 415],
+      [documentLink("notes.customfixture"), "notes.customfixture", 200],
+    ]) {
+      const openingsBeforeMenu = await viewerOpenings.evaluate(read => read());
+      const aborted = await holdDocumentResponse(firstLink, file, status, async () => {
+        const secondLink = documentLink("file-0");
+        await secondLink.scrollIntoViewIfNeeded();
+        await secondLink.click({ button: "right" });
+        await menu.waitFor({ timeout: 5000 });
+      });
+      assert.equal(await viewerOpenings.evaluate(read => read()), openingsBeforeMenu,
+        `Late HTTP ${status} opened the viewer over the file menu`);
+      assert.equal(await menu.isVisible(), true);
+      const downloadReady = page.waitForEvent("download");
+      await menu.click();
+      const download = await downloadReady;
+      assert.equal(download.suggestedFilename(), path.basename(targets[0]),
+        `Late HTTP ${status} changed which file the menu downloads`);
+      assert.deepEqual(await readFile(await download.path()), bodies[0]);
+      assert.equal(aborted, true);
+    }
     const closeDocument = async () => {
       await viewer.locator("[data-attachment-viewer-close]").click();
       await viewer.waitFor({ state: "hidden" });
@@ -592,10 +615,10 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.deepEqual(revealed, [...canonicalFiles, await realpath(workspace)]);
     assert.deepEqual(copied, canonicalFiles);
     const openingsBeforeNavigation = await viewerOpenings.evaluate(read => read());
-    await holdDocumentResponse(documentLink("notes.customfixture"), "notes.customfixture", 200, async () => {
+    assert.equal(await holdDocumentResponse(documentLink("notes.customfixture"), "notes.customfixture", 200, async () => {
       await documentLink("hub-turn").click();
       await page.waitForURL(url => url.hash === hubTurn);
-    });
+    }), true);
     assert.ok(calls.includes("open-turn"));
     assert.equal(await viewerOpenings.evaluate(read => read()), openingsBeforeNavigation);
     assert.ok(calls.includes("snapshot"));

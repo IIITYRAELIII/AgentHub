@@ -13157,6 +13157,7 @@ function closeResourceContextMenu() {
 }
 
 function openResourceContextMenu(event, resource) {
+  cancelPendingAttachmentViewer();
   pendingResource = resource;
   pendingResourceOpener = event?.target?.closest?.("button, a") ?? document.activeElement;
   const actions = new Set(resourceInteractions.resourceActions(resource, {
