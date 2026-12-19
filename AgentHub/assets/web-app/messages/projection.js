@@ -192,6 +192,22 @@
     return { ...value, text: text(match[2]) };
   }
 
+  function mergeFailedTurnDetails(winner, other, sameRevision) {
+    const turn = providerTurnIdentity(winner);
+    if (!turn || turn !== providerTurnIdentity(other) || winner.role !== "agent" || other.role !== "agent"
+      || winner.kind === "subagent" || other.kind === "subagent" || projectionState(winner) !== "failed") return winner;
+    const reason = winner.terminalFailureCode ?? (sameRevision && projectionState(other) === "failed"
+      && !winner.terminalRevisionMigrationGuard && !other.terminalRevisionMigrationGuard
+      ? other.terminalFailureCode : undefined);
+    const retainedText = !text(winner.text) && (projectionState(other) === "failed" || other.phase === "commentary")
+      ? other.text : "";
+    return {
+      ...winner,
+      terminalFailureCode: reason,
+      ...(retainedText ? { text: retainedText, phase: other.phase, traceOnly: other.traceOnly } : {}),
+    };
+  }
+
   function reduceProjectionEntity(current, incoming) {
     if (!current) return normalizeSubmissionTiming({ ...incoming }, null, incoming);
     const currentTerminal = isTerminal(current);
@@ -207,7 +223,7 @@
         return preserveIdentityAliases(current, incoming);
       }
       if (incomingRevision === currentRevision && authorityRank(incoming) < authorityRank(current)) {
-        return preserveIdentityAliases(current, incoming);
+        return mergeFailedTurnDetails(preserveIdentityAliases(current, incoming), incoming, currentRevision > 0);
       }
     }
     if (!currentTerminal && !incomingTerminal) {
@@ -217,7 +233,19 @@
         return preserveIdentityAliases(current, incoming);
       }
     }
-    return normalizeSubmissionTiming({ ...current, ...incoming }, current, incoming);
+    const merged = { ...current, ...incoming };
+    if (current.terminalFailureCode || incoming.terminalFailureCode || projectionState(incoming) === "failed") {
+      delete merged.terminalFailureCode;
+      const currentRevision = terminalRevision(current);
+      const winner = mergeFailedTurnDetails(incoming, current, currentRevision > 0 && currentRevision === terminalRevision(incoming));
+      if (winner.terminalFailureCode) merged.terminalFailureCode = winner.terminalFailureCode;
+      if (winner.text !== incoming.text) {
+        merged.text = winner.text;
+        merged.phase = winner.phase;
+        merged.traceOnly = winner.traceOnly;
+      }
+    }
+    return normalizeSubmissionTiming(merged, current, incoming);
   }
 
   function visibleProjectionEntity(value) {

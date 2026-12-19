@@ -943,6 +943,12 @@ test("a typed Codex task_complete reaches the canonical terminal, ready snapshot
     assert.equal(ready.find(value => value.turnId === "untyped")?.status, "failed");
     assert.equal(ready.find(value => value.turnId === "empty-failed")?.status, "failed");
     assert.equal(ready.find(value => value.turnId === "success")?.status, undefined);
+    const updated = await terminal.commit({ ...thread, turnId: "typed", status: "failed",
+      finalAnswer: "Новый текст", startedAt, completedAt });
+    assert.equal(updated.terminal.terminalRevision, 2);
+    assert.equal(updated.terminal.payload.completion.terminalFailureCode, undefined);
+    assert.equal(read.readyAnswers(thread.provider, thread.threadId)
+      .find(value => value.turnId === "typed")?.terminalFailureCode, undefined);
   } finally {
     await read.close();
     await reopened.close();

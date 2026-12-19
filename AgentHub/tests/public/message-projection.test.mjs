@@ -508,3 +508,30 @@ test("unconfirmed recovery keeps Stop available without presenting execution as 
   assert.deepEqual(plain(api.userRunActivity({ ...run, activityUnknown: false })), { running: true, canStop: true, unknown: false });
   assert.deepEqual(plain(api.userRunActivity(null)), { running: false, canStop: false, unknown: false });
 });
+
+test("failed metadata supplements canonical text only at the same terminal revision", async () => {
+  const { projectCanonicalMessages } = await projectionApi();
+  const canonical = {
+    role: "agent", provider: "codex", threadId: "thread", turnId: "turn", itemId: "commentary",
+    projectionAuthority: "canonical", projectionState: "failed", terminalRevision: 2,
+    phase: "commentary", text: "History commentary",
+  };
+  const overlay = {
+    ...canonical, itemId: "overlay", projectionAuthority: "terminal", text: "Live commentary",
+    terminalFailureCode: "cyber_policy",
+  };
+  for (const order of [[canonical, overlay], [overlay, canonical]]) {
+    const [projected] = projectCanonicalMessages(order);
+    assert.equal(projected.itemId, canonical.itemId);
+    assert.equal(projected.text, canonical.text);
+    assert.equal(projected.terminalFailureCode, "cyber_policy");
+  }
+  const newer = { ...canonical, terminalRevision: 3, text: "" };
+  for (const order of [[overlay, newer], [newer, overlay]]) {
+    const [projected] = projectCanonicalMessages(order);
+    assert.equal(projected.terminalRevision, 3);
+    assert.equal(projected.terminalFailureCode, undefined);
+  }
+  const [distinct] = projectCanonicalMessages([canonical, { ...overlay, threadId: "other" }]);
+  assert.equal(distinct.terminalFailureCode, undefined);
+});

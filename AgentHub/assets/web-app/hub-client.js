@@ -1832,13 +1832,20 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
   })) return boundaryChanged;
   const overlays = completionOverlaysByTask.get(taskIdValue) ?? new Map();
   const existing = overlays.get(completion.turnId);
-  const replacement = snapshotCompletionReplacement(existing, completion, {
+  const existingAgent = existing?.messages.findLast(message => message.role === "agent" && message.kind !== "subagent");
+  const retainedHistory = completion.status === "failed" && !completion.answer
+    ? durableMessages.findLast(message => message.role === "agent" && message.kind !== "subagent"
+      && message.projectionState === "failed" && String(message.text ?? "").trim()
+      && message.provider === completion.provider && message.threadId === completion.threadId
+      && message.turnId === completion.turnId && Number(message.terminalRevision) <= completion.revision
+      && Number(message.terminalRevision) >= (Number(existingAgent?.terminalRevision) || 0))
+    : null;
+  const replacement = snapshotCompletionReplacement(existing, retainedHistory
+    ? { ...completion, answer: retainedHistory.text } : completion, {
     bindInitialRevision: Boolean(terminal && selected.latestFinal?.revision === 1
       && !selected.latestFinal.migrationGuard),
   });
   if (!replacement) return boundaryChanged;
-  const existingAgent = (Array.isArray(existing?.messages) ? existing.messages : [])
-    .findLast((message) => message?.role === "agent" && message?.kind !== "subagent");
   overlays.set(replacement.turnId, {
     answer: replacement.answer,
     citationCommandId: !completion.references && replacement.references?.length
@@ -1859,7 +1866,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
         ? { terminalRevisionMigrationGuard: String(selected.latestFinal.migrationGuard) }
         : {}),
       author: providerLabels[replacement.provider] ?? "Codex",
-      phase: replacement.status === "failed" ? (existingAgent?.phase || "commentary") : "final",
+      phase: replacement.status === "failed" ? (retainedHistory?.phase || existingAgent?.phase || "commentary") : "final",
       text: replacement.answer,
       traceOnly: !replacement.answer,
       ...(replacement.references ? { responseAnnotationReferences: replacement.references } : {}),

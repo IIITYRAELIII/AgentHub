@@ -319,7 +319,7 @@ export class TurnEndNotificationRegistry {
     completion.projectRoot = incoming.projectRoot || completion.projectRoot;
     completion.chatId = Number.isSafeInteger(incoming.chatId) ? incoming.chatId : completion.chatId;
     completion.status = incoming.status || completion.status;
-    const failureCode = normalizeTerminalFailureCode(incoming.terminalFailureCode ?? completion.terminalFailureCode, completion.status);
+    const failureCode = normalizeTerminalFailureCode(incoming.terminalFailureCode, completion.status);
     if (failureCode) completion.terminalFailureCode = failureCode;
     else delete completion.terminalFailureCode;
     completion.provisional = incoming.provisional === true;

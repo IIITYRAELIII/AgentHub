@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { boundedTraceId } from "../domain/codex-trace-budget.mjs";
-import { codexTerminalFailureCode, normalizeTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
+import { codexTerminalFailureCode, normalizeTerminalFailureCode, retainedTerminalFailureCode, terminalFailureRevision } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { codexSubagentActivity } from "../domain/run-activity.mjs";
 import {
@@ -814,14 +814,14 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
   current.status = normalizeProviderRunTerminalStatus(completedTurn.status)
     ?? normalizeProviderRunTerminalStatus(current.status)
     ?? "completed";
+  const terminalRevision = terminalFailureRevision(completedTurn);
   const failureCode = normalizeTerminalFailureCode(
-    completedTurn.terminalFailureCode ?? current.terminalFailureCode, current.status,
+    completedTurn.terminalFailureCode ?? retainedTerminalFailureCode(current, terminalRevision), current.status,
   );
   if (failureCode) current.terminalFailureCode = failureCode;
   else delete current.terminalFailureCode;
   current.answer = answer;
-  const terminalRevision = Number(completedTurn.terminalRevision);
-  if (Number.isSafeInteger(terminalRevision) && terminalRevision > 0) {
+  if (terminalRevision > 0) {
     current.terminalRevision = terminalRevision;
   }
   if (!Array.isArray(current.activities)) current.activities = [];

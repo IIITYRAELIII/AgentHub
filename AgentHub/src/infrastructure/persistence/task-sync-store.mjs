@@ -24,7 +24,7 @@ import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mj
 import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
-import { normalizeTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
+import { normalizeTerminalFailureCode, retainedTerminalFailureCode, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
 import {
   interstreamOriginAuthor,
@@ -606,9 +606,11 @@ function preserveDurableChronology(existingHistory, incomingHistory) {
         return itemId && role ? [[`${role}\0${itemId}`, message]] : [];
       }));
     const next = { ...turn };
-    if (turn.status === "failed" && !turn.terminalFailureCode && existingTurn.terminalFailureCode) {
-      next.terminalFailureCode = existingTurn.terminalFailureCode;
-    }
+    const failureCode = normalizeTerminalFailureCode(
+      turn.terminalFailureCode ?? retainedTerminalFailureCode(existingTurn, terminalFailureRevision(turn)), turn.status,
+    );
+    if (failureCode) next.terminalFailureCode = failureCode;
+    else delete next.terminalFailureCode;
     if (!turn?.startedAt && existingTurn?.startedAt) next.startedAt = existingTurn.startedAt;
     if (existingTurn.completedAtRevision > (turn.completedAtRevision ?? 0)) {
       next.completedAt = existingTurn.completedAt;

@@ -143,13 +143,16 @@ function exactFailedFinal(task, turnId) {
 function completedLiveAgentMessage(previous, selected) {
   const turnId = String(previous?.turnId ?? "").trim();
   const failure = exactFailedFinal(selected, turnId);
-  const answer = completedLiveAnswer(previous, selected) || (failure ? String(previous?.text ?? "").trim() : "");
+  const answer = failure
+    ? exactFailedAnswer(selected, failure) || String(previous?.text ?? "").trim()
+    : completedLiveAnswer(previous, selected);
   if (!turnId || (!answer && !failure)) return null;
   const taskAnswerTurnId = String(selected?.lastAnswerTurnId ?? "").trim();
-  const completionTime = taskAnswerTurnId === turnId
+  const completionTime = failure?.completedAt ?? (taskAnswerTurnId === turnId
     ? selected?.lastAnswerAt ?? previous?.time ?? null
-    : previous?.time ?? null;
-  const saved = taskAnswerTurnId === turnId && String(selected?.lastAnswer ?? "").trim() === answer
+    : previous?.time ?? null);
+  const saved = (!failure || exactFailedAnswer(selected, failure))
+    && taskAnswerTurnId === turnId && String(selected?.lastAnswer ?? "").trim() === answer
     && Array.isArray(selected.lastAnswerReferences) ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : null;
   const live = ["final", "final_answer", "finalAnswer"].includes(previous.responsePhase)
     && String(previous.text ?? "").trim() === answer
@@ -171,7 +174,7 @@ function completedLiveAgentMessage(previous, selected) {
       ? previous.attachments.map((attachment) => ({ ...attachment }))
       : [],
     responseAnnotationReferences: saved ?? live,
-    ...(taskAnswerTurnId === turnId && Number(selected.lastAnswerRevision) > 0
+    ...(!failure && taskAnswerTurnId === turnId && Number(selected.lastAnswerRevision) > 0
       ? { terminalRevision: Number(selected.lastAnswerRevision) } : {}),
     time: completionTime,
     activities: Array.isArray(previous.activities) ? previous.activities : [],
@@ -183,11 +186,16 @@ function completedLiveAgentMessage(previous, selected) {
   };
 }
 
+function exactFailedAnswer(task, failure) {
+  return task.lastAnswerTurnId === failure.turnId && Number(task.lastAnswerRevision) === failure.revision
+    ? String(task.lastAnswer ?? "").trim() : "";
+}
+
 function snapshotCompletionCandidate(selected, incomingTurnId = "") {
   const answerTurnId = String(selected?.lastAnswerTurnId ?? "").trim();
   const failure = exactFailedFinal(selected, selected?.latestFinal?.turnId);
   const turnId = failure?.turnId ?? answerTurnId;
-  const answer = turnId === answerTurnId ? String(selected?.lastAnswer ?? "").trim() : "";
+  const answer = failure ? exactFailedAnswer(selected, failure) : String(selected?.lastAnswer ?? "").trim();
   if (!turnId || (!answer && !failure) || turnId === String(incomingTurnId ?? "").trim()) return null;
   const provider = String(selected?.provider ?? "").trim();
   const threadId = String(selected?.threadId ?? "").trim();
@@ -207,16 +215,22 @@ function snapshotCompletionCandidate(selected, incomingTurnId = "") {
 }
 
 function snapshotCompletionReplacement(existing, completion, { bindInitialRevision = false } = {}) {
-  const answer = String(completion?.answer ?? "").trim();
-  if (!answer && completion?.status !== "failed") return null;
-  const final = existing?.messages?.findLast(message => message.role === "agent");
+  if (!completion) return null;
+  const final = existing?.messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
+    && message.provider === completion.provider && message.threadId === completion.threadId
+    && message.turnId === completion.turnId);
   const previousRevision = Number(final?.terminalRevision) || 0;
   if (completion.revision && previousRevision > completion.revision) return null;
-  if (completion.status === "failed" && final?.projectionState === "failed"
-    && completion.revision === previousRevision && !answer && final.text) {
-    return completion.terminalFailureCode && completion.terminalFailureCode !== final.terminalFailureCode
-      ? { ...completion, answer: final.text } : null;
+  if (completion.status === "failed" && final) {
+    completion = {
+      ...completion,
+      answer: String(completion.answer ?? "").trim() || String(final.text ?? "").trim(),
+      terminalFailureCode: completion.terminalFailureCode
+        ?? (completion.revision > 0 && completion.revision === previousRevision ? final.terminalFailureCode : undefined),
+    };
   }
+  const answer = String(completion.answer ?? "").trim();
+  if (!answer && completion.status !== "failed") return null;
   if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision
     && (completion.status === "failed") === (final?.projectionState === "failed")
     && completion.terminalFailureCode === final?.terminalFailureCode) {
@@ -868,7 +882,8 @@ function completedConversationTurnVisible(messages, {
     && message.kind !== "subagent" && Number(message.terminalRevision) >= failedTerminal.terminalRevision
     && (Number(message.terminalRevision) > failedTerminal.terminalRevision
       || (message.projectionState === "failed"
-        && (!failedTerminal.terminalFailureCode || message.terminalFailureCode === failedTerminal.terminalFailureCode))));
+        && (!failedTerminal.terminalFailureCode || message.terminalFailureCode === failedTerminal.terminalFailureCode)
+        && (!answer || String(message.text ?? "").trim()))));
   const hasUser = turnMessages.some(userMessageHasVisibleContent);
   if (!hasUser) return false;
   const agentTexts = turnMessages
@@ -1034,6 +1049,8 @@ function visibleConversationMessages(messages, {
     }
     return Boolean(
       String(message?.text ?? "").trim()
+      || (message?.role === "agent" && message.kind !== "subagent"
+        && message.projectionState === "failed" && Number(message.terminalRevision) > 0)
       || normalizedResponseAnnotations(message?.responseAnnotations).some((item) => (
         String(item?.text ?? "").trim() || String(item?.annotation ?? "").trim()
       ))

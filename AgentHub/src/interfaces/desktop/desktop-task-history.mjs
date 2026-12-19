@@ -1,5 +1,6 @@
 import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
+import { normalizeTerminalFailureCode, retainedTerminalFailureCode, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { isDeepStrictEqual } from "node:util";
 import {
   displayUserPrompt,
@@ -330,6 +331,12 @@ export function mergeDurableTaskHistory(hydratedHistory, durableHistory) {
         ? retainPartialAnswerGroups(current.activityGroups, structuredClone(durable.activityGroups))
         : current.activityGroups,
     };
+    const revision = terminalFailureRevision(durable);
+    const failureCode = normalizeTerminalFailureCode(
+      durable.terminalFailureCode ?? retainedTerminalFailureCode(current, revision), merged.status,
+    );
+    if (failureCode) merged.terminalFailureCode = failureCode;
+    else delete merged.terminalFailureCode;
     merged.messages = mergeDurableMessages(
       current.messages,
       durable?.messages,

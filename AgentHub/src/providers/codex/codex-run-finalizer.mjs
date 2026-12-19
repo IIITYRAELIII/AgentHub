@@ -21,7 +21,7 @@ function exactTerminalCompletion(existing, incoming) {
   return {
     ...existing,
     ...incoming,
-    terminalFailureCode: incoming.terminalFailureCode ?? existing.terminalFailureCode,
+    terminalFailureCode: incoming.terminalFailureCode,
     responseAnnotationReferences: preferredResponseAnnotationReferences(
       incoming.responseAnnotationReferences,
       existing.responseAnnotationReferences,

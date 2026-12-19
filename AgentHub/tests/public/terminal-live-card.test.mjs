@@ -680,3 +680,71 @@ for (const { status, terminalFailureCode, detail } of [
     } finally { await browser.close(); }
   });
 }
+
+test("compact failed revisions preserve commentary and hand the same revision's reason to history", {
+  timeout: 30_000,
+}, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4000);
+    const initial = activeSnapshot("failed-revision-active");
+    const run = initial.tasks[0].run;
+    const liveText = "Текст из текущего хода";
+    const historyText = "Текст из истории хода";
+    const reason = "Codex отклонил запрос по правилам кибербезопасности.";
+    const fallback = "Провайдер завершил ход с ошибкой без подробностей.";
+    const user = run.userMessages[0];
+    Object.assign(run, { response: liveText, responseItemId: "failed-commentary", responsePhase: "commentary" });
+    const pending = { ...finalHistory, version: "failure-history-active",
+      items: [{ id: run.turnId, active: true, messages: [user] }] };
+    const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: pending });
+    await page.locator("[data-chat-live]").getByText(liveText).waitFor();
+    const log = page.locator("[data-chat-log]");
+    const tab = id => page.locator(`.stream-tab[data-stream-task-id="${id}"]`).first();
+    const completedAt = new Date().toISOString();
+    const publish = (revision, terminalFailureCode) => {
+      const value = structuredClone(initial);
+      value.version = "failed-revision-" + revision;
+      const final = { provider: "codex", threadId: "thread-a", turnId: run.turnId,
+        revision, completedAt, status: "failed", terminalFailureCode };
+      Object.assign(value.tasks[0], { running: false, run: null, latestFinal: final,
+        readyAnswers: [final], lastAnswer: "", lastAnswerTurnId: run.turnId, lastAnswerRevision: 1 });
+      return applyFixtureSnapshot(page, value);
+    };
+    const assertCard = async (revision, body, detail) => {
+      const card = log.locator(`[data-role="agent"][data-terminal-revision="${revision}"]`);
+      await card.getByText(body, { exact: true }).waitFor();
+      await card.getByText(detail, { exact: true }).waitFor();
+      assert.equal(await log.locator('[data-turn-status="failed"]').count(), 1);
+    };
+    await publish(1, "cyber_policy");
+    await assertCard(1, liveText, reason);
+    await publish(2, "cyber_policy");
+    await assertCard(2, liveText, reason);
+    const durable = { ...finalHistory, version: "failure-history-revision-2", items: [{
+      id: run.turnId, status: "failed", completed: true, terminalRevision: 2, messages: [
+        user, { itemId: "failed-commentary", role: "agent", phase: "commentary", text: historyText },
+      ],
+    }] };
+    await page.evaluate(value => { window.__agentHubFixture.history = value; }, durable);
+    await tab("stream-b").click();
+    await tab("stream-a").click();
+    await assertCard(2, historyText, reason);
+    await publish(3);
+    await assertCard(3, historyText, fallback);
+    assert.equal(await log.getByText(reason, { exact: true }).count(), 0);
+
+    const empty = structuredClone(initial);
+    empty.version = "failed-without-commentary";
+    const emptyFinal = { provider: "codex", threadId: "thread-a", turnId: "empty-failed",
+      status: "failed", revision: 1, completedAt: new Date().toISOString() };
+    Object.assign(empty.tasks[0], { running: false, run: null, lastAnswer: "", latestFinal: emptyFinal,
+      readyAnswers: [emptyFinal], lastAnswerTurnId: emptyFinal.turnId, lastAnswerRevision: 1 });
+    await applyFixtureSnapshot(page, empty);
+    const emptyCard = log.locator('[data-role="agent"][data-turn-id="empty-failed"]');
+    await emptyCard.getByText(fallback, { exact: true }).waitFor();
+    assert.equal(await emptyCard.getByText(historyText, { exact: true }).count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

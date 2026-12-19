@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { normalizeTerminalFailureCode, retainedTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 import { stat } from "node:fs/promises";
@@ -110,8 +111,10 @@ export class RunJournalService {
       && (!Number(terminalRevision) || Number(terminalRevision) === Number(current.terminalRevision));
     const responseAnnotationReferences = references.length ? references
       : sameAnswer ? current.responseAnnotationReferences : null;
-    const failureCode = terminalStatus === "failed"
-      ? terminalFailureCode ?? (sameTurn ? current.terminalFailureCode : null) : null;
+    const failureCode = normalizeTerminalFailureCode(
+      terminalFailureCode ?? (sameTurn ? retainedTerminalFailureCode(current, Number(terminalRevision)) : null),
+      terminalStatus,
+    );
     const next = {
       text: value,
       ...(failureCode ? { terminalFailureCode: failureCode } : {}),
