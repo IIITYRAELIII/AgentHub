@@ -807,6 +807,7 @@ function invalidateHistoryRequests(id) {
 }
 
 function beginNavigation(identity = null) {
+  agentHub.cancelPendingAttachmentViewer();
   const generation = navigationIntents.begin();
   resumeAddressedPaint = null;
   resumeAddressedContext = null;
@@ -8015,7 +8016,7 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
 async function loadAttachmentDocument({ attachment, localPath, location, format, resource, name, interaction, onUnsupported }) {
   const preview = window.AgentHubDocumentPreview;
   const file = { resource, openOriginal: Boolean(localPath || (vscode && attachment?.id)) };
-  const generation = agentHub.openAttachmentViewer({ name, interaction, file });
+  const generation = agentHub.openAttachmentViewer({ name, interaction, file, deferUntilDocument: !format });
   const index = 0;
   const attempt = beginAttachmentViewerLoad(generation, index);
   if (!attempt) return;
@@ -8064,7 +8065,7 @@ async function loadAttachmentDocument({ attachment, localPath, location, format,
     }
   } catch (error) {
     if (!ownsAttachmentViewerResource(attempt)) return;
-    if (!format && error.statusCode === 413) return useOriginalAction();
+    if (!format && [413, 415].includes(error.statusCode)) return useOriginalAction();
     agentHub.failAttachmentViewer({ generation, index, message: hubErrorMessage(error) });
   }
 }
@@ -8111,6 +8112,7 @@ agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interacti
     });
     return;
   }
+  agentHub.cancelPendingAttachmentViewer();
   await openOriginalAttachment(attachment);
 }));
 

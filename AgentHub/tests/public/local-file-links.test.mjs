@@ -227,9 +227,11 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     writeFile(path.join(workspace, "photo.TIFF"), binary),
   ]);
   const revealed = [], copied = [], calls = [], errors = [];
+  const previewTraces = [];
   const initial = snapshot();
   initial.tasks[0].projectRoot = workspace;
   initial.tasks[0].sessionCwd = workspace;
+  const hubTurn = "#/chat/codex/thread-a/turn/thread-a/file-links-turn";
   const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
     items: [{ id: "file-links-turn", completed: true, status: "completed", terminalRevision: 1,
       answer: [
@@ -251,6 +253,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         `[remote-photo](${remoteOrigin}/ANIMATION.GIF?download=1#image)`,
         `[remote-html](${remoteOrigin}/looks-like.png)`,
         `[normal-page](${remoteOrigin}/ordinary?file=photo.png)`,
+        `[hub-turn](${hubTurn})`,
       ].join("\n\n") }],
     start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "file-links" };
   const linkedId = createAttachmentStorageName("linked.gif", "relative-image-fixture").replace(/\.gif$/u, "");
@@ -270,11 +273,17 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   const secret = "b".repeat(43);
   const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret,
     attachmentDirectory: root,
+    recordCommandTrace: event => {
+      if (event.metadata.route === "attachment-preview" && event.stage === "http-read") previewTraces.push(event);
+    },
     // A deliberately narrower legacy input cannot restrict local file links.
     workspaceFileRoots: [workspace],
     revealWorkspaceFile: async file => revealed.push(file), copyWorkspaceFile: async file => copied.push(file),
     controlHandler: async ({ action }) => {
       calls.push(action);
+      if (action === "open-turn") return { history, snapshot: initial, focusedTurn: {
+        provider: "codex", taskThreadId: "thread-a", turnThreadId: "thread-a", turnId: "file-links-turn",
+      } };
       if (action === "task-history") return history;
       if (action === "open-task") return { history, snapshot: initial };
       if (action === "runtime-health") return { ok: true, ready: true };
@@ -326,24 +335,91 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.equal(await image.isVisible(), false);
     await viewer.locator("[data-attachment-viewer-close]").click();
     await viewer.waitFor({ state: "hidden" });
+    const viewerOpenings = await viewer.evaluateHandle(node => {
+      let openings = 0;
+      const count = records => {
+        openings += records.filter(record => record.oldValue === null).length;
+      };
+      const observer = new MutationObserver(count);
+      observer.observe(node, { attributeFilter: ["open"], attributeOldValue: true });
+      return () => {
+        count(observer.takeRecords());
+        return openings;
+      };
+    });
     const popupReady = page.waitForEvent("popup");
     await page.getByRole("link", { name: "normal-page", exact: true }).click();
     const popup = await popupReady;
     await popup.waitForLoadState();
     assert.equal(new URL(popup.url()).pathname, "/ordinary");
-    assert.equal(await viewer.isVisible(), false);
+    assert.equal(await viewerOpenings.evaluate(read => read()), 0);
     await popup.close();
     assert.equal(await page.evaluate(() => typeof window.AgentHubDocumentPreview?.kind), "function");
     const unsupported = page.getByRole("link", { name: "ordinary-tiff-file", exact: true });
     await unsupported.scrollIntoViewIfNeeded();
+    const unsupportedResponse = page.waitForResponse(response => {
+      const target = new URL(response.url());
+      return target.pathname === "/api/workspace-file" && target.searchParams.get("preview") === "document";
+    });
     await unsupported.click();
+    const rejectedPreview = await unsupportedResponse;
+    assert.equal(rejectedPreview.status(), 415);
+    const traceId = rejectedPreview.request().headers()["x-agent-hub-trace-id"];
+    assert.ok(traceId);
+    assert.equal(rejectedPreview.headers()["x-agent-hub-trace-id"], traceId);
+    assert.ok(previewTraces.some(event => event.commandId === traceId && event.metadata.statusCode === 415));
     await page.locator('[data-resource-action="save"]').waitFor({ timeout: 5000 }).catch(error => {
       throw new Error(errors.join("\n") || error.message, { cause: error });
     });
-    assert.equal(await viewer.isVisible(), false);
+    assert.equal(await viewerOpenings.evaluate(read => read()), 0, "HTTP 415 opened the viewer before the file menu");
     await page.keyboard.press("Escape");
     await page.locator('[data-resource-action="save"]').waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => document.documentElement.dataset.svgScript), undefined);
+    async function holdDocumentResponse(link, fileName, status, supersede) {
+      // Keep the real HTTP result behind a gate so it can arrive at the UI after cancellation.
+      const held = await page.evaluateHandle(file => {
+        const fetch = window.fetch;
+        const received = Promise.withResolvers();
+        const gate = Promise.withResolvers();
+        window.fetch = async (input, options) => {
+          const response = await fetch(input, options);
+          const url = typeof input === "string" && new URL(input, location.href);
+          if (url && url.pathname === "/api/workspace-file" && url.searchParams.get("preview") === "document"
+            && url.searchParams.get("path")?.replaceAll("\\", "/").endsWith("/" + file)) {
+            received.resolve({ signal: options.signal, status: response.status });
+            await gate.promise;
+          }
+          return response;
+        };
+        return { received: received.promise, release: () => { window.fetch = fetch; gate.resolve(); } };
+      }, fileName);
+      try {
+        await link.click();
+        assert.equal(await held.evaluate(async current => (await current.received).status), status);
+        assert.equal(await viewer.isVisible(), false);
+        await supersede();
+        assert.equal(await held.evaluate(async current => (await current.received).signal.aborted), true);
+      } finally {
+        await held.evaluate(async current => {
+          current.release();
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        });
+        await held.dispose();
+      }
+    }
+    const menu = page.locator('[data-resource-action="save"]');
+    await holdDocumentResponse(unsupported, "photo.TIFF", 415, () => page.keyboard.press("Escape"));
+    assert.equal(await viewerOpenings.evaluate(read => read()), 0);
+    assert.equal(await menu.isVisible(), false);
+    await holdDocumentResponse(unsupported, "photo.TIFF", 415, async () => {
+      await page.getByRole("link", { name: "file-1", exact: true }).click();
+      await image.waitFor();
+    });
+    assert.equal(await viewerOpenings.evaluate(read => read()), 1);
+    assert.equal(await image.evaluate(node => node.naturalWidth), 1);
+    assert.equal(await menu.isVisible(), false);
+    await page.keyboard.press("Escape");
+    await viewer.waitFor({ state: "hidden" });
     const preview = viewer.locator("[data-attachment-viewer-document]");
     const documentLink = name => page.getByRole("link", { name, exact: true });
     const closeDocument = async () => {
@@ -364,10 +440,11 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     await page.getByRole("button", { name: "Открыть Attachment.bsl" }).click();
     assert.equal(await preview.locator("pre").textContent({ timeout: 5000 }), bsl);
     await closeDocument();
+    const openingsBeforeDownload = await viewerOpenings.evaluate(read => read());
     const binaryDownload = page.waitForEvent("download");
     await page.getByRole("button", { name: "Открыть photo.TIFF" }).click();
     assert.deepEqual(await readFile(await (await binaryDownload).path()), binary);
-    assert.equal(await viewer.isVisible(), false);
+    assert.equal(await viewerOpenings.evaluate(read => read()), openingsBeforeDownload);
     await documentLink("markup.md").click();
     await preview.getByRole("heading", { name: "Markdown title" }).waitFor();
     assert.equal(await preview.getByRole("listitem").textContent(), "A list item");
@@ -514,6 +591,13 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     const canonicalFiles = await Promise.all(targets.map(file => realpath(file)));
     assert.deepEqual(revealed, [...canonicalFiles, await realpath(workspace)]);
     assert.deepEqual(copied, canonicalFiles);
+    const openingsBeforeNavigation = await viewerOpenings.evaluate(read => read());
+    await holdDocumentResponse(documentLink("notes.customfixture"), "notes.customfixture", 200, async () => {
+      await documentLink("hub-turn").click();
+      await page.waitForURL(url => url.hash === hubTurn);
+    });
+    assert.ok(calls.includes("open-turn"));
+    assert.equal(await viewerOpenings.evaluate(read => read()), openingsBeforeNavigation);
     assert.ok(calls.includes("snapshot"));
     assert.deepEqual(errors, []);
   } finally {
