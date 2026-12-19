@@ -159,6 +159,57 @@ test("mutation queues expose waiting time separately and unrelated stores do not
   assert.equal(queue.diagnostics().completed, 2);
 });
 
+test("waiting background history progresses with interactive writes still pending", async (t) => {
+  const { store, blocker } = await fixture(t);
+  const order = [];
+  const history = [{ id: "terminal", completed: true, status: "completed", answer: "Retained final" }];
+  const submit = (label, thread, historyPriority) => store.recordHistory(thread, history, null, 300, {
+    historyPriority, onTiming: timing => order.push([label, timing.overtook, timing.timesOvertaken]),
+  });
+  blocker.exec("BEGIN IMMEDIATE");
+  const executing = submit("executing", task, "background");
+  // Admission of the next writes happens after the first has taken the lane.
+  await new Promise(resolve => setImmediate(resolve));
+  const waiting = submit("waiting", { ...task, threadId: "unrelated" }, "background");
+  const chat = { ...task, threadId: "open-chat" };
+  const foreground = Array.from({ length: 8 }, (_, i) => submit(i, chat, "interactive"));
+  const extra = foreground[0].then(() => submit("arrived later", chat, "interactive"));
+  const fence = store.save();
+  blocker.exec("ROLLBACK");
+  await Promise.all([executing, waiting, ...foreground, extra, fence]);
+  assert.deepEqual(order, [
+    ["executing", 0, 0], [0, 1, 0], [1, 1, 0], ["waiting", 0, 2],
+    ...Array.from({ length: 6 }, (_, i) => [i + 2, 0, 0]), ["arrived later", 0, 0],
+  ]);
+  assert.equal(store.history({ ...task, threadId: "unrelated" })[0].answer, "Retained final");
+  assert.equal(store.mutationDiagnostics().queued, 0);
+});
+
+for (const dependency of ["physical Thread", "catalog", "pruning"]) {
+  test(`interactive history preserves admission order across ${dependency}`, async (t) => {
+    const { store, blocker } = await fixture(t, dependency === "pruning" ? { taskLimit: 1 } : {});
+    await store.recordCatalog([task], 100);
+    const order = [];
+    const chat = { ...task, streamId: "stream-a" };
+    const background = { ...task, streamId: "stream-b",
+      ...(dependency === "physical Thread" ? {} : { threadId: "other" }) };
+    const history = [{ id: "final", completed: true, status: "completed", answer: "Retained final" }];
+    const write = (reference, nowMs, historyPriority) => store.recordHistory(reference, history, null, nowMs, {
+      historyPriority, onTiming: () => order.push(historyPriority),
+    });
+    blocker.exec("BEGIN IMMEDIATE");
+    const held = store.recordCatalog([]);
+    const earlier = write(background, 200, "background");
+    const catalog = dependency === "catalog" ? store.recordCatalog([task]).then(() => order.push("catalog")) : null;
+    const interactive = write(chat, 300, "interactive");
+    blocker.exec("ROLLBACK");
+    await Promise.all([held, earlier, catalog, interactive]);
+    assert.deepEqual(order, ["background", ...(catalog ? ["catalog"] : []), "interactive"]);
+    assert.equal(store.history(chat)[0].answer, "Retained final");
+    assert.equal(blocker.prepare("PRAGMA quick_check").get().quick_check, "ok");
+  });
+}
+
 test("queued history captures its original content before later live updates", async (t) => {
   const { store, blocker } = await fixture(t);
   const history = [{ id: "original-turn", prompt: "Original", answer: "First", completed: true }];

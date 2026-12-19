@@ -7,7 +7,9 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { zstdCompressSync } from "node:zlib";
+import { AsyncSqliteMutationQueue } from "../../src/infrastructure/persistence/async-sqlite-mutation-queue.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
@@ -17,6 +19,8 @@ import { createCodexAssistantAttachmentImporter } from "../../src/providers/code
 import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
+import { ManagedRunHistoryService } from "../../src/application/managed-run-history-service.mjs";
+import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
 import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
 
@@ -386,12 +390,12 @@ async function fixture(t, histories, terminals, { recent = false, ...storeOption
   };
   let store = new LocalTaskSyncStore(options);
   t.after(async () => {
-    store.close();
+    await store.close();
     await rm(directory, { recursive: true, force: true });
   });
   await store.load();
   for (const [reference, turns] of histories) await store.recordHistory(reference, turns);
-  store.close();
+  await store.close();
 
   const terminalDb = new DatabaseSync(options.terminalDatabaseFile);
   const ledgerDb = new DatabaseSync(options.messageCommandDatabaseFile);
@@ -455,7 +459,7 @@ async function fixture(t, histories, terminals, { recent = false, ...storeOption
     get store() { return store; },
     options,
     async reopen() {
-      store.close();
+      await store.close();
       store = new LocalTaskSyncStore(options);
       await store.load();
       return store;
@@ -747,6 +751,142 @@ test("cold read returns before exact terminal identity recovery enters the write
   assert.equal(settled.recoveryDeferred, undefined);
   assert.ok(settled.items[0].turn.messages.some(message => message.clientUserMessageId === "exact-user"));
   assert.ok(stages.includes("history-terminal-identity-repair-sqlite"));
+});
+
+test("the open chat replays and repairs ahead of independent queued terminal retries", { timeout: 15_000 }, async (t) => {
+  const releaseFirst = Promise.withResolvers();
+  let journal, background;
+  t.after(async () => {
+    releaseFirst.resolve();
+    await background?.catch(() => {});
+    await journal?.close();
+  });
+  const retained = legacyTurn("retained", "05");
+  const missing = legacyTurn("missing", "04");
+  const users = [{ role: "user", itemId: "repaired-user", clientUserMessageId: "repaired-user", text: "Exact input" }];
+  const { store, options } = await fixture(t, [[task, [retained]]], [
+    { turnId: retained.id, users }, { turnId: missing.id, users: [] },
+  ], { writeHistoryInWorker: true });
+  journal = new JournalDatabase(options.databaseFile);
+  const terminal = (reference, turnId, startedAt) => {
+    const completion = { ...reference, turnId, startedAt, status: "completed",
+      completedAt: new Date(Date.parse(startedAt) + 2000).toISOString(), finalAnswer: `Final ${turnId}` };
+    return { ...completion, terminalRevision: 1, state: "pending", attempts: 2, payload: {
+      completion, history: { ...completion, clientUserMessageId: `original-${turnId}`, promptPreview: "Synthetic input" },
+    } };
+  };
+  const replay = terminal(task, missing.id, missing.startedAt);
+  await journal.upsertRecords([{ ...replay.payload.completion, taskThreadId: replay.threadId, body: replay.finalAnswer }]);
+  const pending = Array.from({ length: 16 }, (_, i) => terminal({
+    provider: i % 2 ? "opencode" : "codex", threadId: `retry-thread-${i}`, title: "Background",
+  }, `retry-${i}`, "2026-08-20T12:00:00.000Z"));
+  const acknowledged = [];
+  const spans = [];
+  const managed = new ManagedRunHistoryService({
+    taskSyncStore: store, mergeActiveHistory: mergeActiveTaskHistory, nowMs: Date.now, nowIso: () => new Date().toISOString(),
+    commandTrace: { recordBestEffort: span => spans.push(span) },
+  });
+  const delivery = new TurnEndDeliveryService({
+    notifications: { values: () => [] },
+    terminalCommits: {
+      pendingProjections: () => pending, claim: item => item, getRevision: () => 1,
+      acknowledge: item => acknowledged.push(item.turnId),
+    },
+    persistHistory: (...args) => managed.persist(...args),
+    readHistoryProjection: identity => store.historyTurn(identity),
+    readHistoryTerminal: () => replay,
+    projectTurn: completion => journal.upsertRecords([{
+      ...completion, taskThreadId: completion.threadId, body: completion.finalAnswer,
+    }]),
+    flushTurnProjections: async () => ({ projected: true }),
+    rememberLastMessage() {}, rememberSeenTurn() {}, saveState: async () => {},
+  });
+  const projection = createDesktopHistoryProjection({ taskSyncStore: store, turnEndDelivery: delivery });
+  const response = Object.assign(new EventEmitter(), { setHeader() {} });
+  const commandId = "open-selected-chat";
+  const timing = createHttpReadTiming({ commandId, route: "task-history", response, record: span => spans.push(span) });
+
+  // Reproduce a loaded queue without a SQLite lock. The first retry stays
+  // executing until all other retries and the open chat's replay are admitted.
+  const firstExecuting = Promise.withResolvers();
+  const allRetriesQueued = Promise.withResolvers();
+  const replayQueued = Promise.withResolvers();
+  const order = [];
+  let submitted = 0;
+  let executing = 0;
+  const enqueue = AsyncSqliteMutationQueue.prototype.run;
+  t.mock.method(AsyncSqliteMutationQueue.prototype, "run", function (operation, options) {
+    const id = options?.requestId ?? "";
+    if (id.includes("retry-thread-")) {
+      if (++submitted === pending.length) allRetriesQueued.resolve();
+      return enqueue.call(this, async () => {
+        const first = executing++ === 0;
+        order.push("retry");
+        if (first) {
+          firstExecuting.resolve();
+          await releaseFirst.promise;
+        }
+        await delay(40);
+        return operation();
+      }, options);
+    }
+    if (id.includes(`history:${task.provider}`) && id.endsWith(task.threadId)) {
+      replayQueued.resolve();
+      return enqueue.call(this, () => { order.push("replay"); return operation(); }, options);
+    }
+    if (id === "task-sync:page-terminal-recovery") {
+      return enqueue.call(this, () => { order.push("repair"); return operation(); }, options);
+    }
+    return enqueue.call(this, operation, options);
+  });
+  const backgroundAt = performance.now();
+  background = delivery.retryPendingProjections();
+  await Promise.all([firstExecuting.promise, allRetriesQueued.promise]);
+  const coldAt = performance.now();
+  const firstPage = await projection.readHistoryPage([task], { timing, deferRecovery: true });
+  const firstMs = performance.now() - coldAt;
+  assert.deepEqual(firstPage.items.map(({ turn }) => turn.id), [retained.id]);
+  const recoveryAt = performance.now();
+  assert.equal((await projection.readHistoryPage([task], { timing })).recoveryDeferred, true);
+  await replayQueued.promise;
+  const wait = timing.measure("history-recovery-wait", () => projection.waitForHistoryRecovery([task]));
+  releaseFirst.resolve();
+  assert.equal(await wait, false);
+  const readback = await projection.readHistoryPage([task], { timing, recoveryReadback: true });
+  const recoveryMs = performance.now() - recoveryAt;
+  const retriesRunningAtReadback = executing;
+  assert.deepEqual(readback.items.map(({ turn }) => turn.id), [missing.id, retained.id]);
+  assert.equal(readback.items[1].turn.userMessageAuthority, "terminal-ledger");
+  assert.deepEqual(await background, { processed: pending.length });
+  const backgroundMs = performance.now() - backgroundAt;
+  assert.deepEqual(acknowledged.toSorted(), pending.map(item => item.turnId).toSorted());
+  assert.ok(pending.every(item => store.historyTurn(item)?.answer === item.finalAnswer));
+  const database = new DatabaseSync(options.databaseFile, { readOnly: true });
+  try {
+    assert.equal(database.prepare("PRAGMA quick_check").get().quick_check, "ok");
+    assert.equal(database.prepare("SELECT count(*) AS count FROM journal_records").get().count, pending.length + 1);
+  } finally {
+    database.close();
+  }
+  const retries = spans.filter(({ stage, commandId }) =>
+    stage === "terminal-history-phases" && commandId.startsWith("original-retry-"));
+  const mutations = ["replay", "identity-repair"].map(kind => spans.find(span => span.commandId === commandId
+    && span.stage.endsWith(`${kind}-sqlite`)));
+  t.diagnostic(JSON.stringify({
+    firstMs, recoveryMs, retriesRunningAtReadback, order,
+    chat: mutations.map(span => span?.metadata),
+    background: { count: retries.length, durationMs: backgroundMs,
+      maxQueueWaitMs: Math.max(...retries.map(span => span.metadata.queueWaitMs)) },
+  }));
+  assert.deepEqual(order.slice(0, 2), ["retry", "replay"]);
+  assert.ok(retriesRunningAtReadback < pending.length);
+  assert.equal(retries.length, pending.length);
+  for (const span of mutations) {
+    assert.equal(span?.outcome, "succeeded");
+    assert.equal(span.metadata.mutationPriority, "interactive");
+    assert.equal(span.metadata.contentionWaitMs, 0);
+    assert.ok(span.metadata.overtook > 0);
+  }
 });
 
 test("opening an old page recovers exact terminal users without repairing unopened turns or replaying aliases", async (t) => {

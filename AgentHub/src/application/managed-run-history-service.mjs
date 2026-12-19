@@ -39,6 +39,7 @@ export class ManagedRunHistoryService {
     terminalRevision = null,
     completedAt = null,
     historyOnly = false,
+    historyPriority = null,
     onHistoryWriteTiming,
   } = {}) {
     if (!run?.threadId || !turnId) return;
@@ -197,13 +198,12 @@ export class ManagedRunHistoryService {
         advancePreparePhase(null, preparedAt);
         prepareMs = preparedAt - traceStartedAt;
       }
-      if (traceStartedAt !== null || onHistoryWriteTiming) {
-        await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, {
-          onTiming: timing => {
-            writeTiming = timing;
-            onHistoryWriteTiming?.(timing);
-          },
-        });
+      const onTiming = traceStartedAt !== null || onHistoryWriteTiming ? timing => {
+        writeTiming = timing;
+        onHistoryWriteTiming?.(timing);
+      } : null;
+      if (onTiming || historyPriority) {
+        await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, { onTiming, historyPriority });
       } else {
         await this.taskSyncStore.recordHistory(run, history, snapshot);
       }
@@ -278,6 +278,8 @@ export class ManagedRunHistoryService {
               ...(writeTiming ? {
                 captureMs: writeTiming.captureMs,
                 queueWaitMs: writeTiming.queueWaitMs,
+                ...(writeTiming.mutationPriority ? { mutationPriority: writeTiming.mutationPriority,
+                  overtook: writeTiming.overtook, timesOvertaken: writeTiming.timesOvertaken } : {}),
                 storeWorkOutsideTransactionMs: Math.max(0,
                   (writeTiming.workerExecutionMs ?? writeTiming.persistenceMs) - writeTiming.transactionMs),
                 ...(writeTiming.workerRoundTripMs != null ? { workerRoundTripMs: writeTiming.workerRoundTripMs } : {}),
