@@ -1503,8 +1503,10 @@ A confirmed failed turn shows "Ошибка" and a short reason in live chat and
 retained history. Unknown or absent reasons show the generic failure detail.
 The existing chat projection keeps commentary with its source phase.
 Stream cards show running, compaction, unread final, unread failed turn and
-outstanding question independently. The question and failure markers use
-"?" and "!" respectively. Failure notifications honor the corresponding
+outstanding question independently. The question marker is a speech bubble
+with a question mark, and the failure marker is a circle with a cross.
+Both have accessible names. See [ADR-HUB-760](../decisions/ADR-HUB-760-stream-attention-icons.md).
+Failure notifications honor the corresponding
 reply preferences. The static and dynamic modes share their geometry. Explicitly
 selecting Dynamic animates the running frame of Stream and Workspace cards even
 when the system requests reduced motion. Static leaves the frame still, and the
