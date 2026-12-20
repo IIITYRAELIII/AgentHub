@@ -11,6 +11,7 @@ import { createPersistenceMutationCapabilities } from "../../src/composition/per
 import { admittedTaskStartNoIntakeIdentity } from "../../src/domain/admitted-task-start-no-intake.mjs";
 import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
 import { messageCommandLedgerPath } from "../../src/infrastructure/persistence/message-command-ledger-store.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { runtimeDatabasePath, RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
@@ -22,6 +23,36 @@ async function removeTempDir(root) {
       if (error?.code !== "ENOTEMPTY" || attempt === 4) throw error;
       await new Promise(resolve => setTimeout(resolve, 20 * (attempt + 1)));
     }
+  }
+}
+
+function commitProviderEvidence(store, turnId, commandId = "mcp:original-start") {
+  return store.commit({
+    provider: "codex",
+    threadId: "thread-destination",
+    turnId,
+    status: "completed",
+    finalAnswer: "Provider acknowledged the command",
+    usageIdentity: `usage-${turnId}`,
+    payload: {
+      history: { provider: "codex", threadId: "thread-destination", turnId,
+        id: `run-${turnId}`, clientUserMessageId: commandId },
+      completion: { provider: "codex", threadId: "thread-destination", turnId,
+        runId: `run-${turnId}`, clientUserMessageId: commandId,
+        startedAt: "2026-12-20T09:00:00.000Z", completedAt: "2026-12-20T09:00:01.000Z" },
+    },
+  });
+}
+
+function assertNoNoIntakeFences(root) {
+  const ledger = new DatabaseSync(messageCommandLedgerPath(root), { readOnly: true });
+  const runtime = new DatabaseSync(runtimeDatabasePath(root), { readOnly: true });
+  try {
+    assert.equal(ledger.prepare("SELECT count(*) AS count FROM message_command_no_intake_fences").get().count, 0);
+    assert.equal(runtime.prepare("SELECT count(*) AS count FROM runtime_message_no_intake_fences").get().count, 0);
+  } finally {
+    ledger.close();
+    runtime.close();
   }
 }
 
@@ -243,6 +274,72 @@ test("no-intake recovery refuses journal and outbox references", async t => {
     receipt: { clientUserMessageId: "mcp:original-start", fingerprint: "b".repeat(64) },
   }));
   assert.equal(f.rawCatalog.mcpOperation(f.launch.request_id).status, "pending");
+});
+
+for (const legacyPayloadOnly of [false, true]) {
+  test(`no-intake recovery refuses production provider outbox evidence: ${legacyPayloadOnly ? "legacy payload" : "scalar"}`, async t => {
+    const f = await fixture(t);
+    const provider = new ProviderTurnTerminalStore({ dataDir: f.root });
+    await commitProviderEvidence(provider, legacyPayloadOnly ? "legacy-outbox" : "scalar-outbox");
+    if (legacyPayloadOnly) {
+      const database = new DatabaseSync(runtimeDatabasePath(f.root));
+      try {
+        database.exec(`UPDATE provider_turn_terminal_outbox
+          SET command_client_user_message_id = NULL, command_updated_at = NULL`);
+      } finally { database.close(); }
+    }
+    await assert.rejects(f.recover(), /provider (?:outbox|terminal).*command evidence/iu);
+    assertNoNoIntakeFences(f.root);
+    assert.doesNotThrow(() => f.runtime.saveDeferredIntake({
+      item: { id: "mcp:original-start", clientUserMessageId: "mcp:original-start" },
+      receipt: { clientUserMessageId: "mcp:original-start", fingerprint: "e".repeat(64) },
+    }));
+    assert.equal(f.rawCatalog.mcpOperation(f.launch.request_id).status, "pending");
+    assert.equal(f.board.task(f.created.id).status, "starting");
+  });
+}
+
+test("no-intake recovery refuses retained provider terminal evidence without an outbox row", async t => {
+  const f = await fixture(t);
+  const provider = new ProviderTurnTerminalStore({ dataDir: f.root });
+  await commitProviderEvidence(provider, "terminal-only");
+  const database = new DatabaseSync(runtimeDatabasePath(f.root));
+  try { database.exec("DELETE FROM provider_turn_terminal_outbox"); } finally { database.close(); }
+  await assert.rejects(f.recover(), /provider terminal retains admitted Start command evidence/iu);
+  assertNoNoIntakeFences(f.root);
+  assert.equal(f.rawCatalog.mcpOperation(f.launch.request_id).status, "pending");
+  assert.equal(f.board.task(f.created.id).status, "starting");
+});
+
+test("provider outbox admitted first wins the runtime owner before recovery fencing", async t => {
+  const f = await fixture(t);
+  const provider = new ProviderTurnTerminalStore({ dataDir: f.root });
+  const providerCommit = commitProviderEvidence(provider, "concurrent-winner");
+  const recovery = f.recover();
+  await providerCommit;
+  await assert.rejects(recovery, /provider (?:outbox|terminal).*command evidence/iu);
+  assertNoNoIntakeFences(f.root);
+  assert.doesNotThrow(() => f.runtime.saveDeferredIntake({
+    item: { id: "mcp:original-start", clientUserMessageId: "mcp:original-start" },
+    receipt: { clientUserMessageId: "mcp:original-start", fingerprint: "f".repeat(64) },
+  }));
+  assert.equal(f.rawCatalog.mcpOperation(f.launch.request_id).status, "pending");
+  assert.equal(f.board.task(f.created.id).status, "starting");
+});
+
+test("late provider outbox loses to the exact runtime no-intake fence", async t => {
+  const f = await fixture(t);
+  const provider = new ProviderTurnTerminalStore({ dataDir: f.root });
+  let lateCommit;
+  f.setAfterFence(() => { lateCommit = commitProviderEvidence(provider, "late-outbox"); });
+  const recovered = await f.recover();
+  assert.equal(recovered.cancelledLaunch.providerEffect, "not-dispatched");
+  await assert.rejects(lateCommit, /durably fenced as absent/iu);
+  const database = new DatabaseSync(runtimeDatabasePath(f.root), { readOnly: true });
+  try {
+    assert.equal(database.prepare(`SELECT count(*) AS count FROM provider_turn_terminal_outbox
+      WHERE command_client_user_message_id = ?`).get("mcp:original-start").count, 0);
+  } finally { database.close(); }
 });
 
 test("no-intake fence wins against a late reserve", async t => {

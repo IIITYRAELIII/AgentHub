@@ -789,11 +789,17 @@ hot or archived message command, runtime deferred intake, persisted or live
 queued/running reference, Task journal, provider journal or outbox reference.
 Task-journal authority and competing references are checked before fencing and
 again under the final Task transaction.
-The runtime-state writer first creates the ledger owner's permanent typed
-no-intake fence and then rechecks its own state; the fence atomically blocks a
-late reserve or migration of that command identity. Under the Task journal
-transaction, the exact original receipt becomes failed/no-effect and the Task
-reopens. Exact SAME readback converges after interruption. Wrong or changed
+The runtime-state writer checks the production provider terminal outbox by its
+scalar command identity and legacy terminal/outbox payload, then creates both
+the ledger owner's permanent typed no-intake fence and a runtime-local fence.
+It holds the existing runtime mutation owner across the Task CAS and rechecks
+provider evidence after fencing and after the Task operation. Thus a provider
+outbox commit already admitted to that owner wins and refuses recovery, while a
+later supported commit is rejected by the durable runtime fence. The ledger
+fence atomically blocks a late reserve or migration of that command identity.
+Under the Task journal transaction, the exact original receipt becomes
+failed/no-effect and the Task reopens. Exact SAME readback converges after
+interruption. Wrong or changed
 identity, an active worker, competing evidence, a new destination Stream or an
 unproven absence leaves the original Start and Task unchanged. Recovery never
 creates a rejected ledger record and never replays a provider effect.

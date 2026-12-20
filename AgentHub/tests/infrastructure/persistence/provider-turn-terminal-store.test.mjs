@@ -1437,6 +1437,8 @@ test("startup admits only the current command revision before and after legacy c
         WHERE (terminal.provider, terminal.thread_id, terminal.turn_id, terminal.terminal_revision) =
           (outbox.provider, outbox.thread_id, outbox.turn_id, outbox.terminal_revision)
       ) WHERE payload_json = '';
+      DROP TRIGGER provider_turn_terminal_outbox_no_intake_insert;
+      DROP TRIGGER provider_turn_terminal_outbox_no_intake_update;
       DROP INDEX provider_turn_terminal_outbox_command_intent_idx;
       DROP INDEX IF EXISTS provider_turn_terminal_outbox_legacy_command_idx;
       ALTER TABLE provider_turn_terminal_outbox DROP COLUMN command_state;
