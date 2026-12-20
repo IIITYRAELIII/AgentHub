@@ -98,9 +98,8 @@ export function configureReadyAnswers(database) {
   if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_pending_origin'").get()) {
     configureReadyAnswerTitles(database);
   }
-  const statusColumn = database.prepare("PRAGMA table_info(ready_answer_title)").all()
-    .some(column => column.name === "terminal_status");
-  if (!statusColumn) {
+  const columns = new Set(database.prepare("PRAGMA table_info(ready_answer_title)").all().map(column => column.name));
+  if (!columns.has("terminal_status")) {
     // Both rollback writers use positional inserts into the ready and pending
     // tables. The exact-revision companion already owns their compact metadata.
     database.exec(`
@@ -108,7 +107,11 @@ export function configureReadyAnswers(database) {
       ALTER TABLE ready_answer_title ADD COLUMN failure_code TEXT;
     `);
   }
-  configurePreparedTitleTriggers(database, !statusColumn);
+  if (!columns.has("status_revision")) {
+    // The rollback writer can advance revision while updating only the prefix.
+    database.exec("ALTER TABLE ready_answer_title ADD COLUMN status_revision INTEGER");
+  }
+  configurePreparedTitleTriggers(database);
 }
 
 function configureLegacyReadyStatusTriggers(database) {
@@ -121,17 +124,18 @@ function configureLegacyReadyStatusTriggers(database) {
       CREATE TRIGGER IF NOT EXISTS ready_status_legacy_${name} AFTER ${event} ON ${table}
       WHEN NOT EXISTS (SELECT 1 FROM ready_answer_title h WHERE h.provider=NEW.provider
         AND h.thread_id=NEW.thread_id AND h.turn_id=NEW.turn_id AND h.revision=NEW.revision
-        AND h.terminal_status IS NOT NULL)
+        AND h.status_revision=NEW.revision AND h.terminal_status IS NOT NULL)
       BEGIN
-        INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,terminal_status,failure_code)
-        SELECT NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision,
+        INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,status_revision,terminal_status,failure_code)
+        SELECT NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision,NEW.revision,
           ${legacyReadyStatusSql("t")},${legacyReadyFailureCodeSql("t")}
         FROM (SELECT 1) LEFT JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
           ON (t.provider,t.thread_id,t.turn_id,t.terminal_revision)=(NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision)
         WHERE true
         ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET
           prefix=CASE WHEN ready_answer_title.revision=excluded.revision THEN ready_answer_title.prefix END,
-          revision=excluded.revision, terminal_status=excluded.terminal_status, failure_code=excluded.failure_code
+          revision=excluded.revision, status_revision=excluded.status_revision,
+          terminal_status=excluded.terminal_status, failure_code=excluded.failure_code
         WHERE ready_answer_title.revision<=excluded.revision;
       END;
     `);
@@ -150,12 +154,13 @@ function configureLegacyReadyStatusTriggers(database) {
 export function saveReadyAnswerStatus(database, key, status, code, prefix = null) {
   const normalized = normalizeProviderRunTerminalStatus(status) ?? "";
   database.prepare(`INSERT INTO ready_answer_title
-    (provider,thread_id,turn_id,revision,prefix,terminal_status,failure_code) VALUES (?,?,?,?,?,?,?)
+    (provider,thread_id,turn_id,revision,prefix,status_revision,terminal_status,failure_code) VALUES (?,?,?,?,?,?,?,?)
     ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET
       prefix=COALESCE(excluded.prefix,CASE WHEN ready_answer_title.revision=excluded.revision THEN ready_answer_title.prefix END),
-      revision=excluded.revision, terminal_status=excluded.terminal_status, failure_code=excluded.failure_code
+      revision=excluded.revision, status_revision=excluded.status_revision,
+      terminal_status=excluded.terminal_status, failure_code=excluded.failure_code
     WHERE ready_answer_title.revision<=excluded.revision`)
-    .run(key.provider, key.threadId, key.turnId, key.terminalRevision, prefix,
+    .run(key.provider, key.threadId, key.turnId, key.terminalRevision, prefix, key.terminalRevision,
       normalized, normalizeTerminalFailureCode(code, normalized));
 }
 
@@ -191,12 +196,11 @@ function configureReadyAnswerTitles(database) {
 
 // Older producers still write the six-column index. For a revised answer the
 // current owner can stage its exact title, otherwise preserve the legacy lookup.
-function configurePreparedTitleTriggers(database, upgradingStatus) {
-  if (!upgradingStatus && database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_prepared_update'").get()) return;
+function configurePreparedTitleTriggers(database) {
+  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_prepared_update'").get()) return;
   database.exec("SAVEPOINT ready_title_triggers");
   try {
-    database.exec(`DROP TRIGGER IF EXISTS ready_answer_title_INSERT; DROP TRIGGER IF EXISTS ready_answer_title_UPDATE;
-      DROP TRIGGER IF EXISTS ready_answer_title_prepared_insert; DROP TRIGGER IF EXISTS ready_answer_title_prepared_update`);
+    database.exec("DROP TRIGGER IF EXISTS ready_answer_title_INSERT; DROP TRIGGER IF EXISTS ready_answer_title_UPDATE");
     for (const event of ["INSERT", "UPDATE"]) {
       const prepared = event === "UPDATE" ? "AND OLD.revision <> NEW.revision" : "";
       database.exec(`CREATE TRIGGER IF NOT EXISTS ready_answer_title_prepared_${event.toLowerCase()}
@@ -208,9 +212,7 @@ function configurePreparedTitleTriggers(database, upgradingStatus) {
               (SELECT substr(json_extract(last_message_json,'$.text'),1,512) FROM provider_turn_terminals
                 WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id
                   AND terminal_revision=NEW.revision),'') ELSE '' END)
-          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix,
-            terminal_status=CASE WHEN ready_answer_title.revision=excluded.revision THEN ready_answer_title.terminal_status END,
-            failure_code=CASE WHEN ready_answer_title.revision=excluded.revision THEN ready_answer_title.failure_code END;
+          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix;
       END;`);
     }
     database.exec("RELEASE ready_title_triggers");

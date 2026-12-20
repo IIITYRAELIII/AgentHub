@@ -530,6 +530,9 @@ last committed page. The exact legacy lookup runs only for a compact row with
 missing status metadata. Remove that lookup when every supported upgrade source
 has completed both status backfills. Remove the compatibility triggers when the
 minimum supported rollback writer itself supplies exact ready and pending metadata.
+Title recovery addresses only rows whose revision is still in the ready index.
+A legacy prefix write can advance the title revision by itself. The status has
+its own revision stamp and remains eligible only for that exact revision.
 A contended point read of the current terminal revision retries
 asynchronously outside the writer. Navigation to retained
 chat history and ready send/steer ACKs and dispatch remain available while

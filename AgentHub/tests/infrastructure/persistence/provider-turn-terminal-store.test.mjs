@@ -1730,6 +1730,7 @@ test("ready status survives old schema, old writer, exact corrections and reopen
       DROP TRIGGER ready_answer_title_prepared_insert; DROP TRIGGER ready_answer_title_prepared_update;
       ALTER TABLE ready_answer_title DROP COLUMN terminal_status;
       ALTER TABLE ready_answer_title DROP COLUMN failure_code;
+      ALTER TABLE ready_answer_title DROP COLUMN status_revision;
       WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<65)
       INSERT INTO ready_answer_index
       SELECT 'codex','historical',printf('filler-%02d',n),1,1700000000000,1 FROM seq;
@@ -1742,8 +1743,8 @@ test("ready status survives old schema, old writer, exact corrections and reopen
       revision: 2, completedAt: before.completedAt, title: "Failed revision", status: "failed", terminalFailureCode: "cyber_policy" }];
     assert.deepEqual(visible(), expected);
     // Reopen from the durable state left by an interrupted page sequence.
-    legacy.prepare("INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,terminal_status) VALUES (?,?,?,?,?)")
-      .run("codex", "historical", "filler-01", 1, "");
+    legacy.prepare("INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,status_revision,terminal_status) VALUES (?,?,?,?,?,?)")
+      .run("codex", "historical", "filler-01", 1, 1, "");
     legacy.prepare("INSERT INTO runtime_store_meta(key,value) VALUES (?,?)")
       .run("ready-answer-terminal-status-v1:ready_answer_index", JSON.stringify(["codex", "historical", "filler-01", 1]));
     await terminal.backfillReadyAnswerTitles();
@@ -1758,6 +1759,9 @@ test("ready status survives old schema, old writer, exact corrections and reopen
       UPDATE provider_turn_terminals SET terminal_revision=3,
         last_message_json=json_set(last_message_json,'$.terminalFailureCode','private-provider-detail')
         WHERE turn_id='status-revision';
+      INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,prefix)
+        VALUES ('codex','thread-1','status-revision',3,'Legacy repaired prefix')
+        ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix;
       INSERT INTO ready_answer_index
         SELECT provider,thread_id,turn_id,3,completed_ms,interstream FROM ready_answer_index WHERE turn_id='status-revision'
         ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision;
@@ -1792,7 +1796,10 @@ test("pending legacy answers keep exact labels and cursors without decoding term
   try {
     db.exec(`DELETE FROM ready_answer_index;
       UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2';
-      DELETE FROM pending_ready_answer WHERE turn_id='old-3'`);
+      DELETE FROM pending_ready_answer WHERE turn_id='old-3';
+      UPDATE provider_turn_terminals SET payload_json='unavailable legacy body' WHERE turn_id='old-2'`);
+    db.prepare(`INSERT INTO pending_ready_answer VALUES (?,?,?,?,?,?,?)`)
+      .run("codex", "thread-1", "old-2", 1, Date.parse(completion().completedAt), 0, "Title 2");
     const id = { accountId: "owner", provider: "codex", threadId: "thread-1" };
     const cursor = await reader.markRead({ ...id, answerAtMs: Date.parse(completion().completedAt),
       answerTurnId: "old-4", answerRevision: 1 });
@@ -1806,6 +1813,7 @@ test("pending legacy answers keep exact labels and cursors without decoding term
     const pending = states();
     await terminal.backfillReadyAnswerTitles();
     assert.deepEqual(states(), pending);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM runtime_store_meta WHERE key LIKE 'ready-answer-terminal-status-v1:%' AND value='done'").get().n, 2);
     await reader.close();
     await reader.initialize();
     const parse = JSON.parse;

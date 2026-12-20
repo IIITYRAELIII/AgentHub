@@ -264,7 +264,9 @@ export class TaskReadStateStore {
 
   readyAnswers(provider, threadId, cursor) {
     const projection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
-        NULL AS last_message_json, NULL AS payload_json, h.terminal_status AS status, h.failure_code
+        NULL AS last_message_json, NULL AS payload_json,
+        CASE WHEN h.status_revision=i.revision THEN h.terminal_status END AS status,
+        CASE WHEN h.status_revision=i.revision THEN h.failure_code END AS failure_code
       FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
       WHERE i.provider=$provider AND i.thread_id=$threadId`;
     const indexed = select => `${select} AND i.completed_ms >= $at
@@ -287,7 +289,8 @@ export class TaskReadStateStore {
         UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL,h.terminal_status,h.failure_code
         FROM pending_ready_answer p CROSS JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
-        LEFT JOIN ready_answer_title h ON (h.provider,h.thread_id,h.turn_id,h.revision)=(p.provider,p.thread_id,p.turn_id,p.revision)
+        LEFT JOIN ready_answer_title h
+          ON (h.provider,h.thread_id,h.turn_id,h.revision,h.status_revision)=(p.provider,p.thread_id,p.turn_id,p.revision,p.revision)
         WHERE p.provider=$provider AND p.thread_id=$threadId AND p.completed_ms IS NOT NULL
           AND o.state IN ('pending','projecting')
           AND (COALESCE(h.terminal_status,'')<>'' OR EXISTS (

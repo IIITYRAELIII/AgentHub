@@ -31,7 +31,9 @@ function staleReadyAnswers(db, after, lookupOrigin) {
 
 function readyAnswerTitles(db, lookupOrigin) {
   const rows = db.prepare(`WITH page AS MATERIALIZED (
-      SELECT provider,thread_id,turn_id,revision FROM ready_answer_title WHERE prefix IS NULL LIMIT ?
+      SELECT h.provider,h.thread_id,h.turn_id,h.revision FROM ready_answer_title h
+      JOIN ready_answer_index i USING(provider,thread_id,turn_id,revision)
+      WHERE h.prefix IS NULL LIMIT ?
     ) SELECT p.provider,p.thread_id,p.turn_id,p.revision AS terminal_revision,
       COALESCE(substr(json_extract(t.last_message_json,'$.text'),1,512),'') AS prefix,
       CASE WHEN json_extract(t.payload_json,'$.history.providerStart.clientUserMessageId') LIKE 'mcp:%'
@@ -106,7 +108,8 @@ function legacyReadyStatuses(db, table) {
     SELECT p.*,h.terminal_status IS NULL AS needs_status,
       CASE WHEN h.terminal_status IS NULL THEN COALESCE(t.status,'') END AS status,
       CASE WHEN h.terminal_status IS NULL THEN ${legacyReadyFailureCodeSql("t")} END AS failure_code
-    FROM page p LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+    FROM page p LEFT JOIN ready_answer_title h
+      ON (h.provider,h.thread_id,h.turn_id,h.revision,h.status_revision)=(p.provider,p.thread_id,p.turn_id,p.revision,p.revision)
     LEFT JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
       ON h.terminal_status IS NULL
       AND (t.provider,t.thread_id,t.turn_id,t.terminal_revision)=(p.provider,p.thread_id,p.turn_id,p.revision)

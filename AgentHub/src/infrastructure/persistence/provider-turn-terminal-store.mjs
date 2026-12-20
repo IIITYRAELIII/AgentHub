@@ -501,8 +501,10 @@ export class ProviderTurnTerminalStore {
       do {
         const { rows, next } = await readPage("titles");
         if (rows.length) await this.#saveReadyAnswerRecoveryPage(signal, db => {
-          const title = db.prepare(`UPDATE ready_answer_title SET prefix=?
-            WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND prefix IS NULL`);
+          const title = db.prepare(`UPDATE ready_answer_title AS h SET prefix=?
+            WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND prefix IS NULL
+              AND EXISTS (SELECT 1 FROM ready_answer_index i
+                WHERE (i.provider,i.thread_id,i.turn_id,i.revision)=(h.provider,h.thread_id,h.turn_id,h.revision))`);
           const classify = db.prepare(`UPDATE ready_answer_index SET interstream=1
             WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND interstream=0`);
           let changed = 0;
@@ -549,7 +551,8 @@ export class ProviderTurnTerminalStore {
         if ((readMarker.get(marker)?.value ?? null) !== previous) return;
         const unresolved = db.prepare(`SELECT 1 FROM ${table} p
           LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
-          WHERE (p.provider,p.thread_id,p.turn_id,p.revision)=(?,?,?,?) AND h.terminal_status IS NULL`);
+          WHERE (p.provider,p.thread_id,p.turn_id,p.revision)=(?,?,?,?)
+            AND (h.status_revision IS NOT p.revision OR h.terminal_status IS NULL)`);
         let changed = false;
         for (const { key, status, failureCode } of rows) {
           if (!unresolved.get(key.provider, key.threadId, key.turnId, key.terminalRevision)) continue;
