@@ -10,6 +10,10 @@ function sameCatalogTurn(entry, turn) {
   return entry.provider === turn.provider && entry.threadId === turn.threadId && entry.turnId === turn.turnId;
 }
 
+function catalogTurnKey({ provider, threadId, turnId }) {
+  return JSON.stringify([provider, threadId, turnId]);
+}
+
 function applyTerminalRevision(entry, terminalRevision) {
   return {
     ...entry,
@@ -27,7 +31,7 @@ export class TaskCatalogService {
   #revision = 0;
   #invalidationRevision = 0;
   #builtInvalidationRevision = -1;
-  #terminalWrites = 0;
+  #pendingTerminalReads = null;
 
   constructor({ initialEntries = [], cacheMs = 0, build, onPublished = () => {}, commandTrace = null, readTerminalRevisions = null,
     now = () => Date.now() } = {}) {
@@ -59,7 +63,10 @@ export class TaskCatalogService {
   applyCommittedTerminal(terminal) {
     if (!providerRunTerminalStatusSupported(terminal?.status) || !terminal.threadId || !terminal.turnId
       || !Number.isSafeInteger(terminal.terminalRevision) || terminal.terminalRevision < 1) return;
-    this.#terminalWrites += 1;
+    const pending = this.#pendingTerminalReads?.get(catalogTurnKey(terminal));
+    if (pending && terminal.terminalRevision > pending.committedRevision) {
+      pending.committedRevision = terminal.terminalRevision;
+    }
     let changed = false;
     for (const [index, entry] of this.#entries.entries()) {
       if (!sameCatalogTurn(entry, terminal) || entry.catalogTerminal?.revision >= terminal.terminalRevision) continue;
@@ -69,8 +76,8 @@ export class TaskCatalogService {
     if (changed) this.#revision += 1;
   }
 
-  async #prepareTerminalActivity(entries, context) {
-    if (!this.readTerminalRevisions) return entries;
+  #prepareTerminalActivity(entries) {
+    if (!this.readTerminalRevisions) return { checked: entries, unknown: [] };
     const previous = new Map(this.#entries.filter(entry => entry.catalogTerminal !== undefined)
       .map(entry => [providerThreadKey(entry), entry]));
     const checked = entries.map((entry) => {
@@ -81,14 +88,7 @@ export class TaskCatalogService {
     });
     const unknown = checked.flatMap((entry, index) => activeCatalogTurn(entry) && entry.catalogTerminal === undefined
       ? [{ index, provider: entry.provider, threadId: entry.threadId, turnId: entry.turnId }] : []);
-    if (unknown.length) {
-      const revisions = await this.readTerminalRevisions(unknown);
-      context.catalogTerminalReads = (context.catalogTerminalReads ?? 0) + unknown.length;
-      for (const [position, { index }] of unknown.entries()) {
-        checked[index] = applyTerminalRevision(checked[index], revisions[position]);
-      }
-    }
-    return checked;
+    return { checked, unknown };
   }
 
   async refresh({ force = false } = {}) {
@@ -110,13 +110,37 @@ export class TaskCatalogService {
         if (!Array.isArray(built)) throw new TypeError("task catalog builder must return an array");
         // An invalidated build cannot overwrite a newer acknowledged local change.
         if (buildInvalidationRevision !== this.#invalidationRevision) return this.#entries;
-        let next;
-        for (;;) {
-          const terminalWrites = this.#terminalWrites;
-          next = await this.#prepareTerminalActivity(built, context);
+        const { checked: next, unknown } = this.#prepareTerminalActivity(built);
+        if (unknown.length) {
+          // A commit can reach this build after the SQLite reader has taken its snapshot.
+          // Keep the exact active candidates, including those reusing earlier read evidence.
+          const pending = new Map();
+          for (const [index, entry] of built.entries()) {
+            if (!activeCatalogTurn(entry)) continue;
+            const key = catalogTurnKey(entry);
+            if (!pending.has(key)) pending.set(key, { indexes: [], committedRevision: 0 });
+            pending.get(key).indexes.push(index);
+          }
+          this.#pendingTerminalReads = pending;
+          let revisions;
+          try {
+            revisions = await this.readTerminalRevisions(unknown);
+          } finally {
+            this.#pendingTerminalReads = null;
+          }
           if (buildInvalidationRevision !== this.#invalidationRevision) return this.#entries;
-          // Publish only a view that includes terminal evidence committed during a catalog build.
-          if (terminalWrites === this.#terminalWrites) break;
+          context.catalogTerminalReads = unknown.length;
+          for (const [position, { index }] of unknown.entries()) {
+            next[index] = applyTerminalRevision(next[index], revisions[position]);
+          }
+          for (const { indexes, committedRevision } of pending.values()) {
+            if (!committedRevision) continue;
+            for (const index of indexes) {
+              if ((next[index].catalogTerminal?.revision ?? 0) < committedRevision) {
+                next[index] = applyTerminalRevision(next[index], committedRevision);
+              }
+            }
+          }
         }
         // Preserve the array identity used by already constructed controllers.
         this.#entries.splice(0, this.#entries.length, ...next);

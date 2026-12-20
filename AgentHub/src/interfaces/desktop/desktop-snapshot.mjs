@@ -1194,7 +1194,7 @@ export function createDesktopSnapshotFactory({
     snapshotTiming.stateAssemblyMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     phaseStartedAt = monotonicNow();
     const collectionDeltas = protocol >= 4 ? {
-      conversations: conversationDelta(taskSnapshots, conversationsVersion, { timing: snapshotTiming }),
+      conversations: conversationDelta(taskSnapshots, conversationsVersion, { contextKey: cacheKey, timing: snapshotTiming }),
       workspaces: workspaceDelta(workspaces, workspacesVersion, {
         sourceVersion: boardState.sourceVersion,
       }),

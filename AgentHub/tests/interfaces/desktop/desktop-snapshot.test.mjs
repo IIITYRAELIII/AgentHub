@@ -807,6 +807,29 @@ test("full snapshot keeps the journal body revision while a newer terminal outbo
   assert.equal(client.AgentHubMessageLifecycle.snapshotCompletionCandidate(caughtUp).answer, "Current body");
 });
 
+test("protocol 4 full and compact rebuilds reuse their unchanged cards", async () => {
+  const { desktopSnapshot, state, entry } = fixture({ run: null });
+  state.entries = [entry, ...Array.from({ length: 299 }, (_, index) => ({
+    ...entry, threadId: `mixed-thread-${index}`, streamId: `mixed-stream-${index}`,
+  }))];
+  state.lastMessage = { ...state.lastMessage, text: "retained answer ".repeat(512) };
+  const full = { snapshotProtocol: 4, compactSnapshot: false };
+  const compact = { snapshotProtocol: 4, compactSnapshot: true };
+  const firstFull = await desktopSnapshot(full);
+  const firstCompact = await desktopSnapshot(compact);
+  const fullVersion = firstFull.collectionDeltas.conversations.version;
+  const compactVersion = firstCompact.collectionDeltas.conversations.version;
+  assert.notEqual(fullVersion, compactVersion);
+
+  const rebuiltFull = await desktopSnapshot({ ...full, conversationsVersion: fullVersion });
+  const rebuiltCompact = await desktopSnapshot({ ...compact, conversationsVersion: compactVersion });
+  for (const [snapshot, version] of [[rebuiltFull, fullVersion], [rebuiltCompact, compactVersion]]) {
+    assert.deepEqual(snapshot.collectionDeltas.conversations, { baseVersion: version, version });
+    assert.equal(snapshot.snapshotTiming.conversationItems, 300);
+    assert.equal(snapshot.snapshotTiming.conversationSerializations, 0);
+  }
+});
+
 test("composed protocol 4 snapshots carry exact read identity before delta versioning", async () => {
   const reads = [];
   let cursor = null;

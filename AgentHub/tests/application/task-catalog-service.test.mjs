@@ -182,12 +182,12 @@ test("invalidated catalog refresh cannot revert an acknowledged exact Thread ren
   assert.equal(catalog.entries.find(entry => same(entry, target)).title, "Desktop second exact");
 });
 
-test("catalog publication rereads a new identity if its terminal commit races the first lookup", async () => {
+test("catalog publication includes a newer exact commit arriving during the first lookup", async () => {
   const entry = { provider: "codex", threadId: "thread", turnId: "old", activityUnknown: true };
   const entered = Promise.withResolvers();
   const release = Promise.withResolvers();
   let reads = 0;
-  let durableRevision = null;
+  let durableRevision = 1;
   let build = entry;
   const catalog = new TaskCatalogService({
     build: () => [build],
@@ -205,13 +205,14 @@ test("catalog publication rereads a new identity if its terminal commit races th
   await entered.promise;
   durableRevision = 2;
   catalog.applyCommittedTerminal({ ...entry, status: "aborted", terminalRevision: 2 });
+  catalog.applyCommittedTerminal({ ...entry, status: "aborted", terminalRevision: 1 });
   release.resolve();
   await pending;
   assert.equal(catalog.entries[0].catalogTerminal.revision, 2);
   assert.equal(catalog.entries[0].activityUnknown, false);
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
   await catalog.refresh({ force: true });
-  assert.equal(reads, 2, "repeat catalog build reuses exact terminal evidence");
+  assert.equal(reads, 1, "repeat catalog build reuses exact terminal evidence");
 
   durableRevision = null;
   build = { ...entry, turnId: "new" };
@@ -220,4 +221,44 @@ test("catalog publication rereads a new identity if its terminal commit races th
   catalog.applyCommittedTerminal({ ...entry, status: "aborted", terminalRevision: 3 });
   assert.equal(catalog.snapshotRevision, revision);
   assert.equal(catalog.entries[0].activityUnknown, true);
+});
+
+test("catalog publishes a new binding after one lookup during foreign terminal traffic", async () => {
+  const cached = { provider: "codex", threadId: "cached", turnId: "active", running: true };
+  const entry = { ...cached, threadId: "new", catalogTerminal: undefined };
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let reads = 0;
+  const catalog = new TaskCatalogService({
+    initialEntries: [{ ...cached, catalogTerminal: null }],
+    build: () => [cached, entry],
+    readTerminalRevisions: async (identities) => {
+      reads += 1;
+      assert.deepEqual(identities.map(({ provider, threadId, turnId }) => [provider, threadId, turnId]),
+        [[entry.provider, entry.threadId, entry.turnId]]);
+      entered.resolve();
+      await release.promise;
+      return [null];
+    },
+  });
+  const refreshing = catalog.refresh();
+  await entered.promise;
+  for (const foreign of [
+    { ...entry, provider: "opencode" },
+    { ...entry, threadId: "foreign" },
+    { ...entry, turnId: "previous" },
+    { ...cached, turnId: "previous" },
+    { ...entry, threadId: "other", turnId: "different" },
+  ]) {
+    catalog.applyCommittedTerminal({ ...foreign, status: "aborted", terminalRevision: 7 });
+  }
+  // A candidate whose previous negative lookup was reused also receives its own commit.
+  catalog.applyCommittedTerminal({ ...cached, status: "completed", terminalRevision: 2 });
+  release.resolve();
+  const [closed, active] = await refreshing;
+  assert.equal(reads, 1);
+  assert.equal(closed.catalogTerminal.revision, 2);
+  assert.equal(closed.running, false);
+  assert.equal(active.catalogTerminal, null);
+  assert.equal(active.running, true);
 });

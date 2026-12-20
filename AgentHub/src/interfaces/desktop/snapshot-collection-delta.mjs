@@ -13,12 +13,17 @@ export function createSnapshotCollectionDelta({
   if (typeof serialize !== "function") throw new TypeError("Snapshot collection serializer must be a function");
   const snapshots = new Map();
   const sourceSnapshots = new Map();
+  const collectedByContext = new Map();
   const limit = Math.max(2, Number(cacheLimit) || DEFAULT_CACHE_LIMIT);
 
-  let lastCollected = null;
-
-  function collect(items, timing) {
-    if (reuseItems) return collectReusable(items, timing);
+  function collect(items, contextKey, timing) {
+    if (reuseItems) {
+      const current = collectReusable(items, collectedByContext.get(contextKey), timing);
+      collectedByContext.delete(contextKey);
+      collectedByContext.set(contextKey, current);
+      while (collectedByContext.size > limit) collectedByContext.delete(collectedByContext.keys().next().value);
+      return current;
+    }
     const hash = createHash("sha256");
     const keyed = new Map();
     const order = [];
@@ -43,7 +48,7 @@ export function createSnapshotCollectionDelta({
 
   // The fingerprint is part of the existing snapshot history. The retained
   // value is owned by this collection, so later mutations cannot hide a delta.
-  function collectReusable(items, timing) {
+  function collectReusable(items, lastCollected, timing) {
     const order = [];
     const keyed = new Map();
     const values = new Map();
@@ -72,8 +77,7 @@ export function createSnapshotCollectionDelta({
     if (sameOrder && !itemSerializations) return lastCollected;
     const hash = createHash("sha256");
     for (const key of order) hash.update(keyed.get(key));
-    lastCollected = { keyed, order, values, version: hash.digest("base64url").slice(0, 22) };
-    return lastCollected;
+    return { keyed, order, values, version: hash.digest("base64url").slice(0, 22) };
   }
 
   function remember(version, keyed, order) {
@@ -90,13 +94,13 @@ export function createSnapshotCollectionDelta({
     return current;
   }
 
-  return function project(items, knownVersion = "", { sourceVersion = "", timing } = {}) {
+  return function project(items, knownVersion = "", { sourceVersion = "", contextKey = "", timing } = {}) {
     const values = Array.isArray(items) ? items : [];
     const exactSourceVersion = String(sourceVersion ?? "");
     const current = exactSourceVersion
       ? sourceSnapshots.get(exactSourceVersion)
-        ?? rememberSource(exactSourceVersion, collect(values, timing))
-      : collect(values, timing);
+        ?? rememberSource(exactSourceVersion, collect(values, contextKey, timing))
+      : collect(values, contextKey, timing);
     const { version } = current;
     const previous = snapshots.get(String(knownVersion ?? ""));
     remember(version, current.keyed, current.order);
