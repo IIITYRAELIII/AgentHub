@@ -523,12 +523,29 @@ canonical recovery read. This eliminates unnecessary enumeration, not mandatory
 run persistence or its error/recovery fence. Original-command measurements must
 still distinguish snapshot encoding, worker/queue waits and durable writes; a
 file size or inclusive wall duration alone does not identify CPU or fsync cost.
-Desktop snapshot cache misses read and project their addressed ready answers
-on a read-only worker. The worker keeps one SQLite read snapshot for the
-account's cursor and exact terminal revisions. A held ready-answer read does
-not gate durable local intake or provider admission. The snapshot trace records
-the duration of answer projection in the worker beside the inclusive task
-projection phase. An outstanding read is retired with its runtime owner.
+Desktop snapshot cache misses project ready answers and check catalog terminal
+statuses on a read-only worker. Each answer batch reads the account cursor and
+exact terminal revisions in one SQLite snapshot. Conditional reads recheck the
+catalog terminal facts and the source revision before reusing a snapshot.
+Addressed read-state has its own execution slot using the same read code. A read
+marker returns its durable cursor before any diagnostic projection. Cursor
+writes and terminal claims use the existing runtime SQLite mutation owner. An
+addressed read retains its original reader through catalog resolution, the read
+projection and the queued cursor mutation. Closing that reader retires the
+operation before a reopened store can receive the cursor.
+
+Terminal recovery lists outbox candidates and prepares bounded ready-answer
+repair pages through read-only workers. It releases each read snapshot before
+requesting the writer. The writer rechecks the exact revision and eligibility
+of each candidate before applying compact repair data, including the prepared
+title prefix. A contended point read of the current terminal revision retries
+asynchronously outside the writer. Navigation to retained
+chat history and ready send/steer ACKs and dispatch remain available while
+snapshot, addressed, or recovery reads are held. The ordinary E2E suite holds
+the production reads on a dense SQLite fixture and checks durable receipts and
+provider delivery by original command ID before release. Snapshot timing reports
+worker time beside the inclusive task projection. Read-state and recovery spans
+keep the original command and startup IDs. Shutdown retires outstanding readers.
 
 Local submission, durable Hub acceptance, preparation/queueing and exact provider
 acceptance are distinct visible boundaries. Rendering a durable ACK does not

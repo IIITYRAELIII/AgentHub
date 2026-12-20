@@ -270,7 +270,7 @@ test("snapshot reuses unchanged answer projections while retaining exact account
   assert.equal(answerReads, 4);
 });
 
-async function sqliteSnapshotFixture(t, { beforeProject, afterProject } = {}) {
+async function sqliteSnapshotFixture(t, { beforeProject, afterProject, beforeResolve } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), "hub-ready-answer-worker-"));
   const catalogDatabaseFile = join(dataDir, "journal.sqlite");
   const catalog = new WorkspaceCatalogStore({ databaseFile: catalogDatabaseFile });
@@ -290,7 +290,10 @@ async function sqliteSnapshotFixture(t, { beforeProject, afterProject } = {}) {
       status: "completed", finalAnswer: "Answer " + task.threadId });
   }
   const service = new DesktopReadModelService({
-    resolveReadTask: ({ threadId }) => tasks.find(task => task.threadId === threadId),
+    resolveReadTask: async ({ threadId }) => {
+      await beforeResolve?.();
+      return tasks.find(task => task.threadId === threadId);
+    },
     snapshot: async ({ projectTasks, tasks, pause, pauseAfter }) => {
       if (pause) await beforeProject();
       const result = await projectTasks(tasks);
@@ -302,6 +305,29 @@ async function sqliteSnapshotFixture(t, { beforeProject, afterProject } = {}) {
   });
   return { store, service, tasks };
 }
+
+test("an addressed read waiting for its task cannot write a cursor after the reader reopens", async t => {
+  const resolved = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { store, service, tasks: [task] } = await sqliteSnapshotFixture(t, { beforeResolve: async () => {
+    resolved.resolve();
+    await release.promise;
+  } });
+  const final = { ...task, turnId: "turn-" + task.threadId, revision: 1 };
+  const old = service.markTaskRead({ final });
+  const rejected = assert.rejects(old, /Ready answer reader is closed/u);
+  await resolved.promise;
+  try {
+    await store.close();
+    await store.initialize();
+  } finally { release.resolve(); }
+  await rejected;
+  const identity = { accountId: "local", ...task };
+  assert.equal(store.get(identity), null);
+  const fresh = await service.markTaskRead({ final });
+  assert.equal(fresh.marked, true);
+  assert.equal(store.get(identity).answerRevision, 1);
+});
 
 test("a partially cached snapshot stays coherent across writes before the worker read", async t => {
   const { store, service, tasks } = await sqliteSnapshotFixture(t);

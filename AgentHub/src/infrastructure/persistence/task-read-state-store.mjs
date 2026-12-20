@@ -117,7 +117,7 @@ export class TaskReadStateStore {
 
   static openSnapshotReadOnly(options) {
     const store = new TaskReadStateStore(options);
-    store.#database = openRuntimeDatabase(options.dataDir, { readOnly: true });
+    store.#database = openRuntimeDatabase(options.dataDir, { readOnly: true, readTimeoutMs: 5_000 });
     return store;
   }
 
@@ -169,9 +169,9 @@ export class TaskReadStateStore {
         transaction = false;
         this.#database = database;
         if (this.#snapshotCatalogDatabaseFile) {
-          this.snapshotAnswerReader = createReadyAnswerSnapshotReader({
-            dataDir: this.#dataDir, catalogDatabaseFile: this.#snapshotCatalogDatabaseFile,
-          });
+          const options = { dataDir: this.#dataDir, catalogDatabaseFile: this.#snapshotCatalogDatabaseFile };
+          this.snapshotAnswerReader = createReadyAnswerSnapshotReader({ ...options, kind: "snapshot" });
+          this.addressedAnswerReader = createReadyAnswerSnapshotReader({ ...options, kind: "addressed" });
         }
         return this;
       } catch (error) {
@@ -341,7 +341,7 @@ export class TaskReadStateStore {
     return this.#indexRevision.get().revision;
   }
 
-  async markRead(value, { commandId = "", commandTrace = null } = {}) {
+  async markRead(value, { commandId = "", commandTrace = null, assertReader } = {}) {
     const retained = { ...value };
     const entered = performance.now();
     let queueWait = null;
@@ -364,7 +364,10 @@ export class TaskReadStateStore {
         const started = performance.now();
         let outcome = "succeeded";
         let contention = false;
-        try { return this.#markRead(retained); }
+        try {
+          assertReader?.();
+          return this.#markRead(retained);
+        }
         catch (error) { outcome = "failed"; contention = sqliteContention(error); throw error; }
         finally {
           const duration = performance.now() - started;
@@ -451,7 +454,7 @@ export class TaskReadStateStore {
   }
 
   async close() {
-    await this.snapshotAnswerReader?.close();
+    await Promise.all([this.snapshotAnswerReader?.close(), this.addressedAnswerReader?.close()]);
     await this.#mutations.idle();
     this.#database?.close();
     this.#database = null;

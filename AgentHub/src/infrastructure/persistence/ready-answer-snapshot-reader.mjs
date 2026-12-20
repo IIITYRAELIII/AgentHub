@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 
-export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }) {
+export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile, kind }) {
   let worker = null;
   let nextId = 0;
   let closed = false;
@@ -10,7 +10,7 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }
 
   function open() {
     const current = new Worker(new URL("./ready-answer-snapshot-worker.mjs", import.meta.url), {
-      workerData: { dataDir, catalogDatabaseFile },
+      workerData: { dataDir, catalogDatabaseFile, kind },
     });
     let failure;
     current.once("error", error => { failure = error; });
@@ -41,7 +41,7 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }
       if (closed) throw new Error("Ready answer reader is closed");
     },
 
-    read({ accountId, sources, key }) {
+    read({ accountId, sources, key, recoveryPage, terminals }) {
       if (closed) return Promise.reject(new Error("Ready answer reader is closed"));
       if (inFlight.has(key)) return inFlight.get(key);
       worker ??= open();
@@ -51,7 +51,7 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }
       requests.set(id, request);
       inFlight.set(key, request.promise);
       try {
-        worker.postMessage({ id, accountId, sources });
+        worker.postMessage({ id, accountId, sources, recoveryPage, terminals });
       } catch (error) {
         requests.delete(id);
         inFlight.delete(key);

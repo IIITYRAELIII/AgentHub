@@ -259,7 +259,7 @@ export async function createProviderApplicationComposition({
   });
 
   const completion = createRunCompletionComposition({
-    config,
+    config, journalDatabaseFile,
     isBackgroundThread: identity => workspaceCatalogStore.backgroundVisibility?.().thread(identity) === true,
     lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id),
     taskRuns: runtimeData.taskRuns,

@@ -156,7 +156,9 @@ test("fast terminal projection wakes do not reclaim a missing journal project", 
   assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
   await new Promise(resolve => setTimeout(resolve, 5));
   assert.deepEqual(await state.service.retryPendingProjections({ recoverProjecting: true }), { processed: 1 });
-  assert.equal(state.rows().find(row => row.turn_id === afterRestart.outbox.turnId).state, "delivered");
+  const afterStartup = state.rows().find(row => row.turn_id === afterRestart.outbox.turnId);
+  assert.equal(afterStartup.state, "delivered", JSON.stringify({ lastError: afterStartup.last_error,
+    events: state.events.filter(event => event[0] === "error") }));
 });
 
 test("the legacy notification registry cannot bypass backoff on an idempotent terminal commit", async t => {
@@ -740,7 +742,9 @@ test("legacy missing time is repaired from the exact earlier revision across pen
   await owner.usage.close();
   owner = state.openOwner();
   await state.service.retryPendingProjections({ recoverProjecting: true });
-  assert.equal((await owner.usage.getTurn(pending)).completedAt, pending.completedAt);
+  const repaired = await owner.usage.getTurn(pending);
+  assert.ok(repaired, JSON.stringify(state.events.filter(event => event[0] === "error")));
+  assert.equal(repaired.completedAt, pending.completedAt);
   assert.equal(state.rows().find((row) => row.turn_id === pending.turnId
     && row.terminal_revision === pendingOutbox.terminalRevision).state, "delivered");
   const pinned = { expectedCompletedAt: erroneousAt };
