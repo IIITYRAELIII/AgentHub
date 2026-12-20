@@ -69,6 +69,29 @@ function rowValue(row) {
   };
 }
 
+const compactAnswerProjection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
+    h.status_revision, h.terminal_status, h.failure_code
+  FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+  WHERE i.provider=$provider AND i.thread_id=$threadId`;
+
+function compactAnswer(identity, row) {
+  if (!row || row.status_revision !== row.revision || row.terminal_status == null) return null;
+  const prefix = row.prefix instanceof Uint8Array ? Buffer.from(row.prefix).toString("utf16le") : row.prefix;
+  const title = row.interstream ? "" : readyAnswerTitle(prefix);
+  return { ...identity, turnId: row.turn_id, revision: row.revision,
+    completedAt: new Date(row.completed_ms).toISOString(),
+    ...(row.interstream ? { interstreamOnly: true } : {}),
+    ...(title ? { title } : {}),
+    ...(row.terminal_status === "failed" ? { status: "failed",
+      ...(row.failure_code ? { terminalFailureCode: row.failure_code } : {}) } : {}),
+  };
+}
+
+function compactAnswers(identity, rows) {
+  const answers = rows.map(row => compactAnswer(identity, row));
+  return answers.includes(null) ? null : answers;
+}
+
 export function taskHasUnreadAnswer(task, cursor) {
   const current = marker(task);
   if (!current) return false;
@@ -349,12 +372,12 @@ export class TaskReadStateStore {
     }
   }
 
-  compactReadyAnswers(provider, threadId, cursor, limit, page = null) {
+  #canReadCompactAnswers(provider, threadId) {
     if (this.#hasTerminalStore()) {
       this.#compactGuard ??= this.#database.prepare(`
         SELECT 1 FROM stale_ready_answer WHERE provider=$provider AND thread_id=$threadId
         LIMIT 1`);
-      if (this.#compactGuard.get({ provider, threadId })) return null;
+      if (this.#compactGuard.get({ provider, threadId })) return false;
       this.#compactPending ??= this.#database.prepare(`
         SELECT o.terminal_revision AS committed_revision,i.revision AS indexed_revision
         FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
@@ -364,16 +387,55 @@ export class TaskReadStateStore {
       // Current commits are already indexed while delivery is pending. A
       // missing or mismatched revision needs the compatible projection.
       const pending = this.#compactPending.all({ provider, threadId });
-      if (pending.length === 5 || pending.some(row => row.indexed_revision !== row.committed_revision)) return null;
+      if (pending.length === 5 || pending.some(row => row.indexed_revision !== row.committed_revision)) return false;
     }
-    const projection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
-        h.status_revision, h.terminal_status, h.failure_code
-      FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
-      WHERE i.provider=$provider AND i.thread_id=$threadId`;
-    this.#compactWindow ??= this.#database.prepare(`${projection}
+    return true;
+  }
+
+  #compactAnswerRow(identity, turnId) {
+    this.#compactExact ??= this.#database.prepare(`${compactAnswerProjection} AND i.turn_id=$turnId`);
+    return this.#compactExact.get({ ...identity, turnId });
+  }
+
+  #compactAnswerRows(identity, at, turnId, limit) {
+    this.#compactWindow ??= this.#database.prepare(`${compactAnswerProjection}
       AND (i.completed_ms,i.turn_id)>=($at,$turnId) ORDER BY i.completed_ms,i.turn_id LIMIT $limit`);
-    this.#compactExact ??= this.#database.prepare(`${projection} AND i.turn_id=$turnId`);
-    this.#compactLatest ??= this.#database.prepare(`${projection} ORDER BY i.completed_ms DESC,i.turn_id DESC LIMIT 1`);
+    return this.#compactWindow.all({ ...identity, at, turnId, limit });
+  }
+
+  #compactCorrection(identity, cursor, at) {
+    if (!cursor?.answerTurnId) return null;
+    const row = this.#compactAnswerRow(identity, cursor.answerTurnId);
+    return row && row.revision > cursor.answerRevision && row.completed_ms < at ? row : null;
+  }
+
+  compactReadyAnswer(provider, threadId, cursor, turnId) {
+    if (!this.#canReadCompactAnswers(provider, threadId)) return null;
+    const identity = { provider, threadId };
+    const row = this.#compactAnswerRow(identity, turnId);
+    // The full index projection includes older timestamps only for corrections
+    // of the exact turn saved in the cursor.
+    if (row && cursor && row.completed_ms < cursor.answerAtMs
+      && (row.turn_id !== cursor.answerTurnId || row.revision <= cursor.answerRevision)) return null;
+    return compactAnswer(identity, row);
+  }
+
+  compactMarkerAnswers(provider, threadId, cursor, limit) {
+    if (!this.#canReadCompactAnswers(provider, threadId)) return null;
+    const identity = { provider, threadId };
+    const at = cursor?.answerAtMs ?? 0;
+    // Match the addressed worker's window, including answers tied with the
+    // cursor timestamp and excluding already-read history before it.
+    const rows = this.#compactAnswerRows(identity, at, "", limit + 1);
+    if (rows.length > limit) return null;
+    const corrected = this.#compactCorrection(identity, cursor, at);
+    if (corrected) rows.push(corrected);
+    return compactAnswers(identity, rows);
+  }
+
+  compactReadyAnswers(provider, threadId, cursor, limit, page = null) {
+    if (!this.#canReadCompactAnswers(provider, threadId)) return null;
+    this.#compactLatest ??= this.#database.prepare(`${compactAnswerProjection} ORDER BY i.completed_ms DESC,i.turn_id DESC LIMIT 1`);
     const identity = { provider, threadId };
     const after = page?.after;
     const afterAt = after ? Date.parse(after.completedAt) : 0;
@@ -385,27 +447,15 @@ export class TaskReadStateStore {
     const turnId = cursorTurnId > afterTurnId ? cursorTurnId : afterTurnId;
     // Include the boundary and space for the seen cursor while selecting one extra
     // item for the next-page signal. The correction may precede the range.
-    const rows = this.#compactWindow.all({ ...identity, at, turnId, limit: limit + (page ? 3 : 1) });
+    const rows = this.#compactAnswerRows(identity, at, turnId, limit + (page ? 3 : 1));
     if (!page && rows.length > limit) return null;
-    const corrected = cursor?.answerTurnId ? this.#compactExact.get({ ...identity, turnId: cursor.answerTurnId }) : null;
-    if (corrected && corrected.revision > cursor.answerRevision
-      && corrected.completed_ms < at && (!page || corrected.completed_ms >= Math.max(afterAt, page.since))) rows.push(corrected);
-    const anchor = after ? this.#compactExact.get({ ...identity, turnId: after.turnId }) : null;
+    const corrected = this.#compactCorrection(identity, cursor, at);
+    if (corrected && (!page || corrected.completed_ms >= Math.max(afterAt, page.since))) rows.push(corrected);
+    const anchor = after ? this.#compactAnswerRow(identity, after.turnId) : null;
     if (after && (!anchor || anchor.revision !== after.revision || anchor.completed_ms !== afterAt)) return null;
     const latest = page ? anchor : this.#compactLatest.get(identity);
     if (latest && !rows.some(row => row.turn_id === latest.turn_id)) rows.push(latest);
-    if (rows.some(row => row.status_revision !== row.revision || row.terminal_status == null)) return null;
-    return rows.map(row => {
-      const prefix = row.prefix instanceof Uint8Array ? Buffer.from(row.prefix).toString("utf16le") : row.prefix;
-      const title = row.interstream ? "" : readyAnswerTitle(prefix);
-      return { ...identity, turnId: row.turn_id, revision: row.revision,
-        completedAt: new Date(row.completed_ms).toISOString(),
-        ...(row.interstream ? { interstreamOnly: true } : {}),
-        ...(title ? { title } : {}),
-        ...(row.terminal_status === "failed" ? { status: "failed",
-          ...(row.failure_code ? { terminalFailureCode: row.failure_code } : {}) } : {}),
-      };
-    });
+    return compactAnswers(identity, rows);
   }
 
   get revision() { return this.#revision; }
