@@ -1583,7 +1583,7 @@ test("pre-title ready entries retain their addresses until background recovery f
     for (let i = 0; i < 10; i++) await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: "Title " + i }));
     const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
     try {
-      db.exec("DROP TRIGGER ready_answer_title_insert; DROP TRIGGER ready_answer_title_update; DROP TRIGGER ready_answer_title_delete; DROP TABLE ready_answer_title");
+      db.exec("DROP TRIGGER ready_answer_title_prepared_insert; DROP TRIGGER ready_answer_title_prepared_update; DROP TRIGGER ready_answer_title_delete; DROP TABLE ready_answer_title");
     } finally { db.close(); }
     await reader.initialize();
     const queue = () => reader.readyAnswers("codex", "thread-1", null);
