@@ -616,6 +616,12 @@ export async function createHubInfrastructure({
     snapshotCatalogDatabaseFile: journalDatabaseFile,
     lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id) });
   await taskReadStateStore.initialize();
+  // Start loading the snapshot reader while the rest of Hub startup continues.
+  try {
+    taskReadStateStore.snapshotAnswerReader?.start();
+  } catch (error) {
+    console.warn(`Cannot start the ready-answer snapshot worker: ${error.code ?? error.name}`);
+  }
   const bindingsMigration = await migrateMessageBindings(config.dataDir);
   if (bindingsMigration.imported || bindingsMigration.archived.length) {
     console.log(

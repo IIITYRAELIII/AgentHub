@@ -64,6 +64,7 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
   const telegram = new FakeTelegramApi();
   const owner = new E2eChildProcessOwner({ label: "ready-answer HTTP Agent Hub" });
   t.after(async () => {
+    await writeFile(marker("release-reader-start"), "");
     await writeFile(marker("released"), "");
     await owner.stop();
     await telegram.stop();
@@ -126,6 +127,10 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
     const status = await callDesktopControl("runtime-health", {}, { runtimeRoot: root }).catch(() => null);
     return status?.ready;
   }, "isolated HTTP Hub Ready", 12_000);
+  await waitFor(() => existsSync(marker("reader-starting")), "snapshot reader started before the first snapshot", 4_000);
+  assert.equal(existsSync(marker("reader-opened")), false, "Hub became Ready while the snapshot worker was initializing");
+  await writeFile(marker("release-reader-start"), "");
+  await waitFor(() => existsSync(marker("reader-opened")), "snapshot reader is open", 4_000);
   const secret = (await readFile(marker("local-web.secret"), "utf8")).trim();
   const authorization = "webview " + createLocalWebviewSession(secret).token;
   const origin = `http://127.0.0.1:${port}`;

@@ -509,10 +509,14 @@ still distinguish snapshot encoding, worker/queue waits and durable writes; a
 file size or inclusive wall duration alone does not identify CPU or fsync cost.
 Desktop snapshot cache misses project ready answers on a read-only worker. Each
 answer batch reads the account cursor and exact terminal revisions in one SQLite
-snapshot. The task catalog rehydrates terminal evidence for new exact
-provider/Thread/turn bindings on its read-only worker. A committed terminal
-updates the matching published entry and its revision even when it has no
-answer body. The catalog fences a refresh against commits made during its read.
+snapshot. Hub starts the snapshot worker after initializing its stores, in
+parallel with the rest of startup. Runtime Ready and other commands do not wait
+for it. The idle worker does not hold a read transaction. The first snapshot
+requests its own batch with the same revision fences. The task catalog rehydrates
+terminal evidence for new exact provider/Thread/turn bindings on its read-only
+worker. A committed terminal updates the matching published entry and its
+revision even when it has no answer body. The catalog fences a refresh against
+commits made during its read.
 Conditional and rebuilt Desktop snapshots consume the catalog revision and
 published activity; neither dispatches terminal reads for catalog entries. In
 protocol 4 the existing conversation delta history retains an exact projected
