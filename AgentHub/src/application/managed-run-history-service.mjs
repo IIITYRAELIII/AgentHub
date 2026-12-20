@@ -3,6 +3,7 @@ import { codexAssistantResponseProjection } from "../domain/codex-response-annot
 import { receiptUserDisplay } from "../domain/user-message-display.mjs";
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
 import { providerTurnTelemetrySnapshot } from "../domain/task-runs.mjs";
+import { providerReceiptTraceInput } from "../domain/command-trace-span.mjs";
 
 export class ManagedRunHistoryService {
   constructor({
@@ -216,16 +217,8 @@ export class ManagedRunHistoryService {
           ["first-content", telemetry?.firstContentAtMs, telemetry?.firstContentBoundary],
           ["first-visible", telemetry?.firstVisibleAtMs, telemetry?.firstVisibleBoundary],
         ]) {
-          if (!Number.isSafeInteger(observedAtMs) || observedAtMs <= 0) continue;
-          this.commandTrace?.recordBestEffort?.({
-            commandId: run.clientUserMessageId,
-            stage,
-            outcome: "succeeded",
-            transport,
-            observedAtMs,
-            metadata: { provider: run.provider, threadId: run.threadId, turnId,
-              runId: run.id, streamId: run.streamId, ...(boundary === "hub-received" ? { boundary } : {}) },
-          });
+          const input = providerReceiptTraceInput(run, turnId, stage, observedAtMs, boundary);
+          if (input) this.commandTrace?.recordBestEffort?.(input);
         }
         this.commandTrace?.recordBestEffort?.({
           commandId: run.clientUserMessageId,

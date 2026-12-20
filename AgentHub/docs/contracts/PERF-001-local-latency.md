@@ -396,6 +396,22 @@ provenance survives the ordinary drain, including on completion; it excludes
 fresh receipt metrics without preventing content or lifecycle reconciliation.
 Coalescing keeps same-item replay and live segments separate and ordered.
 
+Codex receipt spans are recorded as each milestone arrives. The terminal
+history owner can backfill the same receipt identity without a second stored
+span. For a traced original launch or steer, the existing RPC timing records
+dispatch and outcome per App Server generation and RPC ID. Each dispatched
+turn request carries a random W3C trace context which can identify matching
+native Codex spans together with the exact Thread and accepted turn. Steer
+acceptance alone does not identify a subsequent model request on that turn.
+Pending, rejected and lost replies do not assert an accepted turn ID.
+
+The RPC clock covers local queue, encoding, stdio and receipt intervals. It
+does not time the outbound WebSocket. Native send timing is unknown in the
+Hub record. An independently collected matching native span can supply it.
+Queue, dequeue, flush and outbound socket identity require those fields from
+Codex itself. No attribution by proximity or incoming stdio connection ID.
+Trace persistence uses the existing bounded best-effort worker.
+
 Cross-process timestamps use UTC epoch; durations inside one process use a
 monotonic clock. Every blocking span reports outcome, queue depth and relevant
 lock or SQLite wait.

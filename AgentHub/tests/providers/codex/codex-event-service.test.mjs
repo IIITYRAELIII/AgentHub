@@ -518,6 +518,50 @@ test("completed-only provider text records Hub receipt without inventing client 
   assert.equal(run.providerStart.firstVisibleAtMs, preserved.firstVisibleAtMs);
 });
 
+test("first receipts in two Codex streams survive failed run persistence without tracing deltas", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-codex-receipts-"));
+  const databaseFile = path.join(directory, "traces.sqlite");
+  const store = new CommandTraceWorkerStore({ databaseFile });
+  const commandTrace = new CommandTraceService({ store });
+  let reopened;
+  t.after(async () => {
+    await store.close();
+    await reopened?.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await store.initialize();
+
+  for (const key of ["alpha", "beta"]) {
+    const run = { id: `run-${key}`, streamId: `stream-${key}`, provider: "codex",
+      threadId: `thread-${key}`, turnId: `turn-${key}`, clientUserMessageId: `command-${key}`, status: "running" };
+    markProviderTurnAccepted(run, { turnId: run.turnId });
+    const service = createService(run, { commandTrace, saveState: async () => { throw new Error("disk failed"); } });
+    const params = { threadId: run.threadId, turnId: run.turnId, itemId: "answer", delta: "synthetic private text" };
+    await service.handle({ method: "item/agentMessage/delta", params: { ...params, agentHubHydrationReplay: true } });
+    assert.deepEqual(await store.readCommandTimeline(run.clientUserMessageId), []);
+    for (let i = 0; i < 300; i++) await service.handle({ method: "item/agentMessage/delta", params });
+    const live = await store.readCommandTimeline(run.clientUserMessageId);
+    assert.deepEqual(live.map(span => span.stage).sort(), ["first-content", "first-event", "first-visible"]);
+    // The same first-receipt evidence can be replayed by the history owner.
+    const history = new ManagedRunHistoryService({
+      taskSyncStore: { history: () => [], recordHistory: async () => {} },
+      mergeActiveHistory: (target, input) => target.push({ id: input.turnId, messages: [] }),
+      hubExecutionOwner: "hub", nowIso: () => new Date().toISOString(), nowMs: Date.now, commandTrace,
+    });
+    assert.equal((await history.persist(run, { active: false, status: "completed" })).failed, undefined);
+  }
+  await store.close();
+  reopened = new CommandTraceWorkerStore({ databaseFile });
+  await reopened.initialize();
+  for (const key of ["alpha", "beta"]) {
+    const spans = (await reopened.readCommandTimeline(`command-${key}`)).filter(span => span.stage.startsWith("first-"));
+    assert.deepEqual(spans.map(span => span.stage).sort(), ["first-content", "first-event", "first-visible"]);
+    assert.ok(spans.every(({ metadata }) => metadata.threadId === `thread-${key}`
+      && metadata.turnId === `turn-${key}` && metadata.streamId === `stream-${key}`));
+    assert.doesNotMatch(JSON.stringify(spans), /private text|disk failed/u);
+  }
+});
+
 for (const method of ["item/completed", "turn/completed"]) {
   test(`${method} retains an exact partial answer phase when the completion leaves it out`, async () => {
     const run = { id: "partial-run", provider: "codex", threadId: "thread-1", turnId: "turn-1", status: "running" };

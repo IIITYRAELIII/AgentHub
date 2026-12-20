@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { createCodexAppServerOutput } from "./codex-app-server-output.mjs";
 
 const DEFAULT_RPC_TIMEOUT_MS = 60_000;
@@ -277,6 +278,7 @@ export class CodexAppServerTransport {
     }
 
     this.child = child;
+    this.childObservedAtMs = Date.now();
     this.generation += 1;
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (data) => this.onStderr(String(data).trimEnd()));
@@ -459,7 +461,7 @@ export class CodexAppServerTransport {
     }
   }
 
-  #request(method, params, { timeoutMs = null, priority = null, beforeDispatch, observeTiming } = {}, wireObservation = null) {
+  #request(method, params, { timeoutMs = null, priority = null, beforeDispatch, observeTiming, traceTurn } = {}, wireObservation = null) {
     if (!this.child || this.child === this.endingChild) {
       const error = new Error("Codex App Server is not running");
       error.deliveryOutcome = "not-sent";
@@ -483,8 +485,12 @@ export class CodexAppServerTransport {
         reject,
         timer: null,
         queuedAt: performance.now(),
-        ...(observeTiming ? { queueDepth: REQUEST_PRIORITIES.reduce(
-          (total, lane) => total + this.requestQueues[lane].length, 0) } : {}),
+        ...(observeTiming ? {
+          queueDepth: REQUEST_PRIORITIES.reduce((total, lane) => total + this.requestQueues[lane].length, 0),
+          appServerPid: this.child.pid,
+          appServerObservedAtMs: this.childObservedAtMs,
+          traceTurn: traceTurn && (method === "turn/start" || method === "turn/steer"),
+        } : {}),
         wireObservation,
         observeTiming,
       };
@@ -602,8 +608,16 @@ export class CodexAppServerTransport {
     const metadataResume = request.method === "thread/resume" && request.params?.excludeTurns === true;
     try {
       if (metadataResume) this.lines?.recordMetadataResume?.(request.id);
-      this.#write({ method: request.method, id: request.id, params: request.params },
-        request.observeTiming ? request : null);
+      const frame = { method: request.method, id: request.id, params: request.params };
+      if (request.traceTurn) {
+        try {
+          const context = randomBytes(24).toString("hex");
+          request.traceId = context.slice(0, 32);
+          frame.trace = { traceparent: `00-${request.traceId}-${context.slice(32)}-01` };
+        } catch { /* A failed diagnostic identity cannot stop the RPC. */ }
+        this.#reportRequestTiming(request, "started", "dispatch", { finishedAt: request.sentAt });
+      }
+      this.#write(frame, request.observeTiming ? request : null);
     } catch (error) {
       if (metadataResume) this.lines?.forgetMetadataResume?.(request.id);
       this.pending.delete(request.id);
@@ -896,11 +910,20 @@ export class CodexAppServerTransport {
 
   #reportRequestTiming(request, disposition, reason, timing = {}) {
     if (!request.observeTiming) return;
-    const { finishedAt = performance.now(), receivedAt, assemblyMs, measureBytesMs, parseMs, deliveryMs, wireBytes } = timing;
+    const { finishedAt = performance.now(), receivedAt, assemblyMs, measureBytesMs, parseMs, deliveryMs, wireBytes, turnId } = timing;
     const elapsed = (start, end) => start == null || end == null ? null : Math.max(0, end - start);
     try {
       request.observeTiming({
         method: request.method, requestId: request.id, generation: request.generation, disposition, reason,
+        appServerPid: request.appServerPid,
+        appServerObservedAtMs: request.appServerObservedAtMs,
+        observedAtMs: Math.floor(performance.timeOrigin + finishedAt),
+        ...(request.traceTurn ? {
+          traceId: request.traceId ?? null,
+          expectedTurnId: request.method === "turn/steer" ? request.params?.expectedTurnId ?? null : null,
+          turnId: typeof turnId === "string" && turnId.length <= 256 ? turnId.trim() || null : null,
+          nativeSend: null,
+        } : {}),
         durationMs: elapsed(request.queuedAt, finishedAt),
         queueDepth: request.queueDepth,
         queueMs: elapsed(request.queuedAt, request.sentAt ?? finishedAt),
@@ -952,8 +975,11 @@ export class CodexAppServerTransport {
       });
       this.pending.delete(message.id);
       const finishedAt = this.#releaseRequest(pending);
+      const turnId = pending.traceTurn && !message.error
+        ? (pending.method === "turn/start" ? message.result?.turn?.id : null) ?? message.result?.turnId
+        : null;
       this.#reportRequestTiming(pending, message.error ? "rejected" : "succeeded", "response",
-        { finishedAt, receivedAt, wireBytes, assemblyMs, measureBytesMs, parseMs, deliveryMs });
+        { finishedAt, receivedAt, wireBytes, assemblyMs, measureBytesMs, parseMs, deliveryMs, turnId });
       if (message.error) {
         const error = new Error(message.error.message ?? JSON.stringify(message.error));
         if (message.error.code !== undefined) error.code = message.error.code;
