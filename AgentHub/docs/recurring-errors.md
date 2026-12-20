@@ -365,6 +365,10 @@ before release. Open another retained chat while the repeat read is held.
 Check the failed answer revision and reason, then its committed cursor in the
 next snapshot. Keep the candidate reads and body decoding outside the SQLite
 writer; apply repaired revisions through that owner with its current-row check.
+Withhold the terminal body projection from a settled ready answer and check
+that a cold snapshot still carries the exact compact status and safe reason.
+After a correction without a reason, check that the new badge loses the old
+code and that its exact revision is acknowledged by the existing cursor.
 Hold stale-index preparation and outbox selection concurrently. Verify that a
 stale title repair never invokes JSON extraction inside the writer and that a
 busy terminal revision read yields to an independent write. Stop a read marker
