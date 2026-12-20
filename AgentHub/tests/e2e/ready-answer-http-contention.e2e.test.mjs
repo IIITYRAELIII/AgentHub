@@ -161,6 +161,8 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
   assert.ok(summary.snapshotTiming.readyAnswerCompactCards > 0);
   t.diagnostic(JSON.stringify({ kind: "cold-ready-answer-summary", retainedTerminals: 180_001, summaryMs,
     taskProjectionMs: summary.snapshotTiming.taskProjectionMs, workerCards: summary.snapshotTiming.readyAnswerWorkerCards }));
+  const page = await control("snapshot", { view: "ready-answers-page", provider: "codex", threadId }, "addressed-ready-answer-page");
+  assert.deepEqual(page, { answers: [compact.readyAnswerQueue.first], next: null });
 
   await writeFile(marker("armed"), "");
   let snapshotSettled = false;

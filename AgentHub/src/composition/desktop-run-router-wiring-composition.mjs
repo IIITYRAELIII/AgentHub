@@ -280,7 +280,6 @@ export function createDesktopRunRouterWiring({
       search: desktop.search,
       workspaceMessageSearch: desktop.workspaceMessageSearch,
       markTaskRead: desktop.markTaskRead,
-      readyAnswersPage: desktop.readyAnswersPage,
       openTask: desktop.openTask,
       openTurn: desktop.openTurn,
       workspaceMessageOpen: desktop.openTurn,

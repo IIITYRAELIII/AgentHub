@@ -15,5 +15,7 @@ insufficient. Writes, migration repair and account cursors retain their owners.
 
 An opt-in flag separates summary and legacy conversation versions. A queued
 answer or rendered exact final still needs the ordinary server cursor check.
+Queue pages use an addressed view of the existing authenticated snapshot
+control, which already passes through the remote relay.
 Notification catch-up pages use the document's initial observation time and
 leave the cursor unchanged.

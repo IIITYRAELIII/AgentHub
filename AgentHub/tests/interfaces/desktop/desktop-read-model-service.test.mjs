@@ -359,6 +359,25 @@ test("ready answer pages preserve a chronological cursor across dense current en
   assert.deepEqual((await service.readyAnswersPage({ ...task, since })).answers, second.answers);
 });
 
+test("ready summary and pages keep exact answers tied with a legacy cursor", async t => {
+  const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
+  const completedAt = "2026-08-05T10:01:00.000Z";
+  for (const [turnId, failed] of [["a-new", true], ["z-old", false]]) {
+    const result = await terminal.commit({ ...task, turnId, completedAt, finalAnswer: turnId,
+      status: failed ? "failed" : "completed", ...(failed ? { terminalFailureCode: "cyber_policy" } : {}) });
+    await terminal.acknowledge(await terminal.claim(result.outbox));
+  }
+  // The actual cursor dates from before the exact terminal revision was stored.
+  await store.markRead({ ...task, accountId: "local", answerTurnId: "z-old", answerRevision: 0, answerAt: completedAt });
+  const [legacy] = await service.snapshot({ tasks: [task] });
+  assert.deepEqual(legacy.readyAnswers.map(answer => answer.turnId), ["a-new", "z-old"]);
+  const [summary] = await service.snapshot({ snapshotProtocol: 4, readyAnswerSummary: true, tasks: [task] });
+  assert.equal(summary.readyAnswerQueue.count, 2);
+  assert.equal(summary.readyAnswerQueue.first.turnId, "a-new");
+  assert.equal(summary.readyAnswerQueue.failed.terminalFailureCode, "cyber_policy");
+  assert.deepEqual((await service.readyAnswersPage(task)).answers, legacy.readyAnswers);
+});
+
 test("an addressed read waiting for its task cannot write a cursor after the reader reopens", async t => {
   const resolved = Promise.withResolvers();
   const release = Promise.withResolvers();

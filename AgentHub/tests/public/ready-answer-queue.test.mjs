@@ -278,7 +278,7 @@ for (const mode of ["manual-idle", "manual-running", "auto", "summary-manual", "
         });
         return;
       }
-      if (m.action === "ready-answers-page") {
+      if (m.action === "snapshot" && m.params.view === "ready-answers-page") {
         void window.__queuePage(m.params).then(respond);
         return;
       }

@@ -58,6 +58,7 @@ export class DesktopReadModelService {
   }
 
   async snapshot(params = {}, context = null) {
+    if (params?.view === "ready-answers-page") return this.readyAnswersPage(params, context);
     const accountId = this.accountId(context);
     let revision;
     const answerReader = this.readStateStore.snapshotAnswerReader;

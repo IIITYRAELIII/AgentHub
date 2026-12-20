@@ -353,9 +353,7 @@ async function playAnswerSound(kind, settings) {
 const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
   finalIdentity: readMarker.finalIdentity,
   questionsForTask: projectedTaskApprovals,
-  loadPage: (task, after, since) => control("ready-answers-page", {
-    provider: task.provider, threadId: task.threadId, streamId: task.streamId, after, since,
-  }),
+  loadPage: (task, after, since) => loadReadyAnswersPage(task, after, since),
   async notify(kind, task, key, { failed = false } = {}) {
     const settings = noticePreferences.get();
     if (!settings.enabled || !settings[kind]) return;
@@ -2955,7 +2953,7 @@ async function waitTaskOperationResult(admission, params) {
 }
 
 async function control(action, params = {}, { signal } = {}) {
-  if (action === "snapshot") {
+  if (action === "snapshot" && params.view !== "ready-answers-page") {
     // Resolve the exact unresolved projections even after their receipt ages
     // out of the recent window. The canonical ledger owns their outcome.
     // A one-off action readback needs a self-contained snapshot. It can use
@@ -3082,6 +3080,10 @@ window.AgentHubVoiceControl = Object.freeze({
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
 
 const readyAnswerPages = new Map();
+
+function loadReadyAnswersPage({ provider, threadId, streamId }, after, since) {
+  return control("snapshot", { view: "ready-answers-page", provider, threadId, streamId, after, since });
+}
 
 function readyQueueEntry(final) {
   return readMarker.finalIdentity(final) && !readMarker.cursorCovers(final,
@@ -6328,9 +6330,7 @@ agentHub.on("answer:page", ({ id, version, settle }) => runAction(async () => {
     const page = readyQueuePage(task);
     if (page?.version !== version || !page.next) return;
     const after = readyQueueEntry(page.next);
-    const result = await control("ready-answers-page", {
-      provider: task.provider, threadId: task.threadId, streamId: task.streamId, after,
-    });
+    const result = await loadReadyAnswersPage(task, after);
     const current = snapshotTask(lastSnapshot, id);
     const next = readyQueuePage(current);
     if (next?.version !== version || readMarker.finalIdentity(next.next) !== readMarker.finalIdentity(page.next)) return;

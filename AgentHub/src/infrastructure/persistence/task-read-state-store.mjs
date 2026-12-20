@@ -378,7 +378,11 @@ export class TaskReadStateStore {
     const after = page?.after;
     const afterAt = after ? Date.parse(after.completedAt) : 0;
     const at = Math.max(cursor?.answerAtMs ?? 0, afterAt, page?.since ?? 0);
-    const turnId = [at === cursor?.answerAtMs ? cursor.answerTurnId : "", at === afterAt ? after?.turnId ?? "" : ""].sort().at(-1);
+    // At an equal timestamp every exact answer follows a legacy cursor with
+    // revision zero, regardless of the ID saved with that cursor.
+    const cursorTurnId = at === cursor?.answerAtMs && cursor.answerRevision > 0 ? cursor.answerTurnId : "";
+    const afterTurnId = at === afterAt ? after?.turnId ?? "" : "";
+    const turnId = cursorTurnId > afterTurnId ? cursorTurnId : afterTurnId;
     // Include the boundary and space for the seen cursor while selecting one extra
     // item for the next-page signal. The correction may precede the range.
     const rows = this.#compactWindow.all({ ...identity, at, turnId, limit: limit + (page ? 3 : 1) });
