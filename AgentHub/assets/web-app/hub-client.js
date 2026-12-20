@@ -4941,49 +4941,37 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-async function readStreamSelectionFocus(identity, { saved, priority, fallback, signal }) {
-  const readTurn = async (turnId, revision) => {
-    try {
-      const opened = await control("open-turn", {
-        ...identity, taskThreadId: identity.threadId, turnThreadId: identity.threadId,
-        turnId, answerRevision: revision, historyOnly: true,
-      }, { signal });
-      verifiedTaskHistory(opened.history, identity);
-      const turn = opened.focusedTurn;
-      if (turn?.provider === identity.provider && focusedTurnTaskThreadId(turn) === identity.threadId
-        && turn.turnThreadId === identity.threadId && turn.turnId === turnId
-        && (!revision || turn.terminalRevision === revision)) return opened;
-    } catch (error) {
-      if (!String(error.message).includes("Ход не найден в журнале")) throw error;
-    }
-    return null;
-  };
-  if (saved) {
-    if (Number.isSafeInteger(saved.historyOrder)) {
-      const history = verifiedTaskHistory(await control("task-history", {
-        ...identity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20, refreshSource: false,
-      }, { signal }), identity);
-      if (historyMessages(history).some(message => message.id === saved.anchor.id)) {
-        return { opened: { history }, restore: saved };
-      }
-    } else if (saved.turnId) {
-      const opened = await readTurn(saved.turnId);
-      if (opened) {
-        const focus = opened.history.focusedItem;
-        const canonical = focus?.id === saved.turnId && focus.provider === identity.provider && focus.threadId === identity.threadId;
-        const messages = canonical ? historyMessages({ ...opened.history, items: [focus] })
-          : focusedHistoryMessages(opened.focusedTurn);
-        if (messages.some(message => message.id === saved.anchor.id)) return { opened, restore: saved };
-      }
-    }
-  }
-  const final = priority ?? fallback;
-  if (final) {
-    signal.throwIfAborted();
-    const opened = await readTurn(final.turnId, final.revision);
-    if (opened) return { opened, final };
+async function readStreamSelectionTurn(identity, turnId, revision, signal) {
+  try {
+    const opened = await control("open-turn", {
+      ...identity, taskThreadId: identity.threadId, turnThreadId: identity.threadId,
+      turnId, answerRevision: revision, historyOnly: true,
+    }, { signal });
+    verifiedTaskHistory(opened.history, identity);
+    const turn = opened.focusedTurn;
+    if (turn?.provider === identity.provider && focusedTurnTaskThreadId(turn) === identity.threadId
+      && turn.turnThreadId === identity.threadId && turn.turnId === turnId
+      && (!revision || turn.terminalRevision === revision)) return opened;
+  } catch (error) {
+    if (!String(error.message).includes("Ход не найден в журнале")) throw error;
   }
   return null;
+}
+
+async function readStreamSelectionAnchor(identity, saved, signal) {
+  if (Number.isSafeInteger(saved.historyOrder)) {
+    const history = verifiedTaskHistory(await control("task-history", {
+      ...identity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20, refreshSource: false,
+    }, { signal }), identity);
+    return historyMessages(history).some(message => message.id === saved.anchor.id) ? { history } : null;
+  }
+  const opened = saved.turnId ? await readStreamSelectionTurn(identity, saved.turnId, undefined, signal) : null;
+  if (!opened) return null;
+  const focus = opened.history.focusedItem;
+  const canonical = focus?.id === saved.turnId && focus.provider === identity.provider && focus.threadId === identity.threadId;
+  const messages = canonical ? historyMessages({ ...opened.history, items: [focus] })
+    : focusedHistoryMessages(opened.focusedTurn);
+  return messages.some(message => message.id === saved.anchor.id) ? opened : null;
 }
 
 function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat }) {
@@ -5098,6 +5086,14 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
+      const currentFocusFinal = () => {
+        if (!stillOpening()) return null;
+        const current = snapshotTask(lastSnapshot, id);
+        if (!current?.unread) return null;
+        const queue = unreadAnswerQueue(current);
+        if (queue) return queue[0] ?? null;
+        return !missingAnchor && current.priorityFinal === readyFinal(current) ? current.priorityFinal : null;
+      };
       const currentOpeningPriority = () => stillOpening() && selectedTaskId === id
         ? priorityOnOpen(snapshotTask(lastSnapshot, id)) : null;
       const focusPriority = answer => {
@@ -5123,34 +5119,39 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
           turnId: knownFinal.turnId, revision: knownFinal.revision } }),
       }, { signal });
       const readFirstPage = async () => {
-        let focus = independentFocus
-          ? await readStreamSelectionFocus(tracedIdentity, {
-            saved: missingAnchor ? saved : null,
-            priority: readPriority ? priority : null,
-            fallback: missingAnchor ? unreadAnswerQueue(task)?.[0] : null,
-            signal,
-          })
-          : null;
-        if (focus?.final) {
-          const current = snapshotTask(lastSnapshot, id);
-          const currentFinal = unreadAnswerQueue(current)?.[0] ?? readyFinal(current);
-          if (!current?.unread || readMarker.finalIdentity(currentFinal) !== readMarker.finalIdentity(focus.final)) focus = null;
+        let opened = independentFocus && missingAnchor ? await readStreamSelectionAnchor(tracedIdentity, saved, signal) : null;
+        const restore = opened ? saved : null;
+        let final = null;
+        if (independentFocus && !opened) {
+          // A replacement revision is a new read target under the same click.
+          // Keep the original selection and follow only a changed unread target.
+          let target = currentFocusFinal();
+          while (target) {
+            const result = await readStreamSelectionTurn(tracedIdentity, target.turnId, target.revision, signal);
+            const current = currentFocusFinal();
+            if (readMarker.finalIdentity(current) === readMarker.finalIdentity(target)) {
+              opened = result;
+              final = result ? target : null;
+              break;
+            }
+            target = current;
+          }
         }
-        if (!focus) {
+        if (!opened) {
           signal.throwIfAborted();
+          if (!stillOpening()) return null;
           const history = await readLatest();
-          const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
+          opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
             responseSnapshotBaselines.get(history));
-          focus = { opened };
         }
-        const { opened, restore, final } = focus;
         const history = verifiedTaskHistory(opened.history, identity);
         if (stillOpening()) {
           const options = { skipSnapshot: true, settleHistory: false };
           if (opened.focusedTurn) presentOpenedTurn(opened, final, options);
           else applyOpened(opened, options);
           if (restore) agentHub.restoreChatPosition(restore);
-          if (!final && !restore && priority && historyPageByTask.has(id)) focusPriority(priority);
+          const localPriority = independentFocus ? currentFocusFinal() : priority;
+          if (!final && !restore && localPriority && historyPageByTask.has(id)) focusPriority(localPriority);
           const paintedPage = historyPageByTask.get(id);
           const firstPageVisible = () => {
             if (final) return agentHub.hasVisibleAnswer(final);
@@ -5222,6 +5223,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       return { retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value, selectionStateHandled };
     },
     (result) => {
+      if (!sameIdentity(taskIdentity(id), identity)) return;
       const traceAsyncOpen = selectionTraceId && !routeTraced && result.history;
       const previousPage = traceAsyncOpen ? historyPageByTask.get(id) : null;
       if (result.retainedHistory) {

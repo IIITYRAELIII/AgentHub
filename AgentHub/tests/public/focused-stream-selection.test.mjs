@@ -28,14 +28,15 @@ function flushTraces(page) {
   });
 }
 
-for (const reason of ["saved anchor", "unread final"]) {
+for (const reason of ["saved anchor", "unread final", "replacement unread revision"]) {
   test(`Stream opens its ${reason} before the ordered selection reply`, { timeout: 20_000 }, async t => {
     const browser = await launchBrowser();
     const gate = Promise.withResolvers();
     const before = snapshot();
     before.openTurnHistoryOnly = true;
     const final = { ...binding, turnId: "turn-4", revision: 1, completedAt };
-    if (reason === "unread final") Object.assign(before.tasks[1], {
+    const replacement = reason === "replacement unread revision";
+    if (reason !== "saved anchor") Object.assign(before.tasks[1], {
       unread: true, readyAnswers: [final], latestFinal: { ...final, turnId: "turn-29" },
     });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -46,6 +47,8 @@ for (const reason of ["saved anchor", "unread final"]) {
     let released = false;
     const staleRead = Promise.withResolvers();
     const staleReply = Promise.withResolvers();
+    const originalRead = Promise.withResolvers();
+    const originalReply = Promise.withResolvers();
     let holdAnchor = false;
     try {
       const errors = await openFixture(page, { surface: "web", fixtureSnapshot: before });
@@ -56,15 +59,21 @@ for (const reason of ["saved anchor", "unread final"]) {
         }
         const selects = action === "select-task" || action === "open-task" || (action === "open-turn" && !params.historyOnly);
         if (measured) calls.push({ action, selects, params });
+        const focusedItem = { ...turn(4), terminalRevision: params.answerRevision };
         const response = action === "open-turn" ? {
-          history: { ...history(28, 30, "focused"), focusedItem: turn(4) },
+          history: { ...history(28, 30, `focused-${params.answerRevision}`), focusedItem },
           focusedTurn: { provider: "codex", taskThreadId: "thread-b", turnThreadId: "thread-b",
-            turnId: "turn-4", terminalRevision: 1, status: "completed", completedAt, answer: turn(4).answer },
+            turnId: "turn-4", terminalRevision: params.answerRevision, status: "completed", completedAt,
+            answer: focusedItem.answer },
         } : action === "select-task" ? { selectionChanged: true, snapshotDeferred: true }
           : action === "open-task" ? { history: history(28, 30, "latest") }
             : params.before ? history(0, Math.min(12, params.before), "around")
               : measured ? history(28, 30, "latest") : history(0, 12, "initial");
         if (measured && selects) await gate.promise;
+        if (replacement && action === "open-turn" && params.answerRevision === 1) {
+          originalRead.resolve();
+          await originalReply.promise;
+        }
         if (holdAnchor && action === "task-history" && params.before) {
           staleRead.resolve();
           await staleReply.promise;
@@ -99,19 +108,34 @@ for (const reason of ["saved anchor", "unread final"]) {
       });
       await flushTraces(page);
       measured = true;
-      releaseTimer = setTimeout(() => { released = true; gate.resolve(); }, 2000);
+      if (!replacement) releaseTimer = setTimeout(() => { released = true; gate.resolve(); }, 2000);
       await page.locator(stream).click();
-      const painted = await page.waitForFunction(({ selected, anchor }) => {
+      if (replacement) {
+        await originalRead.promise;
+        const updated = structuredClone(before);
+        updated.version = "replacement";
+        updated.tasks[1].readyAnswers = [{ ...final, revision: 2 }];
+        const catalogStream = updated.workspaces[0].streams[1];
+        catalogStream.name = catalogStream.displayName = "Stream B revised";
+        await page.evaluate(snapshot => {
+          window.__agentHubFixture.snapshot = snapshot;
+          window.emit("connection:retry", {});
+        }, updated);
+        await page.waitForFunction(selected => document.querySelector(`${selected} [data-stream-header-name]`)
+          ?.textContent.includes("Stream B revised"), selected);
+        originalReply.resolve();
+      }
+      const painted = await page.waitForFunction(({ selected, anchor, revision }) => {
         const pane = document.querySelector(selected);
         const card = pane && (anchor
           ? pane.querySelector(`[data-message-id="${CSS.escape(anchor.anchor.id)}"]`)
-          : pane.querySelector('[data-role="agent"][data-turn-id="turn-4"][data-terminal-revision="1"]'));
+          : pane.querySelector(`[data-role="agent"][data-turn-id="turn-4"][data-terminal-revision="${revision}"]`));
         if (!card?.getClientRects().length) return null;
         const paneRect = card.closest("[data-chat-scroll]").getBoundingClientRect();
         const rect = card.getBoundingClientRect();
         if (rect.bottom <= paneRect.top || rect.top >= paneRect.bottom) return null;
         return { milliseconds: performance.now() - window.__focusedClickAt, offset: rect.top - paneRect.top };
-      }, { selected, anchor });
+      }, { selected, anchor, revision: replacement ? 2 : 1 });
       const evidence = await painted.jsonValue();
       t.diagnostic(JSON.stringify({ reason, ...evidence, selectionReleased: released,
         actions: calls.map(call => [call.action, call.params.historyOnly ?? null, call.params.before ?? null]) }));
@@ -138,6 +162,12 @@ for (const reason of ["saved anchor", "unread final"]) {
         clickHandlerMs: paint("stream-open")?.monotonicDurationMs, shellPaintMs: shell.monotonicDurationMs,
         firstPagePaintMs: firstPage.monotonicDurationMs, historyControlMs: paint(read.action)?.monotonicDurationMs }));
       assert.equal(calls.filter(call => call.selects).length, 1);
+      if (replacement) {
+        const turnReads = calls.filter(call => call.action === "open-turn");
+        assert.deepEqual(turnReads.map(call => call.params.answerRevision), [1, 2]);
+        assert.ok(turnReads.every(call => call.params.historyOnly && call.params.clientTraceId === selection.params.clientTraceId));
+        assert.equal(await page.locator(`${selected} [data-turn-id="turn-4"][data-terminal-revision="1"]`).count(), 0);
+      }
 
       if (anchor) {
         clearTimeout(releaseTimer);
@@ -163,6 +193,7 @@ for (const reason of ["saved anchor", "unread final"]) {
       clearTimeout(releaseTimer);
       gate.resolve();
       staleReply.resolve();
+      originalReply.resolve();
       await browser.close();
     }
   });

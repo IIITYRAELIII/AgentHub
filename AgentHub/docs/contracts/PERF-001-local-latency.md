@@ -1480,7 +1480,9 @@ uncached reading anchor or an exact unread answer follows the same independent
 selection path. The bounded older page or addressed turn can paint while
 `select-task` is pending. The addressed read uses the existing turn ownership
 and revision checks. Only the ordinary selection mutation can confirm
-selection. A newer navigation or binding fences the old read and its paint.
+selection. A replaced unread revision during the read is resolved under the
+original click with the same selection in flight. A newer navigation or binding
+fences the old read and its paint.
 The legacy combined path applies to runtimes that do not advertise this
 capability and can be removed when those runtimes leave compatibility support.
 
