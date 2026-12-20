@@ -199,6 +199,11 @@ prove steer delivery. See ADR-HUB-676.
   Hub command identity. Missing, duplicate or conflicting proof fails closed;
   successful reprojection preserves terminal state and never dispatches again.
 - Live, focused, history and badge views derive from the same terminal revision.
+  The terminal writer saves the normalized status and public failure category
+  with that exact revision in the existing compact ready-answer metadata. A
+  replacement revision gets its own fields even when it carries no category.
+  Outbox acknowledgement and historical repairs publish the same fields through
+  the terminal writer, fenced by the exact revision.
 - Once exact terminal history is persisted, the existing last-message projection
   advances before optional accounting and global journal-index work. A slow or
   failed journal rebuild cannot hold a readable final until another user turn.

@@ -538,7 +538,18 @@ Terminal recovery lists outbox candidates and prepares bounded ready-answer
 repair pages through read-only workers. It releases each read snapshot before
 requesting the writer. The writer rechecks the exact revision and eligibility
 of each candidate before applying compact repair data, including the prepared
-title prefix. A contended point read of the current terminal revision retries
+title prefix. Ready and compact pending badges use the materialized revision
+status and public failure category without fetching or decoding a terminal body.
+Historical compact rows acquire these fields in the same post-Ready recovery
+owner. Each committed page advances its keyset bookmark. Reopen resumes from the
+last committed page. The exact legacy lookup runs only for a compact row with
+missing status metadata. Remove that lookup when every supported upgrade source
+has completed both status backfills. Remove the compatibility triggers when the
+minimum supported rollback writer itself supplies exact ready and pending metadata.
+Title recovery addresses only rows whose revision is still in the ready index.
+A legacy prefix write can advance the title revision by itself. The status has
+its own revision stamp and remains eligible only for that exact revision.
+A contended point read of the current terminal revision retries
 asynchronously outside the writer. Navigation to retained
 chat history and ready send/steer ACKs and dispatch remain available while
 snapshot, addressed, or recovery reads are held. The ordinary E2E suite holds

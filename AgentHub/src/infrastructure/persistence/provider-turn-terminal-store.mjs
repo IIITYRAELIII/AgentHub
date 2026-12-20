@@ -4,7 +4,8 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as wait } from "node:timers/promises";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
-import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, indexReadyAnswerFields } from "./ready-answer-index.mjs";
+import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer,
+  indexReadyAnswerFields, saveReadyAnswerStatus } from "./ready-answer-index.mjs";
 import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
 import { readReadyAnswerRecoveryPage } from "./ready-answer-recovery-page.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
@@ -500,8 +501,10 @@ export class ProviderTurnTerminalStore {
       do {
         const { rows, next } = await readPage("titles");
         if (rows.length) await this.#saveReadyAnswerRecoveryPage(signal, db => {
-          const title = db.prepare(`UPDATE ready_answer_title SET prefix=?
-            WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND prefix IS NULL`);
+          const title = db.prepare(`UPDATE ready_answer_title AS h SET prefix=?
+            WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND prefix IS NULL
+              AND EXISTS (SELECT 1 FROM ready_answer_index i
+                WHERE (i.provider,i.thread_id,i.turn_id,i.revision)=(h.provider,h.thread_id,h.turn_id,h.revision))`);
           const classify = db.prepare(`UPDATE ready_answer_index SET interstream=1
             WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND interstream=0`);
           let changed = 0;
@@ -516,6 +519,8 @@ export class ProviderTurnTerminalStore {
         more = next;
       } while (more);
       await this.#backfillPendingAnswers(readPage, signal);
+      await this.#backfillReadyAnswerStatus(readPage, signal, "indexed-status", "ready_answer_index");
+      await this.#backfillReadyAnswerStatus(readPage, signal, "pending-status", "pending_ready_answer");
     } finally {
       signal?.removeEventListener("abort", abort);
       await reader?.close();
@@ -535,6 +540,30 @@ export class ProviderTurnTerminalStore {
         db.close();
       }
     });
+  }
+
+  async #backfillReadyAnswerStatus(readPage, signal, step, table) {
+    let page;
+    while ((page = await readPage(step))) {
+      await this.#saveReadyAnswerRecoveryPage(signal, db => {
+        const { marker, previous, next, rows } = page;
+        const readMarker = db.prepare("SELECT value FROM runtime_store_meta WHERE key=?");
+        if ((readMarker.get(marker)?.value ?? null) !== previous) return;
+        const unresolved = db.prepare(`SELECT 1 FROM ${table} p
+          LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+          WHERE (p.provider,p.thread_id,p.turn_id,p.revision)=(?,?,?,?)
+            AND (h.status_revision IS NOT p.revision OR h.terminal_status IS NULL)`);
+        let changed = false;
+        for (const { key, status, failureCode } of rows) {
+          if (!unresolved.get(key.provider, key.threadId, key.turnId, key.terminalRevision)) continue;
+          saveReadyAnswerStatus(db, key, status, failureCode);
+          changed = true;
+        }
+        db.prepare(`INSERT INTO runtime_store_meta(key,value) VALUES (?,?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(marker, next);
+        if (changed) db.exec("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1");
+      });
+    }
   }
 
   recoverLegacyCitation(value) {
@@ -616,9 +645,9 @@ export class ProviderTurnTerminalStore {
         const current = db.prepare(`SELECT 1 FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
           WHERE (s.provider,s.thread_id,s.turn_id) = (?,?,?)
             AND (t.provider,t.thread_id,t.turn_id) = (s.provider,s.thread_id,s.turn_id) AND t.terminal_revision=?`);
-        for (const { key, fields, prefix } of rows) {
+        for (const { key, fields, prefix, status, failureCode } of rows) {
           if (current.get(key.provider, key.threadId, key.turnId, key.terminalRevision)) {
-            indexReadyAnswerFields(db, key, fields, { preparedPrefix: prefix });
+            indexReadyAnswerFields(db, key, fields, { preparedPrefix: prefix, status, failureCode });
           }
         }
       });
@@ -631,16 +660,21 @@ export class ProviderTurnTerminalStore {
     while (after) {
       const { rows, next } = await readPage("pending", after);
       if (rows.length) await this.#saveReadyAnswerRecoveryPage(signal, db => {
-        const insert = db.prepare(`INSERT OR IGNORE INTO pending_ready_answer
-          SELECT $provider,$threadId,$turnId,$terminalRevision,$completed,$interstream,$prefix
-          FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+        const eligible = db.prepare(`SELECT 1 FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
             USING(provider,thread_id,turn_id,terminal_revision)
           WHERE o.provider=$provider AND o.thread_id=$threadId AND o.turn_id=$turnId
             AND o.terminal_revision=$terminalRevision AND o.state IN ('pending','projecting')
             AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
-              AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)`);
-        for (const summary of rows) insert.run(summary);
+              AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)
+            AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
+              AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)`);
+        const insert = db.prepare("INSERT INTO pending_ready_answer VALUES (?,?,?,?,?,?,?)");
+        for (const { key, completed, interstream, prefix, status, failureCode } of rows) {
+          if (!eligible.get(key)) continue;
+          saveReadyAnswerStatus(db, key, status, failureCode);
+          insert.run(key.provider, key.threadId, key.turnId, key.terminalRevision, completed, interstream, prefix);
+        }
       });
       after = next;
     }
@@ -885,7 +919,9 @@ export class ProviderTurnTerminalStore {
             ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited`)
             .run(key.provider, key.threadId, key.turnId, terminalRevision, cited);
         }
-        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
+        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, {
+          newRevision: true, lookupOrigin: this.lookupInterstreamOrigin, status,
+        });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
           SET state = CASE
@@ -1339,11 +1375,18 @@ export class ProviderTurnTerminalStore {
               UPDATE provider_turn_terminals SET last_message_json = ?
               WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
             `).run(JSON.stringify(lastMessage), key.provider, key.threadId, key.turnId, key.terminalRevision);
-            indexReadyAnswer(database, key, lastMessage, terminal.payload, { lookupOrigin: this.lookupInterstreamOrigin });
+            indexReadyAnswer(database, key, lastMessage, terminal.payload, {
+              lookupOrigin: this.lookupInterstreamOrigin, status: terminal.status,
+            });
           } else if (outbox && !database.prepare(`SELECT 1 FROM ready_answer_index
             WHERE provider=? AND thread_id=? AND turn_id=? AND revision=?`)
             .get(key.provider, key.threadId, key.turnId, key.terminalRevision)) {
-            indexReadyAnswer(database, key, outbox.payload.lastMessage, outbox.payload, { lookupOrigin: this.lookupInterstreamOrigin });
+            const current = database.prepare(`SELECT status FROM provider_turn_terminals
+              WHERE (provider,thread_id,turn_id,terminal_revision)=(?,?,?,?)`)
+              .get(key.provider, key.threadId, key.turnId, key.terminalRevision);
+            if (current) indexReadyAnswer(database, key, outbox.payload.lastMessage, outbox.payload, {
+              lookupOrigin: this.lookupInterstreamOrigin, status: current.status,
+            });
           }
           database.exec("COMMIT");
         }

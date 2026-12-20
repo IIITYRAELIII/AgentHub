@@ -35,6 +35,12 @@ async function seedReadDatabase(dataDir, projectRoot) {
 
   const database = new DatabaseSync(runtimeDatabasePath(dataDir));
   try {
+    // A settled badge must use the exact compact status, even if the historical
+    // body projection subsequently becomes unavailable to the snapshot reader.
+    database.prepare(`UPDATE provider_turn_terminals SET
+      last_message_json=json_remove(last_message_json,'$.terminalFailureCode')
+      WHERE provider='codex' AND thread_id=? AND turn_id=? AND terminal_revision=2`)
+      .run(threadId, olderTurn);
     database.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<180000)
       INSERT INTO provider_turn_terminals(provider,thread_id,turn_id,terminal_revision,status,final_answer,
         usage_identity,last_message_json,payload_json,content_hash,committed_at,payload_bytes)
