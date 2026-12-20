@@ -367,13 +367,14 @@ export class DesktopTaskService {
 
   async openTurn(params, context = null) {
     const reference = normalizedTaskReference(params);
+    const historyOnly = params.historyOnly === true;
     // Turn routes retain the provider/Thread that owns the historical turn.
     // After a Stream rebirth that pair is no longer the catalog's current
     // entry, so resolve it through the same Stream history used by openTask.
     const timing = context?.historyTiming;
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
     const entry = await measure("open-turn-binding", () => this.#resolveOpenEntry(params, {
-      refreshRetained: params.preferFastFocus !== true,
+      refreshRetained: !historyOnly && params.preferFastFocus !== true,
     }));
     const taskThread = String(params.taskThreadId || reference.threadId || entry?.threadId || "").trim();
     const turnThread = String(params.turnThreadId ?? taskThread).trim();
@@ -436,7 +437,7 @@ export class DesktopTaskService {
         throw new Error("Ход не относится к выбранному потоку");
       }
     }
-    const fastFocus = !queued && params.preferFastFocus === true;
+    const fastFocus = historyOnly || (!queued && params.preferFastFocus === true);
     const select = () => measure("open-turn-selection", () => this.dispatchCommand(
       "task.select",
       {
@@ -511,12 +512,14 @@ export class DesktopTaskService {
       maxAnswerChars: params.maxAnswerChars,
     };
     const extra = { focusedTurn, ...(indexedMessage ? { focusedMessage: indexedMessage } : {}) };
+    const readFirstPage = () => measure("open-turn-history-response", () => this.#openHistoryOnlyResponse(
+      historyParams, params, { ...extra, historyContextDeferred: true }, { ...context, addressedFirstPaint: true },
+    ));
+    if (historyOnly) return readFirstPage();
     if (fastFocus) {
       const [selection, response] = await Promise.allSettled([
         select(),
-        measure("open-turn-history-response", () => this.#openHistoryOnlyResponse(
-          historyParams, params, { ...extra, historyContextDeferred: true }, { ...context, addressedFirstPaint: true },
-        )),
+        readFirstPage(),
       ]);
       if (selection.status === "rejected") throw selection.reason;
       if (response.status === "rejected") throw response.reason;

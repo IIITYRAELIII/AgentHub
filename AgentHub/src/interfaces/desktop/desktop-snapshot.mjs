@@ -1191,6 +1191,7 @@ export function createDesktopSnapshotFactory({
       exchangeRates: exchangeRates?.snapshot?.() ?? null,
       activeCount,
       server: serverSnapshot,
+      openTurnHistoryOnly: true,
       ...(protocol >= 4 ? { conversations: taskSnapshots } : { tasks: taskSnapshots }),
     };
     snapshotTiming.stateAssemblyMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;

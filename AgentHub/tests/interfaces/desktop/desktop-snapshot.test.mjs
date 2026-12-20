@@ -836,6 +836,7 @@ test("composed protocol 4 snapshots carry exact read identity before delta versi
   setup.entry.running = false;
   setup.state.lastMessage.terminalRevision = 2;
   const first = await setup.desktopSnapshot({ snapshotProtocol: 4, compactSnapshot: true });
+  assert.equal(first.openTurnHistoryOnly, true);
   const [task] = first.collectionDeltas.conversations.reset;
   assert.equal(task.latestFinal?.revision, 2);
   assert.equal(task.latestFinal?.turnId, "turn-previous");
@@ -852,6 +853,7 @@ test("composed protocol 4 snapshots carry exact read identity before delta versi
   assert.equal(setup.state.snapshotBuilds, builds);
   assert.equal(cursorReads, 1);
   const legacy = await setup.desktopSnapshot({ snapshotProtocol: 3 });
+  assert.equal(legacy.openTurnHistoryOnly, true);
   assert.deepEqual(task.latestFinal, legacy.tasks[0].latestFinal);
   assert.equal((await setup.markDesktopTaskRead({ final: { ...task.latestFinal, revision: 1 } })).marked, false);
   assert.equal((await setup.markDesktopTaskRead({ final: { ...task.latestFinal, threadId: "foreign" } })).marked, false);

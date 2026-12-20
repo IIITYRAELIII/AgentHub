@@ -4954,6 +4954,39 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
+async function readStreamSelectionTurn(identity, turnId, revision, signal) {
+  try {
+    const opened = await control("open-turn", {
+      ...identity, taskThreadId: identity.threadId, turnThreadId: identity.threadId,
+      turnId, answerRevision: revision, historyOnly: true,
+    }, { signal });
+    verifiedTaskHistory(opened.history, identity);
+    const turn = opened.focusedTurn;
+    if (turn?.provider === identity.provider && focusedTurnTaskThreadId(turn) === identity.threadId
+      && turn.turnThreadId === identity.threadId && turn.turnId === turnId
+      && (!revision || turn.terminalRevision === revision)) return opened;
+  } catch (error) {
+    if (!String(error.message).includes("Ход не найден в журнале")) throw error;
+  }
+  return null;
+}
+
+async function readStreamSelectionAnchor(identity, saved, signal) {
+  if (Number.isSafeInteger(saved.historyOrder)) {
+    const history = verifiedTaskHistory(await control("task-history", {
+      ...identity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20, refreshSource: false,
+    }, { signal }), identity);
+    return historyMessages(history).some(message => message.id === saved.anchor.id) ? { history } : null;
+  }
+  const opened = saved.turnId ? await readStreamSelectionTurn(identity, saved.turnId, undefined, signal) : null;
+  if (!opened) return null;
+  const focus = opened.history.focusedItem;
+  const canonical = focus?.id === saved.turnId && focus.provider === identity.provider && focus.threadId === identity.threadId;
+  const messages = canonical ? historyMessages({ ...opened.history, items: [focus] })
+    : focusedHistoryMessages(opened.focusedTurn);
+  return messages.some(message => message.id === saved.anchor.id) ? opened : null;
+}
+
 function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat }) {
   const identity = taskIdentity(id);
   const streamRoute = `#/chat/stream/${encodeURIComponent(id)}`;
@@ -4995,6 +5028,9 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
   const started = Number.isFinite(selectionStarted) ? selectionStarted : performance.now();
   const tracedIdentity = { ...identity, clientTraceId: traceId };
   const openHistory = () => control("open-task", taskOpenParams(tracedIdentity, { limit: 30 }));
+  const selectOnServer = (deferSnapshot = true) => control("select-task", taskOpenParams(tracedIdentity, {
+    ...(deferSnapshot && { deferSnapshot: true }),
+  }));
   let routeTraced = false;
   const traceSelectionRoute = () => {
     if (!selectionTraceId || routeTraced) return;
@@ -5009,11 +5045,15 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
   selectionTail = runNavigation(
     identity,
     async () => {
-      if (priority && (retained || readMarker.finalIdentity(priority) !== readMarker.finalIdentity(task?.latestFinal))
+      const readPriority = priority && (retained || readMarker.finalIdentity(priority) !== readMarker.finalIdentity(task?.latestFinal))
         && !(retained && displayedFinalAcknowledgement({
-        messages: displayedHistory(id), final: priority, selectedTaskId: id, taskId: id,
-      }))) return loadPriorityTurn(tracedIdentity, priority);
-      if (saved?.anchor.id && !saved.pinned && !displayedHistory(id).some(message => message.id === saved.anchor.id)) {
+          messages: displayedHistory(id), final: priority, selectedTaskId: id, taskId: id,
+        }));
+      const missingAnchor = saved?.anchor.id && !saved.pinned
+        && !displayedHistory(id).some(message => message.id === saved.anchor.id);
+      const independentFocus = lastSnapshot?.openTurnHistoryOnly === true && (readPriority || missingAnchor);
+      if (readPriority && !independentFocus) return loadPriorityTurn(tracedIdentity, priority);
+      if (missingAnchor && !independentFocus) {
         const fallback = unreadAnswerQueue(task)?.[0];
         if (!Number.isSafeInteger(saved.historyOrder)) {
           if (saved.turnId) {
@@ -5036,7 +5076,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
         }
         return Object.assign(opened, { aroundMessages });
       }
-      if (retained) {
+      if (retained && !independentFocus) {
         replaceSelectionRoute();
         agentHub.selectTask(id);
         syncHistoryPagination(id);
@@ -5052,15 +5092,21 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
         // Selection keeps its ordered mutation; the canonical, versioned
         // history refresh is independent of that mutation and the first paint.
         void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
-        const snapshot = await control("select-task", taskOpenParams(identity, {
-          clientTraceId: traceId, ...(!vscode && { deferSnapshot: true }),
-        }));
+        const snapshot = await selectOnServer(!vscode);
         return { retainedHistory: true, snapshot };
       }
       const generation = navigationIntents.capture();
       // A cold local page can paint and acknowledge its exact final while the
       // independently ordered selection is still waiting for persistence.
       const stillOpening = () => navigationIntents.current(generation) && sameIdentity(taskIdentity(id), identity);
+      const currentFocusFinal = () => {
+        if (!stillOpening()) return null;
+        const current = snapshotTask(lastSnapshot, id);
+        if (!current?.unread) return null;
+        const queue = unreadAnswerQueue(current);
+        if (queue) return queue[0] ?? null;
+        return !missingAnchor && current.priorityFinal === readyFinal(current) ? current.priorityFinal : null;
+      };
       const currentOpeningPriority = () => stillOpening() && selectedTaskId === id
         ? priorityOnOpen(snapshotTask(lastSnapshot, id)) : null;
       const focusPriority = answer => {
@@ -5079,42 +5125,81 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
         () => stillOpening() && selectedTaskId === id && !document.hidden
           && document.documentElement.dataset.view === "chat");
       const knownFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
-      const [selection, history] = await Promise.allSettled([
-        control("select-task", taskOpenParams(identity, { clientTraceId: traceId, deferSnapshot: true })),
-        control("task-history", { ...identity, limit: 30, coldHistory: true, clientTraceId: traceId,
-          ...(knownFinal && { knownFinal: { provider: knownFinal.provider, threadId: knownFinal.threadId,
-            turnId: knownFinal.turnId, revision: knownFinal.revision } }),
-        }, { signal: historyRead.controller.signal }).then((history) => {
-          verifiedTaskHistory(history, identity);
-          if (stillOpening()) {
-            const opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
-              responseSnapshotBaselines.get(history));
-            applyOpened(opened, { skipSnapshot: true, settleHistory: false });
-            if (priority && historyPageByTask.has(id)) focusPriority(priority);
-            const paintedPage = historyPageByTask.get(id);
-            commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
-              { ...identity, clientAssetRevision: "hub517.history.1", trigger: "cold-page",
-                count: historyWindowByTask.get(id)?.length ?? 0 }, null,
-              () => stillOpening() && selectedTaskId === id
-                && historyPageByTask.get(id) === paintedPage && paintedPage?.version === history.version
-                && !document.hidden && document.documentElement.dataset.view === "chat");
-            const settle = () => {
-              if (historyPageByTask.get(id) !== paintedPage || paintedPage?.version !== history.version) return;
-              // Automatic older-page loading must not start during the first
-              // paint just because the initial viewport is underfilled.
-              if (paintedPage.loading) {
-                paintedPage.loading = false;
-                syncHistoryPagination(id);
-              }
-              if (stillOpening() && selectedTaskId === id) {
-                void settleOpenedTaskHistory(id, identity, { preserveScroll: true, traceId });
-              }
-            };
-            if (document.hidden) settle();
-            else window.requestAnimationFrame(() => window.requestAnimationFrame(settle));
+      const signal = historyRead.controller.signal;
+      const readLatest = () => control("task-history", {
+        ...tracedIdentity, limit: 30, coldHistory: true,
+        ...(knownFinal && { knownFinal: { provider: knownFinal.provider, threadId: knownFinal.threadId,
+          turnId: knownFinal.turnId, revision: knownFinal.revision } }),
+      }, { signal });
+      const readFirstPage = async () => {
+        let opened = independentFocus && missingAnchor ? await readStreamSelectionAnchor(tracedIdentity, saved, signal) : null;
+        const restore = opened ? saved : null;
+        let final = null;
+        if (independentFocus && !opened) {
+          // A replacement revision is a new read target under the same click.
+          // Keep the original selection and follow only a changed unread target.
+          let target = currentFocusFinal();
+          while (target) {
+            const result = await readStreamSelectionTurn(tracedIdentity, target.turnId, target.revision, signal);
+            const current = currentFocusFinal();
+            if (readMarker.finalIdentity(current) === readMarker.finalIdentity(target)) {
+              opened = result;
+              final = result ? target : null;
+              break;
+            }
+            target = current;
           }
-          return history;
-        }).finally(() => {
+        }
+        if (!opened) {
+          signal.throwIfAborted();
+          if (!stillOpening()) return null;
+          const history = await readLatest();
+          opened = bindSnapshotBaseline(commandTrace.associate({ history, snapshot: null }, traceId),
+            responseSnapshotBaselines.get(history));
+        }
+        const history = verifiedTaskHistory(opened.history, identity);
+        if (stillOpening()) {
+          const options = { skipSnapshot: true, settleHistory: false };
+          if (opened.focusedTurn) presentOpenedTurn(opened, final, options);
+          else applyOpened(opened, options);
+          if (restore) agentHub.restoreChatPosition(restore);
+          const localPriority = independentFocus ? currentFocusFinal() : priority;
+          if (!final && !restore && localPriority && historyPageByTask.has(id)) focusPriority(localPriority);
+          const paintedPage = historyPageByTask.get(id);
+          const firstPageVisible = () => {
+            if (final) return agentHub.hasVisibleAnswer(final);
+            if (restore) {
+              const card = document.querySelector(`[data-chat-log] [data-message-id="${CSS.escape(restore.anchor.id)}"]`);
+              const viewport = card?.closest("[data-chat-scroll]");
+              return Boolean(viewport && liveContentIntersectsViewport(card, viewport));
+            }
+            return historyPageByTask.get(id) === paintedPage && paintedPage?.version === history.version;
+          };
+          commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
+            { ...identity, clientAssetRevision, trigger: restore ? "saved-anchor" : final ? "unread-final" : "cold-page",
+              count: displayedHistory(id).length }, null,
+            () => stillOpening() && selectedTaskId === id
+              && !document.hidden && document.documentElement.dataset.view === "chat" && firstPageVisible());
+          const settle = () => {
+            if (historyPageByTask.get(id) !== paintedPage || paintedPage?.version !== history.version) return;
+            // Automatic older-page loading must not start during the first
+            // paint just because the initial viewport is underfilled.
+            if (paintedPage.loading) {
+              paintedPage.loading = false;
+              syncHistoryPagination(id);
+            }
+            if (stillOpening() && selectedTaskId === id) {
+              void settleOpenedTaskHistory(id, identity, { preserveScroll: true, traceId });
+            }
+          };
+          if (document.hidden) settle();
+          else window.requestAnimationFrame(() => window.requestAnimationFrame(settle));
+        }
+        return history;
+      };
+      const [selection, history] = await Promise.allSettled([
+        selectOnServer(),
+        readFirstPage().finally(() => {
           if (coldSelectionRead !== historyRead) return;
           coldSelectionRead = null;
           syncHistoryPagination(id);
@@ -5122,6 +5207,9 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       ]);
       if (history.status === "rejected") throw history.reason;
       if (selection.status === "rejected") throw selection.reason;
+      if (independentFocus) return {
+        retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value,
+      };
       let selectionStateHandled = false;
       if (!priority && stillOpening() && selectedTaskId === id) {
         // A final can arrive while ordered selection is pending. Read the
@@ -5148,6 +5236,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       return { retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value, selectionStateHandled };
     },
     (result) => {
+      if (!sameIdentity(taskIdentity(id), identity)) return;
       const traceAsyncOpen = selectionTraceId && !routeTraced && result.history;
       const previousPage = traceAsyncOpen ? historyPageByTask.get(id) : null;
       if (result.retainedHistory) {
@@ -9003,10 +9092,10 @@ async function loadAddressedTurn(params) {
   }
 }
 
-function presentOpenedTurn(opened, priorityFinal = null) {
+function presentOpenedTurn(opened, priorityFinal = null, options) {
   if (opened.missingTurn) {
     agentHub.showSelectedTask();
-    applyOpened(opened);
+    applyOpened(opened, options);
     agentHub.pinChatToBottom();
     return;
   }
@@ -9015,7 +9104,7 @@ function presentOpenedTurn(opened, priorityFinal = null) {
   agentHub.showSelectedTask();
   const exactNavigation = { streamId: opened.history.streamId, turnId: turn.turnId,
     turnTarget, ...(priorityFinal ? { priorityFinal } : {}) };
-  applyOpened(opened, { exactNavigation });
+  applyOpened(opened, { ...options, exactNavigation });
   return exactNavigation;
 }
 

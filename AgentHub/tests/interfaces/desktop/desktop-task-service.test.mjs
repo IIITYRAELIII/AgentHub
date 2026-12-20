@@ -747,6 +747,31 @@ test("addressed first paint reads one page while activating the exact binding wi
   assert.ok(stages.includes("open-turn-history-response"));
 });
 
+test("independent turn history uses the exact committed revision without selecting a Stream", async () => {
+  const { service } = fixture();
+  service.dispatchCommand = () => assert.fail("history must not submit a selection");
+  service.snapshot = () => assert.fail("history must not build a snapshot");
+  service.refreshCatalog = () => assert.fail("known binding needs no catalog refresh");
+  service.committedAnswer = async identity => {
+    assert.deepEqual(identity, { provider: "codex", threadId: "thread-1", turnId: "turn-1" });
+    return { ...identity, terminalRevision: 2, text: "Committed answer", status: "completed",
+      updatedAt: "2026-12-01T09:00:00.000Z" };
+  };
+  service.taskHistory = async (params, context) => {
+    assert.equal(params.streamId, "stream-1");
+    assert.equal(params.focusTurnId, "turn-1");
+    assert.equal(params.limit, 1);
+    assert.equal(params.refreshSource, false);
+    assert.equal(context.addressedFirstPaint, true);
+    return { provider: "codex", threadId: "thread-1", streamId: "stream-1", items: [] };
+  };
+  const result = await service.openTurn({ streamId: "stream-1", turnId: "turn-1", answerRevision: 2, historyOnly: true });
+  assert.equal(result.focusedTurn.answer, "Committed answer");
+  assert.equal(result.focusedTurn.terminalRevision, 2);
+  assert.equal(result.snapshot, null);
+  assert.equal(result.historyContextDeferred, true);
+});
+
 test("Desktop turn deep link resolves a historical Thread after Stream rebirth", async () => {
   const { service, calls } = fixture();
   const current = {
