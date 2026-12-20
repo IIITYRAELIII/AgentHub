@@ -377,13 +377,15 @@ export class ProviderTurnTerminalStore {
   #mutations;
   #mutationTimeoutMs;
   #configured = false;
+  #readOnly;
   #legacyCitationReads = new Map();
 
-  constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin }) {
+  constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin, readOnly = false }) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("ProviderTurnTerminalStore dataDir is required");
     this.#dataDir = dataDir;
-    this.#mutations = runtimeDatabaseMutations(this.#dataDir);
+    this.#readOnly = readOnly;
+    if (!readOnly) this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#mutationTimeoutMs = Math.max(1, Number(mutationTimeoutMs) || 5_000);
   }
 
@@ -410,9 +412,44 @@ export class ProviderTurnTerminalStore {
 
   async #read(operation) {
     // At cold start this instance may still own a legacy schema migration.
-    if (!this.#configured) await this.#enqueue(() => this.#database().close());
+    if (!this.#configured && !this.#readOnly) await this.#enqueue(() => this.#database().close());
     const database = openRuntimeDatabase(this.#dataDir, { readOnly: true });
     try { return operation(database); } finally { database.close(); }
+  }
+
+  static readRecoveryPage({ dataDir, operation, options }) {
+    const store = new ProviderTurnTerminalStore({ dataDir, readOnly: true });
+    switch (operation) {
+      case "startup-commands": return store.startupPendingCommands(options);
+      case "outbox": return store.pending(options);
+      case "projections": return store.pendingProjections(options);
+      default: throw new Error("Unknown terminal recovery read");
+    }
+  }
+
+  async #readRecoveryPage(operation, options, read, signal) {
+    if (this.#readOnly) return this.#read(read);
+    signal?.throwIfAborted();
+    if (!this.#configured) await this.#enqueue(() => this.#database().close());
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("./terminal-recovery-reader-worker.mjs", import.meta.url), {
+        workerData: { dataDir: this.#dataDir, operation, options },
+      });
+      const abort = () => { void worker.terminate(); };
+      let reply, failure;
+      signal?.addEventListener("abort", abort, { once: true });
+      worker.once("message", value => { reply = value; });
+      worker.once("error", error => { failure = error; });
+      worker.once("exit", code => {
+        signal?.removeEventListener("abort", abort);
+        if (signal?.aborted) reject(signal.reason);
+        else if (failure || code !== 0 || !reply) reject(failure ?? new Error(`Terminal recovery reader exited (${code})`));
+        else if (reply.error) reject(Object.assign(new Error(reply.error.message), { code: reply.error.code }));
+        else resolve(reply.page);
+      });
+      if (signal?.aborted) abort();
+    });
   }
 
   async backfillReadyAnswerTitles({ signal } = {}) {
@@ -1099,8 +1136,8 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  startupPendingCommands({ after = null } = {}) {
-    return this.#read(database => {
+  startupPendingCommands({ after = null, signal } = {}) {
+    return this.#readRecoveryPage("startup-commands", { after }, database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS} FROM provider_turn_terminal_outbox AS outbox
         JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
@@ -1109,7 +1146,7 @@ export class ProviderTurnTerminalStore {
         ORDER BY provider, thread_id, turn_id, terminal_revision
         LIMIT 100
       `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
-    });
+    }, signal);
   }
 
   nextAttachmentRecoveries() {
@@ -1139,10 +1176,10 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  pending({ limit = 100, channel = null } = {}) {
+  pending({ limit = 100, channel = null, signal } = {}) {
     const filter = channel === "telegram" ? "telegram_state IN ('intent', 'uncertain')"
         : "state = 'pending' OR command_state = 'intent' OR telegram_state IN ('intent', 'uncertain')";
-    return this.#read(database => {
+    return this.#readRecoveryPage("outbox", { limit, channel }, database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS}
         FROM provider_turn_terminal_outbox AS outbox
@@ -1151,11 +1188,11 @@ export class ProviderTurnTerminalStore {
         ORDER BY created_at, provider, thread_id, turn_id, terminal_revision
         LIMIT ?
       `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
-    });
+    }, signal);
   }
 
-  pendingProjections({ limit = 100, ...retry } = {}) {
-    return this.#read(database => {
+  pendingProjections({ limit = 100, signal, ...retry } = {}) {
+    return this.#readRecoveryPage("projections", { limit, ...retry }, database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS}
         FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
@@ -1165,7 +1202,7 @@ export class ProviderTurnTerminalStore {
         LIMIT ?
       `).all(projectionRetryParameters(retry),
         Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
-    });
+    }, signal);
   }
 
   recoverProjecting() {
