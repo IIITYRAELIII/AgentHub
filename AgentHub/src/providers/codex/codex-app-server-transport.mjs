@@ -278,7 +278,6 @@ export class CodexAppServerTransport {
     }
 
     this.child = child;
-    this.childObservedAtMs = Date.now();
     this.generation += 1;
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (data) => this.onStderr(String(data).trimEnd()));
@@ -287,6 +286,7 @@ export class CodexAppServerTransport {
     };
     child.on("error", (error) => reportExit(null, null, error));
     child.stdin.on("error", (error) => reportExit(null, null, error));
+    this.childObservedAtMs = Date.now();
     if (this.createInterfaceImpl) {
       // Explicit synchronous reader injection for scheduler tests.
       child.on("exit", reportExit);
