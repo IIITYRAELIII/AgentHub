@@ -37,12 +37,6 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile, 
   }
 
   return {
-    start() {
-      if (closed || worker) return;
-      worker = open();
-      worker.unref();
-    },
-
     assertOpen() {
       if (closed) throw new Error("Ready answer reader is closed");
     },
