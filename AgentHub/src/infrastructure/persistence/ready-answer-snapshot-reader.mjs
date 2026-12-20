@@ -37,6 +37,10 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }
   }
 
   return {
+    assertOpen() {
+      if (closed) throw new Error("Ready answer reader is closed");
+    },
+
     read({ accountId, sources, key }) {
       if (closed) return Promise.reject(new Error("Ready answer reader is closed"));
       if (inFlight.has(key)) return inFlight.get(key);

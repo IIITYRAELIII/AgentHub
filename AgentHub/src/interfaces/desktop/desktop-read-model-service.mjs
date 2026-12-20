@@ -60,7 +60,8 @@ export class DesktopReadModelService {
     const accountId = this.accountId(context);
     let revision;
     const answerReader = this.readStateStore.snapshotAnswerReader;
-    return this.snapshotImpl({
+    answerReader?.assertOpen();
+    const result = await this.snapshotImpl({
       ...(params ?? {}),
       // Read state belongs to the authenticated/local Hub account. Request
       // parameters cannot switch the account whose unread markers are read.
@@ -75,6 +76,8 @@ export class DesktopReadModelService {
         },
       }),
     }, context);
+    answerReader?.assertOpen();
+    return result;
   }
 
   latestFinal(entry, lastMessage = this.lastTaskMessage(entry)) {
@@ -139,6 +142,7 @@ export class DesktopReadModelService {
       sources: work.map(entry => entry.source),
       key: JSON.stringify([accountId, revision, work.map(entry => entry.key ?? entry.source)]),
     });
+    reader.assertOpen();
     const currentRevision = this.readStateStore.projectionRevision;
     this.#resetAnswerCache(currentRevision);
     const answers = new Map();
@@ -151,6 +155,7 @@ export class DesktopReadModelService {
   }
 
   async #projectSnapshotTasks(tasks, accountId, reader) {
+    reader.assertOpen();
     const revision = this.readStateStore.projectionRevision;
     this.#resetAnswerCache(revision);
     const entries = tasks.map(task => {
