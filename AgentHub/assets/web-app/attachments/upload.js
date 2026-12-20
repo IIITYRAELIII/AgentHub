@@ -136,21 +136,30 @@
               return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
             }, attemptIdentity);
             signal?.throwIfAborted();
+            const isReady = value => value?.uploadId === attemptId && value.protocol === PROTOCOL
+              && value.status === "ready" && value.sha256 === sha256 && Boolean(value.path);
             const value = await json(`${path}&single=1&attemptedAt=${file.uploadAttemptedAt}`, {
               method: "POST", signal, body: file.blob,
               headers: { "Content-Type": file.type, "X-Agent-Hub-File-Name": encodeURIComponent(file.name),
                 "X-Agent-Hub-Chunk-Sha256": sha256 },
-            }, "single", attemptIdentity).catch(error => {
+            }, "single", attemptIdentity).catch(async error => {
               // An open tab may outlive a rollback to the older single-part cap.
               // Only a definite refusal invalidates negotiation for explicit retry.
               if (file.size > CHUNK_BYTES && error.attachmentUploadStatus === 413 && limits === policy) {
                 limits = undefined;
               }
+              if (error?.name === "TimeoutError") {
+                // A timed-out POST may have committed. Read its exact receipt before pausing.
+                signal?.throwIfAborted();
+                const status = await json(path, { method: "GET", signal }, "status", attemptIdentity)
+                  .catch(() => null);
+                signal?.throwIfAborted();
+                if (isReady(status)) return status;
+              }
               throw error;
             });
             signal?.throwIfAborted();
-            if (value.uploadId !== attemptId || value.protocol !== PROTOCOL || value.status !== "ready"
-              || value.sha256 !== sha256 || !value.path) throw new Error("Загрузка файла не подтверждена");
+            if (!isReady(value)) throw new Error("Загрузка файла не подтверждена");
             progress(file.size, file.size);
             return value.path;
           }

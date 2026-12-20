@@ -24,6 +24,8 @@ test("current-or-queue routing preserves exact idle optimism without treating un
   assert.equal(lifecycle.optimisticSubmissionUsesQueue({ followUpMode: "steer" }), true);
   assert.equal(lifecycle.optimisticSubmissionUsesQueue({ followUpMode: "steer" }, { knownIdle: false }), true);
   assert.equal(lifecycle.optimisticSubmissionUsesQueue({ followUpMode: "queue", deferWhileRunning: true }, { knownIdle: true }), true);
+  assert.equal(lifecycle.optimisticSubmissionUsesQueue({ followUpMode: "queue" }, { knownIdle: true }), false);
+  assert.equal(lifecycle.optimisticSubmissionUsesQueue({ followUpMode: "queue" }, { knownBusy: true }), true);
 });
 
 test("immediate durable ACK uses the accepted label while explicit queued intent stays queued", () => {
@@ -242,7 +244,9 @@ for (const explicitSteer of [false, true]) test(`preparing admission preserves $
     } else await submit(page, { text: "second queued" });
     await page.waitForFunction(() => Boolean(window.__secondPreparingSend));
     const params = await page.evaluate(() => window.__secondPreparingSend.params);
-    assert.equal(params.clientProjectionIntent, explicitSteer ? "queue" : "conversation");
+    assert.equal(params.clientProjectionIntent, "queue");
+    await page.locator(".queue-item", { hasText: "second queued" }).waitFor({ state: "visible" });
+    assert.equal(await page.locator("article.msg", { hasText: "second queued" }).count(), 0);
     assert.equal(params.followUpMode, explicitSteer ? "steer" : "queue");
     const failed = structuredClone(initial);
     failed.version = "provider-rejected";

@@ -8,7 +8,7 @@ import path from "node:path";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 
-async function fixture() {
+async function fixture({ single = false } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "hub-receipt-body-"));
   const secret = "q".repeat(43);
   const server = new MiniAppServer({ host: "127.0.0.1", port: 0, attachmentDirectory: root, localAccessSecret: secret,
@@ -18,19 +18,26 @@ async function fixture() {
     await readFile(new URL(`../../assets/web-app/attachments/${name}`, import.meta.url), "utf8"), context);
   const address = await server.start(), token = createLocalWebviewSession(secret).token;
   const calls = [], traceFailures = [];
-  let fault = null;
+  const faults = new Map();
   const uploader = context.AgentHubAttachmentUpload.create({ request: async (pathname, init) => {
     const u = new URL(pathname, address.url);
     const action = init.method === "GET" ? u.searchParams.has("id") ? "status" : "capabilities"
-      : init.method === "PUT" ? "chunk" : u.searchParams.has("complete") ? "complete" : "begin";
-    calls.push({ action, id: u.searchParams.get("id"), beginId: action === "begin" ? JSON.parse(init.body).uploadId : null });
+      : init.method === "PUT" ? "chunk" : u.searchParams.has("complete") ? "complete"
+        : u.searchParams.has("single") ? "single" : "begin";
+    calls.push({ action, id: u.searchParams.get("id"),
+      attemptId: init.traceAttemptId, requestId: init.traceRequestId,
+      beginId: action === "begin" ? JSON.parse(init.body).uploadId : null });
     const response = await fetch(u, { ...init, headers: { ...init.headers, Authorization: `webview ${token}` } });
-    if (action === "capabilities") {
+    if (action === "capabilities" && !single) {
       return Response.json({ ...await response.json(), supportsSingleRequest: false });
     }
-    if (!fault || fault.action !== action) return response;
-    const selected = fault; fault = null;
+    const selected = faults.get(action);
+    if (!selected) return response;
+    faults.delete(action);
     const receipt = await response.json();
+    if (selected.kind === "timeout") throw new DOMException("synthetic transport deadline", "TimeoutError");
+    if (selected.kind === "uploading") return Response.json({ ...receipt, status: "uploading" });
+    if (selected.kind === "foreign-digest") return Response.json({ ...receipt, sha256: "0".repeat(64) });
     if (selected.kind === "foreign-id") return Response.json({ ...receipt, uploadId: webcrypto.randomUUID() });
     if (selected.kind === "foreign-protocol") return Response.json({ ...receipt, protocol: "foreign-protocol" });
     if (selected.kind === "generic-404") return new Response("{", { status: 404 });
@@ -46,8 +53,34 @@ async function fixture() {
   const file = await context.AgentHubComposerFiles.prepare(new Blob([bytes]),
     { name: "harmless.bin", type: "application/octet-stream", size: bytes.length });
   return { root, server, context, uploader, calls, traceFailures, bytes, file,
-    fail(action, kind = "lost-body") { fault = { action, kind }; },
+    fail(action, kind = "lost-body") { faults.set(action, { kind }); },
     async close() { await server.close(); assert.equal(path.dirname(root), tmpdir()); await rm(root, { recursive: true, force: true }); } };
+}
+
+for (const statusFault of [null, "uploading", "foreign-digest"]) {
+  test(`single POST timeout reads the original receipt once (${statusFault ?? "ready"})`, async t => {
+    const f = await fixture({ single: true });
+    t.after(() => f.close());
+    const uploadId = f.file.uploadId;
+    const traceRequestId = webcrypto.randomUUID();
+    f.fail("single", "timeout");
+    if (statusFault) f.fail("status", statusFault);
+    const upload = f.uploader.upload(f.file, { traceRequestId });
+    if (statusFault) await assert.rejects(upload, { name: "TimeoutError" });
+    else assert.deepEqual(await readFile(await upload), f.bytes);
+
+    assert.equal(f.file.uploadAttemptId, uploadId);
+    assert.deepEqual(f.calls.map(call => call.action), ["capabilities", "single", "status"]);
+    for (const call of f.calls.slice(1)) {
+      assert.equal(call.id, uploadId);
+      assert.equal(call.attemptId, uploadId);
+      assert.equal(call.requestId, traceRequestId);
+    }
+    if (statusFault) {
+      assert.deepEqual(await readFile(await f.uploader.upload(f.file, { traceRequestId })), f.bytes);
+      assert.deepEqual(f.calls.map(call => call.action), ["capabilities", "single", "status", "status"]);
+    }
+  });
 }
 
 for (const action of ["begin", "status", "complete"]) {
