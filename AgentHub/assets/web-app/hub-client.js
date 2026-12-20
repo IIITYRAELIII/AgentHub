@@ -5809,8 +5809,10 @@ function sendUserMessage(request, frozenParams = null) {
   ));
   const steersOptimistically = request.followUpMode === "steer" && !queuesOptimistically
     && snapshotTask?.running === true;
+  const knownBusy = snapshotTask?.running === true || snapshotTask?.canStop === true;
   const usesQueueOptimistically = optimisticSubmissionUsesQueue(request, {
-    knownIdle: snapshotTask?.running === false && snapshotTask?.canStop !== true,
+    knownIdle: snapshotTask?.running === false && !knownBusy,
+    knownBusy,
   });
   const clientProjectionIntent = usesQueueOptimistically ? "queue" : "conversation";
   const visibleText = String(request.text ?? "").trim()
@@ -5847,8 +5849,9 @@ function sendUserMessage(request, frozenParams = null) {
     optimisticDeferredClientUserMessageIds.add(request.requestId);
     deferredClientUserMessageIds.add(request.requestId);
   }
-  const queueOnlyUpload = usesQueueOptimistically && requestAttachments.length > 0 && !previousAttempt;
-  renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically, conversation: !queueOnlyUpload });
+  const queueOnlyUpload = usesQueueOptimistically && requestAttachments.length > 0;
+  renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically,
+    conversation: !queueOnlyUpload || previousAttempt?.clientProjectionIntent === "conversation" });
   if (queueOnlyUpload) {
     const showing = () => selectedTaskId === request.taskId && document.documentElement.dataset.view === "chat";
     if (showing()) commandTrace.afterPaint("ui-render", "message-upload-queue-paint",

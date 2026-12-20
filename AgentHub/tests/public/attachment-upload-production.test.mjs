@@ -229,6 +229,70 @@ test("upload hides header actions only while active and keeps the separate queue
   }
 });
 
+for (const preparing of [true, false]) {
+  test(`ordinary upload stays in the queue while the prior turn is ${preparing ? "preparing" : "active"}`,
+    { timeout: 25_000 }, async t => {
+      const browser = await launchBrowser();
+      t.after(() => browser.close());
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      page.setDefaultTimeout(6000);
+      const current = snapshot();
+      const turnId = preparing ? null : "prior-turn";
+      Object.assign(current.tasks[0], { running: true, run: {
+        id: "prior-run", turnId, clientUserMessageId: "prior-input",
+        operationKind: "user-turn", projectionState: "active",
+        providerStart: { state: preparing ? "requesting" : "accepted-awaiting-first-event",
+          turnId, clientUserMessageId: "prior-input" },
+      } });
+      await openFixture(page, { fixtureSnapshot: current, chunkedUpload: true });
+      const firstPart = Promise.withResolvers();
+      const releaseFirstPart = Promise.withResolvers();
+      let held = false;
+      await page.route("**/api/attachment-upload?*", async route => {
+        if (route.request().method() === "PUT" && !held) {
+          held = true;
+          firstPart.resolve();
+          await releaseFirstPart.promise;
+        }
+        await route.fallback();
+      });
+      try {
+        await page.evaluate(() => localStorage.setItem("fixture:upload-mode", "fail-once"));
+        const text = "Keep this upload in the queue";
+        await attach(page, 4096);
+        await page.locator("[data-composer-input]").fill(text);
+        const uploadId = (await persisted(page))[0].attachments[0].uploadId;
+        await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
+        await firstPart.promise;
+        const row = page.locator("[data-queue] .queue-item", { hasText: text });
+        const conversation = page.locator("article.msg", { hasText: text });
+        await row.locator("[data-upload-cancel]").waitFor({ state: "visible" });
+        assert.equal(await conversation.count(), 0);
+        const preparationId = (await row.getAttribute("data-queue-id")).slice("local:".length);
+        assert.equal((await bridgeCalls(page, "send-message")).length, 0);
+
+        releaseFirstPart.resolve();
+        const resume = row.locator("[data-upload-resume]");
+        await resume.waitFor({ state: "visible" });
+        assert.equal(await conversation.count(), 0);
+        await resume.click();
+        await page.waitForFunction(() => JSON.parse(localStorage.getItem("fixture:bridge-log") ?? "[]")
+          .some(entry => entry.action === "send-message"));
+        const sends = await bridgeCalls(page, "send-message");
+        assert.equal(sends.length, 1);
+        assert.equal(sends[0].params.clientProjectionIntent, "queue");
+        assert.equal(sends[0].params.followUpMode, "queue");
+        assert.equal(sends[0].params.clientUserMessageId, preparationId);
+        assert.equal(await conversation.count(), 0);
+        const uploads = await page.evaluate(() => JSON.parse(localStorage.getItem("fixture:upload-log") ?? "[]"));
+        assert.ok(uploads.some(entry => entry.method === "GET" && entry.id === uploadId));
+        assert.ok(uploads.every(entry => !entry.id || entry.id === uploadId));
+      } finally {
+        releaseFirstPart.resolve();
+      }
+    });
+}
+
 test("production Blob draft reload resumes explicit upload and retains the exact rejected message identity", { timeout: 25_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });

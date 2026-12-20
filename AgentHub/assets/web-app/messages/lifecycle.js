@@ -1516,8 +1516,9 @@ function deferredInputConversationProjection(deferredInput, messageReceipts = []
   };
 }
 
-function optimisticSubmissionUsesQueue({ followUpMode = "", deferWhileRunning = false } = {}, { knownIdle = false } = {}) {
-  return (!knownIdle && String(followUpMode ?? "").trim() === "steer") || deferWhileRunning === true;
+function optimisticSubmissionUsesQueue({ followUpMode = "", deferWhileRunning = false } = {},
+  { knownIdle = false, knownBusy = false } = {}) {
+  return knownBusy || deferWhileRunning === true || (!knownIdle && String(followUpMode ?? "").trim() === "steer");
 }
 
 function messageAwaitsProviderAcceptance(message) {
