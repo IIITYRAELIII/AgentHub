@@ -1,6 +1,7 @@
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
 import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
 import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
+import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
@@ -104,12 +105,33 @@ export class TaskReadStateStore {
   #revision = 0;
   #mutations;
 
-  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin } = {}) {
+  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin, snapshotCatalogDatabaseFile } = {}) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("TaskReadStateStore dataDir is required");
     this.#dataDir = dataDir;
     this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#now = now;
+    this.snapshotAnswerReader = snapshotCatalogDatabaseFile
+      ? createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile: snapshotCatalogDatabaseFile })
+      : null;
+  }
+
+  static openSnapshotReadOnly(options) {
+    const store = new TaskReadStateStore(options);
+    store.#database = openRuntimeDatabase(options.dataDir, { readOnly: true });
+    return store;
+  }
+
+  withReadSnapshot(read) {
+    this.#database.exec("BEGIN");
+    try {
+      const result = read();
+      this.#database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   initialize() {
@@ -425,6 +447,7 @@ export class TaskReadStateStore {
   }
 
   async close() {
+    await this.snapshotAnswerReader?.close();
     await this.#mutations.idle();
     this.#database?.close();
     this.#database = null;

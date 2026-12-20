@@ -507,6 +507,12 @@ canonical recovery read. This eliminates unnecessary enumeration, not mandatory
 run persistence or its error/recovery fence. Original-command measurements must
 still distinguish snapshot encoding, worker/queue waits and durable writes; a
 file size or inclusive wall duration alone does not identify CPU or fsync cost.
+Desktop snapshot cache misses read and project their addressed ready answers
+on a read-only worker. The worker keeps one SQLite read snapshot for the
+account's cursor and exact terminal revisions. A held ready-answer read does
+not gate durable local intake or provider admission. The snapshot trace records
+the duration of answer projection in the worker beside the inclusive task
+projection phase. An outstanding read is retired with its runtime owner.
 
 Local submission, durable Hub acceptance, preparation/queueing and exact provider
 acceptance are distinct visible boundaries. Rendering a durable ACK does not

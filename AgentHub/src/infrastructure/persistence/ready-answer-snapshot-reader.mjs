@@ -1,0 +1,60 @@
+import { Worker } from "node:worker_threads";
+
+export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }) {
+  let worker = null;
+  let nextId = 0;
+  const requests = new Map();
+  const inFlight = new Map();
+
+  function open() {
+    const current = new Worker(new URL("./ready-answer-snapshot-worker.mjs", import.meta.url), {
+      workerData: { dataDir, catalogDatabaseFile },
+    });
+    let failure;
+    current.once("error", error => { failure = error; });
+    current.once("exit", () => {
+      if (worker !== current) return;
+      worker = null;
+      for (const request of requests.values()) {
+        request.reject(failure ?? new Error("Ready answer reader exited before replying"));
+      }
+      requests.clear();
+      inFlight.clear();
+    });
+    current.on("message", ({ id, result, error }) => {
+      const request = requests.get(id);
+      if (worker !== current || !request) return;
+      requests.delete(id);
+      inFlight.delete(request.key);
+      if (!requests.size) current.unref();
+      if (error) request.reject(Object.assign(new Error(error.message), { code: error.code }));
+      else request.resolve(result);
+    });
+    return current;
+  }
+
+  return {
+    read({ accountId, sources, key }) {
+      if (inFlight.has(key)) return inFlight.get(key);
+      worker ??= open();
+      worker.ref();
+      const id = ++nextId;
+      const request = { ...Promise.withResolvers(), key };
+      requests.set(id, request);
+      inFlight.set(key, request.promise);
+      try {
+        worker.postMessage({ id, accountId, sources });
+      } catch (error) {
+        requests.delete(id);
+        inFlight.delete(key);
+        if (!requests.size) worker.unref();
+        request.reject(error);
+      }
+      return request.promise;
+    },
+
+    async close() {
+      await worker?.terminate();
+    },
+  };
+}
