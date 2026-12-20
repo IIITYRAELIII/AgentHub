@@ -34,8 +34,8 @@ export function createDesktopSnapshotRevision({
       || hostState.restartRequest
       || contextCompactions.runningCount()
     ) return null;
-    const entries = taskCatalogService.entries;
-    if (entries.some((entry) => streamMaintenance.entry(entry))) return null;
+    if (streamMaintenance.activeCount?.() !== 0
+      && taskCatalogService.entries.some((entry) => streamMaintenance.entry(entry))) return null;
     return JSON.stringify({
       catalog: taskCatalogService.snapshotRevision,
       runs: taskRuns.revision,

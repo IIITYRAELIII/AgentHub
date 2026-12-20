@@ -258,7 +258,9 @@ export async function createProviderApplicationComposition({
     commandTrace: commandTraceService,
   });
 
+  let taskCatalogService;
   const completion = createRunCompletionComposition({
+    onTerminalCommitted: terminal => taskCatalogService?.applyCommittedTerminal(terminal),
     config, journalDatabaseFile,
     isBackgroundThread: identity => workspaceCatalogStore.backgroundVisibility?.().thread(identity) === true,
     lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id),
@@ -734,9 +736,11 @@ export async function createProviderApplicationComposition({
     resolveCodexTaskActivity,
     providerTurnTelemetryStore,
     terminalCommits: completion.terminalCommits,
+    readTerminalRevisions: identities => completion.terminalStore.catalogTerminalRevisions(identities),
     readCodexTerminalStatuses: (identity) => completion.terminalStore.readStatuses(identity),
     commandTrace: commandTraceService,
   });
+  taskCatalogService = providerCatalog.taskCatalogService;
   const providerStartup = ports.providerStartup.bind(createProviderStartupComposition({
     config,
     threadListLimit,

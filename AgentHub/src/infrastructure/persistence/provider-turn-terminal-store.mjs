@@ -8,7 +8,7 @@ import { committedAnswerReferences, configureReadyAnswers, configureTerminalRead
 import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
 import { readReadyAnswerRecoveryPage } from "./ready-answer-recovery-page.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
-import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
+import { mergeTerminalResponseAttachments, providerRunTerminalStatusSupported, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
@@ -444,6 +444,7 @@ export class ProviderTurnTerminalStore {
       case "startup-commands": return store.startupPendingCommands(options);
       case "outbox": return store.pending(options);
       case "projections": return store.pendingProjections(options);
+      case "catalog-terminals": return store.catalogTerminalRevisions(options);
       default: throw new Error("Unknown terminal recovery read");
     }
   }
@@ -942,6 +943,22 @@ export class ProviderTurnTerminalStore {
     }, `${key.provider}\0${key.threadId}\0${key.turnId}`);
     return commit().then((result) => result === COMPLETION_WRITER_REQUIRES_LOCK
       ? this.#withCompletionLock(key, () => commit(true)) : result);
+  }
+
+  catalogTerminalRevisions(identities) {
+    return this.#readRecoveryPage("catalog-terminals", identities, database => {
+      database.exec("BEGIN");
+      try {
+        const statement = database.prepare(`SELECT terminal_revision, status FROM provider_turn_terminals
+          WHERE provider=? AND thread_id=? AND turn_id=?`);
+        return identities.map(({ provider, threadId, turnId }) => {
+          const row = statement.get(provider, threadId, turnId);
+          return providerRunTerminalStatusSupported(row?.status) ? row.terminal_revision : null;
+        });
+      } finally {
+        database.exec("ROLLBACK");
+      }
+    });
   }
 
   readStatuses({ provider, threadId, turnIds }) {

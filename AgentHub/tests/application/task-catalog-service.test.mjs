@@ -181,3 +181,43 @@ test("invalidated catalog refresh cannot revert an acknowledged exact Thread ren
   assert.equal(catalog.entries, reference);
   assert.equal(catalog.entries.find(entry => same(entry, target)).title, "Desktop second exact");
 });
+
+test("catalog publication rereads a new identity if its terminal commit races the first lookup", async () => {
+  const entry = { provider: "codex", threadId: "thread", turnId: "old", activityUnknown: true };
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let reads = 0;
+  let durableRevision = null;
+  let build = entry;
+  const catalog = new TaskCatalogService({
+    build: () => [build],
+    readTerminalRevisions: async () => {
+      reads += 1;
+      const snapshot = durableRevision;
+      if (reads === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return [snapshot];
+    },
+  });
+  const pending = catalog.refresh();
+  await entered.promise;
+  durableRevision = 2;
+  catalog.applyCommittedTerminal({ ...entry, status: "aborted", terminalRevision: 2 });
+  release.resolve();
+  await pending;
+  assert.equal(catalog.entries[0].catalogTerminal.revision, 2);
+  assert.equal(catalog.entries[0].activityUnknown, false);
+  assert.equal(reads, 2);
+  await catalog.refresh({ force: true });
+  assert.equal(reads, 2, "repeat catalog build reuses exact terminal evidence");
+
+  durableRevision = null;
+  build = { ...entry, turnId: "new" };
+  await catalog.refresh({ force: true });
+  const revision = catalog.snapshotRevision;
+  catalog.applyCommittedTerminal({ ...entry, status: "aborted", terminalRevision: 3 });
+  assert.equal(catalog.snapshotRevision, revision);
+  assert.equal(catalog.entries[0].activityUnknown, true);
+});

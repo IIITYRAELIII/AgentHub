@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 const DEFAULT_CACHE_LIMIT = 4;
 
@@ -6,6 +7,7 @@ export function createSnapshotCollectionDelta({
   keyOf,
   cacheLimit = DEFAULT_CACHE_LIMIT,
   serialize = JSON.stringify,
+  reuseItems = false,
 }) {
   if (typeof keyOf !== "function") throw new TypeError("Snapshot collection keyOf is required");
   if (typeof serialize !== "function") throw new TypeError("Snapshot collection serializer must be a function");
@@ -13,7 +15,10 @@ export function createSnapshotCollectionDelta({
   const sourceSnapshots = new Map();
   const limit = Math.max(2, Number(cacheLimit) || DEFAULT_CACHE_LIMIT);
 
-  function collect(items) {
+  let lastCollected = null;
+
+  function collect(items, timing) {
+    if (reuseItems) return collectReusable(items, timing);
     const hash = createHash("sha256");
     const keyed = new Map();
     const order = [];
@@ -36,6 +41,41 @@ export function createSnapshotCollectionDelta({
     };
   }
 
+  // The fingerprint is part of the existing snapshot history. The retained
+  // value is owned by this collection, so later mutations cannot hide a delta.
+  function collectReusable(items, timing) {
+    const order = [];
+    const keyed = new Map();
+    const values = new Map();
+    let itemSerializations = 0;
+    let sameOrder = items.length === lastCollected?.order.length;
+    for (const [index, item] of items.entries()) {
+      const key = String(keyOf(item) ?? "").trim();
+      if (!key) throw new Error("Snapshot collection item has no stable key");
+      if (keyed.has(key)) throw new Error(`Snapshot collection contains duplicate key: ${key}`);
+      order.push(key);
+      sameOrder &&= key === lastCollected.order[index];
+      const retained = lastCollected?.values.get(key);
+      if (retained !== undefined && isDeepStrictEqual(retained, item)) {
+        values.set(key, retained);
+        keyed.set(key, lastCollected.keyed.get(key));
+        continue;
+      }
+      itemSerializations += 1;
+      keyed.set(key, createHash("sha256").update(serialize(item)).digest("base64url"));
+      values.set(key, structuredClone(item));
+    }
+    if (timing) {
+      timing.conversationItems = items.length;
+      timing.conversationSerializations = itemSerializations;
+    }
+    if (sameOrder && !itemSerializations) return lastCollected;
+    const hash = createHash("sha256");
+    for (const key of order) hash.update(keyed.get(key));
+    lastCollected = { keyed, order, values, version: hash.digest("base64url").slice(0, 22) };
+    return lastCollected;
+  }
+
   function remember(version, keyed, order) {
     snapshots.delete(version);
     snapshots.set(version, { keyed, order });
@@ -50,13 +90,13 @@ export function createSnapshotCollectionDelta({
     return current;
   }
 
-  return function project(items, knownVersion = "", { sourceVersion = "" } = {}) {
+  return function project(items, knownVersion = "", { sourceVersion = "", timing } = {}) {
     const values = Array.isArray(items) ? items : [];
     const exactSourceVersion = String(sourceVersion ?? "");
     const current = exactSourceVersion
       ? sourceSnapshots.get(exactSourceVersion)
-        ?? rememberSource(exactSourceVersion, collect(values))
-      : collect(values);
+        ?? rememberSource(exactSourceVersion, collect(values, timing))
+      : collect(values, timing);
     const { version } = current;
     const previous = snapshots.get(String(knownVersion ?? ""));
     remember(version, current.keyed, current.order);

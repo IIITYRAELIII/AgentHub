@@ -69,11 +69,6 @@ export class DesktopReadModelService {
       // Apply canonical read/run state before collection hashes are calculated.
       ...(answerReader ? {
         projectTasks: tasks => this.#projectSnapshotTasks(tasks, accountId, answerReader),
-        readCatalogTerminals: async terminals => {
-          answerReader.assertOpen?.();
-          const key = JSON.stringify(["catalog-terminals", this.readStateStore.projectionRevision, terminals]);
-          return answerReader.read({ terminals, key });
-        },
       } : {
         projectTask: task => {
           revision ??= this.readStateStore.projectionRevision;

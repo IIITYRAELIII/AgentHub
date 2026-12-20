@@ -311,6 +311,7 @@ export function createDesktopControlRouter({
         for (const key of [
           "revisionBeforeMs", "boardReadMs", "boardWorkerMs", "taskProjectionMs", "answerWorkerMs", "telemetryMs", "serverStateMs",
           "messageReceiptProjectionMs", "stateAssemblyMs", "versioningMs", "revisionAfterMs",
+          "catalogTerminalReads", "conversationItems", "conversationSerializations",
         ]) {
           const value = snapshotTiming[key];
           if (Number.isFinite(value) && value >= 0) phases[key] = value;

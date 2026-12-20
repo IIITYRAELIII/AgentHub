@@ -41,7 +41,7 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile, 
       if (closed) throw new Error("Ready answer reader is closed");
     },
 
-    read({ accountId, sources, key, recoveryPage, terminals }) {
+    read({ accountId, sources, key, recoveryPage }) {
       if (closed) return Promise.reject(new Error("Ready answer reader is closed"));
       if (inFlight.has(key)) return inFlight.get(key);
       worker ??= open();
@@ -51,7 +51,7 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile, 
       requests.set(id, request);
       inFlight.set(key, request.promise);
       try {
-        worker.postMessage({ id, accountId, sources, recoveryPage, terminals });
+        worker.postMessage({ id, accountId, sources, recoveryPage });
       } catch (error) {
         requests.delete(id);
         inFlight.delete(key);

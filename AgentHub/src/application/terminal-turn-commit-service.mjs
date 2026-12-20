@@ -186,7 +186,7 @@ function historySnapshot(run, completion) {
 
 export class TerminalTurnCommitService {
   constructor({ store, messageCommands = null, commandTrace = null, readTerminalTelemetry = null,
-    isBackgroundThread = () => false, logger = console }) {
+    isBackgroundThread = () => false, onTerminalCommitted = () => {}, logger = console }) {
     if (!store?.commit || !store?.get) throw new TypeError("terminal turn store is required");
     if (messageCommands && typeof messageCommands.transitionMessageCommand !== "function") {
       throw new TypeError("message command transition port is invalid");
@@ -196,8 +196,15 @@ export class TerminalTurnCommitService {
     this.commandTrace = commandTrace;
     this.readTerminalTelemetry = readTerminalTelemetry;
     this.isBackgroundThread = isBackgroundThread;
+    this.onTerminalCommitted = onTerminalCommitted;
     this.logger = logger;
     this.terminals = new Map();
+  }
+
+  async #commitTerminal(value) {
+    const result = await this.store.commit(value);
+    if (result.terminal && !result.conflict) this.onTerminalCommitted(result.terminal);
+    return result;
   }
 
   async commit(completion, {
@@ -268,7 +275,7 @@ export class TerminalTurnCommitService {
     });
     let result;
     try {
-      result = await this.store.commit({
+      result = await this.#commitTerminal({
         provider: completion.provider,
         threadId: completion.threadId,
         turnId: completion.turnId,
@@ -345,7 +352,7 @@ export class TerminalTurnCommitService {
       ...structuredClone(current.payload?.history ?? {}),
       responseText: answer,
     };
-    const result = await this.store.commit({
+    const result = await this.#commitTerminal({
       ...identity,
       status,
       finalAnswer: answer,
@@ -425,7 +432,7 @@ export class TerminalTurnCommitService {
         && sameAttachments(currentHistoryAttachments, desired)) {
         return { enriched: false, terminal, outbox: null };
       }
-      const result = await this.store.commit({
+      const result = await this.#commitTerminal({
         provider: terminal.provider,
         threadId: terminal.threadId,
         turnId: terminal.turnId,
