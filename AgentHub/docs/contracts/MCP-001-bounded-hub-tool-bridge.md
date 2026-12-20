@@ -780,6 +780,34 @@ original and reopens its Task. The existing Stream, Threads and ledger command
 are retained. The recovery request ID can read back the same result after a lost
 acknowledgment, and the old Start ID retains its failed outcome.
 
+The same command also recovers the distinct admitted-without-intake gap
+(ADR-HUB-148). It is limited to an existing destination Stream that predates
+the Start and requires the exact pending or unknown original receipt, empty
+inter-Stream content hash, immutable arguments and Task-execution binding,
+current Task revision, admitted attempt and destination. Recovery refuses any
+hot or archived message command, runtime deferred intake, persisted or live
+queued/running reference, Task journal, provider journal or outbox reference.
+Task-journal authority and competing references are checked before fencing and
+again under the final Task transaction.
+The runtime-state writer checks the production provider terminal outbox by its
+scalar command identity and legacy terminal/outbox payload, then creates both
+the ledger owner's permanent typed no-intake fence and a runtime-local fence.
+Both fences commit before Task no-effect can commit. It retains the existing
+runtime mutation owner, opens a second writer transaction across the Task CAS,
+and rechecks provider evidence before and after the Task operation. Thus a provider
+outbox commit already admitted to that owner wins and refuses recovery, while a
+later supported commit is rejected by the durable runtime fence. The ledger
+fence atomically blocks a late reserve or migration of that command identity.
+Under the Task journal transaction, the exact original receipt becomes
+failed/no-effect and the Task reopens. Exact SAME readback converges after
+interruption. Wrong or changed
+identity, an active worker, competing evidence, a new destination Stream or an
+unproven absence leaves the original Start and Task unchanged. Recovery never
+creates a rejected ledger record and never replays a provider effect.
+`hub_task_operation_reconcile` reads a terminal Start result but routes an
+unresolved Start to `hub_task_launch_cancel`; the Git workflow reconciler is
+not an authority for this lifecycle.
+
 Before the planned destination Stream exists, `task.starting` is an idempotent
 Workspace event whose payload names that Stream; the event write is awaited
 before the durable effect-admission CAS and Stream/thread/delivery effects. Its

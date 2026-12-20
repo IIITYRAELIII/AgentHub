@@ -56,6 +56,54 @@ import {
 
 const NOTES_COLUMN_ID = "notes";
 
+function quotedSqlIdentifier(value) {
+  return `"${String(value).replaceAll('"', '""')}"`;
+}
+
+function assertNoJournalCommandReferences(database, commandId) {
+  const tables = database.prepare(`
+    SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+  `).all();
+  for (const { name } of tables) {
+    const columns = database.prepare(`PRAGMA table_info(${quotedSqlIdentifier(name)})`).all()
+      .map(column => String(column.name))
+      .filter(column => ["client_user_message_id", "command_client_user_message_id"].includes(column));
+    for (const column of columns) {
+      if (database.prepare(`
+        SELECT 1 FROM ${quotedSqlIdentifier(name)}
+        WHERE ${quotedSqlIdentifier(column)} = ? LIMIT 1
+      `).get(commandId)) throw new Error(`Journal retains admitted Start command evidence in ${name}`);
+    }
+  }
+}
+
+function assertNoIntakeStartAuthority(database, id, {
+  original, expectedRevision, expectedAttemptId, identity,
+} = {}) {
+  const current = database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(id);
+  if (current?.status !== "starting" || current.workspace_id !== identity?.workspaceId
+      || current.row_revision !== expectedRevision || current.start_request_id !== original?.requestId
+      || current.start_effect_state !== "admitted" || !expectedAttemptId
+      || current.start_effect_owner_id !== expectedAttemptId
+      || current.start_destination_stream_id !== identity.destinationStreamId
+      || current.stream_id !== identity.destinationStreamId
+      || identity.taskId !== id || identity.taskRevision !== expectedRevision
+      || identity.attemptId !== expectedAttemptId || identity.requestId !== original.requestId
+      || identity.argumentsHash !== original.argumentsHash) {
+    throw new Error("Task Start no-intake recovery owner or revision changed");
+  }
+  const destination = database.prepare(`
+    SELECT workspace_id, created_at_ms FROM hub_streams WHERE id = ?
+  `).get(identity.destinationStreamId);
+  if (destination?.workspace_id !== current.workspace_id
+      || !Number.isSafeInteger(destination.created_at_ms)
+      || destination.created_at_ms > original.createdAtMs) {
+    throw new Error("No-intake recovery requires the pre-existing destination Stream");
+  }
+  assertNoJournalCommandReferences(database, identity.commandId);
+  return current;
+}
+
 const DIRECT_CLOSE_WITH_REMOVED_WORKTREES = `
   o.kind = 'complete'
   AND json_extract(o.result_json, '$.evidence.directClose') = 1
@@ -2527,6 +2575,73 @@ export class TaskBoardStore {
         throw error;
       }
     }));
+  }
+
+  recoverNoIntakeStart(id, {
+    original, cancellationRequestId, expectedRevision, expectedAttemptId, identity, fence,
+  } = {}) {
+    const proof = fence?.identity;
+    if (!proof || JSON.stringify(proof) !== JSON.stringify(identity)
+        || !Number.isSafeInteger(fence.fencedAtMs)) {
+      throw new Error("Admitted Start no-intake fence is absent or has changed");
+    }
+    return this.#withDatabase(database => {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        assertNoIntakeStartAuthority(database, id, {
+          original, expectedRevision, expectedAttemptId, identity,
+        });
+        const timestamp = this.now();
+        const recovery = {
+          kind: "admitted-task-start-no-intake-v1",
+          requestId: original.requestId,
+          receiptStatus: "failed",
+          argumentsHash: original.argumentsHash,
+          destinationStreamId: identity.destinationStreamId,
+          clientUserMessageId: identity.commandId,
+          intakeAbsent: true,
+          providerEffect: "not-dispatched",
+          fenceCreatedAtMs: fence.fencedAtMs,
+          taskRevision: expectedRevision + 1,
+        };
+        const terminal = database.prepare(`
+          UPDATE hub_mcp_operations
+          SET status = 'failed', receipt_state = 'failed', result_json = ?, error_text = ?, completed_at_ms = ?
+          WHERE request_id = ? AND tool_name = 'hub_task_start'
+            AND status = ? AND receipt_state = ?
+            AND workspace_id = ? AND stream_id = ? AND provider = ? AND provider_thread_id = ?
+            AND arguments_hash = ? AND interstream_content_hash = '' AND created_at_ms = ?
+            AND completed_at_ms IS ? AND error_text = ? AND task_execution_json = ? AND result_json IS NULL
+        `).run(
+          JSON.stringify({ cancelled: true, noEffect: true, taskId: id, cancellationRequestId, recovery }),
+          "Task Start intake was durably proven absent", timestamp,
+          original.requestId, original.operationStatus, original.receiptState,
+          original.workspaceId, original.streamId, original.provider, original.threadId,
+          original.argumentsHash, original.createdAtMs, original.completedAtMs, original.error,
+          JSON.stringify(original.taskExecution),
+        );
+        if (terminal.changes !== 1) throw new Error("Original Start receipt changed before no-intake recovery");
+        const reopened = database.prepare(`
+          UPDATE hub_board_tasks
+          SET status = 'open', stream_id = NULL, start_request_id = NULL, start_stream_name = NULL,
+            start_destination_stream_id = NULL, start_effect_state = NULL, start_effect_owner_id = NULL,
+            updated_at_ms = ?
+          WHERE id = ? AND row_revision = ? AND status = 'starting'
+            AND start_request_id = ? AND start_effect_state = 'admitted' AND start_effect_owner_id = ?
+        `).run(timestamp, id, expectedRevision, original.requestId, expectedAttemptId);
+        if (reopened.changes !== 1) throw new Error("Task Start no-intake recovery CAS failed");
+        const task = taskFromRow(this.#taskRow(database, id));
+        database.exec("COMMIT");
+        return { task, recovery };
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  verifyNoIntakeStart(id, options = {}) {
+    return this.#withDatabase(database => Boolean(assertNoIntakeStartAuthority(database, id, options)));
   }
 
   runMutation(operation, options = {}) {
