@@ -1345,6 +1345,16 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 0 9px;
 }
 
+.turn-transcript {
+  display: grid;
+  gap: 12px;
+}
+
+.turn-transcript > :is(.msg-stack-user, .msg-user) {
+  justify-self: end;
+  width: min(35.75rem, 88%);
+}
+
 .turn-history-items > .turn-history-user {
   margin-inline-start: auto;
   min-width: 0;
@@ -1401,7 +1411,8 @@ html[data-view="chat"][data-surface][data-theme] {
   display: none;
 }
 
-.msg[data-pin-highlight] {
+.msg[data-pin-highlight],
+.msg-transcript-entry[data-pin-highlight] {
   animation: message-pin-highlight 1.2s ease-out 2;
   outline: 2px solid var(--dialog-accent);
   outline-offset: 5px;
