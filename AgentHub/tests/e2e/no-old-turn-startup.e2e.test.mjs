@@ -21,8 +21,10 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 for (const { mode, streamCount } of [
   ...["notLoaded", "error", "never"].map(mode => ({ mode, streamCount: 1 })),
   { mode: "two streams and next input", streamCount: 2 },
+  { mode: "history-readback", streamCount: 1 },
 ]) {
   test(`two actual cold Hub starts retire local custody without old-turn RPC (${mode})`, { timeout: 45_000 }, async t => {
+    const historyReadback = mode === "history-readback";
     const root = await mkdtemp(path.join(os.tmpdir(), "hub-no-old-turn-"));
     const dataDir = path.join(root, "data");
     const projectRoot = path.join(root, "project");
@@ -64,7 +66,7 @@ for (const { mode, streamCount } of [
           clientUserMessageId: queued.clientUserMessageId, fingerprint, createdAt,
           result: { accepted: true, queued: true, id: queued.id } };
         queues.push(queued); receipts.push(receipt);
-        await runtime.saveDeferredIntake({ item: queued, destination: "queued", receipt });
+        if (!historyReadback) await runtime.saveDeferredIntake({ item: queued, destination: "queued", receipt });
         const startedAt = new Date(Date.now() - 60_000).toISOString();
         const old = { ...target, id: "old-local-run", turnId: oldTurnId, clientUserMessageId: "old-client",
           status: "running", activityUnknown: true, executionOwner: "hub", observer: false,
@@ -75,16 +77,35 @@ for (const { mode, streamCount } of [
           old.clientUserMessageId += `-${index}`; old.providerStart.turnId = old.turnId;
           old.providerStart.clientUserMessageId = old.clientUserMessageId; }
         oldRuns.push(old);
+        if (historyReadback) await history.recordHistory(target, [...history.history(target), {
+          id: old.turnId, status: "inProgress", active: true, startedAt,
+          messages: [
+            { itemId: "old-prompt", role: "user", text: "Original input", clientUserMessageId: old.clientUserMessageId },
+            { itemId: "old-commentary", role: "agent", text: "Retained commentary", phase: "commentary" },
+            { itemId: "old-partial", role: "agent", text: "Retained partial", phase: "partial_answer" },
+          ],
+          activityGroups: [{ sourceItemId: "old-commentary", phase: "commentary", reasoning: "Retained commentary",
+            activities: [{ id: "original-tool", label: "Read original files" }] }],
+        }]);
       }
       await runtime.save({ activeProvider: "codex", activeProjectRoot: projectRoot, streamId: targets[0].streamId,
-        threadIds: { codex: threadId }, activeRuns: oldRuns, queuedInputs: queues, pendingInputs: [],
-        desktopMessageReceipts: receipts });
+        threadIds: { codex: threadId }, activeRuns: oldRuns, queuedInputs: historyReadback ? [] : queues,
+        pendingInputs: [], desktopMessageReceipts: historyReadback ? [] : receipts });
     } finally { await runtime.close(); await history.close(); await catalog.close(); }
+    const threads = await Promise.all(oldRuns.map(async old => {
+      const rollout = path.join(root, old.threadId + "-managed-rollout.jsonl");
+      await writeFile(rollout, [
+        { type: "session_meta", timestamp: old.startedAt, payload: { id: old.threadId, cwd: projectRoot } },
+        { type: "event_msg", timestamp: old.startedAt, payload: { type: "task_started", turn_id: old.turnId } },
+      ].map(value => JSON.stringify(value)).join("\n") + "\n");
+      return { id: old.threadId, cwd: projectRoot, name: "Exact stream", preview: "", turns: [],
+        path: rollout, managedRolloutPath: rollout, managedRolloutOrdinal: 2,
+        updatedAt: 0, model: "fake-codex", reasoningEffort: "medium" };
+    }));
     await writeFile(fakeState, JSON.stringify({ nextThread: 477, nextTurn: 477, nextMessage: 1,
       requestCounts: {}, oldTurnProbe: { threadId, threadIds: targets.map(row => row.threadId), mode,
         modes: streamCount === 2 ? Object.fromEntries(targets.map((row, i) => [row.threadId, i ? "never" : "notLoaded"])) : {},
-        requests: [], newInputReadyFile }, threads: targets.map(row => ({ id: row.threadId,
-        cwd: projectRoot, name: "Exact stream", preview: "", turns: [], updatedAt: 0, model: "fake-codex", reasoningEffort: "medium" })) }));
+        requests: [], newInputReadyFile }, threads }));
     await writeFile(configFile, JSON.stringify({ components: { telegram: false, miniApp: false, androidApp: false, codexContextCleanup: false },
       provider: "codex", projectRoot, projects: [{ name: "Owned fixture", path: projectRoot }], dataDir,
       codexExecutable: process.execPath, codexExecutableArgs: [path.join(source, "e2e/fake-codex-app-server.mjs"), "--state", fakeState],
@@ -109,13 +130,14 @@ for (const { mode, streamCount } of [
         child.stdout.on("data", chunk => { stdout += chunk; });
         child.stderr.on("data", chunk => { stderr += chunk; });
         const startup = await waitFor(async () => {
-          assert.equal(child.exitCode, null, stderr);
+          if (child.exitCode !== null) return { exited: true };
           const provider = JSON.parse(await readFile(fakeState, "utf8"));
           const probes = provider.oldTurnProbe.requests.filter(row => ["thread/read", "thread/turns/list", "thread/resume", "turn/interrupt", "turn/start"].includes(row.method));
           if (probes.length) return { probes, ready: /Agent Hub ready;/u.test(stdout) };
           return /Agent Hub ready;/u.test(stdout) ? { probes: [], ready: true } : null;
         }, "Ready without old provider recovery", 20_000);
         t.diagnostic(JSON.stringify({ mode, generation, startup, startupObservedMs: performance.now() - started }));
+        assert.equal(startup.exited, undefined, stderr || stdout);
         assert.deepEqual(startup.probes, [], "startup must never query, recover or execute the retained old turn");
         await sleep(750);
         const provider = JSON.parse(await readFile(fakeState, "utf8"));
@@ -126,11 +148,46 @@ for (const { mode, streamCount } of [
           const conversation = snapshot.collectionDeltas.conversations.reset.find(row => row.threadId === target.threadId);
           assert.equal(conversation?.running, false);
           assert.notEqual(conversation?.activityUnknown, true);
-          if (generation < 2) assert.ok(snapshot.deferredInputs.some(row => row.clientUserMessageId === queues[targets.indexOf(target)].clientUserMessageId));
+          if (!historyReadback && generation < 2) assert.ok(snapshot.deferredInputs.some(row => row.clientUserMessageId === queues[targets.indexOf(target)].clientUserMessageId));
+        }
+
+        if (historyReadback) {
+          assert.equal(snapshot.deferredInputs.length, 0);
+          for (const [index, target] of targets.entries()) {
+            const turnId = oldRuns[index].turnId;
+            const opened = await callDesktopControl("open-turn", { provider: target.provider, streamId: target.streamId,
+              taskThreadId: target.threadId, turnThreadId: target.threadId, turnId }, { runtimeRoot: root });
+            assert.equal(opened.focusedTurn.turnId, turnId);
+            assert.equal(opened.snapshotDeferred, true);
+            const turn = opened.history.focusedItem;
+            assert.equal(turn.localExecutionInterrupted, true);
+            assert.equal(turn.active, false);
+            assert.equal(turn.completed, false);
+            assert.equal(turn.terminalRevision, null);
+            assert.deepEqual(turn.messages.map(({ itemId, phase }) => [itemId, phase]), [
+              ["old-prompt", undefined], ["old-commentary", "commentary"], ["old-partial", "partial_answer"],
+            ]);
+            assert.equal(turn.activityGroups[0].sourceItemId, "old-commentary");
+          }
+          const afterReadback = JSON.parse(await readFile(fakeState, "utf8"));
+          assert.deepEqual(afterReadback.oldTurnProbe.requests, [], "historical address never asks the provider to read or resume");
         }
         assert.deepEqual(await readFile(attachment), attachmentBytes);
         observations.push({ generation, readyMs: performance.now() - started, oldTurnRpcCount: provider.oldTurnProbe.requests.length });
-        if (generation === 1) {
+        if (historyReadback && generation === 1) {
+          await writeFile(newInputReadyFile, "new explicit input phase");
+          const nextId = "new-explicit-after-retirement";
+          const sent = await callDesktopControl("send-message", { text: "Continue explicitly",
+            ...targets[0], clientUserMessageId: nextId }, { runtimeRoot: root });
+          assert.equal(sent.accepted, true);
+          const accepted = await waitFor(async () => {
+            const state = JSON.parse(await readFile(fakeState, "utf8"));
+            return state.threads[0].turns.filter(turn => turn.items?.some(
+              item => item.type === "userMessage" && item.clientId === nextId)).length ? state : null;
+          }, "new explicit input after interrupted history", 8_000);
+          assert.deepEqual(accepted.oldTurnProbe.newInputs.map(entry => entry.clientUserMessageId), [nextId]);
+        }
+        if (!historyReadback && generation === 1) {
           // The old-provider failure is a cold-recovery probe, not a failure of
           // the later explicit NEW launch. Both phases have separate witnesses.
           await writeFile(newInputReadyFile, "new explicit input phase");
@@ -213,7 +270,7 @@ for (const { mode, streamCount } of [
             ORDER BY sequence LIMIT 200`).all(...commandIds);
           for (const old of oldRuns) assert.ok(rows.some(row => row.command_id === old.clientUserMessageId && row.stage === "startup-local-execution-retirement" && row.outcome === "succeeded"));
           assert.equal(rows.some(row => row.stage === "startup-runs" || row.stage.startsWith("recovery-")), false);
-          if (generation === 1) for (const queued of queues) assert.ok(rows.some(row => row.command_id === queued.clientUserMessageId));
+          if (!historyReadback && generation === 1) for (const queued of queues) assert.ok(rows.some(row => row.command_id === queued.clientUserMessageId));
           t.diagnostic(JSON.stringify({ mode, generation, trace: rows }));
         } finally { trace.close(); }
       }

@@ -59,7 +59,8 @@
     if (providerEntity && !(role === "user" && aliases.length && !text(value?.itemId))) {
       aliases.push(providerEntity);
     }
-    if (turn && ["agent", "assistant"].includes(role) && value?.kind !== "subagent") {
+    if (turn && ["agent", "assistant"].includes(role) && value?.kind !== "subagent"
+      && !Number.isSafeInteger(value?.interruptedTranscriptIndex)) {
       aliases.push(`provider-turn\0${turn}\0agent-card`);
     }
     return [...new Set(aliases)];

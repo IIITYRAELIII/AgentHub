@@ -413,7 +413,7 @@ export class DesktopTaskService {
     }
     const record = queuedAnswer ? { ...queuedAnswer, body: queuedAnswer.text, completedAt: queuedAnswer.updatedAt }
       : await measure("open-turn-journal", () => this.readTurn(identity));
-    if (!record && !indexedMessage) throw new Error("Ход не найден в журнале");
+    if (!record && !indexedMessage && (queued || taskThread !== turnThread)) throw new Error("Ход не найден в журнале");
     const recordedTaskThread = String(record?.taskThreadId ?? record?.threadId ?? "").trim();
     if (record && (recordedTaskThread !== taskThread
       || (record.provider && record.provider !== targetProvider)
@@ -438,11 +438,11 @@ export class DesktopTaskService {
       }
     }
     const fastFocus = historyOnly || (!queued && params.preferFastFocus === true);
-    const select = () => measure("open-turn-selection", () => this.dispatchCommand(
+    const select = (historyOnly = false) => measure("open-turn-selection", () => this.dispatchCommand(
       "task.select",
       {
         ...params,
-        ...(queued || fastFocus ? { [SELECTION_WITHOUT_SNAPSHOT]: true } : {}),
+        ...(queued || fastFocus || historyOnly ? { [SELECTION_WITHOUT_SNAPSHOT]: true } : {}),
         streamId: entry.streamId,
         provider: entry.provider,
         threadId: entry.threadId,
@@ -458,6 +458,21 @@ export class DesktopTaskService {
         }),
       },
     ));
+    if (!record && !indexedMessage) {
+      // A retained turn can have its original history and items without a
+      // provider terminal to index in the journal. Resolve it by exact scope.
+      const response = await measure("open-turn-history-response", () => this.#openHistoryOnlyResponse({
+        streamId: entry.streamId, provider: targetProvider, threadId: taskThread,
+        focusTurnId: turnId, coldHistory: true, limit: 1, maxAnswerChars: params.maxAnswerChars,
+      }, params, { historyContextDeferred: true }, { ...context, addressedFirstPaint: true }));
+      const turn = response.history?.focusedItem;
+      if (turn?.id !== turnId || turn.provider !== targetProvider || turn.threadId !== turnThread
+        || (entry.streamId && response.history.streamId !== entry.streamId)) {
+        throw new Error("Ход не найден в журнале");
+      }
+      if (!historyOnly) await select(true);
+      return { ...response, focusedTurn: { provider: targetProvider, taskThreadId: taskThread, turnThreadId: turnThread, turnId } };
+    }
     const rawPrompt = String(record?.prompt ?? "");
     const rootUserMessage = (Array.isArray(record?.userMessages) ? record.userMessages : [])
       .find((message) => String(message?.role ?? "") === "user") ?? null;

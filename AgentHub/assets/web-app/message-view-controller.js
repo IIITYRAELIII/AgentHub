@@ -772,9 +772,10 @@
     if (!head) return;
     const status = message?.role === "agent" && message?.kind !== "subagent"
       ? message.projectionState : null;
+    const interrupted = message?.localExecutionInterrupted === true && !(message.terminalRevision > 0);
     let label = head.querySelector("[data-turn-status]");
     let reason = head.querySelector(".msg-turn-failure-reason");
-    if (status !== "cancelled" && status !== "failed") {
+    if (!interrupted && status !== "cancelled" && status !== "failed") {
       label?.remove();
       reason?.remove();
       return;
@@ -784,9 +785,9 @@
       label.className = "msg-turn-status";
       head.append(label);
     }
-    label.dataset.turnStatus = status;
-    label.textContent = status === "failed" ? "Ошибка" : "Остановлен";
-    if (status === "cancelled") {
+    label.setAttribute("data-turn-status", interrupted ? "interrupted" : status);
+    label.textContent = interrupted ? "Прерван" : status === "failed" ? "Ошибка" : "Остановлен";
+    if (interrupted || status === "cancelled") {
       reason?.remove();
       return;
     }
@@ -815,6 +816,7 @@
       "provider",
       "threadId",
       "terminalRevision",
+      "localExecutionInterrupted",
       "projectionState",
       "terminalFailureCode",
       "model",

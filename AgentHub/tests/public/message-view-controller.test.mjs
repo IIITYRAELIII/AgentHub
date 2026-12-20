@@ -972,7 +972,9 @@ test("cancelled agent card shows stopped on creation, update and reload", async 
       setAttribute(name, value) { this[name] = value; },
       remove() { children.splice(children.indexOf(this), 1); },
     }) },
-    querySelector: () => children.find((child) => child["data-turn-status"]) ?? null,
+    querySelector: (selector) => children.find((child) => selector === "[data-turn-status]"
+      ? child["data-turn-status"] : selector === ".msg-turn-failure-reason"
+        && child.className === "msg-turn-failure-reason") ?? null,
     append: (child) => children.push(child),
   };
   const message = { role: "agent", projectionState: "active", text: "HUB_UI_STOP_READY" };
@@ -983,6 +985,14 @@ test("cancelled agent card shows stopped on creation, update and reload", async 
   vm.runInContext(await readFile(
     new URL("../../assets/web-app/messages/projection.js", import.meta.url), "utf8",
   ), projectionContext);
+
+  const interrupted = { ...message, localExecutionInterrupted: true, projectionState: "unknown" };
+  api.syncTurnStatus(head, interrupted);
+  assert.equal(children.length, 1);
+  assert.equal(children[0].textContent, "Прерван");
+  assert.equal(children[0]["data-turn-status"], "interrupted");
+  api.syncTurnStatus(head, { ...interrupted, projectionState: "completed", terminalRevision: 2 });
+  assert.equal(children.length, 0);
   const stopped = { ...message, projectionState: projectionContext.AgentHubMessageProjection
     .projectionState({ status: "aborted", terminalRevision: 1 }), terminalRevision: 1 };
   assert.equal(projectionContext.AgentHubMessageProjection

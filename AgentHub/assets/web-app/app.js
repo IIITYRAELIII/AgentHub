@@ -8348,13 +8348,18 @@ function renderMessagesContent({
       state.messageRenderLimits.set(taskId, visibleLimit);
     }
   }
-  const searchIndex = exactNavigation?.workspaceSearch
-    ? allMessages.findIndex((message) => message.provider === exactNavigation.provider
-      && message.threadId === exactNavigation.threadId && message.turnId === exactNavigation.turnId)
-    : -1;
-  const searchLimit = searchIndex >= 0 ? allMessages.length - searchIndex : 0;
-  if (searchLimit > visibleLimit) {
-    visibleLimit = searchLimit;
+  const turnTarget = exactNavigation?.turnTarget;
+  const addressedIndex = exactNavigation ? allMessages.findIndex(message => (
+    exactNavigation?.workspaceSearch && message.provider === exactNavigation.provider
+      && message.threadId === exactNavigation.threadId && message.turnId === exactNavigation.turnId
+  ) || (
+    turnTarget && Number.isSafeInteger(message.interruptedTranscriptIndex)
+      && message.provider === turnTarget.provider && message.threadId === turnTarget.threadId
+      && message.turnId === turnTarget.turnId
+  )) : -1;
+  const addressedLimit = addressedIndex >= 0 ? allMessages.length - addressedIndex : 0;
+  if (addressedLimit > visibleLimit) {
+    visibleLimit = addressedLimit;
     state.messageRenderLimits.set(taskId, visibleLimit);
   }
   const messages = MessageView.messageTailWindow(allMessages, visibleLimit);
@@ -9467,7 +9472,7 @@ function turnExchangeUsers(messages) {
 
 function turnHistoryPlan(owner, exchangeUsers) {
   const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
-  const steers = users.filter(message => message.turnUserSlot === "steer");
+  const steers = Number.isSafeInteger(owner.interruptedTranscriptIndex) ? [] : users.filter(message => message.turnUserSlot === "steer");
   const groups = visibleTurnTraceGroups(owner.activityGroups);
   const hasToolTimeline = Array.isArray(owner.activityTimeline);
   const perPhaseActions = groups.some(group => group.phase === "partial_answer");
@@ -9485,8 +9490,10 @@ function turnHistoryPlan(owner, exchangeUsers) {
     items.push(item);
   }
   const entries = hasToolTimeline ? activityTimelineItems(owner.activityGroups, owner.activityTimeline)
+    .filter(({ group }) => !group?.textInTranscript)
     : groups.length ? groups.flatMap(group => [
-    ...(String(group.reasoning ?? "").trim() || (perPhaseActions && group.activityCount > 0) ? [{ group }] : []),
+    ...((!group.textInTranscript && String(group.reasoning ?? "").trim())
+      || (perPhaseActions && group.activityCount > 0) ? [{ group }] : []),
     ...(group.activities ?? []).map(activity => ({ activity })),
   ]) : (owner.activities ?? []).map(activity => ({ activity }));
   const positioned = new Map();
@@ -9518,7 +9525,7 @@ function turnHistoryEntries(history, owner, { readOnly = false, task = currentTa
         ? activityFeedNode(null, { count: group.activityCount, identity: owner, groupId: group.id,
           scope: "group", existing: actionFeeds?.get(group.id) }) : null;
       return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId }, [
-        ...traceOutputNodes(group, owner),
+        ...(group.textInTranscript ? [] : traceOutputNodes(group, owner)),
         ...(actions ? [actions] : []),
       ]);
     }

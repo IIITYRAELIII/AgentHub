@@ -807,6 +807,20 @@ streamed item during an older rollout observation. Unphased legacy recovery
 and exact terminal status/content retain their existing owners. See
 [ADR-HUB-535](../decisions/ADR-HUB-535-phased-codex-output.md).
 
+History displays "Прерван" for a retained, exactly accepted Codex turn when
+the prior Hub's durable local execution disposition matches its Stream,
+Thread, turn and original command. The label is historical and does not
+assert provider cancellation or finality. A current exact execution or a
+real provider terminal takes precedence. If the terminal ledger has committed
+while the retained page still reports active, the historical transcript stays
+visible and inactive until the normal history owner publishes the actual final.
+The original turn remains addressable
+through its retained history if the journal has no terminal record. The
+read preserves the saved order and original IDs of user messages and every
+agent phase, including partial answers. Attachments remain on their messages.
+The existing actions disclosure loads on demand and omits text already shown
+in the transcript. Reading this history does not recover the old execution.
+
 Live and retained chat updates keep the browser's current native text selection
 in the same source and at the same UTF-16 offsets, including reverse selections.
 An intact range remains native. If a DOM mutation displaces it, only the same

@@ -1757,6 +1757,11 @@ function chronologicalMessages(messages, completionBoundaries = []) {
       }
       const sameTurn = leftTurnIdentity && leftTurnIdentity === rightTurnIdentity;
       if (sameTurn) {
+        const leftIndex = left.message.interruptedTranscriptIndex;
+        const rightIndex = right.message.interruptedTranscriptIndex;
+        if (Number.isSafeInteger(leftIndex) && Number.isSafeInteger(rightIndex) && leftIndex !== rightIndex) {
+          return leftIndex - rightIndex;
+        }
         const placement = (message) => (
           message?.kind === "maintenance" ? 3
             : message?.role === "user" ? 0
@@ -1842,10 +1847,11 @@ function historicalMessagesForDisplay(item) {
     ? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(message.phase))
       ?? parentAgents.at(-1)
     : null;
+  const retainedTranscript = item.localExecutionInterrupted === true || item.terminalProjectionPending === true;
   const visible = messages.filter((message) => (
     message?.role === "user"
     || message?.kind === "subagent"
-    || message === visibleAgent
+    || (retainedTranscript ? message?.role === "agent" : message === visibleAgent)
   ));
   if (!visible.some((message) => message?.role === "user") && String(item?.prompt ?? "").trim()) {
     visible.unshift({
@@ -1862,9 +1868,12 @@ function historicalMessagesForDisplay(item) {
       responseAnnotationRequest: item.promptRequest,
     });
   }
-  const fallbackAnswer = answerRepeatsCommentary ? "" : answer;
-  if (!visibleAgent && historicalAgentResponseVisible(item) && (fallbackAnswer.trim()
-    || (item.completed === true && item.status === "failed")
+  const fallbackAnswer = retainedTranscript || answerRepeatsCommentary ? "" : answer;
+  const hasAgent = retainedTranscript
+    ? visible.some(message => message.role === "agent" && message.kind !== "subagent")
+    : Boolean(visibleAgent);
+  if (!hasAgent && historicalAgentResponseVisible(item) && (fallbackAnswer.trim()
+      || (item.completed === true && item.status === "failed")
     || item.activityCount > 0
     || phaseGroups.some(group => group.activityCount > 0
       || (["commentary", "partial_answer"].includes(group.phase) && group.reasoning)))) {
@@ -2066,6 +2075,15 @@ function createHistoryMessageProjection({
     const traceMessageIndex = visible.findLastIndex((message) => (
       message?.role === "agent" && message?.kind !== "subagent"
     ));
+    const interruptionIndex = traceMessageIndex >= 0 ? traceMessageIndex : rootUserIndex;
+    const retainedTranscript = item.localExecutionInterrupted === true || item.terminalProjectionPending === true;
+    const transcriptPhases = retainedTranscript ? new Map(visible.filter(message => message.role === "agent"
+      && message.phase && String(message.text ?? "").trim()).map(message => [message.itemId, message.phase])) : null;
+    const activityGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
+    const projectedGroups = transcriptPhases ? activityGroups.map(group => (
+      group.phase && transcriptPhases.get(group.sourceItemId) === group.phase
+        ? { ...group, textInTranscript: true } : group
+    )) : activityGroups;
     for (const [messageIndex, message] of visible.entries()) messages.push({
       id: `${itemProvider}:${itemThreadId}:${item.id}:${message.itemId}:${message.role}`,
       provider: itemProvider,
@@ -2088,6 +2106,11 @@ function createHistoryMessageProjection({
         ? { operationKindMigrationGuard: String(item.operationKindMigrationGuard) }
         : {}),
       projectionAuthority: "canonical",
+      ...(retainedTranscript ? {
+        interruptedTranscriptIndex: messageIndex,
+        ...(message.role === "user" ? { providerAccepted: true } : {}),
+        ...(messageIndex === interruptionIndex ? { localExecutionInterrupted: item.localExecutionInterrupted === true } : {}),
+      } : {}),
       projectionState: canonicalProjectionState({
         status: item.status,
         terminalRevision: item.completed === true ? Number(item.terminalRevision) || 1 : 0,
@@ -2123,9 +2146,7 @@ function createHistoryMessageProjection({
         : [],
       ...(messageIndex === traceMessageIndex && item.activityCount != null ? { activityCount: item.activityCount } : {}),
       ...(messageIndex === traceMessageIndex && item.activityTimeline ? { activityTimeline: item.activityTimeline } : {}),
-      activityGroups: messageIndex === traceMessageIndex && Array.isArray(item.activityGroups)
-        ? item.activityGroups
-        : [],
+      activityGroups: messageIndex === traceMessageIndex ? projectedGroups : [],
       ...(message.role === "user" ? {
         submittedAt: userSubmittedAt(message, item, message.turnUserSlot === "root"
           || (!message.turnUserSlot && messageIndex === rootUserIndex)),

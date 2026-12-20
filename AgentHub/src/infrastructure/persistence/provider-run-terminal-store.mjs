@@ -25,6 +25,12 @@ function configure(database) {
       proof_json TEXT NOT NULL,
       committed_at TEXT NOT NULL
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS provider_run_local_retirements_turn
+      ON provider_run_local_retirements (
+        json_extract(identity_json, '$.provider'),
+        json_extract(identity_json, '$.threadId'),
+        json_extract(identity_json, '$.turnId')
+      );
     CREATE TABLE IF NOT EXISTS provider_run_terminals (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -45,6 +51,47 @@ function terminalRow(row) {
     status: String(row.status),
     committedAt: String(row.committed_at),
   };
+}
+
+// History needs the exact former local execution even after its run leaves RAM.
+// This read never turns that administrative disposition into a provider terminal.
+export function readHistoryLocalInterruptions(dataDir, candidates) {
+  if (!candidates.length) return new Map();
+  return readRuntimeTable(dataDir, "provider_run_local_retirements", database => {
+    const hasTable = database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    const providerTerminals = ["provider_run_terminals", "provider_turn_terminals"].filter(name => hasTable.get(name));
+    const nativeEvidence = providerTerminals.map(name => `
+      EXISTS (SELECT 1 FROM ${name} WHERE provider = ?1 AND thread_id = ?2 AND turn_id = ?3)
+    `).join(" OR ") || "0";
+    const read = database.prepare(`
+      SELECT identity_json, proof_json, (${nativeEvidence}) AS native_terminal
+      FROM provider_run_local_retirements
+      WHERE json_extract(identity_json, '$.provider') = ?1
+        AND json_extract(identity_json, '$.threadId') = ?2
+        AND json_extract(identity_json, '$.turnId') = ?3
+      LIMIT 2
+    `);
+    const results = new Map();
+    for (const candidate of candidates) {
+      const { provider, threadId, turnId, streamId, commandId } = candidate;
+      const rows = read.all({ 1: provider, 2: threadId, 3: turnId });
+      if (rows.length !== 1) continue;
+      const identity = JSON.parse(rows[0].identity_json);
+      const proof = JSON.parse(rows[0].proof_json);
+      const startedAt = Date.parse(identity.startedAt);
+      const requestedAt = Date.parse(identity.requestedAt);
+      const acceptedAt = Date.parse(identity.acceptedAt);
+      // Imported or externally observed turns have no exact local acceptance.
+      if (validLocalExecutionRetirement({ identity, proof })
+        && identity.streamId === streamId && identity.commandId === commandId
+        && Number.isFinite(startedAt) && startedAt <= requestedAt && requestedAt <= acceptedAt
+        && acceptedAt <= Date.parse(proof.restoredAt)) {
+        // The terminal ledger can commit before the separate history projection.
+        results.set(candidate, rows[0].native_terminal ? "terminal-pending" : "interrupted");
+      }
+    }
+    return results;
+  }) ?? new Map();
 }
 
 export class ProviderRunTerminalStore {

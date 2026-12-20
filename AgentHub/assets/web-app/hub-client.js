@@ -4323,6 +4323,16 @@ function displayHistoryRanges(id, ranges) {
   const base = projectCanonicalMessages(messages);
   if (ranges.length === 1) ranges[0].messages = base;
   const focused = focusedHistoryWindowByTask.get(id);
+  if (focused?.interruptedTranscript) {
+    const target = focused.turnTarget;
+    const sameTurn = base.filter(message => message.provider === target.provider
+      && message.threadId === target.threadId && message.turnId === target.turnId);
+    if (sameTurn.some(message => message.terminalRevision > 0)) {
+      focused.messages = sameTurn;
+      focused.interruptedTranscript = false;
+      focused.addressedCanonical = true;
+    }
+  }
   if (focused?.addressedCanonical) {
     const canon = new Map(base.map(message => [message.id, message]));
     focused.messages = focused.messages.map(message => {
@@ -4344,6 +4354,8 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     && focus.threadId === target.threadId;
   const exactCompletedTurn = exactTurn && focus.completed === true
     && focus.terminalRevision > 0 && (!revision || focus.terminalRevision === revision);
+  // A journal revision can arrive before history projects that final.
+  const exactPendingTranscript = exactTurn && focus.terminalProjectionPending === true;
   const window = {
     streamId: String(result.history?.streamId ?? exactNavigation.streamId ?? ""),
     pinId: String(exactNavigation.pinId ?? ""),
@@ -4354,7 +4366,8 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     ...(exactNavigation.turnTarget ? { turnTarget: exactNavigation.turnTarget } : {}),
     ...(exactNavigation.priorityFinal ? { priorityFinal: exactNavigation.priorityFinal } : {}),
     addressedCanonical: Boolean(exactCompletedTurn),
-    messages: exactCompletedTurn || (exactTurn && !revision)
+    interruptedTranscript: Boolean(exactPendingTranscript || (exactTurn && focus.localExecutionInterrupted === true)),
+    messages: exactCompletedTurn || exactPendingTranscript || (exactTurn && !revision)
       ? historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message)
       : focusedHistoryMessages(result.focusedTurn),
   };
