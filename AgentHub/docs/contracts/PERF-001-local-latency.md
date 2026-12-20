@@ -572,6 +572,9 @@ telemetry loss may remove either end. Instance/release identity accompanies
 server records. UTC timestamps correlate processes; only monotonic same-process
 durations measure latency. Existing runtime-health event-loop percentiles remain
 cumulative for that process and are labelled separately from request durations.
+Stage percentiles without an outcome filter exclude started markers. The
+command timeline retains them, and an explicit outcome filter still selects
+its requested outcome.
 Client operation pairs retain that same identity through authenticated batch
 ingestion. HTTP measurements end when response headers arrive and classify HTTP
 errors without changing the response; complete action-handler spans include
