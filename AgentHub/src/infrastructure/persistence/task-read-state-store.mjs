@@ -239,34 +239,38 @@ export class TaskReadStateStore {
     const projection = (withTerminal = false) => `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
         NULL AS last_message_json, NULL AS payload_json, ${withTerminal ? failure : "NULL AS status, NULL"}
       FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
-      ${withTerminal ? `LEFT JOIN provider_turn_terminals t ON t.provider=i.provider AND t.thread_id=i.thread_id
-        AND t.turn_id=i.turn_id AND t.terminal_revision=i.revision` : ""}
+      ${withTerminal ? `LEFT JOIN provider_turn_terminals t INDEXED BY terminal_failed_ready_keys
+        ON t.provider=i.provider AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id
+        AND t.terminal_revision=i.revision AND t.status='failed'` : ""}
       WHERE i.provider=$provider AND i.thread_id=$threadId`;
     const indexed = select => `${select} AND i.completed_ms >= $at
       UNION ALL ${select} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
     // Upgrades can leave an exact terminal in the old outbox without an index entry.
-    // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
+    // Both sources use one SQLite snapshot. Only unresolved, unindexed answer bodies are decoded.
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
       const current = `${projection(true)} AND NOT EXISTS (SELECT 1 FROM stale_ready_answer s
         WHERE s.provider=i.provider AND s.thread_id=i.thread_id AND s.turn_id=i.turn_id)`;
       // Older writers could deliver a newer terminal without updating its ready entry.
       // Serve its canonical projection until the post-Ready migration repairs the index.
+      // Start pending reads from the compact keys or the pending outbox, then seek the exact terminal.
+      // Letting SQLite start at the terminal table can read the entire Thread to find those keys.
       statement = this.#readyWithPending = this.#database.prepare(`${indexed(current)}
         UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json,${failure}
         FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
         WHERE s.provider=$provider AND s.thread_id=$threadId AND t.provider=s.provider
           AND t.thread_id=s.thread_id AND t.turn_id=s.turn_id
         UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL,${failure}
-        FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+        FROM pending_ready_answer p CROSS JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
-        JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
+        CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
         WHERE p.provider=$provider AND p.thread_id=$threadId AND p.completed_ms IS NOT NULL
           AND o.state IN ('pending','projecting')
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=p.provider
             AND i.thread_id=p.thread_id AND i.turn_id=p.turn_id)
         UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json, ${failure}
-        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn JOIN provider_turn_terminals AS t
+        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn
+        CROSS JOIN provider_turn_terminals AS t INDEXED BY terminal_current_revision
           USING(provider, thread_id, turn_id, terminal_revision)
         WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
