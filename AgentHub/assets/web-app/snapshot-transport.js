@@ -91,6 +91,7 @@
       knownVersion: String(snapshot?.version ?? ""),
       compactSnapshot: true,
       snapshotProtocol: 4,
+      readyAnswerSummary: true,
       conversationsVersion: String(versions.conversations ?? ""),
       workspacesVersion: String(versions.workspaces ?? ""),
       boardTasksVersion: String(versions.boardTasks ?? ""),

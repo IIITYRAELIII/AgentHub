@@ -1310,6 +1310,7 @@ export class MiniAppServer {
             knownVersion,
             compactSnapshot,
             snapshotProtocol: Math.min(4, Math.max(3, Number(url.searchParams.get("snapshotProtocol")) || 3)),
+            readyAnswerSummary: url.searchParams.get("readyAnswerSummary") === "1",
             conversationsVersion: boundedVersion("conversationsVersion"),
             workspacesVersion: boundedVersion("workspacesVersion"),
             boardTasksVersion: boundedVersion("boardTasksVersion"),

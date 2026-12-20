@@ -179,6 +179,14 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
     assert.deepEqual(delta.upserts.map(card => card.threadId), ["snapshot-workload-0"]);
     assert.equal(next.snapshotTiming.conversationSerializations, 1);
     assert.equal(next.snapshotTiming.catalogTerminalReads, 0);
+    const summary = await request("/api/snapshot?compactSnapshot=1&snapshotProtocol=4&readyAnswerSummary=1"
+      + "&clientHttpRequestId=catalog-ready-answer-summary");
+    const summaryCards = summary.collectionDeltas.conversations.reset;
+    assert.equal(summaryCards.length, 301);
+    assert.ok(summaryCards.every(card => card.readyAnswerQueue && card.readyAnswers === undefined));
+    assert.ok(summary.snapshotTiming.readyAnswerCompactCards >= 300);
+    assert.ok(summary.snapshotTiming.readyAnswerWorkerCards <= 1);
+    t.diagnostic(JSON.stringify({ kind: "catalog-ready-answer-summary", ...summary.snapshotTiming }));
     t.diagnostic(JSON.stringify({ kind: "snapshot-workload", syntheticCards: 300, totalCards: delta.order.length,
       originalRequestIds: ["catalog-delta-not-modified", "catalog-delta-rebuild", "catalog-delta-change"],
       notModified: conditional.snapshotTiming,

@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { projectReadyAnswers } from "../../application/ready-answer-projection.mjs";
+import { pageReadyAnswers, projectReadyAnswers, summarizeReadyAnswers } from "../../application/ready-answer-projection.mjs";
 import { TaskReadStateStore, taskHasUnreadAnswer } from "./task-read-state-store.mjs";
 import { WorkspaceCatalogStore } from "./workspace-catalog-store.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
@@ -12,7 +12,7 @@ const lookupInterstreamOrigin = catalog ? id => catalog.interstreamOriginForClie
 const recoveryDatabase = kind === "recovery" ? openRuntimeDatabase(dataDir, { readOnly: true, readTimeoutMs: 5_000 }) : null;
 const store = recoveryDatabase ? null : TaskReadStateStore.openSnapshotReadOnly({ dataDir, lookupInterstreamOrigin });
 
-parentPort.on("message", ({ id, accountId, sources, recoveryPage }) => {
+parentPort.on("message", ({ id, accountId, sources, recoveryPage, answerView, answerPage }) => {
   const startedAt = performance.now();
   try {
     let result;
@@ -24,9 +24,13 @@ parentPort.on("message", ({ id, accountId, sources, recoveryPage }) => {
         recoveryDatabase.exec("ROLLBACK");
       }
     } else {
-      result = { answers: store.withReadSnapshot(() => sources.map(source => (
-        projectReadyAnswers(store, accountId, source, taskHasUnreadAnswer)
-      ))) };
+      result = { answers: store.withReadSnapshot(() => sources.map(source => {
+        const compactPage = answerPage && projectReadyAnswers(store, accountId, source, taskHasUnreadAnswer,
+          (provider, threadId, cursor) => store.compactReadyAnswers(provider, threadId, cursor, answerPage.limit, answerPage));
+        const projection = compactPage ?? projectReadyAnswers(store, accountId, source, taskHasUnreadAnswer);
+        if (answerPage) return pageReadyAnswers(projection, answerPage);
+        return answerView === "summary" ? summarizeReadyAnswers(projection) : projection;
+      })) };
     }
     parentPort.postMessage({ id, result: { ...result, workMs: performance.now() - startedAt } });
   } catch (error) {

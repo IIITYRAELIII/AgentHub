@@ -1281,8 +1281,13 @@ provider, Thread or request identity.
 
 ## Read protocol
 
-The snapshot exposes the latest final and chronological ready answers by
-`provider + threadId + turnId + revision`. Choosing a queued answer opens its exact
+The snapshot exposes the latest final by `provider + threadId + turnId + revision`.
+Clients that request a ready-answer summary receive the chronological head and
+tail, latest unread direct and failed answers, a count and a version. They
+request the chronological queue in separate addressed pages. Older clients
+receive the chronological queue in the snapshot. See
+[ADR-HUB-765](../decisions/ADR-HUB-765-ready-answer-summary.md).
+Choosing a queued answer opens its exact
 card. Failure status and its allowlisted reason come from the compact metadata
 for that same revision. A newer revision without a public reason carries no
 reason from its predecessor. The exact selection then
