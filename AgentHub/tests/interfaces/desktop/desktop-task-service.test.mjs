@@ -707,7 +707,38 @@ test("managed Thread opens a journal turn, indexed source and unread final under
   row.turnId = identity.turnId;
   binding.detachedAtMs = 1;
   await assert.rejects(service.openTurn({ ...direct, itemId: "final-item" }), /Ход не относится/u);
-  assert.ok(!calls.some(([name]) => name === "dispatch" || name === "history"));
+  assert.ok(!calls.some(([name]) => name === "dispatch"));
+  assert.deepEqual(calls.filter(([name]) => name === "history").map(([, params]) => params.focusTurnId),
+    ["unknown-turn"]);
+});
+
+test("journal-less exact history selects only its matching Stream and turn", async () => {
+  const { service, calls } = fixture();
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-1" };
+  const request = { ...identity, turnId: "retained", turnThreadId: identity.threadId };
+  const turn = { ...identity, id: request.turnId, localExecutionInterrupted: true, messages: [
+    { role: "agent", itemId: "commentary", phase: "commentary", text: "Last retained commentary" },
+  ] };
+  service.readTurn = async () => null;
+  let response = { ...identity, focusedItem: turn };
+  service.taskHistory = async (params) => {
+    assert.equal(params.focusTurnId, turn.id);
+    assert.equal(params.coldHistory, true);
+    assert.equal(params.refreshSource, false);
+    return response;
+  };
+  const opened = await service.openTurn(request);
+  assert.equal(opened.focusedTurn.turnId, turn.id);
+  assert.equal(opened.snapshotDeferred, true);
+  assert.deepEqual(opened.history.focusedItem, turn);
+  assert.equal(calls.filter(([name]) => name === "dispatch").length, 1);
+  calls.length = 0;
+  for (const mismatch of [{ streamId: "foreign-stream" },
+    { focusedItem: { ...turn, id: "another-turn" } }, { focusedItem: { ...turn, threadId: "another-thread" } }]) {
+    response = { ...identity, focusedItem: turn, ...mismatch };
+    await assert.rejects(service.openTurn(request), /не найден/u);
+  }
+  assert.ok(!calls.some(([name]) => name === "dispatch"));
 });
 
 test("addressed first paint reads one page while activating the exact binding without a snapshot", { timeout: 3000 }, async () => {

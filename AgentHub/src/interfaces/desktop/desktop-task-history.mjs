@@ -563,6 +563,7 @@ export function createDesktopTaskHistoryFactory({
   catalog,
   backgroundVisibility = () => null,
   historyReader,
+  readLocalInterruptions = () => new Set(),
   runs,
   historyMerger,
   latestMessage = () => null,
@@ -1226,14 +1227,14 @@ export function createDesktopTaskHistoryFactory({
     const pagedBaseLength = history.length;
     const pagedBaseMessageCount = visibleTaskHistoryMessageCount(history);
     const pagedBaseIds = new Set(history.map((item) => String(item?.id ?? "").trim()));
-    const indexedRun = completedOnly || params.includeActive === false ? null : runs.forTask(binding);
+    const indexedRun = completedOnly ? null : runs.forTask(binding);
     const candidateRun = indexedRun
       && taskRunIsActive(indexedRun)
       && String(indexedRun.provider ?? "") === String(binding.provider ?? "")
       && String(indexedRun.threadId ?? "") === String(binding.threadId ?? "")
       ? indexedRun
       : null;
-    const running = candidateRun;
+    const running = params.includeActive === false ? null : candidateRun;
     if (running) {
       historyMerger.mergeActive(history, {
         active: true,
@@ -1552,6 +1553,28 @@ export function createDesktopTaskHistoryFactory({
         sourceRefreshId = `${refresh.epoch}:${refresh.generation}`;
       }
     }
+
+    const interruptionCandidates = page.map((item, index) => {
+      const source = pageSources[index];
+      const itemProvider = source?.provider ?? provider;
+      const itemThreadId = source?.threadId ?? selectedThreadId;
+      if (itemProvider !== "codex" || item.active !== true || item.completed === true
+        || historyTerminalRevision(item) > 0 || !binding.streamId
+        || (candidateRun?.provider === itemProvider && candidateRun.threadId === itemThreadId
+          && candidateRun.turnId === item.id)) return null;
+      const root = (item.messages ?? []).find(message => message.role === "user" && message.turnUserSlot !== "steer");
+      const commandId = root?.clientUserMessageId;
+      if (!commandId) return null;
+      return { provider: itemProvider, threadId: itemThreadId, turnId: item.id, streamId: binding.streamId, commandId };
+    });
+    let localInterruptions = new Set();
+    if (interruptionCandidates.some(Boolean)) {
+      try {
+        localInterruptions = sync("history-local-interruptions", () => readLocalInterruptions(interruptionCandidates.filter(Boolean)));
+      } catch (error) {
+        warn("Cannot verify history local execution", error?.code ?? error?.name);
+      }
+    }
     const annotationBatches = new Map();
     const payload = sync("history-project-page", () => ({
       ...(binding.streamId ? { streamId: binding.streamId } : {}),
@@ -1630,6 +1653,7 @@ export function createDesktopTaskHistoryFactory({
           || String(item.promptAuthor ?? "").trim();
         const terminalRevision = historyTerminalRevision(item);
         const answer = String(item.answer ?? "");
+        const localExecutionInterrupted = localInterruptions.has(interruptionCandidates[index]);
         const projectedTurn = {
           id: String(item.id ?? ""),
           // Stream history is an aggregate of sequential provider Threads.
@@ -1643,9 +1667,10 @@ export function createDesktopTaskHistoryFactory({
           promptAnnotations: normalizedResponseAnnotations(item.promptAnnotations),
           promptRequest: String(item.promptRequest ?? ""),
           answer: answer.slice(0, maxAnswerChars),
-          status: String(item.status ?? ""),
-          active: item.active === true,
+          status: localExecutionInterrupted ? "unknown" : String(item.status ?? ""),
+          active: item.active === true && !localExecutionInterrupted,
           completed: item.completed === true,
+          ...(localExecutionInterrupted ? { localExecutionInterrupted: true } : {}),
           terminalRevision: Number.isSafeInteger(terminalRevision) && terminalRevision > 0 ? terminalRevision : null,
           operationKind: String(item.operationKind ?? "user-turn"),
           ...(!item.operationKind ? { operationKindMigrationGuard: "legacy-history-user-turn" } : {}),

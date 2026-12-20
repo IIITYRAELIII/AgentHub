@@ -1,5 +1,6 @@
 import path from "node:path";
 import { createDesktopHistoryProjection } from "../interfaces/desktop/desktop-task-history.mjs";
+import { readHistoryLocalInterruptions } from "../infrastructure/persistence/provider-run-terminal-store.mjs";
 import { createDesktopReadSystemWiring } from "./desktop-read-system-wiring-composition.mjs";
 import { createDesktopCommandWiring } from "./desktop-command-wiring-composition.mjs";
 import { createDesktopRunRouterWiring } from "./desktop-run-router-wiring-composition.mjs";
@@ -339,6 +340,7 @@ export function createDesktopShellComposition({
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
+      readLocalInterruptions: candidates => readHistoryLocalInterruptions(config.dataDir, candidates),
       ...createDesktopHistoryProjection({
         taskSyncStore, turnEndDelivery, readStateStore: taskReadStateStore, warn: (...args) => console.warn(...args),
         readArchivedInputAttachments: async (identity) => {

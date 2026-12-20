@@ -771,8 +771,9 @@
   function syncTurnStatus(head, message) {
     const stopped = message?.role === "agent" && message?.kind !== "subagent"
       && message?.projectionState === "cancelled";
+    const interrupted = message?.localExecutionInterrupted === true && !(message.terminalRevision > 0);
     let label = head?.querySelector("[data-turn-status]");
-    if (!stopped) {
+    if (!stopped && !interrupted) {
       label?.remove();
       return;
     }
@@ -780,10 +781,10 @@
     if (!label) {
       label = head.ownerDocument.createElement("span");
       label.className = "msg-turn-status";
-      label.setAttribute("data-turn-status", "cancelled");
       head.append(label);
     }
-    label.textContent = "Остановлен";
+    label.setAttribute("data-turn-status", interrupted ? "interrupted" : "cancelled");
+    label.textContent = interrupted ? "Прерван" : "Остановлен";
   }
 
   function sameRenderedMessage(left, right) {
@@ -801,6 +802,7 @@
       "provider",
       "threadId",
       "terminalRevision",
+      "localExecutionInterrupted",
       "projectionState",
       "model",
       "agentThreadId",

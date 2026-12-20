@@ -95,6 +95,8 @@ import {
   interstreamAuditContentHash,
 } from "../../../src/domain/interstream-message.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
+import { ProviderRunTerminalStore, readHistoryLocalInterruptions } from "../../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
+import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskViewController } from "../../../src/interfaces/telegram/task-view-controller.mjs";
 import { createTaskViewComposition } from "../../../src/composition/task-view-composition.mjs";
 import { readCodexRolloutActivity, readCodexRolloutActivityOnCurrentThread } from "../../../src/providers/codex/codex-rollout-activity.mjs";
@@ -273,6 +275,7 @@ function fixture(overrides = {}) {
   }
   const desktopTaskHistory = createDesktopTaskHistoryFactory({
     backgroundVisibility: overrides.backgroundVisibility,
+    readLocalInterruptions: overrides.readLocalInterruptions,
     selection: {
       activeProvider: () => state.activeProvider,
       threadId: () => state.threadId,
@@ -3677,4 +3680,63 @@ test("a citation reread refuses a superseded body until history publishes the re
   assert.equal(items[0].terminalRevision, 2);
   assert.equal(items[0].messages[0].text, replacement);
   assert.equal(reads, 1);
+});
+
+test("only exact retired local custody marks saved history, until a native terminal exists", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-interrupted-history-"));
+  const binding = { provider: "codex", threadId: "thread-1", streamId: "stream-1", projectRoot: dataDir };
+  const time = "2026-12-20T12:00:00Z";
+  const evidence = { ...binding, runId: "old-run", turnId: "retained", commandId: "local-command",
+    startedAt: time, requestedAt: time, acceptedAt: time };
+  const proof = { kind: "previous-hub-local-execution", source: "canonical-runtime-snapshot",
+    restoredAt: "2026-12-20T12:01:00Z" };
+  const turns = [
+    { id: "retained", client: evidence.commandId },
+    { id: "unknown", client: "unproven-command" },
+    { id: "different-command", client: "unexpected" },
+    { id: "another-stream", client: evidence.commandId },
+    { id: "unaccepted", client: evidence.commandId },
+    { id: "ambiguous", client: evidence.commandId },
+  ].map(({ id, client }) => ({ id, active: true, completed: false, status: "inProgress", startedAt: time,
+    messages: [{ itemId: id + "-prompt", role: "user", clientUserMessageId: client, text: "First request" },
+      { itemId: id + "-commentary", role: "agent", phase: "commentary", text: "Saved commentary" },
+      { itemId: id + "-partial", role: "agent", phase: "partial_answer", text: "Saved partial" }] }));
+  try {
+    const store = new ProviderRunTerminalStore({ dataDir });
+    for (const [runId, turnId, extra] of [
+      ["old-run", "retained", {}],
+      ["foreign-command", "different-command", {}],
+      ["foreign-stream", "another-stream", { streamId: "foreign-stream" }],
+      ["before-accept", "unaccepted", { acceptedAt: null }],
+      ["ambiguous-one", "ambiguous", {}],
+      ["ambiguous-two", "ambiguous", {}],
+    ]) await store.recordLocalExecutionRetirement({ identity: { ...evidence, runId, turnId, ...extra }, proof });
+    const read = candidates => readHistoryLocalInterruptions(dataDir, candidates);
+    const { desktopTaskHistory, calls, state } = fixture({ entries: [binding], history: turns,
+      run: null, readLocalInterruptions: read });
+    const get = () => desktopTaskHistory({ ...binding, coldHistory: true, focusTurnId: "retained", includeActive: false });
+    let page = await get();
+    assert.deepEqual(page.items.filter(item => item.localExecutionInterrupted).map(item => item.id), ["retained"]);
+    assert.equal(page.focusedItem.status, "unknown");
+    assert.equal(page.focusedItem.active, false);
+    assert.equal(page.focusedItem.completed, false);
+    assert.equal(page.focusedItem.terminalRevision, null);
+    assert.deepEqual(page.focusedItem.messages.map(({ itemId }) => itemId), turns[0].messages.map(({ itemId }) => itemId));
+    assert.equal(calls.refreshes, 0);
+    assert.equal(store.get(evidence), null);
+    state.run = { ...binding, turnId: "new-turn", status: "running" };
+    assert.equal((await get()).focusedItem.localExecutionInterrupted, true, "new run in the same Thread does not shadow retained history");
+    state.run.turnId = "retained";
+    assert.equal((await get()).focusedItem.localExecutionInterrupted, undefined, "a live exact run wins even when the caller excludes its overlay");
+    state.run = null;
+    const native = new ProviderTurnTerminalStore({ dataDir });
+    await native.commit({ ...evidence, status: "completed", finalAnswer: "Actual final", payload: {} });
+    assert.equal((await get()).focusedItem.localExecutionInterrupted, undefined, "canonical terminal blocks stale retirement projection");
+    Object.assign(turns[0], { active: false, completed: true, status: "completed", terminalRevision: 1 });
+    turns[0].messages.push({ itemId: "actual-final-id", role: "agent", phase: "final", text: "Actual final" });
+    page = await get();
+    assert.equal(page.focusedItem.terminalRevision, 1);
+    assert.equal(page.focusedItem.messages.at(-1).itemId, "actual-final-id");
+    assert.equal(page.focusedItem.localExecutionInterrupted, undefined);
+  } finally { await rm(dataDir, { recursive: true, force: true }); }
 });

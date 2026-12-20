@@ -183,6 +183,7 @@ export function createDesktopReadSystemWiring({
     },
     history: {
       backgroundVisibility: services.backgroundVisibility,
+      readLocalInterruptions: services.readLocalInterruptions,
       selection: {
         activeProvider: state.activeProvider,
         threadId: state.threadId,

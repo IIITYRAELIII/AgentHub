@@ -347,3 +347,116 @@ for (const projection of ["legacy-outside-page", "legacy-sparse-page", "versione
     }
   });
 }
+
+test("interrupted history keeps the full ordered transcript on a direct link and reload", { timeout: 30_000 }, async () => {
+  const catalog = snapshot();
+  const { provider, threadId, streamId } = catalog.tasks[0];
+  const turnId = "interrupted-exact-turn";
+  // IDs and timings deliberately disagree with the saved sequence.
+  const messages = [
+    { role: "user", itemId: "root", clientUserMessageId: "original", text: "Original request" },
+    { role: "agent", itemId: "comment-z", phase: "commentary", text: "First commentary" },
+    { role: "user", itemId: "steer", clientUserMessageId: "follow-up", text: "Original clarification" },
+    { role: "agent", itemId: "comment-m", phase: "commentary", text: "Middle commentary" },
+    { role: "agent", itemId: "partial", phase: "partial_answer", text: "Retained partial answer" },
+    { role: "agent", itemId: "comment-a", phase: "commentary", text: "Last commentary" },
+  ];
+  const item = { id: turnId, provider, threadId, active: false, completed: false,
+    status: "unknown", localExecutionInterrupted: true, terminalRevision: null,
+    startedAt: "2026-12-20T12:00:00Z", messages,
+    activityGroups: messages.filter(message => message.role === "agent").map(({ itemId, phase, text }) => ({
+      id: itemId, sourceItemId: itemId, phase, reasoning: text,
+    })),
+    activityCount: 2,
+  };
+  const secret = "h".repeat(43);
+  const calls = { open: 0, activity: 0, writes: [] };
+  const history = () => ({ provider, threadId, streamId, items: [item],
+    start: 0, end: 1, total: 1, messageTotal: messages.length, nextBefore: null,
+    version: item.completed ? "terminal" : "interrupted" });
+  const server = new MiniAppServer({
+    host: "127.0.0.1", port: 0, localAccessSecret: secret,
+    journalDatabase: { subscribe: () => () => {} },
+    health: { snapshot: () => ({ live: true, ready: true, status: "ready" }) },
+    controlHandler: async ({ action, params }) => {
+      if (action === "snapshot") return catalog;
+      if (action === "runtime-health") return { ok: true, ready: true };
+      if (action === "open-task") return { history: history(), snapshot: catalog };
+      if (action === "open-turn") {
+        assert.equal(params.turnId, turnId);
+        calls.open++;
+        const addressed = params.itemId ? messages.find(message => message.itemId === params.itemId) : null;
+        return { history: { ...history(), focusedItem: item }, snapshot: null, snapshotDeferred: true,
+          historyContextDeferred: true, focusedTurn: { provider, taskThreadId: threadId, turnThreadId: threadId, turnId,
+            ...(addressed ? { messages: [addressed] } : {}) },
+          ...(addressed ? { focusedMessage: { provider, threadId, turnId, itemId: addressed.itemId, role: addressed.role } } : {}) };
+      }
+      if (action === "task-history" && params.activityPage) {
+        assert.equal(params.activityPage.turnId, turnId);
+        calls.activity++;
+        return { provider, threadId, streamId, turnId, activityPage: {
+          ...params.activityPage, groupId: params.activityPage.groupId ?? "",
+          generation: "saved-trace", nextOffset: null,
+          entries: [{ id: "original-tool", label: "Read original files", type: "read" }] } };
+      }
+      if (action === "task-history") return history();
+      if (["send-message", "cancel-task", "deferred-input"].includes(action)) calls.writes.push(action);
+      return {};
+    },
+  });
+  let browser;
+  try {
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const context = await browser.newContext({ viewport: { width: 1320, height: 900 } });
+    assert.equal((await context.request.post(url + "api/local-session", {
+      headers: { Authorization: "local " + secret }, data: {},
+    })).status(), 200);
+    const page = await context.newPage();
+    page.setDefaultTimeout(7_500);
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    const address = url + "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId;
+    const chat = page.locator("[data-chat-log]");
+    const rows = chat.locator('[data-turn-id="interrupted-exact-turn"][data-item-id]');
+    async function checkTranscript() {
+      await chat.getByText("Last commentary", { exact: true }).waitFor();
+      assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
+        messages.map(message => message.itemId));
+      for (const { text } of messages) assert.equal(await chat.getByText(text, { exact: true }).count(), 1);
+      assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), 1);
+      assert.equal(await chat.locator("[data-answer-end]").count(), 0);
+    }
+    await page.goto(address);
+    await checkTranscript();
+    assert.equal(calls.open, 1);
+    assert.equal(calls.activity, 0);
+    await chat.locator('[data-item-id="comment-a"] [data-turn-history] > summary').click();
+    await chat.getByText("Read original files", { exact: true }).waitFor();
+    assert.equal(calls.activity, 1);
+    await checkTranscript();
+    await page.reload();
+    await checkTranscript();
+    assert.equal(calls.open, 2);
+    assert.equal(calls.activity, 1);
+    await page.goto(url + "#/chat/codex/" + threadId);
+    await checkTranscript();
+    assert.equal(calls.open, 2);
+    await page.goto(address + "/message/agent/comment-a");
+    await checkTranscript();
+    await page.waitForFunction(() => document.activeElement?.dataset.itemId === "comment-a");
+    assert.equal(calls.open, 3);
+    assert.deepEqual(calls.writes, []);
+    delete item.localExecutionInterrupted;
+    item.completed = true;
+    item.status = "completed";
+    item.terminalRevision = 1;
+    item.messages = [...messages, { role: "agent", itemId: "native-final", phase: "final", text: "Actual provider final" }];
+    await page.goto(address);
+    await page.reload();
+    await chat.getByText("Actual provider final", { exact: true }).waitFor();
+    assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), 0);
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+});
