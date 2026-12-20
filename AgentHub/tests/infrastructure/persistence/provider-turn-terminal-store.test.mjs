@@ -1682,18 +1682,24 @@ test("pending legacy answers keep exact labels and cursors without decoding term
   const body = "pending-body-sentinel".repeat(4000);
   for (let i = 0; i < 10; i++) {
     const heading = i === 0 ? "a".repeat(511) + String.fromCodePoint(0x1f600) : "Title " + i;
-    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body }));
+    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body,
+      ...(i === 2 || i === 3 ? { status: "failed", terminalFailureCode: "cyber_policy" } : {}) }));
   }
   const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "" }));
   const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
   try {
-    db.exec("DELETE FROM ready_answer_index; UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2'");
+    db.exec(`DELETE FROM ready_answer_index;
+      UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2';
+      DELETE FROM pending_ready_answer WHERE turn_id='old-3'`);
     const id = { accountId: "owner", provider: "codex", threadId: "thread-1" };
     const cursor = await reader.markRead({ ...id, answerAtMs: Date.parse(completion().completedAt),
       answerTurnId: "old-4", answerRevision: 1 });
     const visible = () => reader.readyAnswers(id.provider, id.threadId, cursor).sort((a,b) => a.turnId.localeCompare(b.turnId));
     const before = visible();
     assert.equal(before.length, 10);
+    assert.deepEqual(before.filter(answer => answer.status === "failed")
+      .map(answer => [answer.turnId, answer.revision, answer.terminalFailureCode]),
+      [["old-2", 1, "cyber_policy"], ["old-3", 1, "cyber_policy"]]);
     const states = () => db.prepare("SELECT turn_id,state FROM provider_turn_terminal_outbox ORDER BY turn_id").all();
     const pending = states();
     await terminal.backfillReadyAnswerTitles();

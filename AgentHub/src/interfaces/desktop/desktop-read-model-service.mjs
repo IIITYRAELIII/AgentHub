@@ -1,3 +1,4 @@
+import { projectReadyAnswers } from "../../application/ready-answer-projection.mjs";
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
 
 function sameFinal(requested, final) {
@@ -58,17 +59,25 @@ export class DesktopReadModelService {
   async snapshot(params = {}, context = null) {
     const accountId = this.accountId(context);
     let revision;
-    return this.snapshotImpl({
+    const answerReader = this.readStateStore.snapshotAnswerReader;
+    answerReader?.assertOpen();
+    const result = await this.snapshotImpl({
       ...(params ?? {}),
       // Read state belongs to the authenticated/local Hub account. Request
       // parameters cannot switch the account whose unread markers are read.
       accountId,
       // Apply canonical read/run state before collection hashes are calculated.
-      projectTask: (task) => {
-        revision ??= this.readStateStore.projectionRevision;
-        return this.projectTask(task, accountId, revision);
-      },
+      ...(answerReader ? {
+        projectTasks: tasks => this.#projectSnapshotTasks(tasks, accountId, answerReader),
+      } : {
+        projectTask: task => {
+          revision ??= this.readStateStore.projectionRevision;
+          return this.projectTask(task, accountId, revision);
+        },
+      }),
     }, context);
+    answerReader?.assertOpen();
+    return result;
   }
 
   latestFinal(entry, lastMessage = this.lastTaskMessage(entry)) {
@@ -96,76 +105,103 @@ export class DesktopReadModelService {
     };
   }
 
-  #projectAnswers(task, accountId, revision) {
+  #answerSource(task) {
     const record = this.lastTaskMessage(task);
     const savedFinal = this.latestFinal(task, record);
     const directFinal = record?.lastDirectFinal ? this.latestFinal(task, record.lastDirectFinal) : null;
+    return { provider: task?.provider, threadId: task?.threadId, savedFinal, directFinal };
+  }
+
+  #resetAnswerCache(revision) {
     if (revision != null && revision !== this.#answerProjectionRevision) {
       this.#answerProjectionRevision = revision;
       this.#answerProjectionCache.clear();
     }
-    const key = revision == null ? null : JSON.stringify([
-      accountId, task?.provider, task?.threadId, savedFinal, directFinal,
+  }
+
+  #answerKey(accountId, source, revision) {
+    return revision == null ? null : JSON.stringify([
+      accountId, source.provider, source.threadId, source.savedFinal, source.directFinal,
     ]);
-    const cached = key && this.#answerProjectionCache.get(key);
-    if (cached) return cached;
-    const retained = (final) => final && !this.readStateStore.supersedes?.(final) ? final : null;
-    const saved = retained(savedFinal);
-    const provider = saved?.provider ?? task?.provider;
-    const threadId = saved?.threadId ?? task?.threadId;
-    const identified = ["codex", "claude", "opencode"].includes(provider) && Boolean(threadId);
-    const cursor = identified && typeof this.readStateStore.get === "function"
-      ? this.readStateStore.get({ accountId, provider, threadId }) : null;
-    const indexed = identified ? this.readStateStore.readyAnswers?.(provider, threadId, cursor) ?? [] : [];
-    const direct = retained(directFinal);
-    const byTurn = new Map();
-    for (const final of [direct, saved, ...indexed]) {
-      if (!final) continue;
-      const previous = byTurn.get(final.turnId);
-      if (previous && previous.revision > final.revision) continue;
-      if (previous?.revision === final.revision) {
-        // Keep the legacy cursor guard and a saved direct title while the
-        // background fills the index. The exact index owns classification.
-        byTurn.set(final.turnId, { ...final,
-          ...(previous.migrationGuard ? { migrationGuard: previous.migrationGuard } : {}),
-          ...(!final.interstreamOnly && !final.title && previous.title ? { title: previous.title } : {}),
-        });
-      } else {
-        byTurn.set(final.turnId, final);
-      }
-    }
-    const ordered = [...byTurn.values()].sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt)
-      || (a.turnId < b.turnId ? -1 : a.turnId > b.turnId ? 1 : 0));
-    const latestFinal = ordered.at(-1) ?? null;
-    const isUnread = final => final && this.hasUnread({
-      accountId,
-      provider: final.provider, threadId: final.threadId, answerAt: final.completedAt,
-      answerTurnId: final.turnId, answerRevision: final.revision, migrationGuard: final.migrationGuard,
-    }, cursor);
-    const readyAnswers = ordered.filter(isUnread);
-    const unread = readyAnswers.length > 0;
-    const priority = latestFinal?.interstreamOnly && readyAnswers.findLast(answer => !answer.interstreamOnly);
-    const result = {
-      readyAnswers, latestFinal,
-      ...(priority ? { priorityFinal: priority } : {}),
-      readCursor: cursor ? { answerAtMs: cursor.answerAtMs, answerTurnId: cursor.answerTurnId,
-        answerRevision: cursor.answerRevision } : null,
-      unread,
-    };
-    if (key) {
-      this.#answerProjectionCache.set(key, result);
+  }
+
+  #cacheAnswers(key, answers, revision) {
+    if (key && revision === this.#answerProjectionRevision) {
+      this.#answerProjectionCache.set(key, answers);
       if (this.#answerProjectionCache.size > 2_000) {
         this.#answerProjectionCache.delete(this.#answerProjectionCache.keys().next().value);
       }
     }
-    return result;
+  }
+
+  async #readSnapshotBatch(entries, accountId, reader, revision) {
+    const requests = new Map(entries.map(entry => [entry.key ?? entry, entry]));
+    const work = [...requests.values()];
+    const part = await reader.read({
+      accountId,
+      sources: work.map(entry => entry.source),
+      key: JSON.stringify([accountId, revision, work.map(entry => entry.key ?? entry.source)]),
+    });
+    reader.assertOpen();
+    const currentRevision = this.readStateStore.projectionRevision;
+    this.#resetAnswerCache(currentRevision);
+    const answers = new Map();
+    for (const [index, entry] of work.entries()) {
+      const answer = part.answers[index];
+      answers.set(entry.key ?? entry, answer);
+      if (revision === currentRevision) this.#cacheAnswers(entry.key, answer, currentRevision);
+    }
+    return { answers, currentRevision, workMs: part.workMs };
+  }
+
+  async #projectSnapshotTasks(tasks, accountId, reader) {
+    reader.assertOpen();
+    const revision = this.readStateStore.projectionRevision;
+    this.#resetAnswerCache(revision);
+    const entries = tasks.map(task => {
+      if (task.backgroundThread) return { task };
+      const source = this.#answerSource(task);
+      const key = this.#answerKey(accountId, source, revision);
+      return { task, source, key, cached: key && this.#answerProjectionCache.get(key) };
+    });
+    const missing = entries.filter(entry => entry.source && !entry.cached);
+    let answers;
+    let workMs = 0;
+    if (missing.length) {
+      const first = await this.#readSnapshotBatch(missing, accountId, reader, revision);
+      answers = first.answers;
+      workMs = first.workMs;
+      if (first.currentRevision !== revision && entries.some(entry => entry.cached)) {
+        // A cursor or terminal write can land between the caller's cache read
+        // and the worker's SQLite snapshot. Publish one coherent batch.
+        const coherent = await this.#readSnapshotBatch(entries.filter(entry => entry.source),
+          accountId, reader, first.currentRevision);
+        answers = coherent.answers;
+        workMs += coherent.workMs;
+      }
+    }
+    return {
+      tasks: entries.map(entry => this.#applyAnswers(entry.task, answers?.get(entry.key ?? entry) ?? entry.cached)),
+      workMs,
+    };
   }
 
   projectTask(task, accountId = this.accountId(), projectionRevision = null) {
+    if (task?.backgroundThread) return this.#applyAnswers(task);
+    const source = this.#answerSource(task);
+    this.#resetAnswerCache(projectionRevision);
+    const key = this.#answerKey(accountId, source, projectionRevision);
+    const cached = key && this.#answerProjectionCache.get(key);
+    if (cached) return this.#applyAnswers(task, cached);
+    const answers = projectReadyAnswers(this.readStateStore, accountId, source, this.hasUnread);
+    this.#cacheAnswers(key, answers, projectionRevision);
+    return this.#applyAnswers(task, answers);
+  }
+
+  #applyAnswers(task, answers) {
     if (task?.backgroundThread) {
       return { ...task, readyAnswers: [], latestFinal: null, lastAnswerRevision: null, readCursor: null, unread: false };
     }
-    const answers = this.#projectAnswers(task, accountId, projectionRevision);
     const { latestFinal } = answers;
     const run = task?.run;
     const operation = this.projectedOperation(run, task?.context);

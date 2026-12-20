@@ -833,6 +833,7 @@ export function createDesktopSnapshotFactory({
     compactSnapshot = false,
     snapshotProtocol = 3,
     projectTask = null,
+    projectTasks = null,
     conversationsVersion = "",
     workspacesVersion = "",
     boardTasksVersion = "",
@@ -962,14 +963,17 @@ export function createDesktopSnapshotFactory({
       }]);
     }
     const catalogTerminalReads = [];
-    const taskSnapshots = entries.map((entry) => {
+    const rawTasks = entries.map((entry) => {
       const task = desktopTaskSnapshot(entry, {
-        accountId, compactSnapshot, computeUnread: !projectTask, catalogTerminalReads,
+        accountId, compactSnapshot, computeUnread: !(projectTask || projectTasks), catalogTerminalReads,
         backgroundThread: background?.(entry),
         onProjection: (diagnostic) => { snapshotTiming.selectedProjection = diagnostic; },
       });
-      return projectTask ? projectTask(task) : task;
+      return !projectTasks && projectTask ? projectTask(task) : task;
     });
+    const projected = projectTasks ? await projectTasks(rawTasks) : null;
+    if (projected) snapshotTiming.answerWorkerMs = Math.round(projected.workMs * 10) / 10;
+    const taskSnapshots = projected?.tasks ?? rawTasks;
     snapshotTiming.taskProjectionMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     const selectedTaskSnapshot = taskSnapshots.find((task) => task.selected) ?? null;
     phaseStartedAt = monotonicNow();
