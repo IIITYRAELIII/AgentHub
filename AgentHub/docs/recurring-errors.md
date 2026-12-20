@@ -365,6 +365,11 @@ before release. Open another retained chat while the repeat read is held.
 Check the failed answer revision and reason, then its committed cursor in the
 next snapshot. Keep the candidate reads and body decoding outside the SQLite
 writer; apply repaired revisions through that owner with its current-row check.
+Hold stale-index preparation and outbox selection concurrently. Verify that a
+stale title repair never invokes JSON extraction inside the writer and that a
+busy terminal revision read yields to an independent write. Stop a read marker
+during resolution, close and reopen its reader, then release the old request.
+Only the new reader's request can change the cursor.
 Fast terminal projection wakes can repeatedly reclaim old completions whose
 journal project is unavailable. Apply the longer project lookup interval to
 that durable error before the batch limit. Across startup pages, recheck

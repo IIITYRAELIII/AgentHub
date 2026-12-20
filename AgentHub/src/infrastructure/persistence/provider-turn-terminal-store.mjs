@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
+import { setTimeout as wait } from "node:timers/promises";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, indexReadyAnswerFields } from "./ready-answer-index.mjs";
@@ -10,6 +11,7 @@ import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
 import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
+import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
 
@@ -417,9 +419,23 @@ export class ProviderTurnTerminalStore {
   async #read(operation) {
     // At cold start this instance may still own a legacy schema migration.
     if (!this.#configured && !this.#readOnly) await this.#enqueue(() => this.#database().close());
-    const database = openRuntimeDatabase(this.#dataDir, { readOnly: true,
-      ...(this.#readOnly ? { readTimeoutMs: this.#mutationTimeoutMs } : {}) });
-    try { return operation(database); } finally { database.close(); }
+    const read = () => {
+      const database = openRuntimeDatabase(this.#dataDir, { readOnly: true,
+        ...(this.#readOnly ? { readTimeoutMs: Math.ceil(this.#mutationTimeoutMs) } : {}) });
+      try { return operation(database); } finally { database.close(); }
+    };
+    if (this.#readOnly) return read();
+    // Opening or closing a reader can briefly contend on the WAL. Keep the
+    // main-thread connection nonblocking and wait outside the mutation owner.
+    const deadline = performance.now() + this.#mutationTimeoutMs;
+    for (let delay = 10; ; delay = Math.min(100, delay * 2)) {
+      try { return read(); }
+      catch (error) {
+        const remaining = deadline - performance.now();
+        if (!sqliteContention(error) || remaining <= 0) throw error;
+        await wait(Math.min(delay, remaining));
+      }
+    }
   }
 
   static readRecoveryPage({ dataDir, operation, options }) {
@@ -600,9 +616,9 @@ export class ProviderTurnTerminalStore {
         const current = db.prepare(`SELECT 1 FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
           WHERE (s.provider,s.thread_id,s.turn_id) = (?,?,?)
             AND (t.provider,t.thread_id,t.turn_id) = (s.provider,s.thread_id,s.turn_id) AND t.terminal_revision=?`);
-        for (const { key, fields } of rows) {
+        for (const { key, fields, prefix } of rows) {
           if (current.get(key.provider, key.threadId, key.turnId, key.terminalRevision)) {
-            indexReadyAnswerFields(db, key, fields);
+            indexReadyAnswerFields(db, key, fields, { preparedPrefix: prefix });
           }
         }
       });

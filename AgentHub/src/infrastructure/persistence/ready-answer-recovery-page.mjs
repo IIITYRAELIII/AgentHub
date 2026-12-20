@@ -9,7 +9,8 @@ function keyFor(row) {
 
 function staleReadyAnswers(db, after, lookupOrigin) {
   const rows = db.prepare(`SELECT t.provider,t.thread_id,t.turn_id,t.terminal_revision,
-      t.last_message_json,t.payload_json
+      t.last_message_json,t.payload_json,
+      COALESCE(substr(json_extract(t.last_message_json,'$.text'),1,512),'') AS prefix
     FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
     WHERE (s.provider,s.thread_id,s.turn_id) > (?,?,?)
       AND (t.provider,t.thread_id,t.turn_id) = (s.provider,s.thread_id,s.turn_id)
@@ -19,7 +20,7 @@ function staleReadyAnswers(db, after, lookupOrigin) {
     next: rows.length === PAGE_SIZE ? [last.provider, last.thread_id, last.turn_id] : null,
     rows: rows.map(row => {
       const key = keyFor(row);
-      return { key, fields: readyAnswerFields(db, key, JSON.parse(row.last_message_json),
+      return { key, prefix: row.prefix, fields: readyAnswerFields(db, key, JSON.parse(row.last_message_json),
         JSON.parse(row.payload_json), lookupOrigin) };
     }),
   };

@@ -513,12 +513,17 @@ exact terminal revisions in one SQLite snapshot. Conditional reads recheck the
 catalog terminal facts and the source revision before reusing a snapshot.
 Addressed read-state has its own execution slot using the same read code. A read
 marker returns its durable cursor before any diagnostic projection. Cursor
-writes and terminal claims use the existing runtime SQLite mutation owner.
+writes and terminal claims use the existing runtime SQLite mutation owner. An
+addressed read retains its original reader through catalog resolution, the read
+projection and the queued cursor mutation. Closing that reader retires the
+operation before a reopened store can receive the cursor.
 
 Terminal recovery lists outbox candidates and prepares bounded ready-answer
 repair pages through read-only workers. It releases each read snapshot before
 requesting the writer. The writer rechecks the exact revision and eligibility
-of each candidate before applying compact repair data. Navigation to retained
+of each candidate before applying compact repair data, including the prepared
+title prefix. A contended point read of the current terminal revision retries
+asynchronously outside the writer. Navigation to retained
 chat history and ready send/steer ACKs and dispatch remain available while
 snapshot, addressed, or recovery reads are held. The ordinary E2E suite holds
 the production reads on a dense SQLite fixture and checks durable receipts and

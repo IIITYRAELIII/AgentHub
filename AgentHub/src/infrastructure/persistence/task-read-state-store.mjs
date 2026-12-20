@@ -341,7 +341,7 @@ export class TaskReadStateStore {
     return this.#indexRevision.get().revision;
   }
 
-  async markRead(value, { commandId = "", commandTrace = null } = {}) {
+  async markRead(value, { commandId = "", commandTrace = null, assertReader } = {}) {
     const retained = { ...value };
     const entered = performance.now();
     let queueWait = null;
@@ -364,7 +364,10 @@ export class TaskReadStateStore {
         const started = performance.now();
         let outcome = "succeeded";
         let contention = false;
-        try { return this.#markRead(retained); }
+        try {
+          assertReader?.();
+          return this.#markRead(retained);
+        }
         catch (error) { outcome = "failed"; contention = sqliteContention(error); throw error; }
         finally {
           const duration = performance.now() - started;

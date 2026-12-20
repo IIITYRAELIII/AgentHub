@@ -33,6 +33,10 @@ async function seedReadDatabase(dataDir, projectRoot) {
 
   const database = new DatabaseSync(runtimeDatabasePath(dataDir));
   try {
+    database.prepare("UPDATE ready_answer_index SET revision=1 WHERE provider='codex' AND thread_id=? AND turn_id=?")
+      .run(threadId, olderTurn);
+    assert.ok(database.prepare("SELECT 1 FROM stale_ready_answer WHERE provider='codex' AND thread_id=? AND turn_id=?")
+      .get(threadId, olderTurn));
     database.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<180000)
       INSERT INTO provider_turn_terminals(provider,thread_id,turn_id,terminal_revision,status,final_answer,
         usage_identity,last_message_json,payload_json,content_hash,committed_at,payload_bytes)
@@ -132,7 +136,7 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
   await writeFile(marker("armed"), "");
   await waitFor(() => {
     if (child.exitCode != null) throw new Error(`isolated Hub exited ${child.exitCode}: ${stderr}`);
-    return existsSync(marker("entered"));
+    return existsSync(marker("entered-outbox")) && existsSync(marker("entered-stale"));
   }, "terminal recovery SQLite read entered", 12_000).catch(error => {
     throw new Error([error.message, stdout, stderr].filter(Boolean).join("\n"));
   });
@@ -171,11 +175,14 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
       const turn = state.threads.find(thread => thread.id === threadId)?.turns.find(turn => turn.id === admitted.turnId);
       assert.ok(turn?.items.some(item => item.clientId === clientUserMessageId), "the provider received the original command");
     } finally { ledger.close(); }
-    assert.equal(existsSync(marker("finished")), false, "recovery finished before ACK and provider dispatch");
+    for (const kind of ["outbox", "stale"]) {
+      assert.equal(existsSync(marker(`finished-${kind}`)), false, `${kind} finished before ACK and provider dispatch`);
+    }
     t.diagnostic(JSON.stringify({ retainedTerminals: 180_001, ackMs, admittedMs: performance.now() - startedAt }));
   } finally {
     await writeFile(marker("released"), "");
   }
-  await waitFor(() => existsSync(marker("finished")), "terminal recovery read released", 5_000);
+  await waitFor(() => ["outbox", "stale"].every(kind => existsSync(marker(`finished-${kind}`))),
+    "terminal recovery reads released", 5_000);
 });
 

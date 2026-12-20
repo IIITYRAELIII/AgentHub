@@ -1,4 +1,4 @@
-import { existsSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
@@ -27,12 +27,15 @@ if (root) {
   const released = path.join(root, "released");
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function (sql) {
-    if (sql.includes("AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx") && existsSync(armed)) {
-      renameSync(armed, path.join(root, "entered"));
+    const kind = sql.includes("AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx") ? "outbox"
+      : sql.includes("FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t") && sql.includes("AS prefix") ? "stale" : "";
+    const entered = path.join(root, `entered-${kind}`);
+    if (kind && existsSync(armed) && !existsSync(entered)) {
+      writeFileSync(entered, "");
       const deadline = Date.now() + 25_000;
       while (!existsSync(released) && Date.now() < deadline) Atomics.wait(cell, 0, 0, 20);
       if (!existsSync(released)) throw new Error("Test did not release terminal recovery");
-      writeFileSync(path.join(root, "finished"), "");
+      writeFileSync(path.join(root, `finished-${kind}`), "");
     }
     return prepare.call(this, sql);
   };

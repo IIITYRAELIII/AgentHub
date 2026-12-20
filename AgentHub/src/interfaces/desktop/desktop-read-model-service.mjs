@@ -255,8 +255,7 @@ export class DesktopReadModelService {
     return { kind: "unknown" };
   }
 
-  #projectReadTask(task, accountId, commandId) {
-    const reader = this.readStateStore.addressedAnswerReader;
+  #projectReadTask(task, accountId, commandId, reader) {
     if (!reader || task.backgroundThread) return this.projectTask(task, accountId);
     const source = this.#answerSource(task);
     const key = this.#answerKey(accountId, source, this.readStateStore.projectionRevision);
@@ -276,6 +275,12 @@ export class DesktopReadModelService {
   }
 
   async markTaskRead(params, context = null) {
+    const reader = this.readStateStore.addressedAnswerReader;
+    const assertReader = () => {
+      if (reader !== this.readStateStore.addressedAnswerReader) throw new Error("Ready answer reader is closed");
+      reader?.assertOpen();
+    };
+    assertReader();
     const requested = params?.final ?? params;
     const accountId = this.accountId(context);
     const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params?.clientTraceId ?? "")
@@ -291,7 +296,9 @@ export class DesktopReadModelService {
     const task = this.commandTrace?.measureBestEffort
       ? await this.commandTrace.measureBestEffort({ commandId, stage: "read-final-resolve", transport: "server" }, resolve)
       : await resolve();
-    const projection = task ? await this.#projectReadTask(task, accountId, commandId) : null;
+    assertReader();
+    const projection = task ? await this.#projectReadTask(task, accountId, commandId, reader) : null;
+    assertReader();
     const cursorBefore = projection?.readCursor;
     if (cursorBefore && requested && cursorBefore.answerTurnId === requested.turnId && cursorBefore.answerRevision === requested.revision
       && requested.provider === projection.latestFinal?.provider && requested.threadId === projection.latestFinal.threadId
@@ -327,9 +334,10 @@ export class DesktopReadModelService {
       answerAt: current.completedAt,
       answerTurnId: current.turnId,
       answerRevision: current.revision,
-    }, { commandId, commandTrace: this.commandTrace });
+    }, { commandId, commandTrace: this.commandTrace, assertReader });
     if (cursor === null) {
-      const latest = (await this.#projectReadTask(task, accountId, commandId)).latestFinal;
+      assertReader();
+      const latest = (await this.#projectReadTask(task, accountId, commandId, reader)).latestFinal;
       return { marked: false, reason: "stale-final", ...(latest ? { latestFinal: latest } : {}) };
     }
     this.commandTrace?.recordBestEffort?.({ commandId, stage: "read-cursor-confirmed", transport: "server",
@@ -344,8 +352,11 @@ export class DesktopReadModelService {
           threadId: projected.latestFinal?.threadId, turnId: projected.latestFinal?.turnId,
           terminalRevision: projected.latestFinal?.revision, unread: projected.unread },
       });
-      if (this.readStateStore.addressedAnswerReader) {
-        void Promise.resolve().then(() => this.#projectReadTask(task, accountId, commandId))
+      if (reader) {
+        void Promise.resolve().then(() => {
+          assertReader();
+          return this.#projectReadTask(task, accountId, commandId, reader);
+        })
           .then(record).catch(() => {});
       } else record(this.projectTask(task, accountId));
     }

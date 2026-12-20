@@ -321,6 +321,34 @@ test("terminal owner waits asynchronously for a transient runtime database write
   assert.equal(result.outbox.state, "pending");
 });
 
+test("a busy terminal revision read yields to an independent runtime write", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-read-contention-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new ProviderTurnTerminalStore({ dataDir, mutationTimeoutMs: 1_000 });
+  const terminal = new TerminalTurnCommitService({ store });
+  const target = completion();
+  await terminal.commit(target);
+
+  const firstBusy = Promise.withResolvers();
+  let hold = true;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    if (hold && sql.includes("SELECT terminal.terminal_revision AS revision")) {
+      firstBusy.resolve();
+      throw Object.assign(new Error("database is locked"), { errcode: 5 });
+    }
+    return prepare.call(this, sql);
+  });
+  const read = store.readRevision(target);
+  read.catch(() => {});
+  await firstBusy.promise;
+  try {
+    const independent = await terminal.commit({ ...target, turnId: "independent" });
+    assert.equal(independent.terminal.terminalRevision, 1);
+  } finally { hold = false; }
+  assert.equal((await read).terminalRevision, 1);
+});
+
 test("terminal outbox mutations survive contention without duplicating effects", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-outbox-contention-"));
   const store = new ProviderTurnTerminalStore({ dataDir, mutationTimeoutMs: 1_000 });
@@ -1612,7 +1640,18 @@ test("a delivered replacement opens and acknowledges the same revision even when
   const otherCursor = { ...previous, answerTurnId: "earlier", answerAtMs: previous.answerAtMs - 1 };
   assert.deepEqual(reader.readyAnswers(account.provider, account.threadId, otherCursor).map(item => item.turnId), [original.turnId]);
   assert.equal(await reader.markRead({ ...marker, answerRevision: 1 }), null);
-  await terminal.backfillReadyAnswerTitles();
+  const exec = DatabaseSync.prototype.exec;
+  const trap = t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    if (sql === "BEGIN IMMEDIATE") {
+      this.function("json_extract", { varargs: true }, () => { throw new Error("Ready-answer repair decoded JSON under the writer"); });
+    }
+    return exec.call(this, sql);
+  });
+  try {
+    await terminal.backfillReadyAnswerTitles();
+  } finally { trap.mock.restore(); }
+  assert.equal(db.prepare("SELECT prefix FROM ready_answer_title WHERE turn_id=? AND revision=2")
+    .get(original.turnId)?.prefix, "Replacement");
   assert.deepEqual(db.prepare("SELECT turn_id,revision FROM ready_answer_index").all().map(row => [row.turn_id, row.revision]),
     [[original.turnId, current.terminalRevision]]);
   assert.deepEqual(reader.get(account), previous);
