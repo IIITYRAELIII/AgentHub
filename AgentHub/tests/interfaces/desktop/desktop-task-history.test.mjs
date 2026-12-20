@@ -3731,12 +3731,23 @@ test("only exact retired local custody marks saved history, until a native termi
     state.run = null;
     const native = new ProviderTurnTerminalStore({ dataDir });
     await native.commit({ ...evidence, status: "completed", finalAnswer: "Actual final", payload: {} });
-    assert.equal((await get()).focusedItem.localExecutionInterrupted, undefined, "canonical terminal blocks stale retirement projection");
+    const pending = (await get()).focusedItem;
+    assert.equal(pending.localExecutionInterrupted, undefined);
+    assert.equal(pending.terminalProjectionPending, true);
+    assert.equal(pending.status, "unknown");
+    assert.equal(pending.active, false);
+    assert.equal(pending.completed, false);
+    assert.equal(pending.terminalRevision, null);
+    assert.equal(pending.answer, "");
+    assert.deepEqual(pending.messages.map(({ itemId, phase }) => [itemId, phase]), [
+      ["retained-prompt", undefined], ["retained-commentary", "commentary"], ["retained-partial", "partial_answer"],
+    ]);
     Object.assign(turns[0], { active: false, completed: true, status: "completed", terminalRevision: 1 });
     turns[0].messages.push({ itemId: "actual-final-id", role: "agent", phase: "final", text: "Actual final" });
     page = await get();
     assert.equal(page.focusedItem.terminalRevision, 1);
     assert.equal(page.focusedItem.messages.at(-1).itemId, "actual-final-id");
     assert.equal(page.focusedItem.localExecutionInterrupted, undefined);
+    assert.equal(page.focusedItem.terminalProjectionPending, undefined);
   } finally { await rm(dataDir, { recursive: true, force: true }); }
 });

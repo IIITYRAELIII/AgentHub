@@ -563,7 +563,7 @@ export function createDesktopTaskHistoryFactory({
   catalog,
   backgroundVisibility = () => null,
   historyReader,
-  readLocalInterruptions = () => new Set(),
+  readLocalInterruptions = () => new Map(),
   runs,
   historyMerger,
   latestMessage = () => null,
@@ -1567,7 +1567,7 @@ export function createDesktopTaskHistoryFactory({
       if (!commandId) return null;
       return { provider: itemProvider, threadId: itemThreadId, turnId: item.id, streamId: binding.streamId, commandId };
     });
-    let localInterruptions = new Set();
+    let localInterruptions = new Map();
     if (interruptionCandidates.some(Boolean)) {
       try {
         localInterruptions = sync("history-local-interruptions", () => readLocalInterruptions(interruptionCandidates.filter(Boolean)));
@@ -1653,7 +1653,7 @@ export function createDesktopTaskHistoryFactory({
           || String(item.promptAuthor ?? "").trim();
         const terminalRevision = historyTerminalRevision(item);
         const answer = String(item.answer ?? "");
-        const localExecutionInterrupted = localInterruptions.has(interruptionCandidates[index]);
+        const retiredExecution = localInterruptions.get(interruptionCandidates[index]);
         const projectedTurn = {
           id: String(item.id ?? ""),
           // Stream history is an aggregate of sequential provider Threads.
@@ -1667,10 +1667,11 @@ export function createDesktopTaskHistoryFactory({
           promptAnnotations: normalizedResponseAnnotations(item.promptAnnotations),
           promptRequest: String(item.promptRequest ?? ""),
           answer: answer.slice(0, maxAnswerChars),
-          status: localExecutionInterrupted ? "unknown" : String(item.status ?? ""),
-          active: item.active === true && !localExecutionInterrupted,
+          status: retiredExecution ? "unknown" : String(item.status ?? ""),
+          active: item.active === true && !retiredExecution,
           completed: item.completed === true,
-          ...(localExecutionInterrupted ? { localExecutionInterrupted: true } : {}),
+          ...(retiredExecution === "interrupted" ? { localExecutionInterrupted: true } : {}),
+          ...(retiredExecution === "terminal-pending" ? { terminalProjectionPending: true } : {}),
           terminalRevision: Number.isSafeInteger(terminalRevision) && terminalRevision > 0 ? terminalRevision : null,
           operationKind: String(item.operationKind ?? "user-turn"),
           ...(!item.operationKind ? { operationKindMigrationGuard: "legacy-history-user-turn" } : {}),

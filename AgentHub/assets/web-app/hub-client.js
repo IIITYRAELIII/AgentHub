@@ -4351,7 +4351,7 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     ...(exactNavigation.turnTarget ? { turnTarget: exactNavigation.turnTarget } : {}),
     ...(exactNavigation.priorityFinal ? { priorityFinal: exactNavigation.priorityFinal } : {}),
     addressedCanonical: Boolean(exactCompletedTurn),
-    interruptedTranscript: Boolean(exactTurn && focus.localExecutionInterrupted === true),
+    interruptedTranscript: Boolean(exactTurn && (focus.localExecutionInterrupted === true || focus.terminalProjectionPending === true)),
     messages: exactCompletedTurn || (exactTurn && !revision)
       ? historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message)
       : focusedHistoryMessages(result.focusedTurn),

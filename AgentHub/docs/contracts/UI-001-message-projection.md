@@ -811,7 +811,10 @@ History displays "Прерван" for a retained, exactly accepted Codex turn wh
 the prior Hub's durable local execution disposition matches its Stream,
 Thread, turn and original command. The label is historical and does not
 assert provider cancellation or finality. A current exact execution or a
-real provider terminal takes precedence. The original turn remains addressable
+real provider terminal takes precedence. If the terminal ledger has committed
+while the retained page still reports active, the historical transcript stays
+visible and inactive until the normal history owner publishes the actual final.
+The original turn remains addressable
 through its retained history if the journal has no terminal record. The
 read preserves the saved order and original IDs of user messages and every
 agent phase, including partial answers. Attachments remain on their messages.

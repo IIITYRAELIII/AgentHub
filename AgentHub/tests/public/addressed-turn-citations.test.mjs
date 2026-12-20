@@ -373,7 +373,7 @@ test("interrupted history keeps the full ordered transcript on a direct link and
   const calls = { open: 0, activity: 0, writes: [] };
   const history = () => ({ provider, threadId, streamId, items: [item],
     start: 0, end: 1, total: 1, messageTotal: messages.length, nextBefore: null,
-    version: item.completed ? "terminal" : "interrupted" });
+    version: item.completed ? "terminal" : item.terminalProjectionPending ? "terminal-pending" : "interrupted" });
   const server = new MiniAppServer({
     host: "127.0.0.1", port: 0, localAccessSecret: secret,
     journalDatabase: { subscribe: () => () => {} },
@@ -418,12 +418,12 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     const address = url + "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId;
     const chat = page.locator("[data-chat-log]");
     const rows = chat.locator('[data-turn-id="interrupted-exact-turn"][data-item-id]');
-    async function checkTranscript() {
+    async function checkTranscript(interrupted = true) {
       await chat.getByText("Last commentary", { exact: true }).waitFor();
       assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
         messages.map(message => message.itemId));
       for (const { text } of messages) assert.equal(await chat.getByText(text, { exact: true }).count(), 1);
-      assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), 1);
+      assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), Number(interrupted));
       assert.equal(await chat.locator("[data-answer-end]").count(), 0);
     }
     await page.goto(address);
@@ -447,13 +447,22 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     assert.equal(calls.open, 3);
     assert.deepEqual(calls.writes, []);
     delete item.localExecutionInterrupted;
+    item.terminalProjectionPending = true;
+    await page.goto(address);
+    await page.reload();
+    await checkTranscript(false);
+    assert.equal(calls.activity, 1);
+    delete item.terminalProjectionPending;
     item.completed = true;
     item.status = "completed";
     item.terminalRevision = 1;
     item.messages = [...messages, { role: "agent", itemId: "native-final", phase: "final", text: "Actual provider final" }];
     await page.goto(address);
     await page.reload();
-    await chat.getByText("Actual provider final", { exact: true }).waitFor();
+    const final = rows.filter({ hasText: "Actual provider final" });
+    await final.waitFor();
+    assert.equal(await final.count(), 1);
+    assert.equal(await final.getAttribute("data-item-id"), "native-final");
     assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), 0);
   } finally {
     await browser?.close();

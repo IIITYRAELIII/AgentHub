@@ -1799,11 +1799,11 @@ function historicalMessagesForDisplay(item) {
     ? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(message.phase))
       ?? parentAgents.at(-1)
     : null;
-  const interrupted = item.localExecutionInterrupted === true;
+  const retainedTranscript = item.localExecutionInterrupted === true || item.terminalProjectionPending === true;
   const visible = messages.filter((message) => (
     message?.role === "user"
     || message?.kind === "subagent"
-    || (interrupted ? message?.role === "agent" : message === visibleAgent)
+    || (retainedTranscript ? message?.role === "agent" : message === visibleAgent)
   ));
   if (!visible.some((message) => message?.role === "user") && String(item?.prompt ?? "").trim()) {
     visible.unshift({
@@ -1820,8 +1820,8 @@ function historicalMessagesForDisplay(item) {
       responseAnnotationRequest: item.promptRequest,
     });
   }
-  const fallbackAnswer = interrupted || answerRepeatsCommentary ? "" : answer;
-  const hasAgent = interrupted
+  const fallbackAnswer = retainedTranscript || answerRepeatsCommentary ? "" : answer;
+  const hasAgent = retainedTranscript
     ? visible.some(message => message.role === "agent" && message.kind !== "subagent")
     : Boolean(visibleAgent);
   if (!hasAgent && historicalAgentResponseVisible(item) && (fallbackAnswer.trim()
@@ -2027,8 +2027,8 @@ function createHistoryMessageProjection({
       message?.role === "agent" && message?.kind !== "subagent"
     ));
     const interruptionIndex = traceMessageIndex >= 0 ? traceMessageIndex : rootUserIndex;
-    const interrupted = item.localExecutionInterrupted === true;
-    const transcriptPhases = interrupted ? new Map(visible.filter(message => message.role === "agent"
+    const retainedTranscript = item.localExecutionInterrupted === true || item.terminalProjectionPending === true;
+    const transcriptPhases = retainedTranscript ? new Map(visible.filter(message => message.role === "agent"
       && message.phase && String(message.text ?? "").trim()).map(message => [message.itemId, message.phase])) : null;
     const activityGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
     const projectedGroups = transcriptPhases ? activityGroups.map(group => (
@@ -2057,10 +2057,10 @@ function createHistoryMessageProjection({
         ? { operationKindMigrationGuard: String(item.operationKindMigrationGuard) }
         : {}),
       projectionAuthority: "canonical",
-      ...(interrupted ? {
+      ...(retainedTranscript ? {
         interruptedTranscriptIndex: messageIndex,
         ...(message.role === "user" ? { providerAccepted: true } : {}),
-        ...(messageIndex === interruptionIndex ? { localExecutionInterrupted: true } : {}),
+        ...(messageIndex === interruptionIndex ? { localExecutionInterrupted: item.localExecutionInterrupted === true } : {}),
       } : {}),
       projectionState: canonicalProjectionState({
         status: item.status,

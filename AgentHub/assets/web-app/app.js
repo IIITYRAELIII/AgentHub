@@ -9411,7 +9411,7 @@ function turnExchangeUsers(messages) {
 
 function turnHistoryPlan(owner, exchangeUsers) {
   const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
-  const steers = owner.localExecutionInterrupted === true ? [] : users.filter(message => message.turnUserSlot === "steer");
+  const steers = Number.isSafeInteger(owner.interruptedTranscriptIndex) ? [] : users.filter(message => message.turnUserSlot === "steer");
   const groups = visibleTurnTraceGroups(owner.activityGroups);
   const hasToolTimeline = Array.isArray(owner.activityTimeline);
   const perPhaseActions = groups.some(group => group.phase === "partial_answer");
