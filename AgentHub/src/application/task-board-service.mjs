@@ -710,6 +710,19 @@ export class TaskBoardService {
     return result;
   }
 
+  async recoverNoIntakeStart({ id, withFence, ...options }) {
+    requiredMethod(this.store, "recoverNoIntakeStart");
+    if (typeof withFence !== "function") throw new TypeError("Admitted Start no-intake fence owner is required");
+    const result = await withFence(fence => this.store.recoverNoIntakeStart(id, { ...options, fence }));
+    await this.#withEvent(result.task, "task.start-cancelled");
+    return result;
+  }
+
+  verifyNoIntakeStart({ id, ...options }) {
+    requiredMethod(this.store, "verifyNoIntakeStart");
+    return this.store.verifyNoIntakeStart(id, options);
+  }
+
   cancelPreparedStart({
     id, requestId, reassign = false, expectedRevision = null, attemptId = null,
   } = {}) {

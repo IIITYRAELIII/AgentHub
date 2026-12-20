@@ -20,6 +20,49 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+async function removeNoIntakeFixture(dataDir) {
+  for (let attempt = 0; ; attempt += 1) {
+    try { await rm(dataDir, { recursive: true, force: true }); return; }
+    catch (error) {
+      if (error?.code !== "ENOTEMPTY" || attempt === 4) throw error;
+      await new Promise(resolve => setTimeout(resolve, 20 * (attempt + 1)));
+    }
+  }
+}
+
+test("a no-intake fence is immutable and blocks intake plus migration", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-no-intake-fence-"));
+  const store = new MessageCommandLedgerStore({ dataDir });
+  t.after(async () => { store.close(); await removeNoIntakeFixture(dataDir); });
+  const command = messageCommandFixture({ clientUserMessageId: "mcp:start-without-intake" });
+  const identity = {
+    version: 1,
+    kind: "admitted-task-start-no-intake-v1",
+    commandId: command.item.clientUserMessageId,
+    requestId: "start-without-intake",
+    taskId: "task-1",
+    workspaceId: "workspace-1",
+    destinationStreamId: "stream-1",
+    attemptId: "attempt-1",
+    taskRevision: 4,
+    argumentsHash: "a".repeat(64),
+  };
+  const first = store.fenceNoIntake(identity);
+  assert.equal(first.same, false);
+  assert.deepEqual(store.fenceNoIntake(identity), { ...first, same: true });
+  assert.throws(() => store.fenceNoIntake({ ...identity, attemptId: "attempt-2" }),
+    /fence identity changed/iu);
+  assert.throws(() => store.accept({ ...command, destination: "queued" }), error =>
+    error.code === "MESSAGE_COMMAND_NO_INTAKE_FENCED");
+  assert.throws(() => store.migrateLegacy({ desktopMessageReceipts: [command.receipt] }), error =>
+    error.code === "MESSAGE_COMMAND_NO_INTAKE_FENCED");
+  assert.equal(store.get(identity.commandId), null);
+  assert.deepEqual(store.noIntakeFence(identity.commandId), {
+    identity,
+    fencedAtMs: first.fencedAtMs,
+  });
+});
+
 test("addressed and batch receipts skip dispatch payloads and retain legacy item fallbacks", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-receipt-columns-"));
   const store = new MessageCommandLedgerStore({ dataDir });

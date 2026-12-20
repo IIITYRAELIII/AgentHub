@@ -102,6 +102,11 @@ export function configureRuntimeDatabase(database) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS runtime_message_no_intake_fences (
+      command_id TEXT PRIMARY KEY,
+      proof_json TEXT NOT NULL,
+      fenced_at_ms INTEGER NOT NULL
+    ) WITHOUT ROWID;
   `);
 }
 
@@ -176,6 +181,81 @@ function readMergedRuntimeState(database) {
   const value = selection && (!main || selection.updated_at >= main.updated_at)
     ? { ...state, ...parseStateRow(selection) } : state;
   return mergeDeferredIntake(value, readDeferredIntakeRows(database));
+}
+
+function runtimeCommandReferences(value, commandId) {
+  if (!value || typeof value !== "object") return [];
+  const groups = [
+    ["pendingInputs", value.pendingInputs],
+    ["queuedInputs", value.queuedInputs],
+    ["desktopMessageReceipts", value.desktopMessageReceipts],
+    ["activeRuns", Array.isArray(value.activeRuns) ? value.activeRuns : value.activeRun ? [value.activeRun] : []],
+  ];
+  return groups.flatMap(([kind, entries]) => (Array.isArray(entries) ? entries : [])
+    .filter(entry => String(entry?.clientUserMessageId ?? entry?.id ?? "").trim() === commandId)
+    .map(() => kind));
+}
+
+function runtimeTableColumns(database, table) {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) {
+    return new Set();
+  }
+  return new Set(database.prepare(`PRAGMA table_info("${table}")`).all().map(column => String(column.name)));
+}
+
+function payloadCommandReference(database, table, payloadExpression, commandId, join = "") {
+  return database.prepare(`
+    SELECT 1 FROM ${table} AS record ${join}
+    WHERE CASE WHEN json_valid(${payloadExpression}) THEN ? IN (
+      json_extract(${payloadExpression}, '$.history.clientUserMessageId'),
+      json_extract(${payloadExpression}, '$.completion.clientUserMessageId'),
+      json_extract(${payloadExpression}, '$.history.providerStart.clientUserMessageId')
+    ) ELSE 0 END
+    LIMIT 1
+  `).get(commandId);
+}
+
+function assertNoProviderCommandReference(database, commandId) {
+  const outboxColumns = runtimeTableColumns(database, "provider_turn_terminal_outbox");
+  const terminalColumns = runtimeTableColumns(database, "provider_turn_terminals");
+  if (outboxColumns.size) {
+    if (outboxColumns.has("command_client_user_message_id") && database.prepare(`
+      SELECT 1 FROM provider_turn_terminal_outbox
+      WHERE command_client_user_message_id = ? LIMIT 1
+    `).get(commandId)) throw new Error("Runtime provider outbox retains admitted Start command evidence");
+    if (outboxColumns.has("payload_json")) {
+      const hasTerminalPayload = terminalColumns.has("payload_json");
+      const payload = hasTerminalPayload
+        ? "COALESCE(NULLIF(record.payload_json, ''), terminal.payload_json)" : "record.payload_json";
+      const join = hasTerminalPayload ? `LEFT JOIN provider_turn_terminals AS terminal
+        ON terminal.provider = record.provider AND terminal.thread_id = record.thread_id
+          AND terminal.turn_id = record.turn_id AND terminal.terminal_revision = record.terminal_revision` : "";
+      if (payloadCommandReference(database, "provider_turn_terminal_outbox", payload, commandId, join)) {
+        throw new Error("Runtime provider outbox payload retains admitted Start command evidence");
+      }
+    }
+  }
+  if (terminalColumns.has("payload_json")
+      && payloadCommandReference(database, "provider_turn_terminals", "record.payload_json", commandId)) {
+    throw new Error("Runtime provider terminal retains admitted Start command evidence");
+  }
+}
+
+function fenceRuntimeNoIntake(database, identity, now) {
+  const proofJson = JSON.stringify(identity);
+  const existing = database.prepare(`
+    SELECT proof_json, fenced_at_ms FROM runtime_message_no_intake_fences WHERE command_id = ?
+  `).get(identity.commandId);
+  if (existing) {
+    if (existing.proof_json !== proofJson) throw new Error("Runtime no-intake fence identity changed");
+    return { identity, fencedAtMs: Number(existing.fenced_at_ms), same: true };
+  }
+  const fencedAtMs = now();
+  database.prepare(`
+    INSERT INTO runtime_message_no_intake_fences (command_id, proof_json, fenced_at_ms)
+    VALUES (?, ?, ?)
+  `).run(identity.commandId, proofJson, fencedAtMs);
+  return { identity, fencedAtMs, same: false };
 }
 
 class RuntimeStateWriter {
@@ -501,7 +581,13 @@ export class RuntimeStateStore {
       }
       return this.#writerMutations.run(() => {
         this.#writer ??= new RuntimeStateWriter(this.#dataDir);
-        return this.#writer.request("save-state", { content }, timing);
+        let finalContent = content;
+        if (this.#messageCommands.hasNoIntakeFences()) {
+          const parsed = JSON.parse(content);
+          const fenced = this.#messageCommands.withoutNoIntakeFencedProjections(parsed);
+          if (fenced !== parsed) finalContent = JSON.stringify(fenced);
+        }
+        return this.#writer.request("save-state", { content: finalContent }, timing);
       }, {
         // The worker still owns its transaction retry and exact acknowledgment.
         retryContention: false,
@@ -716,6 +802,51 @@ export class RuntimeStateStore {
 
   withMessageCommand(clientUserMessageId, operation) {
     return this.#messageCommands.withCurrentCommand(clientUserMessageId, operation);
+  }
+
+  fenceMissingMessageCommand(identity, operation = fence => fence) {
+    const commandId = String(identity?.commandId ?? "").trim();
+    if (!commandId) throw new TypeError("Message command identity is required");
+    if (typeof operation !== "function") throw new TypeError("No-intake fence operation is required");
+    return this.#writerMutations.run(async () => {
+      const assertRuntimeAbsent = () => {
+        if (this.#database.prepare(`
+          SELECT 1 FROM runtime_deferred_intake WHERE id = ?
+        `).get(commandId)) throw new Error("Runtime deferred intake exists for admitted Start");
+        const references = runtimeCommandReferences(readMergedRuntimeState(this.#database), commandId);
+        if (references.length) {
+          throw new Error(`Runtime state still references admitted Start: ${[...new Set(references)].join(", ")}`);
+        }
+        assertNoProviderCommandReference(this.#database, commandId);
+      };
+      let ledgerFence;
+      this.#database.exec("BEGIN IMMEDIATE");
+      try {
+        // Runtime state and provider outbox share this mutation owner and DB
+        // writer. Ledger intake has its own exact-ID SQLite fence.
+        assertRuntimeAbsent();
+        ledgerFence = this.#messageCommands.fenceNoIntake(identity);
+        fenceRuntimeNoIntake(this.#database, identity, Date.now);
+        assertRuntimeAbsent();
+        // Both fences must be durable before Task no-effect can commit. A
+        // later provider write then remains blocked across a process crash.
+        this.#database.exec("COMMIT");
+      } catch (error) {
+        if (this.#database.isTransaction) this.#database.exec("ROLLBACK");
+        throw error;
+      }
+      this.#database.exec("BEGIN IMMEDIATE");
+      try {
+        assertRuntimeAbsent();
+        const result = await operation(ledgerFence);
+        assertRuntimeAbsent();
+        this.#database.exec("COMMIT");
+        return result;
+      } catch (error) {
+        if (this.#database.isTransaction) this.#database.exec("ROLLBACK");
+        throw error;
+      }
+    });
   }
 
   async close() {

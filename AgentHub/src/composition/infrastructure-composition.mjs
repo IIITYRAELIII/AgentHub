@@ -500,6 +500,8 @@ export async function createHubInfrastructure({
       ? chromiumWindowClient(runtimeCommandRoot) : null,
     claimCustodyRuntime: createClaimCustodyRuntime({ dataDir: config.dataDir }),
     withLaunchMessageCommand: (id, operation) => runtimeStateStore.withMessageCommand(id, operation),
+    fenceMissingLaunchMessageCommand: (identity, operation) =>
+      runtimeStateStore.fenceMissingMessageCommand(identity, operation),
     measureOperation: measureTaskOperation,
     recordCommandTrace: (span) => commandTrace?.service?.recordBestEffort?.(span) ?? false,
     workspaceCatalog: workspaceCatalogStore,

@@ -96,6 +96,11 @@ function configureDatabase(database, now = Date.now) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS message_command_terminal_archive_age_idx
       ON message_command_terminal_archive(archived_at_ms, client_user_message_id);
+    CREATE TABLE IF NOT EXISTS message_command_no_intake_fences (
+      client_user_message_id TEXT PRIMARY KEY,
+      proof_json TEXT NOT NULL,
+      fenced_at_ms INTEGER NOT NULL
+    ) WITHOUT ROWID;
   `);
   const columns = new Set(database.prepare("PRAGMA table_info(message_commands)").all()
     .map((column) => String(column.name)));
@@ -653,6 +658,11 @@ export class MessageCommandLedgerStore {
       throw new TypeError("durable message intake identity mismatch");
     }
     if (!fingerprint) throw new TypeError("message fingerprint is required for durable message intake");
+    if (this.noIntakeFence(id)) {
+      throw Object.assign(new Error("Message intake is durably fenced as absent"), {
+        code: "MESSAGE_COMMAND_NO_INTAKE_FENCED",
+      });
+    }
     const normalizedDestination = destination === "queued" ? "queued" : "pending";
     const state = normalizedDestination === "queued" ? "queued" : "attention-required";
     const existing = this.get(id);
@@ -694,7 +704,10 @@ export class MessageCommandLedgerStore {
         client_user_message_id, fingerprint, state, destination,
         item_json, receipt_json, occupancy_key, occupancy_binding, queue_order,
         accepted_at_ms, updated_at_ms, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
+      WHERE NOT EXISTS (
+        SELECT 1 FROM message_command_no_intake_fences WHERE client_user_message_id = ?
+      )
     `).run(
       id,
       fingerprint,
@@ -707,8 +720,14 @@ export class MessageCommandLedgerStore {
       occupancy ? queueOrder : null,
       acceptedAtMs,
       acceptedAtMs,
+      id,
     );
     const record = this.get(id);
+    if (!record && this.noIntakeFence(id)) {
+      throw Object.assign(new Error("Message intake is durably fenced as absent"), {
+        code: "MESSAGE_COMMAND_NO_INTAKE_FENCED",
+      });
+    }
     if (record.fingerprint && record.fingerprint !== fingerprint) {
       const error = new Error("Идентификатор сообщения уже используется для другого содержимого");
       error.code = "MESSAGE_RECEIPT_FINGERPRINT_MISMATCH";
@@ -736,7 +755,10 @@ export class MessageCommandLedgerStore {
         client_user_message_id, fingerprint, state, destination,
         item_json, receipt_json, result_json, occupancy_key, occupancy_binding,
         queue_order, accepted_at_ms, terminal_at_ms, updated_at_ms, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1
+      WHERE NOT EXISTS (
+        SELECT 1 FROM message_command_no_intake_fences WHERE client_user_message_id = ?
+      )
     `);
     let migrated = 0;
     this.#database.exec("BEGIN IMMEDIATE;");
@@ -778,7 +800,13 @@ export class MessageCommandLedgerStore {
           acceptedAtMs,
           TERMINAL_STATES.has(state) ? acceptedAtMs : null,
           now,
+          id,
         );
+        if (!insertResult.changes && this.noIntakeFence(id)) {
+          throw Object.assign(new Error("Legacy message intake is durably fenced as absent"), {
+            code: "MESSAGE_COMMAND_NO_INTAKE_FENCED",
+          });
+        }
         migrated += Number(insertResult.changes ?? 0);
       }
       this.#database.exec("COMMIT;");
@@ -1624,6 +1652,59 @@ export class MessageCommandLedgerStore {
     `).get(String(id ?? "").trim()));
   }
 
+  noIntakeFence(id) {
+    const row = this.#database.prepare(`
+      SELECT proof_json, fenced_at_ms FROM message_command_no_intake_fences
+      WHERE client_user_message_id = ?
+    `).get(String(id ?? "").trim());
+    if (!row) return null;
+    return { identity: JSON.parse(row.proof_json), fencedAtMs: Number(row.fenced_at_ms) };
+  }
+
+  fenceNoIntake(identity) {
+    const commandId = String(identity?.commandId ?? "").trim();
+    if (identity?.version !== 1 || identity.kind !== "admitted-task-start-no-intake-v1"
+        || !commandId || commandId !== `mcp:${String(identity.requestId ?? "").trim()}`
+        || !String(identity.taskId ?? "").trim() || !String(identity.workspaceId ?? "").trim()
+        || !String(identity.destinationStreamId ?? "").trim() || !String(identity.attemptId ?? "").trim()
+        || !Number.isSafeInteger(identity.taskRevision) || identity.taskRevision < 1
+        || !/^[a-f0-9]{64}$/u.test(String(identity.argumentsHash ?? ""))) {
+      throw new TypeError("Invalid admitted Start no-intake fence identity");
+    }
+    const proofJson = JSON.stringify(identity);
+    this.#database.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.#database.prepare(`
+        SELECT proof_json, fenced_at_ms FROM message_command_no_intake_fences
+        WHERE client_user_message_id = ?
+      `).get(commandId);
+      if (existing) {
+        if (existing.proof_json !== proofJson) throw new Error("Message no-intake fence identity changed");
+        this.#database.exec("COMMIT");
+        return { identity, fencedAtMs: Number(existing.fenced_at_ms), same: true };
+      }
+      if (this.#database.prepare(`
+        SELECT 1 FROM message_commands WHERE client_user_message_id = ?
+        UNION ALL
+        SELECT 1 FROM message_command_terminal_archive WHERE client_user_message_id = ?
+        LIMIT 1
+      `).get(commandId, commandId)) {
+        throw new Error("Message command intake exists or was archived");
+      }
+      const fencedAtMs = this.#now();
+      this.#database.prepare(`
+        INSERT INTO message_command_no_intake_fences (
+          client_user_message_id, proof_json, fenced_at_ms
+        ) VALUES (?, ?, ?)
+      `).run(commandId, proofJson, fencedAtMs);
+      this.#database.exec("COMMIT");
+      return { identity, fencedAtMs, same: false };
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   withCurrentCommand(clientUserMessageId, operation) {
     // Recovery may settle a separate database synchronously. Reserve the ledger
     // writer until that transaction completes so refusal cannot change underneath it.
@@ -1688,6 +1769,35 @@ export class MessageCommandLedgerStore {
         ? value[key].filter(item => !owned.has(clientMessageId(item))) : value[key];
     }
     return compacted;
+  }
+
+  withoutNoIntakeFencedProjections(value) {
+    if (!value || typeof value !== "object") return value;
+    const arrayKeys = ["pendingInputs", "queuedInputs", "desktopMessageReceipts", "activeRuns"];
+    const candidates = [
+      ...arrayKeys.flatMap(key => Array.isArray(value[key]) ? value[key] : []),
+      ...(value.activeRun ? [value.activeRun] : []),
+    ];
+    const ids = new Set(candidates.map(clientMessageId).filter(Boolean));
+    if (!ids.size) return value;
+    const fenced = this.#database.prepare(`
+      SELECT 1 FROM message_command_no_intake_fences WHERE client_user_message_id = ?
+    `);
+    const blocked = new Set([...ids].filter(id => fenced.get(id)));
+    if (!blocked.size) return value;
+    const compacted = { ...value };
+    for (const key of arrayKeys) {
+      compacted[key] = Array.isArray(value[key])
+        ? value[key].filter(item => !blocked.has(clientMessageId(item))) : value[key];
+    }
+    if (value.activeRun && blocked.has(clientMessageId(value.activeRun))) compacted.activeRun = null;
+    return compacted;
+  }
+
+  hasNoIntakeFences() {
+    return Boolean(this.#database.prepare(`
+      SELECT 1 FROM message_command_no_intake_fences LIMIT 1
+    `).get());
   }
 
   #recordsForSnapshot(value) {

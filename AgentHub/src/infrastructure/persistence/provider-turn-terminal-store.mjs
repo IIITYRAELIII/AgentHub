@@ -289,6 +289,32 @@ function configure(database) {
   ]) {
     if (!columns.has(name)) database.exec(`ALTER TABLE provider_turn_terminal_outbox ADD COLUMN ${name} ${definition};`);
   }
+  database.exec(`
+    CREATE TRIGGER IF NOT EXISTS provider_turn_terminal_outbox_no_intake_insert
+      BEFORE INSERT ON provider_turn_terminal_outbox
+      WHEN EXISTS (
+        SELECT 1 FROM runtime_message_no_intake_fences AS fence
+        WHERE fence.command_id = NULLIF(NEW.command_client_user_message_id, '')
+          OR CASE WHEN json_valid(NEW.payload_json) THEN fence.command_id IN (
+            json_extract(NEW.payload_json, '$.history.clientUserMessageId'),
+            json_extract(NEW.payload_json, '$.completion.clientUserMessageId'),
+            json_extract(NEW.payload_json, '$.history.providerStart.clientUserMessageId')
+          ) ELSE 0 END
+      )
+      BEGIN SELECT RAISE(ABORT, 'Provider outbox command is durably fenced as absent'); END;
+    CREATE TRIGGER IF NOT EXISTS provider_turn_terminal_outbox_no_intake_update
+      BEFORE UPDATE OF command_client_user_message_id, payload_json ON provider_turn_terminal_outbox
+      WHEN EXISTS (
+        SELECT 1 FROM runtime_message_no_intake_fences AS fence
+        WHERE fence.command_id = NULLIF(NEW.command_client_user_message_id, '')
+          OR CASE WHEN json_valid(NEW.payload_json) THEN fence.command_id IN (
+            json_extract(NEW.payload_json, '$.history.clientUserMessageId'),
+            json_extract(NEW.payload_json, '$.completion.clientUserMessageId'),
+            json_extract(NEW.payload_json, '$.history.providerStart.clientUserMessageId')
+          ) ELSE 0 END
+      )
+      BEGIN SELECT RAISE(ABORT, 'Provider outbox command is durably fenced as absent'); END;
+  `);
   // The terminal writer stamps every command decision, including not-required.
   // Only unstamped rows from before the command channel need their payload inspected.
   const legacyCommandId = `COALESCE(

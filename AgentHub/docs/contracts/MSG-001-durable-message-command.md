@@ -447,6 +447,28 @@ messages may keep a body-only display projection, but terminal, journal and
 work-log storage retain the raw root prompt and its separately bounded
 `clientUserMessageId` plus authoritative origin.
 
+For an admitted Task Start whose exact `mcp:<requestId>` was never reserved,
+the message-command ledger owns a permanent typed no-intake fence. The fence is
+bound to the original request, Task, Workspace, existing destination Stream,
+admitted attempt, Task revision and arguments hash. It can be created only
+while both the hot command and terminal archive are absent, and the same
+transaction prevents later intake or legacy migration from creating that
+identity. Later stale runtime snapshots remove every projection of that fenced
+identity before their writer commit. Exact SAME readback is allowed; a
+different identity fails closed.
+The fence is not a rejected command, does not synthesize a receipt and does not
+claim a provider effect. Runtime and Task owners must prove their own durable
+and live projections contain no matching deferred, queued, running, journal or
+outbox reference before using the fence to fail the original Start and reopen
+the Task. The runtime owner checks the production terminal outbox scalar and
+the retained terminal/outbox payload fallback, installs its companion runtime
+fence, and commits both exact fences before the Task CAS. Under the same shared
+runtime mutation owner it then opens a second writer transaction, rechecks
+provider evidence, performs the Task CAS, and rechecks again before finishing.
+The supported terminal writer consults the runtime fence, so an already queued
+provider commit wins before recovery while a later commit cannot overtake the
+no-intake result.
+
 ## Durable ACK
 
 - Local ACK follows one compact durable command write.
