@@ -178,6 +178,19 @@ function readMergedRuntimeState(database) {
   return mergeDeferredIntake(value, readDeferredIntakeRows(database));
 }
 
+function runtimeCommandReferences(value, commandId) {
+  if (!value || typeof value !== "object") return [];
+  const groups = [
+    ["pendingInputs", value.pendingInputs],
+    ["queuedInputs", value.queuedInputs],
+    ["desktopMessageReceipts", value.desktopMessageReceipts],
+    ["activeRuns", Array.isArray(value.activeRuns) ? value.activeRuns : value.activeRun ? [value.activeRun] : []],
+  ];
+  return groups.flatMap(([kind, entries]) => (Array.isArray(entries) ? entries : [])
+    .filter(entry => String(entry?.clientUserMessageId ?? entry?.id ?? "").trim() === commandId)
+    .map(() => kind));
+}
+
 class RuntimeStateWriter {
   constructor(dataDir) {
     this.sequence = 0;
@@ -501,7 +514,13 @@ export class RuntimeStateStore {
       }
       return this.#writerMutations.run(() => {
         this.#writer ??= new RuntimeStateWriter(this.#dataDir);
-        return this.#writer.request("save-state", { content }, timing);
+        let finalContent = content;
+        if (this.#messageCommands.hasNoIntakeFences()) {
+          const parsed = JSON.parse(content);
+          const fenced = this.#messageCommands.withoutNoIntakeFencedProjections(parsed);
+          if (fenced !== parsed) finalContent = JSON.stringify(fenced);
+        }
+        return this.#writer.request("save-state", { content: finalContent }, timing);
       }, {
         // The worker still owns its transaction retry and exact acknowledgment.
         retryContention: false,
@@ -716,6 +735,31 @@ export class RuntimeStateStore {
 
   withMessageCommand(clientUserMessageId, operation) {
     return this.#messageCommands.withCurrentCommand(clientUserMessageId, operation);
+  }
+
+  fenceMissingMessageCommand(identity, operation = fence => fence) {
+    const commandId = String(identity?.commandId ?? "").trim();
+    if (!commandId) throw new TypeError("Message command identity is required");
+    if (typeof operation !== "function") throw new TypeError("No-intake fence operation is required");
+    return this.#writerMutations.run(async () => {
+      const assertRuntimeAbsent = () => {
+        if (this.#database.prepare(`
+          SELECT 1 FROM runtime_deferred_intake WHERE id = ?
+        `).get(commandId)) throw new Error("Runtime deferred intake exists for admitted Start");
+        const references = runtimeCommandReferences(readMergedRuntimeState(this.#database), commandId);
+        if (references.length) {
+          throw new Error(`Runtime state still references admitted Start: ${[...new Set(references)].join(", ")}`);
+        }
+      };
+      // Runtime-state writes share this mutation owner. Ledger intake has its
+      // own SQLite writer; its fence serializes with accept/migration below.
+      assertRuntimeAbsent();
+      const fence = this.#messageCommands.fenceNoIntake(identity);
+      assertRuntimeAbsent();
+      const result = await operation(fence);
+      assertRuntimeAbsent();
+      return result;
+    });
   }
 
   async close() {

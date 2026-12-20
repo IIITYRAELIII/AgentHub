@@ -124,6 +124,12 @@ verify that completed effects stay single and required input remains available.
 Bind a batch's completion mode at admission. After a restart between a
 verified Done and an archive preview, require original evidence before
 choosing a mode. Check both the retained task files and the ordered receipt.
+For an admitted Task Start that disappeared before message-ledger reservation,
+do not infer rejection or replay the command. Establish a permanent exact-ID
+no-intake fence in the ledger owner, recheck runtime and journal projections,
+then fail the original receipt and reopen the Task atomically. Interrupt before
+and after the fence; test late reserve, restart/SAME, every competing projection
+and wrong Task/attempt/revision/destination/hash guard.
 
 ## Projection, history and interface
 
