@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +19,7 @@ import { CHAT_ID, E2eChildProcessOwner, FakeTelegramApi, USER_ID, e2eTimeoutMs, 
 
 const app = path.resolve(import.meta.dirname, "../..");
 const threadId = "10000000-0000-4000-8000-000000000001";
+const peerThreadId = "10000000-0000-4000-8000-000000000003";
 const olderTurn = "10000000-0000-4000-8000-000000000002";
 
 async function seedReadDatabase(dataDir, projectRoot) {
@@ -58,6 +59,7 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
   const configFile = path.join(root, "config.json");
   const providerState = path.join(root, "fake-codex.json");
   const rollout = path.join(root, `rollout-${threadId}.jsonl`);
+  const peerRollout = path.join(root, `rollout-${peerThreadId}.jsonl`);
   const marker = name => path.join(root, name);
   const telegram = new FakeTelegramApi();
   const owner = new E2eChildProcessOwner({ label: "ready-answer HTTP Agent Hub" });
@@ -90,9 +92,15 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
   await writeFile(rollout, rolloutEntries.map(entry => JSON.stringify({
     timestamp: new Date().toISOString(), ...entry,
   })).join("\n") + "\n");
+  await writeFile(peerRollout, JSON.stringify({
+    timestamp: new Date().toISOString(), type: "session_meta",
+    payload: { id: peerThreadId, cwd: projectRoot, originator: "codex_vscode" },
+  }) + "\n");
   await writeFile(providerState, JSON.stringify({
     nextThread: 2, nextTurn: 1, nextMessage: 1, requestCounts: {}, crashedOnce: false,
     threads: [{ id: threadId, path: rollout, cwd: projectRoot, name: "Read concurrency fixture", preview: "",
+      updatedAt: Math.floor(Date.now() / 1000), turns: [], archived: false, model: "gpt-5.6-sol", reasoningEffort: "high" },
+    { id: peerThreadId, path: peerRollout, cwd: projectRoot, name: "Independent chat", preview: "",
       updatedAt: Math.floor(Date.now() / 1000), turns: [], archived: false, model: "gpt-5.6-sol", reasoningEffort: "high" }],
   }));
   await writeFile(path.join(dataDir, "state.json"), JSON.stringify({
@@ -128,6 +136,12 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
     return response.json();
   }
 
+  const control = (action, params, commandId, timeout = 5_000) => request("/api/control", {
+    method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(timeout),
+    body: JSON.stringify({ action, params, commandId }),
+  }).then(response => response.result);
+  const markerIdentity = { provider: "codex", threadId, turnId: olderTurn, revision: 2 };
+
   await writeFile(marker("armed"), "");
   let snapshotSettled = false;
   const snapshot = request("/api/snapshot?compactSnapshot=1&clientHttpRequestId=slow-ready-answer")
@@ -135,6 +149,10 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
   snapshot.catch(() => {});
   try {
     await waitFor(() => existsSync(marker("entered")), "ready-answer SQLite read entered", 6_000);
+    const marked = await control("mark-task-read", { final: markerIdentity, scope: "queue",
+      clientTraceId: "read-during-cold-snapshot" }, "mark-during-cold-snapshot");
+    assert.equal(marked?.marked, true, JSON.stringify(marked));
+    assert.equal(marked.cursor.answerRevision, markerIdentity.revision);
     const clientUserMessageId = "local-send-while-ready-read-is-held";
     const startedAt = performance.now();
     const response = await request("/api/control", {
@@ -170,9 +188,79 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
   } finally {
     await writeFile(marker("released"), "");
   }
-  const task = (await snapshot).tasks.find(task => task.threadId === threadId);
+  const first = await snapshot;
+  const task = first.tasks.find(task => task.threadId === threadId);
   const failed = task?.readyAnswers?.find(answer => answer.turnId === olderTurn);
   assert.deepEqual({ provider: failed?.provider, threadId: failed?.threadId, revision: failed?.revision,
     status: failed?.status, code: failed?.terminalFailureCode },
   { provider: "codex", threadId, revision: 2, status: "failed", code: "cyber_policy" });
+
+  await Promise.all([unlink(marker("entered")), unlink(marker("released"))]);
+  await writeFile(marker("armed"), "");
+  let repeatSettled = false;
+  const repeat = request(`/api/snapshot?compactSnapshot=1&knownVersion=${encodeURIComponent(first.version)}&clientHttpRequestId=repeat-ready-answer`)
+    .finally(() => { repeatSettled = true; });
+  repeat.catch(() => {});
+  try {
+    await waitFor(() => existsSync(marker("entered")), "repeat snapshot SQLite read entered", 6_000);
+    const opened = await control("open-task", { provider: "codex", threadId: peerThreadId }, "open-during-repeat");
+    assert.equal(opened?.snapshotDeferred, true, JSON.stringify(opened));
+    assert.equal(opened.selectionChanged, true);
+    assert.equal(opened.history.threadId, peerThreadId);
+    const steerId = "local-steer-while-ready-read-is-held";
+    const steer = await control("send-message", { provider: "codex", threadId, clientUserMessageId: steerId,
+      followUpMode: "steer", text: "same original clarification" }, "steer-during-repeat");
+    assert.equal(steer?.accepted, true, JSON.stringify(steer));
+    assert.equal(steer.clientUserMessageId, steerId);
+    const ledger = new DatabaseSync(messageCommandLedgerPath(dataDir), { readOnly: true });
+    try {
+      const row = ledger.prepare("SELECT accepted_at_ms,receipt_json FROM message_commands WHERE client_user_message_id=?").get(steerId);
+      assert.ok(row?.accepted_at_ms > 0);
+      assert.equal(JSON.parse(row.receipt_json).result.clientUserMessageId, steerId);
+    } finally { ledger.close(); }
+    await waitFor(async () => {
+      const state = JSON.parse(await readFile(providerState, "utf8"));
+      const turn = state.threads.find(item => item.id === threadId)?.turns.find(item => item.id === steer.turnId);
+      return turn?.items.some(item => item.clientId === steerId);
+    }, "the ready clarification reached the exact provider turn", 5_000);
+    assert.equal(repeatSettled, false, "repeat snapshot completed before its SQLite read was released");
+  } finally { await writeFile(marker("released"), ""); }
+  const newer = await repeat;
+  assert.notEqual(newer.version, first.version);
+  const current = newer.tasks.find(task => task.threadId === threadId);
+  assert.equal(current.readCursor.answerTurnId, olderTurn);
+  assert.equal(current.readCursor.answerRevision, markerIdentity.revision);
+  assert.ok(!current.readyAnswers.some(answer => answer.turnId === olderTurn));
+
+  await Promise.all([unlink(marker("entered")), unlink(marker("released"))]);
+  await writeFile(marker("armed-addressed"), "");
+  let addressedSettled = false;
+  const addressed = control("mark-task-read", { final: markerIdentity, scope: "queue",
+    clientTraceId: "held-exact-read-state" }, "held-exact-read-state", 15_000)
+    .finally(() => { addressedSettled = true; });
+  addressed.catch(() => {});
+  try {
+    await waitFor(() => existsSync(marker("entered")), "addressed read-state query entered", 6_000);
+    const clientUserMessageId = "independent-send-during-addressed-read";
+    const accepted = await control("send-message", { provider: "codex", threadId: peerThreadId,
+      clientUserMessageId, text: "[hold] independent input" }, clientUserMessageId);
+    assert.equal(accepted?.accepted, true, JSON.stringify(accepted));
+    assert.equal(accepted.clientUserMessageId, clientUserMessageId);
+    const ledger = new DatabaseSync(messageCommandLedgerPath(dataDir), { readOnly: true });
+    try {
+      const row = ledger.prepare("SELECT accepted_at_ms,receipt_json FROM message_commands WHERE client_user_message_id=?")
+        .get(clientUserMessageId);
+      assert.ok(row?.accepted_at_ms > 0);
+      assert.equal(JSON.parse(row.receipt_json).result.clientUserMessageId, clientUserMessageId);
+    } finally { ledger.close(); }
+    await waitFor(async () => {
+      const state = JSON.parse(await readFile(providerState, "utf8"));
+      return state.threads.find(item => item.id === peerThreadId)?.turns.some(
+        turn => turn.items.some(item => item.clientId === clientUserMessageId));
+    }, "independent input reached the provider during addressed read-state", 5_000);
+    assert.equal(addressedSettled, false);
+  } finally { await writeFile(marker("released"), ""); }
+  const duplicate = await addressed;
+  assert.equal(duplicate.marked, true);
+  assert.equal(duplicate.cursor.answerRevision, markerIdentity.revision);
 });

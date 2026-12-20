@@ -105,11 +105,10 @@ export function configureRuntimeDatabase(database) {
   `);
 }
 
-export function openRuntimeDatabase(dataDir, { readOnly = false } = {}) {
-  const database = new DatabaseSync(runtimeDatabasePath(dataDir), readOnly ? { readOnly: true } : {});
+export function openRuntimeDatabase(dataDir, { readOnly = false, readTimeoutMs = BUSY_TIMEOUT_MS } = {}) {
+  const database = new DatabaseSync(runtimeDatabasePath(dataDir), readOnly ? { readOnly: true, timeout: readTimeoutMs } : {});
   try {
     if (!readOnly) configureRuntimeDatabase(database);
-    else database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
     return database;
   } catch (error) {
     database.close();

@@ -206,6 +206,10 @@ function retainedInterstreamOrigin(database, key, payload, lookupOrigin) {
 
 export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false, lookupOrigin } = {}) {
   const fields = readyAnswerFields(database, key, lastMessage, payload, lookupOrigin);
+  return indexReadyAnswerFields(database, key, fields, { newRevision });
+}
+
+export function indexReadyAnswerFields(database, key, fields, { newRevision = false } = {}) {
   const args = [key.provider, key.threadId, key.turnId];
   const result = fields
     ? database.prepare(`INSERT INTO ready_answer_index VALUES (?, ?, ?, ?, ?, ?)

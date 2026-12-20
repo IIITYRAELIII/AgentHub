@@ -100,7 +100,6 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
   }));
   await seedReadDatabase(dataDir, projectRoot);
 
-  await writeFile(marker("armed"), "");
   let stderr = "";
   let stdout = "";
   const child = owner.start(() => spawn(process.execPath, [
@@ -115,13 +114,8 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
   }));
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout = (stdout + chunk).slice(-6000); });
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-6000); });
-  await waitFor(() => {
-    if (child.exitCode != null) throw new Error(`isolated Hub exited ${child.exitCode}: ${stderr}`);
-    return existsSync(marker("entered"));
-  }, "terminal recovery SQLite read entered", 12_000).catch(error => {
-    throw new Error([error.message, stdout, stderr].filter(Boolean).join("\n"));
-  });
-  const secret = (await readFile(marker("local-web.secret"), "utf8")).trim();
+  const secret = await waitFor(() => readFile(marker("local-web.secret"), "utf8").then(value => value.trim()),
+    "local web session secret", 12_000);
   const authorization = "webview " + createLocalWebviewSession(secret).token;
   const origin = `http://127.0.0.1:${port}`;
   async function request(route, options = {}) {
@@ -130,6 +124,18 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
     assert.equal(response.status, 200, await response.clone().text());
     return response.json();
   }
+
+  await waitFor(() => request("/api/control", {
+    method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(1_000),
+    body: JSON.stringify({ action: "runtime-health", params: {} }),
+  }).then(response => response.result?.ready), "isolated HTTP Hub Ready", 12_000);
+  await writeFile(marker("armed"), "");
+  await waitFor(() => {
+    if (child.exitCode != null) throw new Error(`isolated Hub exited ${child.exitCode}: ${stderr}`);
+    return existsSync(marker("entered"));
+  }, "terminal recovery SQLite read entered", 12_000).catch(error => {
+    throw new Error([error.message, stdout, stderr].filter(Boolean).join("\n"));
+  });
 
   try {
     const clientUserMessageId = "local-send-while-terminal-recovery-is-held";
@@ -154,13 +160,16 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
         const candidate = row.get(clientUserMessageId);
         const result = JSON.parse(candidate.result_json ?? "null") ?? JSON.parse(candidate.receipt_json).result;
         return candidate.state === "started" && result?.providerAccepted && result.turnId && result;
-      }, "ready exact turn admitted before snapshot release", 5_000).catch(async error => {
+      }, "ready exact turn admitted before terminal recovery release", 5_000).catch(async error => {
         const state = await readFile(providerState, "utf8").then(JSON.parse);
         throw new Error([error.message, JSON.stringify(row.get(clientUserMessageId)),
           JSON.stringify(state.requestCounts), stderr].join("\n"));
       });
       assert.equal(admitted.clientUserMessageId, clientUserMessageId);
       assert.equal(admitted.threadId, threadId);
+      const state = JSON.parse(await readFile(providerState, "utf8"));
+      const turn = state.threads.find(thread => thread.id === threadId)?.turns.find(turn => turn.id === admitted.turnId);
+      assert.ok(turn?.items.some(item => item.clientId === clientUserMessageId), "the provider received the original command");
     } finally { ledger.close(); }
     assert.equal(existsSync(marker("finished")), false, "recovery finished before ACK and provider dispatch");
     t.diagnostic(JSON.stringify({ retainedTerminals: 180_001, ackMs, admittedMs: performance.now() - startedAt }));

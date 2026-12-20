@@ -1,5 +1,6 @@
 import { existsSync, renameSync } from "node:fs";
 import path from "node:path";
+import { isMainThread, workerData } from "node:worker_threads";
 import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 
 const { HUB_SNAPSHOT_TEST_GATE, HUB_SNAPSHOT_TEST_THREAD } = process.env;
@@ -13,12 +14,15 @@ if (HUB_SNAPSHOT_TEST_GATE) {
     return request(input, options);
   };
   const waitCell = new Int32Array(new SharedArrayBuffer(4));
-  const armed = path.join(HUB_SNAPSHOT_TEST_GATE, "armed");
+  const snapshotGate = path.join(HUB_SNAPSHOT_TEST_GATE, "armed");
+  const addressedGate = path.join(HUB_SNAPSHOT_TEST_GATE, "armed-addressed");
   const entered = path.join(HUB_SNAPSHOT_TEST_GATE, "entered");
   const released = path.join(HUB_SNAPSHOT_TEST_GATE, "released");
   const read = TaskReadStateStore.prototype.readyAnswers;
   TaskReadStateStore.prototype.readyAnswers = function (provider, threadId, cursor) {
-    if (provider === "codex" && threadId === HUB_SNAPSHOT_TEST_THREAD && existsSync(armed)) {
+    const armed = isMainThread ? [snapshotGate, addressedGate].find(existsSync)
+      : workerData?.kind === "snapshot" ? snapshotGate : workerData?.kind === "addressed" ? addressedGate : null;
+    if (armed && provider === "codex" && threadId === HUB_SNAPSHOT_TEST_THREAD && existsSync(armed)) {
       renameSync(armed, entered);
       const deadline = Date.now() + 25_000;
       while (!existsSync(released) && Date.now() < deadline) Atomics.wait(waitCell, 0, 0, 20);
