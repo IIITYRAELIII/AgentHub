@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { normalizeCommandTraceSpan } from "../../domain/command-trace-span.mjs";
+import { COMMAND_TRACE_OUTCOMES, normalizeCommandTraceSpan } from "../../domain/command-trace-span.mjs";
 
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const RENDER_SAMPLE_RETENTION_MS = 5 * 60 * 1_000;
@@ -283,6 +283,10 @@ export class CommandTraceSpanStore {
           clauses.push(`${column} = ?`);
           parameters.push(value);
         }
+      }
+      if (normalizedOutcome === null) {
+        clauses.push("outcome <> ?");
+        parameters.push(COMMAND_TRACE_OUTCOMES.STARTED);
       }
       if (normalizedFromMs !== null) {
         clauses.push("observed_at_ms >= ?");

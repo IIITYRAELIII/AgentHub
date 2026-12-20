@@ -6,6 +6,7 @@ import {
   measureCodexTerminalQueue,
 } from "./codex-terminal-trace.mjs";
 import { emptyTokenUsage, isGpt62UsageModel } from "../../domain/token-usage.mjs";
+import { providerReceiptTraceInput } from "../../domain/command-trace-span.mjs";
 import { codexNativeExchangeUser } from "../../application/task-history.mjs";
 import {
   appendCodexAgentMessageDelta,
@@ -84,6 +85,12 @@ function saveStateBestEffort(dependencies) {
   }
 }
 
+function traceProviderReceipt(dependencies, run, turnId, stage, receivedAt) {
+  if (!dependencies.commandTrace?.recordBestEffort) return;
+  const input = providerReceiptTraceInput(run, turnId, stage, receivedAt, "hub-received");
+  if (input) dependencies.commandTrace.recordBestEffort(input);
+}
+
 function observeProviderText(dependencies, run, turnId, receivedAt, text, phase, replay) {
   if (replay || run.status !== "running" || !String(text ?? "").trim()) return;
   const traceText = TRACE_TEXT_PHASES.has(phase);
@@ -92,11 +99,13 @@ function observeProviderText(dependencies, run, turnId, receivedAt, text, phase,
   markProviderTurnContent(run, { turnId, occurredAt: receivedAt,
     kind: traceText ? "reasoning" : "answer", visible: !traceText, observedAtHub: true });
   const firstContent = beforeContent !== run.providerStart?.firstContentAtMs;
+  const firstAnswer = beforeAnswer !== run.providerStart?.firstVisibleAtMs;
+  if (firstContent) traceProviderReceipt(dependencies, run, turnId, "first-content", receivedAt);
+  if (firstAnswer) traceProviderReceipt(dependencies, run, turnId, "first-visible", receivedAt);
   if (firstContent && [CODEX_ACCEPTED_WAITING, CODEX_WAITING_FOR_UPDATE].includes(run.progressStage)) {
     dependencies.setStage(run, "Codex прислал обновление.");
   }
-  if (firstContent
-    || beforeAnswer !== run.providerStart?.firstVisibleAtMs) saveStateBestEffort(dependencies);
+  if (firstContent || firstAnswer) saveStateBestEffort(dependencies);
 }
 
 function rememberBounded(map, key, value, limit) {
@@ -319,7 +328,10 @@ export class CodexEventService {
         provider: "codex",
         observedAtHub: true,
       });
-      if (firstEvent) saveStateBestEffort(d);
+      if (firstEvent) {
+        traceProviderReceipt(d, run, eventTurnId, "first-event", receivedAt);
+        saveStateBestEffort(d);
+      }
     }
     if (method === "thread/settings/updated") {
       d.applyThreadSettings(params.threadId, params.threadSettings);

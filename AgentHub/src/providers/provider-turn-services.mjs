@@ -26,6 +26,23 @@ function rememberBounded(map, key, value, limit) {
   while (map.size > limit) map.delete(map.keys().next().value);
 }
 
+function codexRpcTraceOptions(trace, { commandId, threadId, streamId, runId }) {
+  if (!trace?.recordBestEffort || !commandId) return undefined;
+  return {
+    traceTurn: true,
+    observeTiming: ({ durationMs, observedAtMs, queueDepth, disposition, ...metadata }) => trace.recordBestEffort({
+      commandId,
+      stage: "codex-rpc-transport",
+      transport: "codex-app-server",
+      outcome: ["started", "succeeded", "unknown"].includes(disposition) ? disposition : "failed",
+      observedAtMs,
+      monotonicDurationMs: durationMs,
+      queueDepth,
+      metadata: { ...metadata, disposition, threadId, streamId, runId },
+    }),
+  };
+}
+
 function codexInputItems(input) {
   const values = typeof input === "string" ? [{ type: "text", text: input }] : input;
   return (Array.isArray(values) ? values : []).filter((item) => item?.type !== "localFile");
@@ -213,19 +230,12 @@ export class CodexTurnService {
         commandId: String(run.clientUserMessageId ?? ""),
         stage: "provider-rpc",
         transport: "codex-app-server",
+        recordStarted: true,
         metadata: { provider: "codex", runId: run.id, threadId: run.threadId },
       });
-      const rpcOptions = d.commandTrace ? {
-        observeTiming: ({ durationMs, queueDepth, disposition, ...metadata }) => d.commandTrace.recordBestEffort?.({
-          commandId: String(run.clientUserMessageId ?? ""),
-          stage: "codex-rpc-transport",
-          transport: "codex-app-server",
-          outcome: disposition === "succeeded" || disposition === "unknown" ? disposition : "failed",
-          monotonicDurationMs: durationMs,
-          queueDepth,
-          metadata: { ...metadata, disposition, threadId: run.threadId },
-        }),
-      } : undefined;
+      const rpcOptions = codexRpcTraceOptions(d.commandTrace, {
+        commandId: run.clientUserMessageId, threadId: run.threadId, streamId: run.streamId, runId: run.id,
+      });
       const result = await startCodexTurnWithRecovery({
         threadId: run.threadId,
         startTurn: () => {
@@ -381,16 +391,19 @@ export class CodexTurnService {
       input: codexInputItems(input),
       clientUserMessageId,
     };
+    const rpcOptions = codexRpcTraceOptions(this.#d.commandTrace, {
+      commandId: clientUserMessageId, threadId: target.threadId, streamId: run?.streamId ?? target.streamId, runId: run?.id,
+    });
     let result;
     try {
-      result = await this.#steerRequest(target, request);
+      result = await this.#steerRequest(target, request, rpcOptions);
     } catch (error) {
       if (!activeTurnIdentityChanged(error)) throw error;
       const refreshedTurnId = await this.#exactTurnId(target);
       if (!refreshedTurnId || refreshedTurnId === turnId) throw error;
       turnId = refreshedTurnId;
       request = { ...request, expectedTurnId: turnId };
-      result = await this.#steerRequest(target, request);
+      result = await this.#steerRequest(target, request, rpcOptions);
     }
     const acceptedTurnId = String(result?.turnId ?? turnId).trim() || turnId;
     if (run && String(run.turnId ?? "").trim() !== acceptedTurnId) {
@@ -408,10 +421,10 @@ export class CodexTurnService {
     return turnId;
   }
 
-  #steerRequest(target, request) {
+  #steerRequest(target, request, rpcOptions) {
     return steerCodexTurnWithRecovery({
       threadId: target.threadId,
-      steer: () => this.#d.sendRpc("turn/steer", request),
+      steer: () => this.#d.sendRpc("turn/steer", request, rpcOptions),
     });
   }
 

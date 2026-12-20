@@ -119,6 +119,41 @@ test("Codex App Server timings split queue, stdin and stdout on the observed req
   assert.equal(JSON.stringify(sample).includes("private prompt"), false);
 });
 
+test("Codex turn attempts retain distinct wire trace IDs even when the process exits", async (t) => {
+  const { transport, child } = await startedTransport();
+  t.after(() => transport.stop());
+  const observations = [];
+  const options = { traceTurn: true, observeTiming: timing => observations.push(timing) };
+  const firstWire = nextWrittenJson(child.stdin);
+  const first = transport.request("turn/start", { threadId: "alpha", input: "synthetic secret" }, options);
+  const alpha = await firstWire;
+  const secondWire = nextWrittenJson(child.stdin);
+  const second = transport.request("turn/steer", { threadId: "beta", expectedTurnId: "old-beta" }, options);
+  const lost = assert.rejects(second, { deliveryOutcome: "unknown" });
+  const beta = await secondWire;
+  child.stdout.write(JSON.stringify({ id: alpha.id, result: { turn: { id: "exact-alpha", text: "another secret" } } }) + "\n");
+  await first;
+  child.emit("exit", 1, null);
+  await lost;
+  for (const request of [alpha, beta]) {
+    assert.match(request.trace?.traceparent ?? "", /^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/u);
+  }
+  assert.notEqual(alpha.trace.traceparent, beta.trace.traceparent);
+  for (const [request, expectedTurnId, turnId, disposition] of [
+    [alpha, null, "exact-alpha", "succeeded"], [beta, "old-beta", null, "unknown"],
+  ]) {
+    const attempts = observations.filter(row => row.requestId === request.id);
+    assert.deepEqual(attempts.map(row => row.disposition), ["started", disposition]);
+    assert.equal(attempts[1].traceId, request.trace.traceparent.split("-")[1]);
+    assert.equal(attempts[0].traceId, attempts[1].traceId);
+    assert.equal(attempts[1].expectedTurnId, expectedTurnId);
+    assert.equal(attempts[1].turnId, turnId);
+    assert.equal(attempts[1].appServerPid, child.pid);
+    assert.equal(attempts[1].nativeSend, null);
+  }
+  assert.doesNotMatch(JSON.stringify(observations), /secret/u);
+});
+
 test("CodexAppServerTransport confirms an elicitation response was flushed", async () => {
   const { child, transport } = await startedTransport();
   const written = nextWrittenJson(child.stdin);

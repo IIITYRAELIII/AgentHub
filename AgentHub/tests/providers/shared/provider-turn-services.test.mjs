@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   CODEX_TURN_START_UNCONFIRMED,
   CodexTurnService,
@@ -12,6 +19,9 @@ import { TaskRunRegistry, createManagedTaskRun } from "../../../src/domain/task-
 import { TaskProgressController } from "../../../src/interfaces/telegram/task-progress-controller.mjs";
 import { createCodexLaunchDirectoryResolver } from "../../../src/application/codex-launch-directory.mjs";
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
+import { CommandTraceWorkerStore } from "../../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { CodexAppServerTransport } from "../../../src/providers/codex/codex-app-server-transport.mjs";
 
 function codexTurnService(overrides = {}) {
   const noop = async () => {};
@@ -41,6 +51,59 @@ function codexTurnService(overrides = {}) {
     ...overrides,
   });
 }
+
+test("default Codex RPC latency reports count delayed replies once and keep dispatch in the timeline", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-codex-rpc-percentiles-"));
+  const store = new CommandTraceWorkerStore({ databaseFile: path.join(directory, "trace.sqlite") });
+  const trace = new CommandTraceService({ store });
+  const child = Object.assign(new EventEmitter(), {
+    pid: 123, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {},
+  });
+  const requests = createInterface({ input: child.stdin });
+  const transport = new CodexAppServerTransport({
+    createInterfaceImpl: createInterface,
+    spawnProcess: async () => child,
+  });
+  t.after(async () => {
+    requests.close();
+    await transport.stop();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await store.initialize();
+  await transport.start();
+  const service = codexTurnService({ sendRpc: transport.request.bind(transport), commandTrace: trace });
+  const nextRequest = requests[Symbol.asyncIterator]();
+  const stages = ["codex-rpc-transport", "provider-rpc"];
+  const holdMs = 60;
+  for (const index of [1, 2, 3]) {
+    const commandId = `command-${index}`;
+    const run = createManagedTaskRun({
+      provider: "codex", threadId: `thread-${index}`, clientUserMessageId: commandId, projectRoot: directory,
+      modelId: "gpt-5.6-codex", collaborationMode: "default", reasoningId: "high",
+    });
+    const launch = service.launch(run, "Synthetic input");
+    const { value } = await nextRequest.next();
+    const request = JSON.parse(value);
+    await delay(holdMs);
+    child.stdout.write(JSON.stringify({ id: request.id, result: { turn: { id: "turn-1" } } }) + "\n");
+    await launch;
+    assert.equal(run.turnId, "turn-1");
+    const timeline = await trace.readCommandTimeline(commandId);
+    for (const stage of stages) {
+      assert.deepEqual(timeline.filter(row => row.stage === stage).map(row => row.outcome), ["started", "succeeded"]);
+    }
+  }
+  for (const stage of stages) {
+    const [summary] = await trace.readStagePercentiles({ stage });
+    const [completed] = await trace.readStagePercentiles({ stage, outcome: "succeeded" });
+    assert.equal(summary.sampleCount, 3);
+    assert.ok(summary.minMs >= holdMs - 10);
+    assert.deepEqual(summary, completed);
+    const [started] = await trace.readStagePercentiles({ stage, outcome: "started" });
+    assert.equal(started.sampleCount, 3);
+  }
+});
 
 for (const mode of ["workspace-write", "danger-full-access"]) test(`Codex preserves ${mode} with a separate Task checkout on start and resume`, async () => {
   const cwd = "D:/configured";

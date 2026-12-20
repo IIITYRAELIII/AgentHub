@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 export const COMMAND_TRACE_STAGES = Object.freeze({
   CLIENT_SUBMIT: "client-submit",
@@ -34,6 +34,22 @@ export const COMMAND_TRACE_OUTCOMES = Object.freeze({
 const TOKEN_PATTERN = /^[a-z][a-z0-9.-]{0,63}$/u;
 const MAX_ID_LENGTH = 256;
 const MAX_METADATA_BYTES = 16 * 1024;
+
+export function providerReceiptTraceInput(run, turnId, stage, observedAtMs, boundary) {
+  const { provider, threadId, id: runId, streamId, clientUserMessageId: commandId } = run;
+  if (!commandId || !threadId || !turnId || !Number.isSafeInteger(observedAtMs) || observedAtMs <= 0) return null;
+  // Live and terminal backfill can observe the same Codex receipt. Either may
+  // reach the existing INSERT OR IGNORE store first.
+  const spanId = provider === "codex" && boundary === "hub-received"
+    ? createHash("sha256").update(JSON.stringify([commandId, provider, threadId, turnId, stage, observedAtMs])).digest("hex")
+    : undefined;
+  return {
+    spanId, commandId, stage, observedAtMs,
+    outcome: "succeeded",
+    transport: String(run.clientSource ?? "server-runtime").trim().toLowerCase() || "server-runtime",
+    metadata: { provider, threadId, turnId, runId, streamId, ...(boundary === "hub-received" ? { boundary } : {}) },
+  };
+}
 
 function requiredId(value, name) {
   const normalized = String(value ?? "").trim();
