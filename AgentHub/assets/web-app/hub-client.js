@@ -2750,7 +2750,9 @@ function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, t
 }
 
 async function httpControl(action, params = {}, signal, { previewAccess } = {}) {
-  if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
+  if (action === "snapshot" && params.view !== "ready-answers-page" && !params.messageReceiptIds?.length) {
+    return readSnapshot(params, signal);
+  }
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
   const boardMove = action === "board-task-move";

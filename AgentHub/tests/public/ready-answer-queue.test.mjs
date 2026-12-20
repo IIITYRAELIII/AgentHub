@@ -195,6 +195,48 @@ test("a visible unfocused single chat cannot read a different stream's ready ans
   assert.deepEqual((await reads(frame)).map(m => [m.params.streamId, m.params.final.turnId]), [["stream-b", "queued"]]);
 });
 
+test("the browser requests an addressed ready answer page over HTTP", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
+  const initial = snapshot();
+  const task = initial.tasks[1];
+  const address = { provider: task.provider, threadId: task.threadId };
+  const first = { ...address, turnId: "first", revision: 1, completedAt: "2026-09-04T08:01:00Z", title: "First answer" };
+  const last = { ...address, turnId: "last", revision: 2, completedAt: "2026-09-04T08:02:00Z", title: "Last answer" };
+  Object.assign(task, summarizeReadyAnswers({ readyAnswers: [first, last], unread: true, latestFinal: last }));
+  const errors = await openFixture(page, { fixtureSnapshot: initial, surface: "web", localWeb: true, followSelection: true });
+  assert.equal(await page.evaluate(() => typeof window.__agentHubVscode), "undefined");
+  await page.route("**/api/control**", async route => {
+    const body = route.request().postDataJSON();
+    if (body?.action !== "snapshot" || body.params?.view !== "ready-answers-page") return route.fallback();
+    await route.fulfill({ json: { ok: true, result: { answers: [last], next: null } } });
+  });
+  await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+  const list = page.locator("[data-chat-answer-list]");
+  await list.locator("[data-ready-turn=first]").waitFor();
+  const more = list.getByRole("button", { name: "Ещё ответы" });
+  const [request] = await Promise.all([
+    page.waitForRequest(request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/snapshot") return url.searchParams.get("snapshotProtocol") === "3";
+      return url.pathname === "/api/control" && request.postDataJSON()?.params?.view === "ready-answers-page";
+    }, { timeout: 5000 }),
+    more.click(),
+  ]);
+  assert.equal(request.method(), "POST");
+  assert.equal(new URL(request.url()).pathname, "/api/control");
+  const { action, params } = request.postDataJSON();
+  assert.equal(action, "snapshot");
+  assert.deepEqual({ view: params.view, provider: params.provider, threadId: params.threadId,
+    streamId: params.streamId, after: params.after },
+  { view: "ready-answers-page", ...address, streamId: task.streamId, after: first });
+  await list.locator("[data-ready-turn=last]").waitFor();
+  assert.deepEqual(await list.locator("button").allTextContents(), ["First answer", "Last answer"]);
+  assert.deepEqual(errors, []);
+});
+
 for (const mode of ["manual-idle", "manual-running", "auto", "summary-manual", "summary-auto"]) test(`ready answer queue in ${mode} mode`, async t => {
   const running = mode === "manual-running";
   const summarized = mode.startsWith("summary");
