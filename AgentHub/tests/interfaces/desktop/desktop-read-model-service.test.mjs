@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
+import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 
 function serviceFixture({ allowed = false, android = false, snapshot = null, cursor = null } = {}) {
   const snapshots = [];
@@ -266,4 +268,90 @@ test("snapshot reuses unchanged answer projections while retaining exact account
   assert.equal(remote.unread, true);
   assert.equal(remote.latestFinal.turnId, identity.turnId);
   assert.equal(answerReads, 4);
+});
+
+async function sqliteSnapshotFixture(t, beforeProject = async () => {}) {
+  const dataDir = await mkdtemp(join(tmpdir(), "hub-ready-answer-worker-"));
+  const catalogDatabaseFile = join(dataDir, "journal.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile: catalogDatabaseFile });
+  const store = new TaskReadStateStore({ dataDir, snapshotCatalogDatabaseFile: catalogDatabaseFile });
+  t.after(async () => {
+    await store.close();
+    catalog.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await catalog.load();
+  await store.initialize();
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const tasks = ["a", "b"].map(threadId => ({ provider: "codex", threadId }));
+  const completedAt = "2026-08-05T10:00:00.000Z";
+  for (const task of tasks) {
+    await terminal.commit({ ...task, turnId: "turn-" + task.threadId, completedAt,
+      status: "completed", finalAnswer: "Answer " + task.threadId });
+  }
+  const service = new DesktopReadModelService({
+    resolveReadTask: ({ threadId }) => tasks.find(task => task.threadId === threadId),
+    snapshot: async ({ projectTasks, tasks, pause }) => {
+      if (pause) await beforeProject();
+      return (await projectTasks(tasks)).tasks;
+    },
+    readStateStore: store, trustedDeviceUserId: () => "owner",
+    lastTaskMessage: () => null, hasUnread: taskHasUnreadAnswer,
+  });
+  return { store, service, tasks };
+}
+
+test("a partially cached snapshot stays coherent across writes before the worker read", async t => {
+  const { store, service, tasks } = await sqliteSnapshotFixture(t);
+  const [a, b] = tasks;
+  assert.equal((await service.snapshot({ tasks: [a] }))[0].unread, true);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const reader = store.snapshotAnswerReader;
+  const read = reader.read.bind(reader);
+  const batches = [];
+  t.mock.method(reader, "read", async options => {
+    batches.push(options.sources.map(source => source.threadId));
+    if (batches.length === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    return read(options);
+  });
+  const pending = service.snapshot({ tasks: [a, b] });
+  try {
+    await entered.promise;
+    for (const task of tasks) {
+      assert.ok(await store.markRead({ ...task, accountId: "local", answerAt: "2026-08-05T10:00:00.000Z",
+        answerTurnId: "turn-" + task.threadId, answerRevision: 1 }));
+    }
+  } finally { release.resolve(); }
+  const snapshot = await pending;
+  assert.deepEqual(snapshot.map(task => [task.threadId, task.unread]), [["a", false], ["b", false]]);
+  assert.deepEqual(batches, [["b"], ["a", "b"]]);
+});
+
+test("closing the snapshot reader retires an in-flight batch and refuses late snapshot work", async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { store, service, tasks } = await sqliteSnapshotFixture(t, () => {
+    entered.resolve();
+    return release.promise;
+  });
+  const reader = store.snapshotAnswerReader;
+  const input = {
+    key: "snapshot-before-close", accountId: "local",
+    sources: tasks.map(task => ({ ...task, savedFinal: null, directFinal: null })),
+  };
+  const late = service.snapshot({ tasks, pause: true });
+  const lateRejected = assert.rejects(late, /Ready answer reader is closed/u);
+  try {
+    await entered.promise;
+    const pending = reader.read(input);
+    const retired = assert.rejects(pending, /Ready answer reader (?:is closed|exited before replying)/u);
+    await store.close();
+    await retired;
+  } finally { release.resolve(); }
+  await lateRejected;
+  await assert.rejects(reader.read(input), /Ready answer reader is closed/u);
 });

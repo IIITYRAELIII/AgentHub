@@ -3,6 +3,8 @@ import { Worker } from "node:worker_threads";
 export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }) {
   let worker = null;
   let nextId = 0;
+  let closed = false;
+  let closing = null;
   const requests = new Map();
   const inFlight = new Map();
 
@@ -16,7 +18,8 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }
       if (worker !== current) return;
       worker = null;
       for (const request of requests.values()) {
-        request.reject(failure ?? new Error("Ready answer reader exited before replying"));
+        request.reject(failure ?? new Error(closed
+          ? "Ready answer reader is closed" : "Ready answer reader exited before replying"));
       }
       requests.clear();
       inFlight.clear();
@@ -35,6 +38,7 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }
 
   return {
     read({ accountId, sources, key }) {
+      if (closed) return Promise.reject(new Error("Ready answer reader is closed"));
       if (inFlight.has(key)) return inFlight.get(key);
       worker ??= open();
       worker.ref();
@@ -53,8 +57,10 @@ export function createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile }
       return request.promise;
     },
 
-    async close() {
-      await worker?.terminate();
+    close() {
+      closed = true;
+      closing ??= worker?.terminate() ?? Promise.resolve();
+      return closing;
     },
   };
 }

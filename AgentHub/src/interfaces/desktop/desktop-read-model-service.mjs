@@ -59,15 +59,15 @@ export class DesktopReadModelService {
   async snapshot(params = {}, context = null) {
     const accountId = this.accountId(context);
     let revision;
-    const projectOffThread = Boolean(this.readStateStore.snapshotAnswerReader);
+    const answerReader = this.readStateStore.snapshotAnswerReader;
     return this.snapshotImpl({
       ...(params ?? {}),
       // Read state belongs to the authenticated/local Hub account. Request
       // parameters cannot switch the account whose unread markers are read.
       accountId,
       // Apply canonical read/run state before collection hashes are calculated.
-      ...(projectOffThread ? {
-        projectTasks: tasks => this.#projectSnapshotTasks(tasks, accountId),
+      ...(answerReader ? {
+        projectTasks: tasks => this.#projectSnapshotTasks(tasks, accountId, answerReader),
       } : {
         projectTask: task => {
           revision ??= this.readStateStore.projectionRevision;
@@ -131,35 +131,53 @@ export class DesktopReadModelService {
     }
   }
 
-  async #projectSnapshotTasks(tasks, accountId) {
+  async #readSnapshotBatch(entries, accountId, reader, revision) {
+    const requests = new Map(entries.map(entry => [entry.key ?? entry, entry]));
+    const work = [...requests.values()];
+    const part = await reader.read({
+      accountId,
+      sources: work.map(entry => entry.source),
+      key: JSON.stringify([accountId, revision, work.map(entry => entry.key ?? entry.source)]),
+    });
+    const currentRevision = this.readStateStore.projectionRevision;
+    this.#resetAnswerCache(currentRevision);
+    const answers = new Map();
+    for (const [index, entry] of work.entries()) {
+      const answer = part.answers[index];
+      answers.set(entry.key ?? entry, answer);
+      if (revision === currentRevision) this.#cacheAnswers(entry.key, answer, currentRevision);
+    }
+    return { answers, currentRevision, workMs: part.workMs };
+  }
+
+  async #projectSnapshotTasks(tasks, accountId, reader) {
     const revision = this.readStateStore.projectionRevision;
     this.#resetAnswerCache(revision);
-    const missing = new Map();
     const entries = tasks.map(task => {
       if (task.backgroundThread) return { task };
       const source = this.#answerSource(task);
       const key = this.#answerKey(accountId, source, revision);
-      const cached = key && this.#answerProjectionCache.get(key);
-      if (cached) return { task, answers: cached };
-      const existing = missing.get(key);
-      if (existing) return { task, request: existing };
-      const request = { key, source, index: missing.size };
-      missing.set(key ?? request, request);
-      return { task, request };
+      return { task, source, key, cached: key && this.#answerProjectionCache.get(key) };
     });
-    const requested = [...missing.values()];
-    const projection = requested.length
-      ? await this.readStateStore.snapshotAnswerReader.read({
-        accountId,
-        sources: requested.map(request => request.source),
-        key: JSON.stringify([accountId, revision, requested.map(request => request.key ?? request.source)]),
-      })
-      : { answers: [], workMs: 0 };
-    for (const request of requested) this.#cacheAnswers(request.key, projection.answers[request.index], revision);
+    const missing = entries.filter(entry => entry.source && !entry.cached);
+    let answers;
+    let workMs = 0;
+    if (missing.length) {
+      const first = await this.#readSnapshotBatch(missing, accountId, reader, revision);
+      answers = first.answers;
+      workMs = first.workMs;
+      if (first.currentRevision !== revision && entries.some(entry => entry.cached)) {
+        // A cursor or terminal write can land between the caller's cache read
+        // and the worker's SQLite snapshot. Publish one coherent batch.
+        const coherent = await this.#readSnapshotBatch(entries.filter(entry => entry.source),
+          accountId, reader, first.currentRevision);
+        answers = coherent.answers;
+        workMs += coherent.workMs;
+      }
+    }
     return {
-      tasks: entries.map(({ task, answers, request }) => this.#applyAnswers(task,
-        answers ?? (request && projection.answers[request.index]))),
-      workMs: projection.workMs,
+      tasks: entries.map(entry => this.#applyAnswers(entry.task, answers?.get(entry.key ?? entry) ?? entry.cached)),
+      workMs,
     };
   }
 

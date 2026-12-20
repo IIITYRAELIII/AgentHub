@@ -101,6 +101,7 @@ export class TaskReadStateStore {
   #terminalRevision;
   #terminalStatus;
   #dataDir;
+  #snapshotCatalogDatabaseFile;
   #now;
   #revision = 0;
   #mutations;
@@ -111,9 +112,7 @@ export class TaskReadStateStore {
     this.#dataDir = dataDir;
     this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#now = now;
-    this.snapshotAnswerReader = snapshotCatalogDatabaseFile
-      ? createReadyAnswerSnapshotReader({ dataDir, catalogDatabaseFile: snapshotCatalogDatabaseFile })
-      : null;
+    this.#snapshotCatalogDatabaseFile = snapshotCatalogDatabaseFile;
   }
 
   static openSnapshotReadOnly(options) {
@@ -169,6 +168,11 @@ export class TaskReadStateStore {
         database.exec("COMMIT");
         transaction = false;
         this.#database = database;
+        if (this.#snapshotCatalogDatabaseFile) {
+          this.snapshotAnswerReader = createReadyAnswerSnapshotReader({
+            dataDir: this.#dataDir, catalogDatabaseFile: this.#snapshotCatalogDatabaseFile,
+          });
+        }
         return this;
       } catch (error) {
         if (transaction) database.exec("ROLLBACK");
