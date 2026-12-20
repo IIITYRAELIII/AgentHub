@@ -12,7 +12,7 @@ const lookupInterstreamOrigin = catalog ? id => catalog.interstreamOriginForClie
 const recoveryDatabase = kind === "recovery" ? openRuntimeDatabase(dataDir, { readOnly: true, readTimeoutMs: 5_000 }) : null;
 const store = recoveryDatabase ? null : TaskReadStateStore.openSnapshotReadOnly({ dataDir, lookupInterstreamOrigin });
 
-parentPort.on("message", ({ id, accountId, sources, recoveryPage, terminals }) => {
+parentPort.on("message", ({ id, accountId, sources, recoveryPage }) => {
   const startedAt = performance.now();
   try {
     let result;
@@ -23,8 +23,6 @@ parentPort.on("message", ({ id, accountId, sources, recoveryPage, terminals }) =
       } finally {
         recoveryDatabase.exec("ROLLBACK");
       }
-    } else if (terminals) {
-      result = { statuses: store.withReadSnapshot(() => terminals.map(identity => store.hasTerminalTurn(identity))) };
     } else {
       result = { answers: store.withReadSnapshot(() => sources.map(source => (
         projectReadyAnswers(store, accountId, source, taskHasUnreadAnswer)

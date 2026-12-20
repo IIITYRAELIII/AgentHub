@@ -1,4 +1,28 @@
 import { randomUUID } from "node:crypto";
+import { providerRunTerminalStatusSupported } from "../domain/provider-run-terminal.mjs";
+import { providerThreadKey } from "../domain/workspace-stream-identity.mjs";
+
+function activeCatalogTurn(entry) {
+  return Boolean(entry.turnId && (entry.running || entry.activityUnknown));
+}
+
+function sameCatalogTurn(entry, turn) {
+  return entry.provider === turn.provider && entry.threadId === turn.threadId && entry.turnId === turn.turnId;
+}
+
+function catalogTurnKey({ provider, threadId, turnId }) {
+  return JSON.stringify([provider, threadId, turnId]);
+}
+
+function applyTerminalRevision(entry, terminalRevision) {
+  return {
+    ...entry,
+    catalogTerminal: terminalRevision == null ? null : {
+      provider: entry.provider, threadId: entry.threadId, turnId: entry.turnId, revision: terminalRevision,
+    },
+    ...(terminalRevision == null ? {} : { running: false, activityUnknown: false }),
+  };
+}
 
 export class TaskCatalogService {
   #entries;
@@ -7,14 +31,16 @@ export class TaskCatalogService {
   #revision = 0;
   #invalidationRevision = 0;
   #builtInvalidationRevision = -1;
+  #pendingTerminalReads = null;
 
-  constructor({ initialEntries = [], cacheMs = 0, build, onPublished = () => {}, commandTrace = null,
+  constructor({ initialEntries = [], cacheMs = 0, build, onPublished = () => {}, commandTrace = null, readTerminalRevisions = null,
     now = () => Date.now() } = {}) {
     if (!Array.isArray(initialEntries)) throw new TypeError("initialEntries must be an array");
     if (typeof build !== "function") throw new TypeError("build is required");
     this.#entries = [...initialEntries];
     this.cacheMs = Math.max(0, Number(cacheMs) || 0);
     this.build = build;
+    this.readTerminalRevisions = readTerminalRevisions;
     this.onPublished = onPublished;
     this.commandTrace = commandTrace;
     this.now = now;
@@ -34,6 +60,37 @@ export class TaskCatalogService {
     this.#refreshedAt = 0;
   }
 
+  applyCommittedTerminal(terminal) {
+    if (!providerRunTerminalStatusSupported(terminal?.status) || !terminal.threadId || !terminal.turnId
+      || !Number.isSafeInteger(terminal.terminalRevision) || terminal.terminalRevision < 1) return;
+    const pending = this.#pendingTerminalReads?.get(catalogTurnKey(terminal));
+    if (pending && terminal.terminalRevision > pending.committedRevision) {
+      pending.committedRevision = terminal.terminalRevision;
+    }
+    let changed = false;
+    for (const [index, entry] of this.#entries.entries()) {
+      if (!sameCatalogTurn(entry, terminal) || entry.catalogTerminal?.revision >= terminal.terminalRevision) continue;
+      this.#entries[index] = applyTerminalRevision(entry, terminal.terminalRevision);
+      changed = true;
+    }
+    if (changed) this.#revision += 1;
+  }
+
+  #prepareTerminalActivity(entries) {
+    if (!this.readTerminalRevisions) return { checked: entries, unknown: [] };
+    const previous = new Map(this.#entries.filter(entry => entry.catalogTerminal !== undefined)
+      .map(entry => [providerThreadKey(entry), entry]));
+    const checked = entries.map((entry) => {
+      if (!activeCatalogTurn(entry)) return entry;
+      const prior = previous.get(providerThreadKey(entry));
+      return prior && sameCatalogTurn(entry, prior) && prior.catalogTerminal !== undefined
+        ? applyTerminalRevision(entry, prior.catalogTerminal?.revision ?? null) : entry;
+    });
+    const unknown = checked.flatMap((entry, index) => activeCatalogTurn(entry) && entry.catalogTerminal === undefined
+      ? [{ index, provider: entry.provider, threadId: entry.threadId, turnId: entry.turnId }] : []);
+    return { checked, unknown };
+  }
+
   async refresh({ force = false } = {}) {
     if (!force && !this.stale) {
       return this.#entries;
@@ -49,10 +106,42 @@ export class TaskCatalogService {
     const context = { traceCommandId: this.commandTrace ? `task-catalog:${randomUUID()}` : "" };
     const operation = Promise.resolve()
       .then(() => this.build(context))
-      .then((next) => {
-        if (!Array.isArray(next)) throw new TypeError("task catalog builder must return an array");
+      .then(async (built) => {
+        if (!Array.isArray(built)) throw new TypeError("task catalog builder must return an array");
         // An invalidated build cannot overwrite a newer acknowledged local change.
         if (buildInvalidationRevision !== this.#invalidationRevision) return this.#entries;
+        const { checked: next, unknown } = this.#prepareTerminalActivity(built);
+        if (unknown.length) {
+          // A commit can reach this build after the SQLite reader has taken its snapshot.
+          // Keep the exact active candidates, including those reusing earlier read evidence.
+          const pending = new Map();
+          for (const [index, entry] of built.entries()) {
+            if (!activeCatalogTurn(entry)) continue;
+            const key = catalogTurnKey(entry);
+            if (!pending.has(key)) pending.set(key, { indexes: [], committedRevision: 0 });
+            pending.get(key).indexes.push(index);
+          }
+          this.#pendingTerminalReads = pending;
+          let revisions;
+          try {
+            revisions = await this.readTerminalRevisions(unknown);
+          } finally {
+            this.#pendingTerminalReads = null;
+          }
+          if (buildInvalidationRevision !== this.#invalidationRevision) return this.#entries;
+          context.catalogTerminalReads = unknown.length;
+          for (const [position, { index }] of unknown.entries()) {
+            next[index] = applyTerminalRevision(next[index], revisions[position]);
+          }
+          for (const { indexes, committedRevision } of pending.values()) {
+            if (!committedRevision) continue;
+            for (const index of indexes) {
+              if ((next[index].catalogTerminal?.revision ?? 0) < committedRevision) {
+                next[index] = applyTerminalRevision(next[index], committedRevision);
+              }
+            }
+          }
+        }
         // Preserve the array identity used by already constructed controllers.
         this.#entries.splice(0, this.#entries.length, ...next);
         this.#builtInvalidationRevision = buildInvalidationRevision;
@@ -62,7 +151,7 @@ export class TaskCatalogService {
         this.#revision += 1;
         this.commandTrace?.recordBestEffort?.({
           commandId: context.traceCommandId, stage: "task-catalog-published", transport: "server-runtime",
-          outcome: "succeeded", metadata: { entryCount: next.length, revision: this.#revision },
+          outcome: "succeeded", metadata: { entryCount: next.length, revision: this.#revision, terminalReads: context.catalogTerminalReads ?? 0 },
         });
         this.onPublished(this.#entries, context);
         return this.#entries;

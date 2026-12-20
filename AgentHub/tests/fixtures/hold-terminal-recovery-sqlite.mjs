@@ -2,10 +2,41 @@ import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
+import { TaskCatalogService } from "../../src/application/task-catalog-service.mjs";
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 
 const root = process.env.HUB_TERMINAL_RECOVERY_TEST_GATE;
 if (root) {
+  // Fill the published catalog through its normal owner. Only the source of
+  // these synthetic entries is substituted; snapshots use the real HTTP path.
+  const changed = path.join(root, "conversation-changed");
+  const refresh = TaskCatalogService.prototype.refresh;
+  const stale = Object.getOwnPropertyDescriptor(TaskCatalogService.prototype, "stale");
+  const workloads = new WeakMap();
+  Object.defineProperty(TaskCatalogService.prototype, "stale", {
+    ...stale,
+    get() { return (existsSync(changed) && workloads.get(this)?.changed !== true) || stale.get.call(this); },
+  });
+  TaskCatalogService.prototype.refresh = function (...args) {
+    if (!workloads.has(this)) {
+      const original = this.build;
+      const workload = { changed: false };
+      workloads.set(this, workload);
+      this.build = async (context) => {
+        const entries = await original.call(this, context);
+        workload.changed = existsSync(changed);
+        return [...entries, ...Array.from({ length: 300 }, (_, index) => ({
+          provider: "codex",
+          threadId: `snapshot-workload-${index}`,
+          turnId: `snapshot-workload-turn-${index}`,
+          projectRoot: process.env.HUB_TERMINAL_RECOVERY_TEST_PROJECT,
+          title: workload.changed && index === 0 ? "Changed catalog entry" : `Conversation ${index}`,
+          activityUnknown: true,
+        }))];
+      };
+    }
+    return refresh.apply(this, args);
+  };
   const request = globalThis.fetch;
   globalThis.fetch = (input, options) => {
     const url = new URL(input instanceof Request ? input.url : input);

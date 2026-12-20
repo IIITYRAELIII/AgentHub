@@ -18,6 +18,7 @@ export function createRunCompletionComposition({
   config,
   isBackgroundThread,
   lookupInterstreamOrigin,
+  onTerminalCommitted,
   journalDatabaseFile,
   taskRuns,
   currentTarget,
@@ -115,6 +116,7 @@ export function createRunCompletionComposition({
   const terminalCommits = new TerminalTurnCommitService({
     store: terminalStore,
     messageCommands: runtimeStateStore,
+    onTerminalCommitted,
     readTerminalTelemetry: (identity) => providerTurnTelemetryStore?.terminalEvidence(identity),
     commandTrace,
     isBackgroundThread,

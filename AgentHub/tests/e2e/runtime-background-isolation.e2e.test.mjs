@@ -114,7 +114,7 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
     env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^AGENT_HUB_/iu.test(name))),
       AGENT_HUB_CONFIG: configFile, AGENT_HUB_RUNTIME_ROOT: root,
       AGENT_HUB_LAUNCHER: "", AGENT_HUB_DISABLE_SECRET_ACL: "1",
-      HUB_TERMINAL_RECOVERY_TEST_GATE: root },
+      HUB_TERMINAL_RECOVERY_TEST_GATE: root, HUB_TERMINAL_RECOVERY_TEST_PROJECT: projectRoot },
   }));
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout = (stdout + chunk).slice(-6000); });
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-6000); });
@@ -142,6 +142,48 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
   });
 
   try {
+    const poll = (id, version = "") => request("/api/snapshot?" + new URLSearchParams({
+      snapshotProtocol: "4", compactSnapshot: "1", clientHttpRequestId: id, conversationsVersion: version,
+    }));
+    const first = await waitFor(async () => {
+      const result = await poll("catalog-delta-cold");
+      return result.collectionDeltas?.conversations.reset?.filter(card =>
+        card.threadId.startsWith("snapshot-workload-")).length === 300 ? result : null;
+    }, "published 300 synthetic conversations", 7_000);
+    const cold = first.collectionDeltas.conversations;
+    const unchanged = await poll("catalog-delta-rebuild", cold.version);
+    assert.deepEqual(unchanged.collectionDeltas.conversations, { baseVersion: cold.version, version: cold.version });
+    assert.equal(unchanged.snapshotTiming.conversationSerializations, 0);
+    assert.equal(unchanged.snapshotTiming.catalogTerminalReads, 0);
+
+    const known = new URLSearchParams({
+      snapshotProtocol: "4", compactSnapshot: "1", clientHttpRequestId: "catalog-delta-not-modified",
+      knownVersion: unchanged.version,
+    });
+    for (const [name, collection] of Object.entries(unchanged.collectionDeltas)) {
+      known.set(name + "Version", collection.version);
+    }
+    const conditional = await request("/api/snapshot?" + known);
+    assert.equal(conditional.notModified, true);
+    assert.equal(conditional.snapshotTiming.cacheHit, true);
+    assert.equal(conditional.snapshotTiming.catalogTerminalReads, 0);
+    assert.equal(conditional.snapshotTiming.conversationItems, 0);
+
+    await writeFile(marker("conversation-changed"), "");
+    const next = await waitFor(async () => {
+      const result = await poll("catalog-delta-change", cold.version);
+      return result.collectionDeltas.conversations.upserts?.some(card => card.title === "Changed catalog entry")
+        ? result : null;
+    }, "one changed conversation in the published catalog", 5_000);
+    const delta = next.collectionDeltas.conversations;
+    assert.deepEqual(delta.upserts.map(card => card.threadId), ["snapshot-workload-0"]);
+    assert.equal(next.snapshotTiming.conversationSerializations, 1);
+    assert.equal(next.snapshotTiming.catalogTerminalReads, 0);
+    t.diagnostic(JSON.stringify({ kind: "snapshot-workload", syntheticCards: 300, totalCards: delta.order.length,
+      originalRequestIds: ["catalog-delta-not-modified", "catalog-delta-rebuild", "catalog-delta-change"],
+      notModified: conditional.snapshotTiming,
+      unchanged: unchanged.snapshotTiming, changed: next.snapshotTiming }));
+
     const clientUserMessageId = "local-send-while-terminal-recovery-is-held";
     const startedAt = performance.now();
     const response = await request("/api/control", {

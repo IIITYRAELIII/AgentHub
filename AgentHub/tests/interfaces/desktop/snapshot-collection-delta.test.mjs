@@ -62,3 +62,39 @@ test("snapshot collection delta reuses serialization for an exact source version
   assert.equal(serializations, 2);
   assert.deepEqual(next.upserts, [{ id: "a", value: 999 }]);
 });
+
+test("versioned conversations serialize only changed cards", () => {
+  const project = createSnapshotCollectionDelta({ keyOf: item => item.id, reuseItems: true });
+  const cards = Array.from({ length: 300 }, (_, index) => ({
+    id: String(index), unread: false, run: null, readCursor: null,
+  }));
+  const coldTiming = {};
+  const cold = project(cards, "", { timing: coldTiming });
+  assert.equal(coldTiming.conversationSerializations, 300);
+
+  const rebuildTiming = {};
+  assert.equal(project(structuredClone(cards), cold.version, { timing: rebuildTiming }).version, cold.version);
+  assert.deepEqual(rebuildTiming, { conversationItems: 300, conversationSerializations: 0 });
+
+  cards[0].unread = true;
+  cards[0].run = { delivery: "acknowledged" };
+  cards[0].readCursor = { revision: 3 };
+  const changeTiming = {};
+  const changed = project(cards, cold.version, { timing: changeTiming });
+  assert.equal(changeTiming.conversationSerializations, 1);
+  assert.deepEqual(changed.upserts, [cards[0]]);
+  changed.upserts[0].run.delivery = "mutated by the recipient";
+  assert.equal(project(cards, changed.version).version, changed.version);
+
+  const rearranged = cards.slice(0, -1).reverse();
+  const rearrangeTiming = {};
+  const updated = project(rearranged, changed.version, { timing: rearrangeTiming });
+  assert.equal(rearrangeTiming.conversationSerializations, 0);
+  assert.deepEqual(updated.upserts, []);
+  assert.deepEqual(updated.removed, ["299"]);
+  assert.deepEqual(updated.order, rearranged.map(card => card.id));
+  const delivered = structuredClone(rearranged);
+  delivered.at(-1).run.delivery = "delivered";
+  delivered.at(-1).readCursor.revision = 4;
+  assert.deepEqual(project(delivered, updated.version).upserts, [delivered.at(-1)]);
+});

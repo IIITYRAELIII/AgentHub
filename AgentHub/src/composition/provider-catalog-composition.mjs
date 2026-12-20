@@ -117,6 +117,7 @@ export function createProviderCatalogComposition({
   resolveCodexTaskActivity,
   providerTurnTelemetryStore = null,
   terminalCommits = null,
+  readTerminalRevisions,
   readCodexTerminalStatuses,
   commandTrace = null,
   receiptForMessage = () => null,
@@ -274,6 +275,7 @@ export function createProviderCatalogComposition({
     cacheMs: taskCatalogCacheMs,
     build: (context) => measureCatalog(context, "task-catalog-build", () => providerTaskCatalogBuilder.build(context)),
     onPublished: reconcileTaskCatalogTitles,
+    readTerminalRevisions,
     commandTrace,
   });
   return {

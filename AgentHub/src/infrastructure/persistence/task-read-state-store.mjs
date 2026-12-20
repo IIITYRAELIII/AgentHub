@@ -1,6 +1,5 @@
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
 import { normalizeTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
-import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
 import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes,
   legacyReadyFailureCodeSql, readyAnswerFields } from "./ready-answer-index.mjs";
 import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
@@ -102,7 +101,6 @@ export class TaskReadStateStore {
   #citedAnswerRecord;
   #citationPresence;
   #terminalRevision;
-  #terminalStatus;
   #dataDir;
   #snapshotCatalogDatabaseFile;
   #now;
@@ -204,13 +202,6 @@ export class TaskReadStateStore {
     this.#terminalRevision ??= this.#database.prepare(`SELECT terminal_revision FROM provider_turn_terminals INDEXED BY terminal_current_revision
       WHERE provider=? AND thread_id=? AND turn_id=?`);
     return this.#terminalRevision.get(provider, threadId, turnId)?.terminal_revision > revision;
-  }
-
-  hasTerminalTurn({ provider, threadId, turnId }) {
-    if (!this.#terminalStatus && !this.#hasTerminalStore()) return false;
-    this.#terminalStatus ??= this.#database.prepare(`SELECT status FROM provider_turn_terminals
-      WHERE provider=? AND thread_id=? AND turn_id=?`);
-    return providerRunTerminalStatusSupported(this.#terminalStatus.get(provider, threadId, turnId)?.status);
   }
 
   citationPresence({ provider, threadId, turnId, revision }) {
@@ -485,6 +476,5 @@ export class TaskReadStateStore {
     this.#citedAnswerRecord = null;
     this.#citationPresence = null;
     this.#terminalRevision = null;
-    this.#terminalStatus = null;
   }
 }

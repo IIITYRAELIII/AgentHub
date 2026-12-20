@@ -523,10 +523,20 @@ canonical recovery read. This eliminates unnecessary enumeration, not mandatory
 run persistence or its error/recovery fence. Original-command measurements must
 still distinguish snapshot encoding, worker/queue waits and durable writes; a
 file size or inclusive wall duration alone does not identify CPU or fsync cost.
-Desktop snapshot cache misses project ready answers and check catalog terminal
-statuses on a read-only worker. Each answer batch reads the account cursor and
-exact terminal revisions in one SQLite snapshot. Conditional reads recheck the
-catalog terminal facts and the source revision before reusing a snapshot.
+Desktop snapshot cache misses project ready answers on a read-only worker. Each
+answer batch reads the account cursor and exact terminal revisions in one SQLite
+snapshot. The task catalog rehydrates terminal evidence for new exact
+provider/Thread/turn bindings on its read-only worker. A committed terminal
+updates the matching published entry and its revision even when it has no
+answer body. The catalog fences a refresh against commits made during its read.
+Conditional and rebuilt Desktop snapshots consume the catalog revision and
+published activity; neither dispatches terminal reads for catalog entries. In
+protocol 4 the existing conversation delta history retains an exact projected
+value and fingerprint for each card. A rebuild serializes a card only when its
+published value changes; an unchanged conditional response never walks cards
+to validate the collection. Card ordering and removals are still versioned.
+The snapshot trace records the examined and serialized card counts and the
+catalog publication trace records the terminal reads.
 Addressed read-state has its own execution slot using the same read code. A read
 marker returns its durable cursor before any diagnostic projection. Cursor
 writes and terminal claims use the existing runtime SQLite mutation owner. An
