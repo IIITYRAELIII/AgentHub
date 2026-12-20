@@ -21,6 +21,7 @@ function exactTerminalCompletion(existing, incoming) {
   return {
     ...existing,
     ...incoming,
+    terminalFailureCode: incoming.terminalFailureCode,
     responseAnnotationReferences: preferredResponseAnnotationReferences(
       incoming.responseAnnotationReferences,
       existing.responseAnnotationReferences,
@@ -82,6 +83,7 @@ export class CodexRunFinalizer {
     answer,
     turnId: completedTurnId = run?.turnId,
     status = "completed",
+    terminalFailureCode,
     tracker = { usage: emptyTokenUsage(), reported: false },
     forceSpeechButton = false,
     deliver,
@@ -198,6 +200,7 @@ export class CodexRunFinalizer {
       taskTitle: this.runTitle(run),
       chatId: run.chatId ?? this.currentChatId() ?? this.defaultNotificationChatId(),
       status,
+      terminalFailureCode,
       usage: tracker.usage,
       usageReported: tracker.reported === true,
       imageGenerationCount: tracker.imageGenerationCount ?? 0,

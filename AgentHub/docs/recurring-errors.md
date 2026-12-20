@@ -356,6 +356,11 @@ worker delivery and the parallel OpenCode lookup under the original request.
 Hold a queued operation and fail a reader or provider branch independently.
 Paint the first committed history page without waiting for provider refresh.
 Seek a single turn for trace details; replaying the complete log blocks opening.
+A synchronous SQLite ready-answer read can stall every local HTTP action even
+with a bounded query plan. Hold the addressed snapshot read on a dense
+retained Thread. Require a separate send's durable receipt and exact provider
+admission before releasing the read. Then check the unread failed revision
+and its safe reason through the real snapshot route.
 Fast terminal projection wakes can repeatedly reclaim old completions whose
 journal project is unavailable. Apply the longer project lookup interval to
 that durable error before the batch limit. Across startup pages, recheck

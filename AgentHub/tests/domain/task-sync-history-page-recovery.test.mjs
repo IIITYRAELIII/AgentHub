@@ -1259,3 +1259,23 @@ test("attachment upgrade repairs recent custody without repeating the completed 
   assert.equal(recovered.userMessageRecoveryVersion, 3);
   assert.deepEqual(recovered.messages.find((message) => message.clientUserMessageId === "recent-command").attachments, [image]);
 });
+
+test("failed history keeps the reason only for the same terminal revision", () => {
+  const earlier = {
+    id: "turn", status: "failed", completed: true, active: false,
+    answer: "Commentary", completedAtRevision: 1, terminalFailureCode: "cyber_policy",
+  };
+  for (const revision of [1, 3]) {
+    const newer = {
+      id: earlier.id, status: "failed", completed: true, active: false,
+      answer: earlier.answer, terminalRevision: revision,
+    };
+    for (const [result] of [
+      mergeCompletedTaskHistory([structuredClone(earlier)], newer),
+      mergeCachedTaskHistory([earlier], [newer]),
+    ]) {
+      assert.equal(result.terminalRevision, revision);
+      assert.equal(result.terminalFailureCode, revision === 1 ? "cyber_policy" : undefined);
+    }
+  }
+});

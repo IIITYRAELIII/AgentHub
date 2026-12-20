@@ -102,6 +102,7 @@ export function codexTurnSnapshot(turn, threadStatus = null) {
     completed: turn?.status !== "inProgress",
     active: turn?.status === "inProgress",
     status: turn?.status === "completed" ? "completed" : String(turn?.status ?? "stopped"),
+    ...(exchange?.terminalFailureCode ? { terminalFailureCode: exchange.terminalFailureCode } : {}),
     waitingOnApproval,
     stage: turn?.status === "inProgress"
       ? waitingOnApproval
@@ -327,11 +328,12 @@ export class CodexTaskSnapshotService {
         stage: "Ожидаю подтверждения завершения хода провайдером…",
       };
     }
-    return { ...snapshot, completed: true, active: false, status: rolloutState.terminalStatus };
+    return { ...snapshot, completed: true, active: false, status: rolloutState.terminalStatus,
+      ...(rolloutState.terminalFailureCode ? { terminalFailureCode: rolloutState.terminalFailureCode } : {}) };
   }
 
   async completedAnswer(run, completedTurnId, eventTurn = null, {
-    measure = (_stage, operation) => operation(), onEmptyFinal,
+    measure = (_stage, operation) => operation(), onEmptyFinal, onFailureCode,
   } = {}) {
     const turnId = String(completedTurnId ?? "").trim();
     if (!turnId) return "";
@@ -347,6 +349,8 @@ export class CodexTaskSnapshotService {
           && normalizeProviderRunTerminalStatus(eventStatus) === "aborted"
           ? await this.#d.readStoppedTurnRollout(run, turnId, rolloutPath)
           : await measure("codex-terminal-answer-rollout", () => this.#d.readRolloutActivity(rolloutPath));
+        const failureCode = activity?.terminalFailureCodesByTurnId?.[turnId];
+        if (eventStatus === "failed" && failureCode) onFailureCode?.(failureCode);
         return String(
           activity?.finalMessages?.[turnId]
           || (includeLatest ? activity?.latestMessages?.[turnId] : "")
@@ -487,7 +491,7 @@ export class CodexTaskSnapshotService {
   #rolloutSnapshot(state, activity, overrides) {
     const rootUser = state.userMessages.find((message) => message?.role !== "agent");
     return {
-      answer: overrides.active ? state.latestAnswer : state.finalAnswer,
+      answer: overrides.active || overrides.status === "failed" ? state.latestAnswer : state.finalAnswer,
       ...(overrides.active && state.responseItem
         ? { responseItem: structuredClone(state.responseItem),
           responseObservationRevision: overrides.responseObservationRevision } : {}),
@@ -508,6 +512,7 @@ export class CodexTaskSnapshotService {
       active: overrides.active,
       ...(overrides.activityUnknown ? { activityUnknown: true } : {}),
       status: overrides.status,
+      ...(overrides.status === "failed" && state.terminalFailureCode ? { terminalFailureCode: state.terminalFailureCode } : {}),
       waitingOnApproval: false,
       stage: overrides.stage,
       turnId: state.turnId,

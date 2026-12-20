@@ -9,6 +9,10 @@ import { createRecentRestartFailure } from "../../../src/application/restart-fai
 import { RESTART_FAILURE_NOTICE_WINDOW_MS } from "../../../src/domain/maintenance-operation.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { createDesktopReadComposition } from "../../../src/composition/desktop-read-composition.mjs";
+import { RunJournalService } from "../../../src/application/run-journal-service.mjs";
+import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
+import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
@@ -737,6 +741,70 @@ test("selected transient exact Stream from canonical snapshot advances the durab
     workspace.streams.pop();
     assert.equal((await setup.markDesktopTaskRead({ final: current, streamId: "stream-1" })).marked, true);
   } finally { await store.close(); await rm(dataDir, { recursive: true, force: true }); }
+});
+
+test("full snapshot keeps the journal body revision while a newer terminal outbox is pending", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-snapshot-terminal-revision-"));
+  const reader = new TaskReadStateStore({ dataDir });
+  t.after(async () => {
+    await reader.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await reader.initialize();
+
+  const journal = new RunJournalService({});
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const identity = { provider: "codex", projectRoot: "D:/work", threadId: "thread-1",
+    streamId: "stream-1", turnId: "turn-previous" };
+  const completedAt = "2026-07-30T10:00:00.000Z";
+  const common = { ...identity, completedAt, status: "failed" };
+  await terminal.commit({ ...common, finalAnswer: "Earlier summary" });
+  journal.rememberLastMessage({ ...identity, status: "failed" }, "Earlier summary", {
+    updatedAt: completedAt, terminalRevision: 1,
+  });
+  const setup = fixture({
+    run: null,
+    createFactory: (snapshot) => createDesktopReadComposition({
+      snapshot: { ...snapshot, tasks: { ...snapshot.tasks,
+        savedLastMessage: (task) => journal.lastMessageRecord(task) } },
+      history: {},
+      readModel: { readStateStore: reader, lastTaskMessage: (task) => journal.lastMessageRecord(task),
+        trustedDeviceUserId: () => "owner", hasAllowedUsers: () => true },
+    }),
+  });
+  setup.entry.running = false;
+  const rawLifecycle = await readFile(new URL("../../../assets/web-app/messages/lifecycle.js", import.meta.url), "utf8");
+  const client = {};
+  runInNewContext(rawLifecycle, client);
+
+  const [earlier] = (await setup.desktopSnapshot()).tasks;
+  assert.equal(earlier.latestFinal?.revision, 1);
+  const newer = await terminal.commit({ ...common, finalAnswer: "Current body", terminalFailureCode: "cyber_policy" });
+  assert.equal(newer.terminal.terminalRevision, 2);
+  assert.equal(newer.outbox.state, "pending");
+  setup.state.revision = "indexed-newer-terminal";
+  const [full] = (await setup.desktopSnapshot()).tasks;
+  assert.equal(full.latestFinal?.revision, 2);
+  assert.equal(full.latestFinal?.terminalFailureCode, "cyber_policy");
+  assert.equal(full.lastAnswer, "Earlier summary");
+  assert.equal(full.lastAnswerRevision, 1);
+  assert.equal(client.AgentHubMessageLifecycle.snapshotCompletionCandidate(full).answer, "");
+  assert.equal(client.AgentHubMessageLifecycle.latestAnswerTransition(earlier, full), true);
+  assert.equal(client.AgentHubMessageLifecycle.latestAnswerTransition(full, full), false);
+
+  const compact = await setup.desktopSnapshot({ snapshotProtocol: 4, compactSnapshot: true });
+  const [summary] = compact.collectionDeltas.conversations.reset;
+  assert.equal(summary.lastAnswer, "");
+  assert.equal(summary.lastAnswerRevision, 1);
+  assert.equal(summary.latestFinal?.revision, 2);
+
+  journal.rememberLastMessage({ ...identity, status: "failed" }, "Current body", {
+    updatedAt: completedAt, terminalRevision: 2, terminalFailureCode: "cyber_policy",
+  });
+  setup.state.revision = "journal-caught-up";
+  const [caughtUp] = (await setup.desktopSnapshot()).tasks;
+  assert.equal(caughtUp.lastAnswerRevision, 2);
+  assert.equal(client.AgentHubMessageLifecycle.snapshotCompletionCandidate(caughtUp).answer, "Current body");
 });
 
 test("composed protocol 4 snapshots carry exact read identity before delta versioning", async () => {

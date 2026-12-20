@@ -769,21 +769,35 @@
   }
 
   function syncTurnStatus(head, message) {
-    const stopped = message?.role === "agent" && message?.kind !== "subagent"
-      && message?.projectionState === "cancelled";
-    let label = head?.querySelector("[data-turn-status]");
-    if (!stopped) {
+    if (!head) return;
+    const status = message?.role === "agent" && message?.kind !== "subagent"
+      ? message.projectionState : null;
+    let label = head.querySelector("[data-turn-status]");
+    let reason = head.querySelector(".msg-turn-failure-reason");
+    if (status !== "cancelled" && status !== "failed") {
       label?.remove();
+      reason?.remove();
       return;
     }
-    if (!head) return;
     if (!label) {
       label = head.ownerDocument.createElement("span");
       label.className = "msg-turn-status";
-      label.setAttribute("data-turn-status", "cancelled");
       head.append(label);
     }
-    label.textContent = "Остановлен";
+    label.dataset.turnStatus = status;
+    label.textContent = status === "failed" ? "Ошибка" : "Остановлен";
+    if (status === "cancelled") {
+      reason?.remove();
+      return;
+    }
+    if (!reason) {
+      reason = head.ownerDocument.createElement("span");
+      reason.className = "msg-turn-failure-reason";
+      head.append(reason);
+    }
+    reason.textContent = message.terminalFailureCode === "cyber_policy"
+      ? "Codex отклонил запрос по правилам кибербезопасности."
+      : "Провайдер завершил ход с ошибкой без подробностей.";
   }
 
   function sameRenderedMessage(left, right) {
@@ -802,6 +816,7 @@
       "threadId",
       "terminalRevision",
       "projectionState",
+      "terminalFailureCode",
       "model",
       "agentThreadId",
     ].every((field) => left?.[field] === right?.[field]);

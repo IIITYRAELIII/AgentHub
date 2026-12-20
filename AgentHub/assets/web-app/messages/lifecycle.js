@@ -134,15 +134,25 @@ function normalizedTerminalCitationReferences(references) {
   return globalThis.AgentHubMessageView?.normalizedResponseAnnotationReferences?.(references) ?? [];
 }
 
+function exactFailedFinal(task, turnId) {
+  const final = task?.latestFinal;
+  return final?.status === "failed" && final.provider === task.provider && final.threadId === task.threadId
+    && final.turnId === turnId && Number.isSafeInteger(final.revision) && final.revision > 0 ? final : null;
+}
+
 function completedLiveAgentMessage(previous, selected) {
   const turnId = String(previous?.turnId ?? "").trim();
-  const answer = completedLiveAnswer(previous, selected);
-  if (!turnId || !answer) return null;
+  const failure = exactFailedFinal(selected, turnId);
+  const answer = failure
+    ? exactFailedAnswer(selected, failure) || String(previous?.text ?? "").trim()
+    : completedLiveAnswer(previous, selected);
+  if (!turnId || (!answer && !failure)) return null;
   const taskAnswerTurnId = String(selected?.lastAnswerTurnId ?? "").trim();
-  const completionTime = taskAnswerTurnId === turnId
+  const completionTime = failure?.completedAt ?? (taskAnswerTurnId === turnId
     ? selected?.lastAnswerAt ?? previous?.time ?? null
-    : previous?.time ?? null;
-  const saved = taskAnswerTurnId === turnId && String(selected?.lastAnswer ?? "").trim() === answer
+    : previous?.time ?? null);
+  const saved = (!failure || exactFailedAnswer(selected, failure))
+    && taskAnswerTurnId === turnId && String(selected?.lastAnswer ?? "").trim() === answer
     && Array.isArray(selected.lastAnswerReferences) ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : null;
   const live = ["final", "final_answer", "finalAnswer"].includes(previous.responsePhase)
     && String(previous.text ?? "").trim() === answer
@@ -155,13 +165,16 @@ function completedLiveAgentMessage(previous, selected) {
     itemId: previous.itemId || `${turnId}:agent:final`,
     role: "agent",
     author: previous.author,
-    phase: "final",
+    phase: failure ? (previous.responsePhase || "commentary") : "final",
+    ...(failure ? { projectionState: "failed", terminalRevision: failure.revision,
+      terminalFailureCode: failure.terminalFailureCode } : {}),
     text: answer,
+    traceOnly: !answer,
     attachments: Array.isArray(previous.attachments)
       ? previous.attachments.map((attachment) => ({ ...attachment }))
       : [],
     responseAnnotationReferences: saved ?? live,
-    ...(taskAnswerTurnId === turnId && Number(selected.lastAnswerRevision) > 0
+    ...(!failure && taskAnswerTurnId === turnId && Number(selected.lastAnswerRevision) > 0
       ? { terminalRevision: Number(selected.lastAnswerRevision) } : {}),
     time: completionTime,
     activities: Array.isArray(previous.activities) ? previous.activities : [],
@@ -173,10 +186,17 @@ function completedLiveAgentMessage(previous, selected) {
   };
 }
 
+function exactFailedAnswer(task, failure) {
+  return task.lastAnswerTurnId === failure.turnId && Number(task.lastAnswerRevision) === failure.revision
+    ? String(task.lastAnswer ?? "").trim() : "";
+}
+
 function snapshotCompletionCandidate(selected, incomingTurnId = "") {
-  const turnId = String(selected?.lastAnswerTurnId ?? "").trim();
-  const answer = String(selected?.lastAnswer ?? "").trim();
-  if (!turnId || !answer || turnId === String(incomingTurnId ?? "").trim()) return null;
+  const answerTurnId = String(selected?.lastAnswerTurnId ?? "").trim();
+  const failure = exactFailedFinal(selected, selected?.latestFinal?.turnId);
+  const turnId = failure?.turnId ?? answerTurnId;
+  const answer = failure ? exactFailedAnswer(selected, failure) : String(selected?.lastAnswer ?? "").trim();
+  if (!turnId || (!answer && !failure) || turnId === String(incomingTurnId ?? "").trim()) return null;
   const provider = String(selected?.provider ?? "").trim();
   const threadId = String(selected?.threadId ?? "").trim();
   if (!provider || !threadId) return null;
@@ -187,19 +207,33 @@ function snapshotCompletionCandidate(selected, incomingTurnId = "") {
     threadId,
     turnId,
     answer,
-    revision: Number(selected.lastAnswerRevision) || 0,
-    ...(references ? { references } : {}),
-    time: selected?.lastAnswerAt ?? null,
+    revision: failure?.revision ?? (Number(selected.lastAnswerRevision) || 0),
+    ...(failure ? { status: "failed", terminalFailureCode: failure.terminalFailureCode } : {}),
+    ...(references && !failure ? { references } : {}),
+    time: failure?.completedAt ?? selected?.lastAnswerAt ?? null,
   };
 }
 
 function snapshotCompletionReplacement(existing, completion, { bindInitialRevision = false } = {}) {
-  const answer = String(completion?.answer ?? "").trim();
-  if (!answer) return null;
-  const final = existing?.messages?.findLast(message => message.role === "agent");
+  if (!completion) return null;
+  const final = existing?.messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
+    && message.provider === completion.provider && message.threadId === completion.threadId
+    && message.turnId === completion.turnId);
   const previousRevision = Number(final?.terminalRevision) || 0;
   if (completion.revision && previousRevision > completion.revision) return null;
-  if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision) {
+  if (completion.status === "failed" && final) {
+    completion = {
+      ...completion,
+      answer: String(completion.answer ?? "").trim() || String(final.text ?? "").trim(),
+      terminalFailureCode: completion.terminalFailureCode
+        ?? (completion.revision > 0 && completion.revision === previousRevision ? final.terminalFailureCode : undefined),
+    };
+  }
+  const answer = String(completion.answer ?? "").trim();
+  if (!answer && completion.status !== "failed") return null;
+  if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision
+    && (completion.status === "failed") === (final?.projectionState === "failed")
+    && completion.terminalFailureCode === final?.terminalFailureCode) {
     if (!completion.references || (previousRevision && !completion.revision)
       || JSON.stringify(completion.references) === JSON.stringify(final?.responseAnnotationReferences)) return null;
   }
@@ -301,6 +335,10 @@ function latestAnswerTransition(previous, current) {
   if (String(previous.provider ?? "") !== String(current.provider ?? "")
     || String(previous.threadId ?? "") !== String(current.threadId ?? "")) return false;
   if (Number(current.lastAnswerRevision) > Number(previous.lastAnswerRevision)) return true;
+  const final = current.latestFinal;
+  if (final?.provider === current.provider && final?.threadId === current.threadId && final?.turnId
+    && (final.turnId !== previous.latestFinal?.turnId
+      || Number(final.revision) > (Number(previous.latestFinal?.revision) || 0))) return true;
   return Boolean(previous.running && !current.running)
     || Boolean(supersededActiveTurnId(previous, current))
     || String(previous.lastAnswerAt ?? "") !== String(current.lastAnswerAt ?? "")
@@ -833,6 +871,7 @@ function completedConversationTurnVisible(messages, {
   answer = "",
   requireAgent = false,
   requireTerminalAgent = false,
+  failedTerminal = null,
 } = {}) {
   const exactProvider = String(provider ?? "").trim().toLowerCase();
   const exactThreadId = String(threadId ?? "").trim();
@@ -843,6 +882,12 @@ function completedConversationTurnVisible(messages, {
     && (!exactProvider || String(message?.provider ?? "").trim().toLowerCase() === exactProvider)
     && (!exactThreadId || String(message?.threadId ?? "").trim() === exactThreadId)
   ));
+  if (failedTerminal) return turnMessages.some(message => message.role === "agent"
+    && message.kind !== "subagent" && Number(message.terminalRevision) >= failedTerminal.terminalRevision
+    && (Number(message.terminalRevision) > failedTerminal.terminalRevision
+      || (message.projectionState === "failed"
+        && (!failedTerminal.terminalFailureCode || message.terminalFailureCode === failedTerminal.terminalFailureCode)
+        && (!answer || String(message.text ?? "").trim()))));
   const hasUser = turnMessages.some(userMessageHasVisibleContent);
   if (!hasUser) return false;
   const agentTexts = turnMessages
@@ -1008,6 +1053,8 @@ function visibleConversationMessages(messages, {
     }
     return Boolean(
       String(message?.text ?? "").trim()
+      || (message?.role === "agent" && message.kind !== "subagent"
+        && message.projectionState === "failed" && Number(message.terminalRevision) > 0)
       || normalizedResponseAnnotations(message?.responseAnnotations).some((item) => (
         String(item?.text ?? "").trim() || String(item?.annotation ?? "").trim()
       ))
@@ -1816,6 +1863,7 @@ function historicalMessagesForDisplay(item) {
   }
   const fallbackAnswer = answerRepeatsCommentary ? "" : answer;
   if (!visibleAgent && historicalAgentResponseVisible(item) && (fallbackAnswer.trim()
+    || (item.completed === true && item.status === "failed")
     || item.activityCount > 0
     || phaseGroups.some(group => group.activityCount > 0
       || (["commentary", "partial_answer"].includes(group.phase) && group.reasoning)))) {
@@ -2046,6 +2094,8 @@ function createHistoryMessageProjection({
         operationKind: "user-turn",
       }),
       terminalRevision: item.completed === true ? Number(item.terminalRevision) || 1 : 0,
+      ...(item.completed === true && item.status === "failed" && messageIndex === traceMessageIndex
+        ? { terminalFailureCode: item.terminalFailureCode } : {}),
       ...(item.completed === true && !Number(item.terminalRevision)
         ? { terminalRevisionMigrationGuard: "legacy-terminal-revision" }
         : {}),
@@ -2126,6 +2176,9 @@ function createHistoryMessageProjection({
         pinEligible: message.pinEligible === true,
         clientUserMessageId: String(message.clientUserMessageId ?? ""),
         role: message.role,
+        ...(itemId === focusedTraceItemId && focusedTurn.status === "failed"
+          ? { projectionState: "failed", terminalRevision: Number(focusedTurn.terminalRevision) || 1,
+            terminalFailureCode: focusedTurn.terminalFailureCode } : {}),
         ...(message.role === "agent" && message.phase ? { phase: message.phase } : {}),
         ...(message.kind ? { kind: message.kind } : {}),
         ...(message.origin ? { origin: message.origin } : {}),
@@ -2191,7 +2244,9 @@ function createHistoryMessageProjection({
       itemId: `${focusedTurn.turnId}:focused:agent`,
       role: "agent",
       author: focusedTurn.provider === "opencode" ? "OpenCode" : focusedTurn.provider === "claude" ? "Claude" : "Codex",
-      text: focusedTurn.answer || focusedTurn.title || "Ход завершён",
+      text: focusedTurn.answer || focusedTurn.title || (focusedTurn.status === "failed" ? "" : "Ход завершён"),
+      ...(focusedTurn.status === "failed" ? { projectionState: "failed",
+        terminalRevision: Number(focusedTurn.terminalRevision) || 1, terminalFailureCode: focusedTurn.terminalFailureCode } : {}),
       ...(focusedTurn.answer && focusedTurn.terminalRevision > 0 ? {
         terminalRevision: focusedTurn.terminalRevision, semanticSlot: "final", phase: "final",
         projectionState: canonicalProjectionState({ status: focusedTurn.status,

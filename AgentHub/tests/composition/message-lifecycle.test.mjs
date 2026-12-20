@@ -3451,3 +3451,18 @@ test("equal start and completion keep the same order when either history page ar
     assert.equal(result[2].clientUserMessageId, "next-original");
   }
 });
+
+test("confirmed failed live state uses the revision and reason of its exact latest final", () => {
+  const previous = { provider: "codex", threadId: "thread", turnId: "turn", text: "Live commentary", responsePhase: "commentary" };
+  const selected = {
+    provider: previous.provider, threadId: previous.threadId, lastAnswerTurnId: previous.turnId,
+    lastAnswer: "Earlier response", lastAnswerRevision: 1,
+    latestFinal: { provider: previous.provider, threadId: previous.threadId, turnId: previous.turnId,
+      revision: 2, status: "failed", terminalFailureCode: "cyber_policy" },
+  };
+  const result = lifecycle.completedLiveAgentMessage(previous, selected);
+  assert.equal(result.terminalRevision, 2);
+  assert.equal(result.text, previous.text);
+  assert.equal(result.terminalFailureCode, "cyber_policy");
+  assert.equal(lifecycle.snapshotCompletionCandidate(selected).answer, "");
+});

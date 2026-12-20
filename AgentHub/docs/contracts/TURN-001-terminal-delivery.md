@@ -73,7 +73,9 @@ prove steer delivery. See ADR-HUB-676.
   evidence that an already-started provider operation has finished.
 - A Codex `task_complete` event carrying an error is a failed terminal, not a
   successful empty answer. Exact-turn, tail and historical readers retain the
-  same outcome. A promptless `task_started`, a missing active-turn projection,
+  same outcome. A recognized provider failure category belongs to the same
+  terminal revision and its existing outbox and read projections. Free-form
+  provider error text is excluded from that metadata. A promptless `task_started`, a missing active-turn projection,
   an App Server `interrupted` status, a lost connection and rollout age are not
   terminal evidence. Current-process observation retains exact identity until
   ordinary provider completion or explicit cancellation. Restart never restores

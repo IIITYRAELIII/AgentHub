@@ -613,6 +613,7 @@ export async function createHubInfrastructure({
     commandTrace: commandTrace.service,
   });
   const taskReadStateStore = new TaskReadStateStore({ dataDir: config.dataDir,
+    snapshotCatalogDatabaseFile: journalDatabaseFile,
     lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id) });
   await taskReadStateStore.initialize();
   const bindingsMigration = await migrateMessageBindings(config.dataDir);

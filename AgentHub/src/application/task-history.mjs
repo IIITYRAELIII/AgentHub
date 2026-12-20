@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { boundedTraceId } from "../domain/codex-trace-budget.mjs";
+import { codexTerminalFailureCode, normalizeTerminalFailureCode, retainedTerminalFailureCode, terminalFailureRevision } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { codexSubagentActivity } from "../domain/run-activity.mjs";
 import {
@@ -586,6 +587,7 @@ export function codexThreadHistory(turns, options = {}) {
     const answer = turn?.status === "completed"
       ? codexFinalTurnAnswer(turn)
       : visibleAnswer;
+    const failureCode = codexTerminalFailureCode(turn);
     return [{
       id: String(turn?.id ?? ""),
       userMessageSnapshotAuthority: "complete",
@@ -593,7 +595,8 @@ export function codexThreadHistory(turns, options = {}) {
       answer,
       status: String(turn?.status ?? ""),
       active: turn?.status === "inProgress",
-      completed: turn?.status === "completed",
+      completed: turn?.status === "completed" || turn?.status === "failed",
+      ...(failureCode ? { terminalFailureCode: failureCode } : {}),
       ...(userMessage?.responseAnnotations?.length
         ? {
           promptAnnotations: userMessage.responseAnnotations.map((annotation) => ({ ...annotation })),
@@ -811,9 +814,14 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
   current.status = normalizeProviderRunTerminalStatus(completedTurn.status)
     ?? normalizeProviderRunTerminalStatus(current.status)
     ?? "completed";
+  const terminalRevision = terminalFailureRevision(completedTurn);
+  const failureCode = normalizeTerminalFailureCode(
+    completedTurn.terminalFailureCode ?? retainedTerminalFailureCode(current, terminalRevision), current.status,
+  );
+  if (failureCode) current.terminalFailureCode = failureCode;
+  else delete current.terminalFailureCode;
   current.answer = answer;
-  const terminalRevision = Number(completedTurn.terminalRevision);
-  if (Number.isSafeInteger(terminalRevision) && terminalRevision > 0) {
+  if (terminalRevision > 0) {
     current.terminalRevision = terminalRevision;
   }
   if (!Array.isArray(current.activities)) current.activities = [];
@@ -887,7 +895,7 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
     if (explicitReferences || responseAnnotationReferences.length) {
       agent.responseAnnotationReferences = responseAnnotationReferences;
     }
-    agent.phase = "final";
+    if (current.status !== "failed") agent.phase = "final";
     delete agent.author;
     delete agent.kind;
     delete agent.agentThreadId;
@@ -897,7 +905,7 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
     messages.push({
       itemId: responseItemId || `${turnId}:agent:final`,
       role: "agent",
-      phase: "final",
+      ...(current.status !== "failed" ? { phase: "final" } : {}),
       text: answer,
       ...(explicitReferences || responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       ...(completedAt ? { time: completedAt } : {}),

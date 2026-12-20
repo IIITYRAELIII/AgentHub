@@ -1,4 +1,5 @@
 import { unlink } from "node:fs/promises";
+import { codexTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
 
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
 import { claudeFailureMessage, formatClaudeUsage } from "./claude/claude.mjs";
@@ -52,6 +53,7 @@ export class CodexCompletionService {
       answer,
       turnId: completedTurnId,
       status: snapshot?.status ?? "completed",
+      terminalFailureCode: codexTerminalFailureCode(snapshot),
       tracker: resolvedTracker,
       deliver,
       silent: run.displayRequested !== true,
@@ -76,6 +78,7 @@ export class CodexCompletionService {
       answer,
       turnId: completedTurnId,
       status: snapshot?.status ?? "completed",
+      terminalFailureCode: codexTerminalFailureCode(snapshot),
       tracker,
       forceSpeechButton,
       description: "восстановленный финальный ответ Codex",
@@ -92,14 +95,20 @@ export class CodexCompletionService {
     rememberProviderRunTerminalStatus(run, eventTurn?.status ?? "completed");
     run.status = "finishing";
     const status = eventTurn?.status ?? "completed";
-    const error = eventTurn?.error?.message;
+    let terminalFailureCode = codexTerminalFailureCode(eventTurn, status);
     let emptyFinal;
     const measure = (stage, operation) => measureCodexTerminalPhase(
       this.#d.commandTrace, run, completedTurnId, stage, operation,
     );
     const answer = await measure("codex-terminal-answer-read", () => this.#d.completedAnswer(
-      run, completedTurnId, eventTurn, { measure, onEmptyFinal: (proof) => { emptyFinal = proof; } },
-    )) || (error ? `Ошибка: ${error}` : `Поток завершён: ${status}`);
+      run, completedTurnId, eventTurn, {
+        measure,
+        onEmptyFinal: (proof) => { emptyFinal = proof; },
+        onFailureCode: (code) => { terminalFailureCode ??= code; },
+      },
+    )) || (status === "failed"
+      ? run.responseText?.trim() || "Ход завершился с ошибкой."
+      : `Поток завершён: ${status}`);
     this.#rememberTerminalAnswer(run, completedTurnId, answer, eventTurn);
     const tracker = this.#d.consumeTracker(completedTurnId);
     const forceSpeechButton = await measureCodexTerminalPhase(
@@ -110,8 +119,8 @@ export class CodexCompletionService {
       this.#d.commandTrace, run, completedTurnId, "codex-terminal-progress-finish",
       () => this.#d.finishProgress(
         run,
-        error || status === "failed"
-          ? `Поток завершился с ошибкой: ${error ?? status}`
+        status === "failed"
+          ? "Поток завершился с ошибкой."
           : "Поток завершён.",
       ),
     );
@@ -119,6 +128,7 @@ export class CodexCompletionService {
       answer,
       turnId: completedTurnId,
       status,
+      terminalFailureCode,
       tracker,
       forceSpeechButton,
       description: "финальный ответ Codex",
@@ -127,6 +137,7 @@ export class CodexCompletionService {
   }
 
   #rememberTerminalAnswer(run, turnId, answer, completion = null) {
+    if (completion?.status === "failed") return;
     const completedAtMs = Number(run?.providerStart?.completedAtMs);
     const updatedAt = completion?.completedAt
       ?? (Number.isFinite(completedAtMs) ? new Date(completedAtMs).toISOString() : null);

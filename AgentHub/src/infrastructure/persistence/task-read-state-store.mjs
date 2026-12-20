@@ -1,6 +1,7 @@
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
 import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
 import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
+import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
@@ -100,16 +101,36 @@ export class TaskReadStateStore {
   #terminalRevision;
   #terminalStatus;
   #dataDir;
+  #snapshotCatalogDatabaseFile;
   #now;
   #revision = 0;
   #mutations;
 
-  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin } = {}) {
+  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin, snapshotCatalogDatabaseFile } = {}) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("TaskReadStateStore dataDir is required");
     this.#dataDir = dataDir;
     this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#now = now;
+    this.#snapshotCatalogDatabaseFile = snapshotCatalogDatabaseFile;
+  }
+
+  static openSnapshotReadOnly(options) {
+    const store = new TaskReadStateStore(options);
+    store.#database = openRuntimeDatabase(options.dataDir, { readOnly: true });
+    return store;
+  }
+
+  withReadSnapshot(read) {
+    this.#database.exec("BEGIN");
+    try {
+      const result = read();
+      this.#database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   initialize() {
@@ -147,6 +168,11 @@ export class TaskReadStateStore {
         database.exec("COMMIT");
         transaction = false;
         this.#database = database;
+        if (this.#snapshotCatalogDatabaseFile) {
+          this.snapshotAnswerReader = createReadyAnswerSnapshotReader({
+            dataDir: this.#dataDir, catalogDatabaseFile: this.#snapshotCatalogDatabaseFile,
+          });
+        }
         return this;
       } catch (error) {
         if (transaction) database.exec("ROLLBACK");
@@ -234,35 +260,43 @@ export class TaskReadStateStore {
   }
 
   readyAnswers(provider, threadId, cursor) {
-    const projection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
-        NULL AS last_message_json, NULL AS payload_json
+    const failure = `t.status, CASE WHEN t.status='failed'
+      THEN json_extract(t.last_message_json, '$.terminalFailureCode') END AS failure_code`;
+    const projection = (withTerminal = false) => `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
+        NULL AS last_message_json, NULL AS payload_json, ${withTerminal ? failure : "NULL AS status, NULL"}
       FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+      ${withTerminal ? `LEFT JOIN provider_turn_terminals t INDEXED BY terminal_failed_ready_keys
+        ON t.provider=i.provider AND t.thread_id=i.thread_id AND t.turn_id=i.turn_id
+        AND t.terminal_revision=i.revision AND t.status='failed'` : ""}
       WHERE i.provider=$provider AND i.thread_id=$threadId`;
     const indexed = select => `${select} AND i.completed_ms >= $at
       UNION ALL ${select} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
     // Upgrades can leave an exact terminal in the old outbox without an index entry.
-    // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
+    // Both sources use one SQLite snapshot. Only unresolved, unindexed answer bodies are decoded.
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
-      const current = `${projection} AND NOT EXISTS (SELECT 1 FROM stale_ready_answer s
+      const current = `${projection(true)} AND NOT EXISTS (SELECT 1 FROM stale_ready_answer s
         WHERE s.provider=i.provider AND s.thread_id=i.thread_id AND s.turn_id=i.turn_id)`;
       // Older writers could deliver a newer terminal without updating its ready entry.
       // Serve its canonical projection until the post-Ready migration repairs the index.
+      // Start pending reads from the compact keys or the pending outbox, then seek the exact terminal.
+      // Letting SQLite start at the terminal table can read the entire Thread to find those keys.
       statement = this.#readyWithPending = this.#database.prepare(`${indexed(current)}
-        UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json
+        UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json,${failure}
         FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
         WHERE s.provider=$provider AND s.thread_id=$threadId AND t.provider=s.provider
           AND t.thread_id=s.thread_id AND t.turn_id=s.turn_id
-        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
-        FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL,${failure}
+        FROM pending_ready_answer p CROSS JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
-        JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
+        CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
         WHERE p.provider=$provider AND p.thread_id=$threadId AND p.completed_ms IS NOT NULL
           AND o.state IN ('pending','projecting')
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=p.provider
             AND i.thread_id=p.thread_id AND i.turn_id=p.turn_id)
-        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json
-        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn JOIN provider_turn_terminals AS t
+        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json, ${failure}
+        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn
+        CROSS JOIN provider_turn_terminals AS t INDEXED BY terminal_current_revision
           USING(provider, thread_id, turn_id, terminal_revision)
         WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
@@ -270,7 +304,7 @@ export class TaskReadStateStore {
           AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
             AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)`);
     }
-    statement ??= this.#readyStatement ??= this.#database.prepare(indexed(projection));
+    statement ??= this.#readyStatement ??= this.#database.prepare(indexed(projection()));
     const rows = statement.all({ provider, threadId, at: cursor?.answerAtMs ?? 0,
       turnId: cursor?.answerTurnId ?? "", revision: cursor?.answerRevision ?? 0 });
     const answers = [];
@@ -284,6 +318,8 @@ export class TaskReadStateStore {
       const title = fields.interstream ? "" : readyAnswerTitle(prefix ?? message?.text);
       answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
         completedAt: new Date(fields.completed_ms).toISOString(), ...(title ? { title } : {}),
+        ...(row.status === "failed" ? { status: "failed",
+          ...(row.failure_code ? { terminalFailureCode: row.failure_code } : {}) } : {}),
         ...(fields.interstream ? { interstreamOnly: true } : {}) });
     }
     return answers;
@@ -415,6 +451,7 @@ export class TaskReadStateStore {
   }
 
   async close() {
+    await this.snapshotAnswerReader?.close();
     await this.#mutations.idle();
     this.#database?.close();
     this.#database = null;
