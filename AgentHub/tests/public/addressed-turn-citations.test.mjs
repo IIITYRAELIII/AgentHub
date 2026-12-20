@@ -371,7 +371,11 @@ test("interrupted history keeps the full ordered transcript on a direct link and
   };
   const secret = "h".repeat(43);
   const calls = { open: 0, activity: 0, writes: [] };
-  const history = () => ({ provider, threadId, streamId, items: [item],
+  const newer = { id: "newer-turn", provider, threadId, completed: true,
+    startedAt: "2026-12-20T12:06:00Z",
+    messages: [{ itemId: "newer-root", role: "user", text: "Newer ordinary page" }],
+  };
+  const history = () => ({ provider, threadId, streamId, items: item.terminalProjectionPending ? [newer] : [item],
     start: 0, end: 1, total: 1, messageTotal: messages.length, nextBefore: null,
     version: item.completed ? "terminal" : item.terminalProjectionPending ? "terminal-pending" : "interrupted" });
   const server = new MiniAppServer({
@@ -388,6 +392,10 @@ test("interrupted history keeps the full ordered transcript on a direct link and
         const addressed = params.itemId ? messages.find(message => message.itemId === params.itemId) : null;
         return { history: { ...history(), focusedItem: item }, snapshot: null, snapshotDeferred: true,
           historyContextDeferred: true, focusedTurn: { provider, taskThreadId: threadId, turnThreadId: threadId, turnId,
+            ...(item.terminalProjectionPending ? {
+              terminalRevision: 1, status: "completed", startedAt: item.startedAt, completedAt: "2026-12-20T12:05:00Z",
+              prompt: "Original request", answer: "Native journal terminal",
+            } : {}),
             ...(addressed ? { messages: [addressed] } : {}) },
           ...(addressed ? { focusedMessage: { provider, threadId, turnId, itemId: addressed.itemId, role: addressed.role } } : {}) };
       }
@@ -450,7 +458,12 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     item.terminalProjectionPending = true;
     await page.goto(address);
     await page.reload();
+    await chat.getByText("Newer ordinary page", { exact: true }).waitFor();
+    await rows.first().waitFor();
+    assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
+      messages.map(message => message.itemId));
     await checkTranscript(false);
+    assert.equal(await chat.getByText("Native journal terminal", { exact: true }).count(), 0);
     assert.equal(calls.activity, 1);
     delete item.terminalProjectionPending;
     item.completed = true;

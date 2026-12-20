@@ -4341,6 +4341,8 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     && focus.threadId === target.threadId;
   const exactCompletedTurn = exactTurn && focus.completed === true
     && focus.terminalRevision > 0 && (!revision || focus.terminalRevision === revision);
+  // A journal revision can arrive before history projects that final.
+  const exactPendingTranscript = exactTurn && focus.terminalProjectionPending === true;
   const window = {
     streamId: String(result.history?.streamId ?? exactNavigation.streamId ?? ""),
     pinId: String(exactNavigation.pinId ?? ""),
@@ -4351,8 +4353,8 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     ...(exactNavigation.turnTarget ? { turnTarget: exactNavigation.turnTarget } : {}),
     ...(exactNavigation.priorityFinal ? { priorityFinal: exactNavigation.priorityFinal } : {}),
     addressedCanonical: Boolean(exactCompletedTurn),
-    interruptedTranscript: Boolean(exactTurn && (focus.localExecutionInterrupted === true || focus.terminalProjectionPending === true)),
-    messages: exactCompletedTurn || (exactTurn && !revision)
+    interruptedTranscript: Boolean(exactPendingTranscript || (exactTurn && focus.localExecutionInterrupted === true)),
+    messages: exactCompletedTurn || exactPendingTranscript || (exactTurn && !revision)
       ? historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message)
       : focusedHistoryMessages(result.focusedTurn),
   };
