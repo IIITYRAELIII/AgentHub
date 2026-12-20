@@ -541,12 +541,15 @@ published value changes; an unchanged conditional response never walks cards
 to validate the collection. Card ordering and removals are still versioned.
 The snapshot trace records the examined and serialized card counts and the
 catalog publication trace records the terminal reads.
-Addressed read-state has its own execution slot using the same read code. A read
-marker returns its durable cursor before any diagnostic projection. Cursor
-writes and terminal claims use the existing runtime SQLite mutation owner. An
-addressed read retains its original reader through catalog resolution, the read
-projection and the queued cursor mutation. Closing that reader retires the
-operation before a reopened store can receive the cursor.
+An exact queued read marker can verify its entry and the account cursor in one
+zero-wait indexed read, regardless of the queue length. Other marker decisions
+can read a bounded indexed window. If that read is busy or lacks enough evidence,
+addressed read-state uses its separate execution slot with the canonical
+projection. A read marker returns its durable cursor before any diagnostic
+projection. Cursor writes and terminal claims use the existing runtime SQLite
+mutation owner. An addressed read retains its original reader through catalog
+resolution, the read projection and the queued cursor mutation. Closing that
+reader retires the operation before a reopened store can receive the cursor.
 
 Terminal recovery lists outbox candidates and prepares bounded ready-answer
 repair pages through read-only workers. It releases each read snapshot before

@@ -336,7 +336,7 @@ test("compact snapshot reads the exact committed answer without opening the snap
 });
 
 test("ready answer pages preserve a chronological cursor across dense current entries", async t => {
-  const { service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
+  const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
   for (const [index, turnId] of Array.from({ length: 37 }, (_, i) => [i, `queued-${i}`])) {
     const done = await terminal.commit({ ...task, turnId, status: "completed", finalAnswer: turnId,
       completedAt: new Date(Date.parse("2026-08-05T10:01:00Z") + index * 1000).toISOString() });
@@ -357,6 +357,20 @@ test("ready answer pages preserve a chronological cursor across dense current en
     { answers: [], next: null, reset: true });
   const since = Date.parse(second.answers[0].completedAt);
   assert.deepEqual((await service.readyAnswersPage({ ...task, since })).answers, second.answers);
+  const final = first.answers[1];
+  const reader = store.addressedAnswerReader;
+  const calls = t.mock.method(reader, "read", reader.read.bind(reader));
+  const params = { final, scope: "queue" };
+  const marked = await service.markTaskRead(params);
+  assert.equal(marked.marked, true);
+  assert.deepEqual(marked.final, final);
+  assert.equal(marked.cursor.answerTurnId, final.turnId);
+  const retry = await service.markTaskRead(params);
+  assert.equal(retry.marked, true);
+  assert.deepEqual(retry.cursor, marked.cursor);
+  assert.equal(calls.mock.callCount(), 0, "an older queued answer and its retry need only their exact index entry");
+  assert.equal((await service.markTaskRead({ ...params, final: { ...final, revision: 2 } })).reason, "stale-final");
+  assert.deepEqual(store.get({ ...task, accountId: "local" }), marked.cursor);
 });
 
 test("ready summary and pages keep exact answers tied with a legacy cursor", async t => {
@@ -376,6 +390,11 @@ test("ready summary and pages keep exact answers tied with a legacy cursor", asy
   assert.equal(summary.readyAnswerQueue.first.turnId, "a-new");
   assert.equal(summary.readyAnswerQueue.failed.terminalFailureCode, "cyber_policy");
   assert.deepEqual((await service.readyAnswersPage(task)).answers, legacy.readyAnswers);
+  const reader = store.addressedAnswerReader;
+  const calls = t.mock.method(reader, "read", reader.read.bind(reader));
+  assert.equal((await service.markTaskRead({ final: legacy.readyAnswers[0], scope: "queue" })).marked, true);
+  assert.equal((await service.markTaskRead({ final: legacy.readyAnswers[1], scope: "all" })).marked, true);
+  assert.equal(calls.mock.callCount(), 0);
 });
 
 test("an addressed read waiting for its task cannot write a cursor after the reader reopens", async t => {

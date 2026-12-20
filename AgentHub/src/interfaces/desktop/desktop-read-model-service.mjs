@@ -293,23 +293,54 @@ export class DesktopReadModelService {
     return { kind: "unknown" };
   }
 
-  #projectReadTask(task, accountId, commandId, reader) {
-    if (!reader || task.backgroundThread) return this.projectTask(task, accountId);
+  #compactReadProjection(accountId, source, requested) {
+    return this.readStateStore.tryCompactRead?.(store => {
+      if (typeof requested?.turnId === "string" && requested.turnId) {
+        const addressed = projectReadyAnswers(store, accountId, source, this.hasUnread,
+          (provider, threadId, cursor) => {
+            const answer = store.compactReadyAnswer(provider, threadId, cursor, requested.turnId);
+            return sameFinal(requested, answer) ? [answer] : null;
+          });
+        const cursor = addressed?.readCursor;
+        const matchingCursor = cursor?.answerTurnId === requested.turnId && cursor.answerRevision === requested.revision;
+        if (addressed && (addressed.readyAnswers.some(answer => sameFinal(requested, answer))
+          || (matchingCursor && !addressed.readyAnswers.some(answer => answer.turnId === requested.turnId)))) {
+          return { answers: addressed, mode: "indexed-exact" };
+        }
+      }
+      const answers = projectReadyAnswers(store, accountId, source, this.hasUnread,
+        (provider, threadId, cursor) => store.compactMarkerAnswers(provider, threadId, cursor, 32));
+      return answers && { answers, mode: "indexed-window" };
+    });
+  }
+
+  async #projectReadTask(task, accountId, commandId, reader, { requested, compactOnly = false } = {}) {
+    if (!reader || task.backgroundThread) return { projection: this.projectTask(task, accountId) };
     const source = this.#answerSource(task);
-    const key = this.#answerKey(accountId, source, this.readStateStore.projectionRevision);
     const startedAt = performance.now();
     const span = this.commandTrace?.startBestEffortSpan?.({
       commandId, stage: "read-final-project", transport: "server",
     });
-    return reader.read({ accountId, sources: [source], key }).then(({ answers, workMs }) => {
+    try {
+      const compact = this.#compactReadProjection(accountId, source, requested);
+      if (compact) {
+        span?.finish({ outcome: "succeeded", metadata: { readMode: compact.mode, readMs: performance.now() - startedAt } });
+        return { projection: this.#applyAnswers(task, compact.answers), compact: true };
+      }
+      if (compactOnly) {
+        span?.finish({ outcome: "skipped", metadata: { reason: "compact-read-unavailable" } });
+        return { projection: null };
+      }
+      const key = this.#answerKey(accountId, source, this.readStateStore.projectionRevision);
+      const { answers, workMs } = await reader.read({ accountId, sources: [source], key });
       span?.finish({ outcome: "succeeded", metadata: {
-        workerMs: workMs, waitAndTransferMs: Math.max(0, performance.now() - startedAt - workMs),
+        readMode: "worker", workerMs: workMs, waitAndTransferMs: Math.max(0, performance.now() - startedAt - workMs),
       } });
-      return this.#applyAnswers(task, answers[0]);
-    }, error => {
+      return { projection: this.#applyAnswers(task, answers[0]) };
+    } catch (error) {
       span?.finish({ outcome: "failed" });
       throw error;
-    });
+    }
   }
 
   async markTaskRead(params, context = null) {
@@ -335,7 +366,8 @@ export class DesktopReadModelService {
       ? await this.commandTrace.measureBestEffort({ commandId, stage: "read-final-resolve", transport: "server" }, resolve)
       : await resolve();
     assertReader();
-    const projection = task ? await this.#projectReadTask(task, accountId, commandId, reader) : null;
+    const { projection, compact } = task ? await this.#projectReadTask(task, accountId, commandId, reader,
+      { requested: params?.scope === "queue" ? requested : null }) : { projection: null };
     assertReader();
     const cursorBefore = projection?.readCursor;
     if (cursorBefore && requested && cursorBefore.answerTurnId === requested.turnId && cursorBefore.answerRevision === requested.revision
@@ -375,7 +407,9 @@ export class DesktopReadModelService {
     }, { commandId, commandTrace: this.commandTrace, assertReader });
     if (cursor === null) {
       assertReader();
-      const latest = (await this.#projectReadTask(task, accountId, commandId, reader)).latestFinal;
+      const { projection: currentProjection } = await this.#projectReadTask(task, accountId, commandId, reader);
+      assertReader();
+      const latest = currentProjection.latestFinal;
       return { marked: false, reason: "stale-final", ...(latest ? { latestFinal: latest } : {}) };
     }
     this.commandTrace?.recordBestEffort?.({ commandId, stage: "read-cursor-confirmed", transport: "server",
@@ -393,9 +427,9 @@ export class DesktopReadModelService {
       if (reader) {
         void Promise.resolve().then(() => {
           assertReader();
-          return this.#projectReadTask(task, accountId, commandId, reader);
+          return this.#projectReadTask(task, accountId, commandId, reader, { compactOnly: compact });
         })
-          .then(record).catch(() => {});
+          .then(({ projection: projected }) => { if (projected) record(projected); }).catch(() => {});
       } else record(this.projectTask(task, accountId));
     }
     return { marked: true, final: current, cursor };

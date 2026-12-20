@@ -256,6 +256,15 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
 
   await Promise.all([unlink(marker("entered")), unlink(marker("released"))]);
   await writeFile(marker("armed-addressed"), "");
+  const retryStartedAt = performance.now();
+  const fast = await control("mark-task-read", { final: markerIdentity, scope: "queue",
+    clientTraceId: "exact-mark-without-worker" }, "exact-mark-without-worker");
+  assert.equal(fast.marked, true);
+  assert.equal(fast.cursor.answerRevision, markerIdentity.revision);
+  assert.equal(existsSync(marker("entered")), false, "an exact indexed retry must bypass the addressed worker");
+  t.diagnostic(JSON.stringify({ kind: "exact-read-marker", commandId: "exact-mark-without-worker",
+    retainedTerminals: 180_001, retryMs: performance.now() - retryStartedAt, addressedWorkerReads: 0 }));
+  await writeFile(marker("force-addressed-worker"), "");
   let addressedSettled = false;
   const addressed = control("mark-task-read", { final: markerIdentity, scope: "queue",
     clientTraceId: "held-exact-read-state" }, "held-exact-read-state", 15_000)
