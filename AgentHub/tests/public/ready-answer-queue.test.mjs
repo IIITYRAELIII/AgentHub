@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { summarizeReadyAnswers } from "../../src/application/ready-answer-projection.mjs";
 import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
@@ -194,8 +195,10 @@ test("a visible unfocused single chat cannot read a different stream's ready ans
   assert.deepEqual((await reads(frame)).map(m => [m.params.streamId, m.params.final.turnId]), [["stream-b", "queued"]]);
 });
 
-for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer queue in ${mode} mode`, async t => {
+for (const mode of ["manual-idle", "manual-running", "auto", "summary-manual", "summary-auto"]) test(`ready answer queue in ${mode} mode`, async t => {
   const running = mode === "manual-running";
+  const summarized = mode.startsWith("summary");
+  const automatic = mode.endsWith("auto");
   const dataDir = await mkdtemp(path.join(tmpdir(), "hub-ready-queue-"));
   const terminals = new ProviderTurnTerminalStore({ dataDir });
   const store = new TaskReadStateStore({ dataDir });
@@ -226,6 +229,9 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
   const first = await service.snapshot();
   assert.deepEqual(first.tasks[1].readyAnswers.map(x => [x.turnId, !!x.interstreamOnly]), [
     ["mine", false], ["mine-next", false], ["sub-one", true], ["sub-two", true]]);
+  const wireSnapshot = source => summarized ? {
+    ...source, tasks: source.tasks.map(task => summarizeReadyAnswers(task)),
+  } : source;
   const history = { provider: entry.provider, threadId: entry.threadId, streamId: entry.streamId, start: 0,
     end: items.length, total: items.length, version: "queued", items };
   const navigation = new DesktopTaskService({
@@ -235,7 +241,7 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
     retainedManagedThread: key => key.provider === entry.provider && key.threadId === entry.threadId
       && (!key.streamId || key.streamId === entry.streamId) ? entry : null,
     taskHistory: async () => history,
-    activateBinding: async () => ({ changed: true }), snapshot: async () => first,
+    activateBinding: async () => ({ changed: true }), snapshot: async () => wireSnapshot(first),
     commandTaskTarget: value => value, samePath: (left, right) => left === right, chatId: () => null,
     // The oldest ready answer is retained in the journal under its accounting project.
     committedAnswer: key => key.turnId === "mine" ? null : store.committedAnswer(key),
@@ -249,7 +255,7 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
   });
   const page = await browser.newPage();
   await page.exposeFunction("__queueOpen", params => navigation.openTurn(params));
-  if (mode !== "auto") await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
+  if (!automatic) await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
   const reads = [];
   let holdRead;
   await page.exposeFunction("__queueRead", async p => {
@@ -257,7 +263,8 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
     if (holdRead) await holdRead;
     return service.markTaskRead(p);
   });
-  const errors = await openFixture(page, {fixtureSnapshot: first});
+  await page.exposeFunction("__queuePage", params => service.readyAnswersPage(params));
+  const errors = await openFixture(page, {fixtureSnapshot: wireSnapshot(first)});
   await page.evaluate(history => {
     const bridge = window.__agentHubVscode, original = bridge.postMessage;
     bridge.postMessage = m => {
@@ -265,9 +272,14 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
         data: { type: "agenthub:control-result", id: m.id, ok: true, result } }));
       if (m.action === "mark-task-read") {
         void window.__queueRead(m.params).then(result => {
+          if (m.params.final.turnId === "sub-one" && result.marked) window.__secondQueuedRead = true;
           if (!window.__loseQueueAck) respond(result);
           else window.__persistedQueueRead = true;
         });
+        return;
+      }
+      if (m.action === "ready-answers-page") {
+        void window.__queuePage(m.params).then(respond);
         return;
       }
       if (m.action === "open-turn") {
@@ -283,7 +295,14 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
   await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
   const list = page.locator("[data-chat-answer-list]");
   await list.locator("[data-ready-turn=mine]").waitFor();
-  assert.deepEqual(await list.locator("button").allTextContents(), ["Первый ответ", "Второй ответ?", "Межпоточный ответ", "Межпоточный ответ"]);
+  if (summarized && !automatic) {
+    assert.deepEqual(await list.locator("button").allTextContents(), ["Первый ответ", "Ещё ответы"]);
+    await list.getByRole("button", { name: "Ещё ответы" }).click();
+    await list.locator("[data-ready-turn=sub-two]").waitFor();
+  }
+  if (!summarized || !automatic) {
+    assert.deepEqual(await list.locator("button").allTextContents(), ["Первый ответ", "Второй ответ?", "Межпоточный ответ", "Межпоточный ответ"]);
+  }
   const visible = id => page.evaluate(id => {
     const r = document.querySelector('[data-chat-log] [data-role=agent][data-turn-id="' + id + '"]').getBoundingClientRect();
     const v = document.querySelector("[data-chat-scroll]").getBoundingClientRect();
@@ -291,7 +310,7 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
   }, id);
   assert.equal(await visible("mine"), true);
   assert.equal(reads.length, 0);
-  if (mode === "auto") {
+  if (automatic) {
     const setting = page.getByRole("group", { name: "Снятие отметок готовых ответов" });
     const auto = setting.getByRole("button", { name: "Авто", exact: true });
     const manual = setting.getByRole("button", { name: "Ручное" });
@@ -313,6 +332,7 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
     await page.locator('[data-panel-open="settings"]:visible').first().click();
     await auto.click();
     await page.locator("[data-settings-panel] [data-panel-close]").click();
+    await page.waitForFunction(() => window.__secondQueuedRead);
     await list.locator("[data-ready-turn=sub-one]").waitFor({ state: "detached" });
     assert.deepEqual(reads.map(read => read.final.turnId), ["mine", "sub-one"]);
     assert.deepEqual((await service.snapshot()).tasks[1].readyAnswers.map(answer => answer.turnId), ["sub-two"]);
@@ -341,7 +361,8 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
     const updatedAt = "2026-11-24T08:06:00Z";
     await terminals.commit({ provider: entry.provider, threadId: entry.threadId, turnId: "late",
       status: "completed", finalAnswer: "New answer", lastMessage: { text: "New answer", updatedAt }, payload: {} });
-    await applyFixtureSnapshot(page, { ...await service.snapshot(), version: "answer-after-down" });
+    await applyFixtureSnapshot(page, wireSnapshot({ ...await service.snapshot(), version: "answer-after-down" }));
+    if (summarized) await list.getByRole("button", { name: "Ещё ответы" }).click();
     await list.locator("[data-ready-turn=late]").waitFor();
     releaseRead();
     await list.locator("[data-ready-turn=sub-two]").waitFor({state: "detached"});

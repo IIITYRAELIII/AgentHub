@@ -148,6 +148,20 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
   }).then(response => response.result);
   const markerIdentity = { provider: "codex", threadId, turnId: olderTurn, revision: 2 };
 
+  const summaryStartedAt = performance.now();
+  const summary = await request("/api/snapshot?compactSnapshot=1&snapshotProtocol=4&readyAnswerSummary=1"
+    + "&clientHttpRequestId=cold-ready-answer-summary");
+  const summaryMs = performance.now() - summaryStartedAt;
+  const compact = summary.collectionDeltas.conversations.reset.find(card => card.threadId === threadId);
+  assert.equal(compact.readyAnswers, undefined);
+  assert.equal(compact.readyAnswerQueue.count, 1);
+  assert.equal(compact.readyAnswerQueue.first.revision, 2);
+  assert.equal(compact.readyAnswerQueue.failed.terminalFailureCode, "cyber_policy");
+  assert.equal(summary.snapshotTiming.readyAnswerWorkerCards, 0);
+  assert.ok(summary.snapshotTiming.readyAnswerCompactCards > 0);
+  t.diagnostic(JSON.stringify({ kind: "cold-ready-answer-summary", retainedTerminals: 180_001, summaryMs,
+    taskProjectionMs: summary.snapshotTiming.taskProjectionMs, workerCards: summary.snapshotTiming.readyAnswerWorkerCards }));
+
   await writeFile(marker("armed"), "");
   let snapshotSettled = false;
   const snapshot = request("/api/snapshot?compactSnapshot=1&clientHttpRequestId=slow-ready-answer")

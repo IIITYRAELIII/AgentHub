@@ -43,5 +43,6 @@ export function createDesktopReadComposition({
     desktopSnapshot,
     desktopTaskHistory,
     markDesktopTaskRead: (...args) => desktopReadModel.markTaskRead(...args),
+    desktopReadyAnswersPage: (...args) => desktopReadModel.readyAnswersPage(...args),
   };
 }

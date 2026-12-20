@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+
 // The same canonical answer and cursor projection is used for addressed reads
 // and for the Desktop snapshot worker.
-export function projectReadyAnswers(store, accountId, source, hasUnread) {
+export function projectReadyAnswers(store, accountId, source, hasUnread, readIndexed = (provider, threadId, cursor) =>
+  store.readyAnswers?.(provider, threadId, cursor) ?? []) {
   const { savedFinal, directFinal } = source;
   const retained = (final) => final && !store.supersedes?.(final) ? final : null;
   const saved = retained(savedFinal);
@@ -9,7 +12,8 @@ export function projectReadyAnswers(store, accountId, source, hasUnread) {
   const identified = ["codex", "claude", "opencode"].includes(provider) && Boolean(threadId);
   const cursor = identified && typeof store.get === "function"
     ? store.get({ accountId, provider, threadId }) : null;
-  const indexed = identified ? store.readyAnswers?.(provider, threadId, cursor) ?? [] : [];
+  const indexed = identified ? readIndexed(provider, threadId, cursor) : [];
+  if (indexed === null) return null;
   const direct = retained(directFinal);
   const byTurn = new Map();
   for (const final of [direct, saved, ...indexed]) {
@@ -45,4 +49,28 @@ export function projectReadyAnswers(store, accountId, source, hasUnread) {
       answerRevision: cursor.answerRevision } : null,
     unread,
   };
+}
+
+export function summarizeReadyAnswers({ readyAnswers, ...answerState }) {
+  return {
+    ...answerState,
+    readyAnswerQueue: {
+      first: readyAnswers[0] ?? null,
+      tail: readyAnswers.at(-1) ?? null,
+      direct: readyAnswers.findLast(answer => !answer.interstreamOnly) ?? null,
+      failed: readyAnswers.findLast(answer => answer.status === "failed") ?? null,
+      count: readyAnswers.length,
+      version: createHash("sha256").update(JSON.stringify(readyAnswers)).digest("base64url").slice(0, 22),
+    },
+  };
+}
+
+export function pageReadyAnswers(projection, { after, limit, since = 0 }) {
+  const answers = since ? projection.readyAnswers.filter(answer => Date.parse(answer.completedAt) >= since)
+    : projection.readyAnswers;
+  const start = after ? answers.findIndex(answer => answer.turnId === after.turnId
+    && answer.revision === after.revision && answer.completedAt === after.completedAt) + 1 : 0;
+  if (after && !start) return { answers: [], next: null, reset: true };
+  const page = answers.slice(start, start + limit);
+  return { answers: page, next: start + page.length < answers.length ? page.at(-1) : null };
 }

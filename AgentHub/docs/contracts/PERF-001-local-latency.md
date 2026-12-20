@@ -507,10 +507,14 @@ canonical recovery read. This eliminates unnecessary enumeration, not mandatory
 run persistence or its error/recovery fence. Original-command measurements must
 still distinguish snapshot encoding, worker/queue waits and durable writes; a
 file size or inclusive wall duration alone does not identify CPU or fsync cost.
-Desktop snapshot cache misses project ready answers on a read-only worker. Each
-answer batch reads the account cursor and exact terminal revisions in one SQLite
-snapshot. The task catalog rehydrates terminal evidence for new exact
-provider/Thread/turn bindings on its read-only worker. A committed terminal
+Desktop clients opting into ready-answer summaries use bounded indexed reads
+with zero SQLite busy wait. Short read transactions end between card batches.
+A revision change between batches or unresolved compact evidence uses the
+existing read-only worker. Large unread queues and legacy snapshots also run on
+that worker. The addressed queue has its own continuation and does not expand
+conversation deltas. An answer batch reads the account cursor and exact
+terminal revisions in one SQLite snapshot. The task catalog rehydrates terminal
+evidence for new exact provider/Thread/turn bindings on its read-only worker. A committed terminal
 updates the matching published entry and its revision even when it has no
 answer body. The catalog fences a refresh against commits made during its read.
 Conditional and rebuilt Desktop snapshots consume the catalog revision and

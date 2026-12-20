@@ -65,6 +65,7 @@ const CONTROL_ACTIONS = new Set([
   "usage-history",
   "workspace-message-search",
   "mark-task-read",
+  "ready-answers-page",
   "workspace-message-open",
   "open-task",
   "open-turn",

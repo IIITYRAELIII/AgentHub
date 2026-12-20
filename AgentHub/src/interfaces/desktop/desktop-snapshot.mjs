@@ -320,11 +320,12 @@ export function createDesktopSnapshotFactory({
       });
   }
 
-  function versionCacheKey({ accountId, compactSnapshot, snapshotProtocol }) {
+  function versionCacheKey({ accountId, compactSnapshot, snapshotProtocol, readyAnswerSummary }) {
     return [
       String(accountId ?? ""),
       compactSnapshot === true ? "compact" : "full",
       Number(snapshotProtocol) >= 4 ? "v4" : "v3",
+      readyAnswerSummary ? "summary" : "queue",
     ].join("\u0000");
   }
 
@@ -830,6 +831,7 @@ export function createDesktopSnapshotFactory({
     knownVersion = "",
     compactSnapshot = false,
     snapshotProtocol = 3,
+    readyAnswerSummary = false,
     projectTask = null,
     projectTasks = null,
     conversationsVersion = "",
@@ -870,7 +872,7 @@ export function createDesktopSnapshotFactory({
         metadata: { component, ...loop },
       });
     } : null);
-    const cacheKey = versionCacheKey({ accountId, compactSnapshot, snapshotProtocol: protocol });
+    const cacheKey = versionCacheKey({ accountId, compactSnapshot, snapshotProtocol: protocol, readyAnswerSummary });
     const revisionParams = { accountId, compactSnapshot, snapshotProtocol: protocol };
     const requestedCollectionVersions = {
       conversations: String(conversationsVersion),
@@ -967,6 +969,10 @@ export function createDesktopSnapshotFactory({
     });
     const projected = projectTasks ? await projectTasks(rawTasks) : null;
     if (projected) snapshotTiming.answerWorkerMs = Math.round(projected.workMs * 10) / 10;
+    if (readyAnswerSummary && projected) {
+      snapshotTiming.readyAnswerCompactCards = projected.compactCount;
+      snapshotTiming.readyAnswerWorkerCards = projected.workerCount;
+    }
     const taskSnapshots = projected?.tasks ?? rawTasks;
     snapshotTiming.taskProjectionMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     const selectedTaskSnapshot = taskSnapshots.find((task) => task.selected) ?? null;

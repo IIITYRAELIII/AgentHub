@@ -138,6 +138,7 @@ export function createDesktopApplicationRouter({
       search: handlers.search,
       "workspace-message-search": handlers.workspaceMessageSearch,
       "mark-task-read": handlers.markTaskRead,
+      "ready-answers-page": handlers.readyAnswersPage,
       "open-task": handlers.openTask,
       "open-turn": handlers.openTurn,
       "workspace-message-open": handlers.workspaceMessageOpen,

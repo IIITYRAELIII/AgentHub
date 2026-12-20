@@ -1,4 +1,5 @@
-import { projectReadyAnswers } from "../../application/ready-answer-projection.mjs";
+import { setImmediate } from "node:timers/promises";
+import { pageReadyAnswers, projectReadyAnswers, summarizeReadyAnswers } from "../../application/ready-answer-projection.mjs";
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
 
 function sameFinal(requested, final) {
@@ -60,15 +61,19 @@ export class DesktopReadModelService {
     const accountId = this.accountId(context);
     let revision;
     const answerReader = this.readStateStore.snapshotAnswerReader;
+    const { readyAnswerSummary, ...snapshotParams } = params ?? {};
+    const summary = readyAnswerSummary === true && Number(snapshotParams.snapshotProtocol) >= 4
+      && Boolean(answerReader);
     answerReader?.assertOpen();
     const result = await this.snapshotImpl({
-      ...(params ?? {}),
+      ...snapshotParams,
       // Read state belongs to the authenticated/local Hub account. Request
       // parameters cannot switch the account whose unread markers are read.
       accountId,
+      ...(summary ? { readyAnswerSummary: true } : {}),
       // Apply canonical read/run state before collection hashes are calculated.
       ...(answerReader ? {
-        projectTasks: tasks => this.#projectSnapshotTasks(tasks, accountId, answerReader),
+        projectTasks: tasks => this.#projectSnapshotTasks(tasks, accountId, answerReader, summary),
       } : {
         projectTask: task => {
           revision ??= this.readStateStore.projectionRevision;
@@ -134,13 +139,14 @@ export class DesktopReadModelService {
     }
   }
 
-  async #readSnapshotBatch(entries, accountId, reader, revision) {
+  async #readSnapshotBatch(entries, accountId, reader, revision, summary) {
     const requests = new Map(entries.map(entry => [entry.key ?? entry, entry]));
     const work = [...requests.values()];
     const part = await reader.read({
       accountId,
       sources: work.map(entry => entry.source),
-      key: JSON.stringify([accountId, revision, work.map(entry => entry.key ?? entry.source)]),
+      key: JSON.stringify([accountId, revision, summary, work.map(entry => entry.key ?? entry.source)]),
+      ...(summary ? { answerView: "summary" } : {}),
     });
     reader.assertOpen();
     const currentRevision = this.readStateStore.projectionRevision;
@@ -154,35 +160,71 @@ export class DesktopReadModelService {
     return { answers, currentRevision, workMs: part.workMs };
   }
 
-  async #projectSnapshotTasks(tasks, accountId, reader) {
+  async #readCompactBatch(entries, accountId, reader, revision) {
+    const results = [];
+    for (let offset = 0; offset < entries.length; offset += 16) {
+      if (offset > 0) await setImmediate();
+      reader.assertOpen();
+      if (this.readStateStore.projectionRevision !== revision) return null;
+      const batch = entries.slice(offset, offset + 16);
+      const result = this.readStateStore.tryCompactRead(store => batch.map(({ source }) => {
+        const projection = projectReadyAnswers(store, accountId, source, this.hasUnread,
+          (provider, threadId, cursor) => store.compactReadyAnswers(provider, threadId, cursor, 32));
+        return projection && summarizeReadyAnswers(projection);
+      }));
+      if (this.readStateStore.projectionRevision !== revision) return null;
+      results.push(...(result ?? batch.map(() => null)));
+    }
+    return results;
+  }
+
+  async #projectSnapshotTasks(tasks, accountId, reader, summary) {
     reader.assertOpen();
     const revision = this.readStateStore.projectionRevision;
     this.#resetAnswerCache(revision);
     const entries = tasks.map(task => {
       if (task.backgroundThread) return { task };
       const source = this.#answerSource(task);
-      const key = this.#answerKey(accountId, source, revision);
+      const base = this.#answerKey(accountId, source, revision);
+      const key = base && summary ? `summary:${base}` : base;
       return { task, source, key, cached: key && this.#answerProjectionCache.get(key) };
     });
-    const missing = entries.filter(entry => entry.source && !entry.cached);
+    let missing = entries.filter(entry => entry.source && !entry.cached);
+    let compactCount = 0;
+    if (summary && missing.length > 0 && this.readStateStore.tryCompactRead) {
+      const compact = await this.#readCompactBatch(missing, accountId, reader, revision);
+      if (compact) {
+        missing.forEach((entry, index) => {
+          if (!compact[index]) return;
+          entry.cached = compact[index];
+          this.#cacheAnswers(entry.key, entry.cached, revision);
+          compactCount += 1;
+        });
+        missing = missing.filter(entry => !entry.cached);
+      }
+    }
     let answers;
     let workMs = 0;
+    let workerCount = missing.length;
     if (missing.length) {
-      const first = await this.#readSnapshotBatch(missing, accountId, reader, revision);
+      const first = await this.#readSnapshotBatch(missing, accountId, reader, revision, summary);
       answers = first.answers;
       workMs = first.workMs;
       if (first.currentRevision !== revision && entries.some(entry => entry.cached)) {
         // A cursor or terminal write can land between the caller's cache read
         // and the worker's SQLite snapshot. Publish one coherent batch.
-        const coherent = await this.#readSnapshotBatch(entries.filter(entry => entry.source),
-          accountId, reader, first.currentRevision);
+        const allSources = entries.filter(entry => entry.source);
+        const coherent = await this.#readSnapshotBatch(allSources,
+          accountId, reader, first.currentRevision, summary);
         answers = coherent.answers;
         workMs += coherent.workMs;
+        workerCount += allSources.length;
       }
     }
     return {
       tasks: entries.map(entry => this.#applyAnswers(entry.task, answers?.get(entry.key ?? entry) ?? entry.cached)),
       workMs,
+      ...(summary ? { compactCount, workerCount } : {}),
     };
   }
 
@@ -356,5 +398,27 @@ export class DesktopReadModelService {
       } else record(this.projectTask(task, accountId));
     }
     return { marked: true, final: current, cursor };
+  }
+
+  async readyAnswersPage(params, context = null) {
+    const reader = this.readStateStore.snapshotAnswerReader;
+    const accountId = this.accountId(context);
+    const { provider, threadId, streamId, after: requested, since: requestedSince } = params ?? {};
+    if (!provider || !threadId) return { answers: [], next: null };
+    if (requested && (typeof requested.turnId !== "string" || !requested.turnId
+      || requested.turnId.length > 200 || !Number.isSafeInteger(requested.revision) || requested.revision < 1
+      || !Number.isFinite(Date.parse(requested.completedAt)))) throw new TypeError("Invalid ready answer continuation");
+    const since = Number.isSafeInteger(requestedSince) && requestedSince > 0 ? requestedSince : 0;
+    const after = requested ? { turnId: requested.turnId, revision: requested.revision, completedAt: requested.completedAt } : null;
+    const task = await this.resolveReadTask({ provider, threadId, streamId });
+    reader?.assertOpen();
+    if (!task || task.backgroundThread) return { answers: [], next: null };
+    const source = this.#answerSource(task);
+    const page = { after, since, limit: 32 };
+    if (!reader) return pageReadyAnswers(projectReadyAnswers(this.readStateStore, accountId, source, this.hasUnread), page);
+    const result = await reader.read({ accountId, sources: [source], answerPage: page,
+      key: JSON.stringify(["queue-page", accountId, source, page, this.readStateStore.projectionRevision]) });
+    reader.assertOpen();
+    return result.answers[0];
   }
 }

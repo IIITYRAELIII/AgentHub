@@ -879,6 +879,7 @@ export function createDesktopShellComposition({
       search: desktopReadSystem.desktopSearch,
       workspaceMessageSearch: desktopReadSystem.desktopWorkspaceMessageSearch,
       markTaskRead: desktopReadSystem.markDesktopTaskRead,
+      readyAnswersPage: desktopReadSystem.desktopReadyAnswersPage,
       openTask: desktopActions.openTask,
       openTurn: desktopActions.openTurn,
       taskDiff: desktopActions.taskDiff,

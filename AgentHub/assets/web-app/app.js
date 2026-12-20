@@ -146,15 +146,25 @@ function syncReadyEnds() {
       for (const pane of streamChatColumns.querySelectorAll("[data-stream-chat-task-id]")) {
         const id = pane.dataset.streamChatTaskId;
         const task = state.tasks.find(item => item.id === id);
-        if (!task?.readyAnswers?.length) continue;
-        let finals = readyEndsByQueue.get(task.readyAnswers);
+        if (!task?.readyAnswers?.length && !task?.readyAnswerTail) continue;
+        const queue = task.readyAnswers ?? [];
+        let finals = readyEndsByQueue.get(queue);
         if (!finals) {
-          finals = new Map(task.readyAnswers.map((final, index) => [final.turnId, { id, final, index }]));
-          readyEndsByQueue.set(task.readyAnswers, finals);
+          finals = new Map(queue.map((final, index) => [final.turnId, { id, final, index }]));
+          readyEndsByQueue.set(queue, finals);
         }
-        for (const end of pane.querySelectorAll("[data-answer-end]")) {
+        for (const [index, end] of [...pane.querySelectorAll("[data-answer-end]")].entries()) {
           const card = end.parentElement.dataset;
-          const record = finals.get(card.turnId);
+          const tail = task.readyAnswerTail;
+          const queueRecord = finals.get(card.turnId);
+          const completedAt = end.dataset.completedAt;
+          const record = tail
+            ? queueRecord ? { ...queueRecord, index }
+              : card.provider === task.provider && card.threadId === task.threadId && completedAt
+                ? { id, index, final: { provider: card.provider, threadId: card.threadId, turnId: card.turnId,
+                  revision: Number(card.terminalRevision), completedAt } }
+                : null
+            : queueRecord;
           const final = record?.final;
           if (!final || card.provider !== final.provider || card.threadId !== final.threadId
             || Number(card.terminalRevision) !== final.revision) continue;
@@ -5216,18 +5226,28 @@ const answerQueueLists = new WeakMap();
 function renderAnswerQueue(list, task) {
   if (!list) return;
   const answers = task?.readyAnswers ?? [];
+  const nextVersion = task?.readyAnswerPage;
   const previous = answerQueueLists.get(list);
   const same = (answer, other) => answer.turnId === other?.turnId && answer.threadId === other.threadId
     && answer.provider === other.provider && answer.revision === other.revision
     && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt && answer.title === other.title;
-  if (previous && previous.id === task?.id && previous.answers.length === answers.length
+  if (previous && previous.id === task?.id && previous.nextVersion === nextVersion
+    && previous.answers.length === answers.length
     && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
-  answerQueueLists.set(list, { id: task?.id, answers });
+  answerQueueLists.set(list, { id: task?.id, answers, nextVersion });
   syncReadyEnds();
   list.replaceChildren();
   list.scrollTop = 0;
   let count = 0;
+  const more = nextVersion ? el("button", {
+    type: "button", class: "chat-scroll-down", text: "Ещё ответы",
+  }) : null;
+  more?.addEventListener("click", () => {
+    more.disabled = true;
+    emit("answer:page", { id: task.id, version: nextVersion, settle: () => { more.disabled = false; } });
+  });
   const appendPage = () => {
+    more?.remove();
     const batch = answers.slice(count, count + 32);
     count += batch.length;
     list.append(...batch.map(final => {
@@ -5239,6 +5259,7 @@ function renderAnswerQueue(list, task) {
       button.addEventListener("click", () => emit("answer:open", { id: task.id, final }));
       return button;
     }));
+    if (more && count >= answers.length) list.append(more);
   };
   appendPage();
   list.onscroll = () => {
@@ -9860,7 +9881,11 @@ function syncAnswerEnd(article, message) {
     && (message.projectionState === "failed" || message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
       || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
   const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
-  if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
+  if (isFinal) {
+    const target = end ?? el("span", { "data-answer-end": "", "aria-hidden": "true" });
+    target.dataset.completedAt = message.turnCompletedAt ?? message.time ?? "";
+    if (!end) article.append(target);
+  }
   else if (!isFinal) end?.remove();
 }
 
@@ -15707,7 +15732,7 @@ const AgentHub = {
   settleChatReadingPosition(id, { sourceFresh }) {
     const controller = chatScrollControllers.get(chatScroll);
     if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
-    const queued = currentTask()?.readyAnswers?.at(-1);
+    const queued = currentTask()?.readyAnswerTail ?? currentTask()?.readyAnswers?.at(-1);
     // A cached page (including notModified) and the pre-navigation snapshot
     // can both describe the old tail while completed answers are catching up.
     if (sourceFresh !== true && (!queued || controller.isNearBottom())) return;

@@ -584,7 +584,8 @@
   }
 
   function streamHasFailedTurn(task) {
-    return task?.unread === true && (Array.isArray(task.readyAnswers)
+    return task?.unread === true && (typeof task.readyAnswerFailure === "boolean" ? task.readyAnswerFailure
+      : Array.isArray(task.readyAnswers)
       ? task.readyAnswers.some(final => final.status === "failed")
       : (task.readyFinal ?? task.latestFinal)?.status === "failed");
   }
