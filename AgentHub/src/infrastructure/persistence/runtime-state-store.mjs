@@ -819,13 +819,24 @@ export class RuntimeStateStore {
         }
         assertNoProviderCommandReference(this.#database, commandId);
       };
+      let ledgerFence;
       this.#database.exec("BEGIN IMMEDIATE");
       try {
         // Runtime state and provider outbox share this mutation owner and DB
         // writer. Ledger intake has its own exact-ID SQLite fence.
         assertRuntimeAbsent();
-        const ledgerFence = this.#messageCommands.fenceNoIntake(identity);
+        ledgerFence = this.#messageCommands.fenceNoIntake(identity);
         fenceRuntimeNoIntake(this.#database, identity, Date.now);
+        assertRuntimeAbsent();
+        // Both fences must be durable before Task no-effect can commit. A
+        // later provider write then remains blocked across a process crash.
+        this.#database.exec("COMMIT");
+      } catch (error) {
+        if (this.#database.isTransaction) this.#database.exec("ROLLBACK");
+        throw error;
+      }
+      this.#database.exec("BEGIN IMMEDIATE");
+      try {
         assertRuntimeAbsent();
         const result = await operation(ledgerFence);
         assertRuntimeAbsent();

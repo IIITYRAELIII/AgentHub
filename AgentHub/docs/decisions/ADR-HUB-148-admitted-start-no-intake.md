@@ -27,8 +27,9 @@ The fence is immutable for the exact recovery identity, blocks late intake and
 migration, and is not a synthetic rejected record. The runtime-state owner
 serializes and rechecks its projections around that fence. It also creates a
 runtime-local fence and holds the shared runtime mutation queue across the Task
-operation, rechecking provider evidence after both fences and after the Task
-CAS. A provider outbox commit already queued first therefore refuses recovery;
+operation. Both fences commit before Task no-effect; a second runtime writer
+transaction rechecks provider evidence before and after the Task CAS. A
+provider outbox commit already queued first therefore refuses recovery;
 a later supported commit cannot overtake the durable no-intake result. The Task
 journal then atomically fails the exact original receipt with no provider
 effect and reopens the Task. A repeated recovery returns the same terminal
@@ -49,6 +50,7 @@ regressions cover pending and unknown originals, restart/SAME, late reserve,
 hot and archived commands, runtime deferred/persisted/live activity,
 journal evidence, real scalar and legacy-payload provider outbox evidence,
 provider commits ordered before and after recovery, all identity drift,
-existing versus new destination, and the operation-reconcile boundary. This is
+interruption before Task CAS and after its durable journal commit, exact SAME
+after reopen, existing versus new destination, and the operation-reconcile boundary. This is
 a shared backend lifecycle change; Web, VS Code WebView and mobile Web use the
 same MCP owner and gain no new UI behavior.

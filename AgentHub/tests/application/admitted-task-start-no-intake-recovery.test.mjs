@@ -45,15 +45,46 @@ function commitProviderEvidence(store, turnId, commandId = "mcp:original-start")
 }
 
 function assertNoNoIntakeFences(root) {
+  assert.deepEqual(noIntakeFenceCounts(root), { ledger: 0, runtime: 0 });
+}
+
+function noIntakeFenceCounts(root) {
   const ledger = new DatabaseSync(messageCommandLedgerPath(root), { readOnly: true });
   const runtime = new DatabaseSync(runtimeDatabasePath(root), { readOnly: true });
   try {
-    assert.equal(ledger.prepare("SELECT count(*) AS count FROM message_command_no_intake_fences").get().count, 0);
-    assert.equal(runtime.prepare("SELECT count(*) AS count FROM runtime_message_no_intake_fences").get().count, 0);
+    return {
+      ledger: ledger.prepare("SELECT count(*) AS count FROM message_command_no_intake_fences").get().count,
+      runtime: runtime.prepare("SELECT count(*) AS count FROM runtime_message_no_intake_fences").get().count,
+    };
   } finally {
     ledger.close();
     runtime.close();
   }
+}
+
+async function reopenFixture(f) {
+  const rawCatalog = new WorkspaceCatalogStore({ databaseFile: f.databaseFile });
+  const rawTasks = new TaskBoardStore({ databaseFile: f.databaseFile });
+  const runtime = new RuntimeStateStore({ dataDir: f.root });
+  await rawCatalog.load();
+  const { workspaceCatalogStore: catalog, taskBoardStore } = createPersistenceMutationCapabilities({
+    rawWorkspaceCatalogStore: rawCatalog, rawTaskBoardStore: rawTasks,
+  });
+  const board = new TaskBoardService({ store: taskBoardStore, workspaceCatalog: catalog });
+  const service = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board,
+    attachmentDirectory: path.join(f.root, "attachments"),
+    workLog: { threadTurns: async () => [] }, secret: "no-intake-test", reconcilePendingOnStartup: false,
+    withLaunchMessageCommand: (id, operation) => runtime.withMessageCommand(id, operation),
+    fenceMissingLaunchMessageCommand: (identity, operation) => runtime.fenceMissingMessageCommand(identity, operation),
+    taskOperationReconciliation: { reconcileUnknownWorkflow() { throw new Error("Git workflow reconciler must not run"); } },
+  });
+  service.setActiveRuns(() => []);
+  service.setDeferredInputs(() => []);
+  return {
+    rawCatalog, rawTasks, runtime, board, service,
+    token: service.contextToken({ provider: "codex", threadId: "thread-source" }),
+    async close() { await runtime.close(); rawTasks.close(); rawCatalog.close(); },
+  };
 }
 
 async function fixture(t, { receiptState = "pending", existingDestination = true } = {}) {
@@ -96,6 +127,7 @@ async function fixture(t, { receiptState = "pending", existingDestination = true
     await catalog.markMcpOperationUnknown(launch.request_id, new Error("fixture lost worker after admission"));
   }
   let afterFence = null;
+  let afterTaskOperation = null;
   let activeRuns = [];
   let deferredInputs = [];
   const service = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board, attachmentDirectory,
@@ -105,7 +137,9 @@ async function fixture(t, { receiptState = "pending", existingDestination = true
       identity,
       async fence => {
         await afterFence?.(identity, fence);
-        return operation(fence);
+        const result = await operation(fence);
+        await afterTaskOperation?.(identity, fence, result);
+        return result;
       },
     ),
     taskOperationReconciliation: { reconcileUnknownWorkflow() { throw new Error("Git workflow reconciler must not run"); } },
@@ -132,6 +166,7 @@ async function fixture(t, { receiptState = "pending", existingDestination = true
     workspace, source, destination, created, launch, admitted, cancel,
     recover: (args = cancel) => service.call("hub_task_launch_cancel", { ...args, context_token: token }),
     setAfterFence(value) { afterFence = value; },
+    setAfterTaskOperation(value) { afterTaskOperation = value; },
     setActiveRuns(value) { activeRuns = value; },
     setDeferredInputs(value) { deferredInputs = value; },
     closeStores,
@@ -200,6 +235,54 @@ test("no-intake recovery and fence survive restart with exact SAME readback", as
     }), error => error.code === "MESSAGE_COMMAND_NO_INTAKE_FENCED");
   } finally {
     await runtime.close(); rawTasks.close(); rawCatalog.close();
+  }
+});
+
+test("durable fences survive interruption before Task CAS and exact retry continues", async t => {
+  const f = await fixture(t);
+  f.setAfterFence(() => { throw new Error("fixture interrupted after durable fences"); });
+  await assert.rejects(f.recover(), /interrupted after durable fences/iu);
+  assert.deepEqual(noIntakeFenceCounts(f.root), { ledger: 1, runtime: 1 });
+  assert.equal(f.rawCatalog.mcpOperation(f.launch.request_id).status, "pending");
+  assert.equal(f.board.task(f.created.id).status, "starting");
+  f.setAfterFence(null);
+  const retry = { ...f.cancel, request_id: "recover-start-after-durable-fences" };
+  const recovered = await f.recover(retry);
+  assert.equal(recovered.cancelledLaunch.providerEffect, "not-dispatched");
+  assert.deepEqual(await f.recover(retry), JSON.parse(JSON.stringify(recovered)));
+});
+
+test("runtime fence survives interruption after Task commit and blocks provider after reopen", async t => {
+  const f = await fixture(t);
+  let committed;
+  f.setAfterTaskOperation((_identity, _fence, result) => {
+    committed = JSON.parse(JSON.stringify(result));
+    throw new Error("fixture interrupted after Task commit");
+  });
+  await assert.rejects(f.recover(), /interrupted after Task commit/iu);
+  assert.equal(committed.recovery.providerEffect, "not-dispatched");
+  assert.deepEqual(noIntakeFenceCounts(f.root), { ledger: 1, runtime: 1 });
+  assert.equal(f.rawCatalog.mcpOperation(f.launch.request_id).status, "failed");
+  assert.equal(f.rawCatalog.mcpOperation(f.launch.request_id).result.noEffect, true);
+  assert.equal(f.board.task(f.created.id).status, "open");
+  await f.closeStores();
+
+  const reopened = await reopenFixture(f);
+  try {
+    assert.deepEqual(noIntakeFenceCounts(f.root), { ledger: 1, runtime: 1 });
+    assert.equal(reopened.rawCatalog.mcpOperation(f.launch.request_id).status, "failed");
+    assert.equal(reopened.board.task(f.created.id).status, "open");
+    const provider = new ProviderTurnTerminalStore({ dataDir: f.root });
+    await assert.rejects(commitProviderEvidence(provider, "post-crash-late-provider"), /durably fenced as absent/iu);
+    const expected = { task: { id: f.created.id, status: "open", streamId: null,
+      revision: committed.recovery.taskRevision }, cancelledLaunch: committed.recovery };
+    const same = await reopened.service.call("hub_task_launch_cancel", { ...f.cancel, context_token: reopened.token });
+    assert.deepEqual(same.task, expected.task);
+    assert.deepEqual(same.cancelledLaunch, expected.cancelledLaunch);
+    assert.equal(same.operatorReconciliation.kind, "task-operation-reconciliation-control-v1");
+    assert.deepEqual(await reopened.service.call("hub_task_launch_cancel", { ...f.cancel, context_token: reopened.token }), same);
+  } finally {
+    await reopened.close();
   }
 });
 

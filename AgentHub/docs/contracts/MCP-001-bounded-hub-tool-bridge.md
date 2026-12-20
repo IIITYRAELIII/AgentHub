@@ -792,8 +792,9 @@ again under the final Task transaction.
 The runtime-state writer checks the production provider terminal outbox by its
 scalar command identity and legacy terminal/outbox payload, then creates both
 the ledger owner's permanent typed no-intake fence and a runtime-local fence.
-It holds the existing runtime mutation owner across the Task CAS and rechecks
-provider evidence after fencing and after the Task operation. Thus a provider
+Both fences commit before Task no-effect can commit. It retains the existing
+runtime mutation owner, opens a second writer transaction across the Task CAS,
+and rechecks provider evidence before and after the Task operation. Thus a provider
 outbox commit already admitted to that owner wins and refuses recovery, while a
 later supported commit is rejected by the durable runtime fence. The ledger
 fence atomically blocks a late reserve or migration of that command identity.

@@ -462,8 +462,9 @@ and live projections contain no matching deferred, queued, running, journal or
 outbox reference before using the fence to fail the original Start and reopen
 the Task. The runtime owner checks the production terminal outbox scalar and
 the retained terminal/outbox payload fallback, installs its companion runtime
-fence, and holds the shared runtime mutation queue through the Task CAS. It
-rechecks provider evidence after both fences and after that Task operation.
+fence, and commits both exact fences before the Task CAS. Under the same shared
+runtime mutation owner it then opens a second writer transaction, rechecks
+provider evidence, performs the Task CAS, and rechecks again before finishing.
 The supported terminal writer consults the runtime fence, so an already queued
 provider commit wins before recovery while a later commit cannot overtake the
 no-intake result.

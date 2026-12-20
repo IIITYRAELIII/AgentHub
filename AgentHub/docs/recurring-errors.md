@@ -128,9 +128,11 @@ For an admitted Task Start that disappeared before message-ledger reservation,
 do not infer rejection or replay the command. Establish a permanent exact-ID
 no-intake fence in the ledger owner, and a companion fence while holding the
 production runtime/outbox mutation owner. Check scalar and legacy-payload
-provider evidence before and after both fences and the Task CAS, then fail the
-original receipt and reopen the Task atomically. Interrupt before and after the
-fence; test provider commit on both sides of the owner queue, late reserve,
+provider evidence, commit both fences before Task no-effect, then use a second
+runtime transaction under the retained owner to recheck around the Task CAS.
+Interrupt before Task CAS and after its journal commit; reopen and prove the
+runtime fence still blocks provider work. Test provider commit on both sides of
+the owner queue, late reserve,
 restart/SAME, every competing projection and wrong
 Task/attempt/revision/destination/hash guard.
 
