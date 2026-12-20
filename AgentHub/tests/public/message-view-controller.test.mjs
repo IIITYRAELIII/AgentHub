@@ -972,7 +972,9 @@ test("cancelled agent card shows stopped on creation, update and reload", async 
       setAttribute(name, value) { this[name] = value; },
       remove() { children.splice(children.indexOf(this), 1); },
     }) },
-    querySelector: () => children.find((child) => child["data-turn-status"]) ?? null,
+    querySelector: (selector) => children.find((child) => selector === "[data-turn-status]"
+      ? child["data-turn-status"] : selector === ".msg-turn-failure-reason"
+        && child.className === "msg-turn-failure-reason") ?? null,
     append: (child) => children.push(child),
   };
   const message = { role: "agent", projectionState: "active", text: "HUB_UI_STOP_READY" };
