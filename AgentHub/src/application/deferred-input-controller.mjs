@@ -998,7 +998,8 @@ export class DeferredInputController {
   async reconcileSteer(item, evidence) {
     const previous = Object.getOwnPropertyDescriptors(item);
     const newInbox = item.manualOpenCodeSteer && evidence.providerInboxAccepted === true
-      && item.waitReason !== "provider-steer-inbox";
+      && (item.waitReason !== "provider-steer-inbox"
+        || (evidence.nativeMessageId && evidence.nativeMessageId !== item.nativeSteerMessageId));
     const owner = this.processing.get(item.id);
     if (newInbox && owner) owner.savingSteerInbox = true;
     const detail = safeDeferredError(evidence, "ERR_PROVIDER_STEER_UNCONFIRMED");

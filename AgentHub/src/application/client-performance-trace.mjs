@@ -130,7 +130,7 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if (key === "targetClientUserMessageId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
         if (key === "retained" && typeof value === "boolean") metadata[key] = value;
       }
-      if (action === "opencode-steer-message-paint") {
+      if (["opencode-steer-message-paint", "opencode-steer-inbox-paint"].includes(action)) {
         if (key === "nativeMessageId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
         if (key === "rendered" && typeof value === "boolean") metadata[key] = value;
       }

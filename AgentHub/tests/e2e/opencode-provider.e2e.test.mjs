@@ -2004,10 +2004,17 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
           const paint = JSON.parse(painted.metadata_json);
           assert.equal(paint.turnId, active.turnId);
           assert.equal(paint.nativeMessageId, nativeId);
+          const firstSnapshot = JSON.parse(inboxPainted.metadata_json).requestTraceId;
+          const appliedSnapshot = paint.requestTraceId;
+          const snapshotStages = id => id ? readTrace.all(id).filter(row =>
+            row.outcome === "succeeded" && ["snapshot-build", "http-control", "ui-snapshot"].includes(row.stage))
+            .map(row => ({ stage: row.stage, at: row.at })) : [];
           assert.ok(projected.at <= painted.at && painted.at < retired.at);
           assert.ok(inboxSaved.at <= inboxPainted.at && inboxPainted.at < releaseAt);
           return { savedAt: saved.at, sendAt: sent.at, inboxTraceAt: queued.at, inboxSavedAt: inboxSaved.at,
-            inboxPaintTraceAt: inboxPainted.at, projectedAt: projected.at, retiredAt: retired.at, paintTraceAt: painted.at };
+            inboxPaintTraceAt: inboxPainted.at, projectedAt: projected.at, retiredAt: retired.at, paintTraceAt: painted.at,
+            firstSnapshot, firstSnapshotStages: snapshotStages(firstSnapshot),
+            appliedSnapshot, appliedSnapshotStages: snapshotStages(appliedSnapshot) };
         };
         timing = await waitFor(() => {
           const first = exactTiming(wireTraceId, manualClient, native.id, nativeAt);

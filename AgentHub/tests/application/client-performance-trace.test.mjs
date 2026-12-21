@@ -27,6 +27,18 @@ test("client trace keeps bounded timings and discards content and arbitrary meta
   assert.throws(() => clientPerformanceTraceSpans({ events: Array(33).fill(event) }));
 });
 
+test("OpenCode inbox and applied paints retain the same exact identities without content", () => {
+  const identity = { runId: "run-1", turnId: "turn-1", nativeMessageId: "msg_native", requestTraceId: "snapshot-1" };
+  const actions = ["opencode-steer-inbox-paint", "opencode-steer-message-paint"];
+  const events = actions.map(action => ({
+    commandId: "original-client", stage: "ui-render", outcome: "succeeded",
+    observedAtMs: 1_000, monotonicDurationMs: 16,
+    metadata: { action, ...identity, text: "private", attachments: ["private"] },
+  }));
+  assert.deepEqual(clientPerformanceTraceSpans({ events }, { now: 1_000 }).map(span => span.metadata),
+    actions.map(action => ({ action, ...identity })));
+});
+
 test("terminal history diagnostics retain only bounded exact identity, never content", () => {
   const event = { commandId: "original-client-id", stage: "ui-render", outcome: "succeeded",
     observedAtMs: 1000, monotonicDurationMs: 12, metadata: { action: "history-terminal-paint",

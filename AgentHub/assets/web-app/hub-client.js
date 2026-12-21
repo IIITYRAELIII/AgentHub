@@ -1380,6 +1380,7 @@ function reconciledMessages(taskIdValue) {
   if (overlays && !overlays.size) completionOverlaysByTask.delete(taskIdValue);
   const maintenanceMessages = maintenanceEventsByTask.get(taskIdValue) ?? [];
   const activeMaintenance = activeMaintenanceByTask.get(taskIdValue);
+  const liveUsers = liveUserMessagesByTask.get(taskIdValue);
   const serverMessages = projectCanonicalMessages(mergeLiveUserMessages(
     mergeTurnMaintenanceMessages([
       ...durableMessages,
@@ -1387,8 +1388,8 @@ function reconciledMessages(taskIdValue) {
       ...maintenanceMessages,
       ...(activeMaintenance ? [activeMaintenance] : []),
     ]),
-    liveUserMessagesByTask.get(taskIdValue) ?? {},
-    { inboxSteers: liveUserMessagesByTask.get(taskIdValue)?.inboxSteers },
+    liveUsers,
+    { inboxSteers: liveUsers?.inboxSteers },
   ));
   const pending = outgoingMessages(taskIdValue);
   const outgoing = [...pending.values()];
@@ -1784,7 +1785,7 @@ function applyObservedOpenCodeSteers(snapshot, onAcceptedQueue) {
     for (const message of run.userMessages ?? []) {
       if (message.role !== "user" || message.turnUserSlot !== "steer"
         || !message.clientUserMessageId || !message.itemId) continue;
-      const receipt = { provider, threadId, streamId, turnId: run.turnId, providerAccepted: true,
+      const receipt = { provider, threadId, streamId, runId: run.id, turnId: run.turnId, providerAccepted: true,
         clientUserMessageId: message.clientUserMessageId, nativeMessageId: message.itemId };
       const entry = pending.get(queueMessageIdentity(receipt));
       if (!entry) continue;
@@ -3954,7 +3955,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     const acceptedQueue = (taskId, clientId, intakeId, receipt) => {
       if (acceptedQueuePaints.some(paint => paint.taskId === taskId && paint.clientId === clientId)) return;
       acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now(),
-        turnId: receipt.turnId, nativeMessageId: receipt.nativeMessageId });
+        runId: receipt.runId, turnId: receipt.turnId, nativeMessageId: receipt.nativeMessageId });
     };
     if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts
       || snapshot.tasks !== previousSnapshot?.tasks
@@ -4139,7 +4140,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   if (selectedInboxPaint) {
     observeOpenCodeInboxPaint(selectedInboxPaint.id, selectedInboxPaint.entries, selectedInboxPaint.live, snapshot);
   }
-  for (const { taskId, clientId, intakeId, started, turnId, nativeMessageId } of acceptedQueuePaints) {
+  for (const { taskId, clientId, intakeId, started, runId, turnId, nativeMessageId } of acceptedQueuePaints) {
     const showingQueue = () => selectedTaskId === taskId && document.documentElement.dataset.view === "chat";
     if (!showingQueue()) continue;
     commandTrace.afterPaint("ui-render", "message-receipt-queue-paint", started, clientId,
@@ -4150,7 +4151,8 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       }, showingQueue);
     if (nativeMessageId) {
       commandTrace.afterPaint("ui-render", "opencode-steer-message-paint", started, clientId,
-        { clientAssetRevision, documentInstanceId, turnId, nativeMessageId }, () => {
+        { clientAssetRevision, documentInstanceId, runId, turnId, nativeMessageId,
+          requestTraceId: commandTrace.objectId(snapshot) }, () => {
           const users = document.querySelectorAll(
             ':is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id]',
           );
