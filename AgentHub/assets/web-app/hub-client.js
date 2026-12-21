@@ -206,6 +206,7 @@ const CONNECTION_OFFLINE_GRACE_MS = 6_000;
 const CONNECTION_LATENCY_PROBE_INTERVAL_MS = 5_000;
 const MESSAGE_START_OBSERVATION_MS = 2_500;
 const MESSAGE_START_REFRESH_MS = 350;
+const OPENCODE_STEER_REFRESH_MS = 350;
 const historyByTask = new Map();
 const historyWindowByTask = new Map();
 const historyPageByTask = new Map();
@@ -1764,6 +1765,40 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       ...patch,
     });
   }
+}
+
+function applyObservedOpenCodeSteers(snapshot, onAcceptedQueue) {
+  const pending = new Map((snapshot.deferredInputs ?? [])
+    .filter(item => item.provider === "opencode" && item.manualOpenCodeSteer === true)
+    .map(item => [queueMessageIdentity(item), item]));
+  if (!pending.size) return [];
+  const accepted = [];
+  for (const task of snapshot.tasks ?? []) {
+    const { provider, threadId, streamId, run } = task;
+    if (provider !== "opencode" || run?.provider !== provider || run.threadId !== threadId
+      || !runHasAuthoritativeProviderAcceptance(run)) continue;
+    const stableTaskId = exactSnapshotTaskId(task, snapshot.tasks);
+    if (!stableTaskId) continue;
+    for (const message of run.userMessages ?? []) {
+      if (message.role !== "user" || message.turnUserSlot !== "steer"
+        || !message.clientUserMessageId || !message.itemId) continue;
+      const receipt = { provider, threadId, streamId, turnId: run.turnId, providerAccepted: true,
+        clientUserMessageId: message.clientUserMessageId, nativeMessageId: message.itemId };
+      const entry = pending.get(queueMessageIdentity(receipt));
+      if (!entry) continue;
+      accepted.push(receipt);
+      if (acknowledgedQueueRemovals.has(entry.id)) continue;
+      onAcceptedQueue(stableTaskId, message.clientUserMessageId, entry.id, receipt);
+      acknowledgedQueueRemovals.add(entry.id);
+      retireAcceptedOutgoingQueue(receipt);
+      patchOutgoing(stableTaskId, message.clientUserMessageId, {
+        turnId: run.turnId, itemId: message.itemId, turnUserSlot: "steer", queueAdmission: null,
+        projectionAuthority: "canonical", projectionState: "active", providerAccepted: true,
+        ...deliveryPatch("delivered"),
+      });
+    }
+  }
+  return accepted;
 }
 
 function observeCompletionBoundary(taskIdValue, completion, durableMessages) {
@@ -3853,15 +3888,20 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       ...observeStreamRotations(previousTasks, snapshot.tasks),
       ...syncActiveMaintenanceMessages(representativeSnapshotTasks(maintenanceTasks)),
     ]);
+    const acceptedQueue = (taskId, clientId, intakeId, receipt) => {
+      if (acceptedQueuePaints.some(paint => paint.taskId === taskId && paint.clientId === clientId)) return;
+      acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now(),
+        turnId: receipt.turnId, nativeMessageId: receipt.nativeMessageId });
+    };
     if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts
       || snapshot.tasks !== previousSnapshot?.tasks
       || optimisticDeferredClientUserMessageIds.size) {
-      applyMessageReceipts(snapshot, (taskId, clientId, intakeId, receipt) => {
-        acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now(),
-          turnId: receipt.turnId, nativeMessageId: receipt.nativeMessageId });
-      });
+      applyMessageReceipts(snapshot, acceptedQueue);
     }
-    const acceptedRunReceipts = authoritativeRunMessageReceipts(snapshot.tasks);
+    const acceptedRunReceipts = [
+      ...authoritativeRunMessageReceipts(snapshot.tasks),
+      ...applyObservedOpenCodeSteers(snapshot, acceptedQueue),
+    ];
     const acceptedRunClientUserMessageIds = new Set(
       acceptedRunReceipts.map((receipt) => receipt.clientUserMessageId),
     );
@@ -9306,6 +9346,23 @@ function scheduleSnapshotRefresh(observeStart) {
     }, MESSAGE_START_REFRESH_MS);
     return;
   }
+  if (observeStart && !document.hidden && document.documentElement.dataset.view === "chat") {
+    const identity = taskIdentity(selectedTaskId);
+    const steerIds = (lastSnapshot?.deferredInputs ?? []).filter(item => (
+      item.provider === "opencode" && item.manualOpenCodeSteer && item.clientUserMessageId
+      && ["provider-steer-scheduled", "provider-steer-inbox"].includes(item.waitReason)
+      && !acknowledgedQueueRemovals.has(item.id)
+      && sameIdentity(item, identity)
+    )).slice(0, 8).map(item => item.clientUserMessageId);
+    if (steerIds.length) {
+      refreshTimer = window.setTimeout(() => {
+        if (!document.hidden && document.documentElement.dataset.view === "chat"
+          && sameIdentity(identity, taskIdentity(selectedTaskId))) void refresh({ steerObservationIds: steerIds });
+        else scheduleSnapshotRefresh(true);
+      }, OPENCODE_STEER_REFRESH_MS);
+      return;
+    }
+  }
   const active = Boolean(lastSnapshot?.tasks?.some(
     (task) => task.running || task.activityUnknown || task.context?.compacting || task.maintenance,
   )) || [...visibleStreamTaskIds].some(historyNeedsCatchUp) || historyNeedsCatchUp(selectedTaskId);
@@ -9317,7 +9374,7 @@ function retainSnapshotReadbackTraces(flight) {
 }
 
 async function refresh({
-  reportError = false, afterSend = false, afterCurrent = false, startObservationId = "",
+  reportError = false, afterSend = false, afterCurrent = false, startObservationId = "", steerObservationIds = [],
 } = {}) {
   while (afterCurrent && refreshFlight) await refreshFlight.finished;
   if (refreshFlight) {
@@ -9350,7 +9407,7 @@ async function refresh({
     const catalogReadbacks = [...pendingCatalogReadbacks];
     const [firstReadbackTrace, ...linkedReadbackTraces] = flight.queueReadbackTraces;
     const requestTraceId = firstReadbackTrace || catalogReadbacks[0]?.[0]
-      || (startObservationId ? commandTrace.newId() : "");
+      || (startObservationId || steerObservationIds.length ? commandTrace.newId() : "");
     if (requestTraceId) snapshotParams.clientTraceId = requestTraceId;
     for (const [traceId] of catalogReadbacks) {
       if (requestTraceId && traceId !== requestTraceId) {
@@ -9362,6 +9419,9 @@ async function refresh({
     }
     if (startObservationId) {
       commandTrace.record("ui-control", "message-start-refresh", 0, startObservationId, { requestTraceId });
+    }
+    for (const clientId of steerObservationIds) {
+      commandTrace.record("ui-control", "opencode-steer-refresh", 0, clientId, { requestTraceId });
     }
     let snapshotResult = await control(
       "snapshot",

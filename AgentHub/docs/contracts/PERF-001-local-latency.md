@@ -12,6 +12,12 @@ Trace the click and reservation with the original client message ID,
 and record native send, inbox receipt or uncertainty, exact history
 confirmation, durable queue retirement and observed client paint separately.
 The trace carries identifiers and timestamps without message or tool content.
+The next exact clarification waits for inbox ownership, not application of
+the prior clarification to the model. Trace that FIFO wait, durable inbox
+evidence, observation in the live turn, snapshot read and paint separately.
+While the selected chat has a pending exact inbox input, the existing
+observer and snapshot schedulers may shorten that readback interval; no
+second polling owner or provider send is created.
 
 Deferred Codex admission reads the existing rollout activity evidence on a
 bounded path independent of history backfill and trace pages. A missing source

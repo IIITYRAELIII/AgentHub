@@ -646,8 +646,8 @@ export async function createProviderApplicationComposition({
       && item.steerTargetTurnId === run.turnId && item.steerTargetRunId === run.id && item.clientUserMessageId),
     wakeManualSteer: item => late.runCoordinator().scheduleDeferred(item, 0),
     runForSteer: (target) => runtimeData.taskRuns.forTask(target),
-    traceSteer: ({ clientUserMessageId, ...identity }, outcome) => commandTraceService?.recordBestEffort({
-      commandId: clientUserMessageId, stage: "opencode-steer-native",
+    traceSteer: ({ clientUserMessageId, ...identity }, outcome, stage = "opencode-steer-native") => commandTraceService?.recordBestEffort({
+      commandId: clientUserMessageId, stage,
       transport: "opencode-server", outcome, metadata: identity,
     }),
     observeTerminal: (run, { status, nativeCompletedAtMs }) => commandTraceService?.recordBestEffort({

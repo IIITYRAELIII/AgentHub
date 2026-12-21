@@ -775,8 +775,18 @@ export class DeferredInputController {
         return false;
       }
     }
-    const oldest = this.oldestForTask(item, { includePending: true, runnableOnly: true, streamMessagesOnly });
+    const oldest = this.oldestForTask(item, { includePending: true, runnableOnly: true, streamMessagesOnly,
+      openCodeSteerTarget: item.manualOpenCodeSteer ? item : null });
     if (oldest === item) return true;
+    if (item.manualOpenCodeSteer && oldest) {
+      try {
+        this.commandTrace?.recordBestEffort?.({
+          commandId: item.clientUserMessageId, stage: "deferred-steer-fifo-wait",
+          transport: item.clientSource ?? "desktop-control", outcome: "queued",
+          metadata: { itemId: item.id, precedingItemId: oldest.id, waitReason: oldest.waitReason },
+        });
+      } catch { /* Trace failures cannot change dispatch ordering. */ }
+    }
     this.schedule(oldest, 0);
     return false;
   }
@@ -987,6 +997,10 @@ export class DeferredInputController {
 
   async reconcileSteer(item, evidence) {
     const previous = Object.getOwnPropertyDescriptors(item);
+    const newInbox = item.manualOpenCodeSteer && evidence.providerInboxAccepted === true
+      && item.waitReason !== "provider-steer-inbox";
+    const owner = this.processing.get(item.id);
+    if (newInbox && owner) owner.savingSteerInbox = true;
     const detail = safeDeferredError(evidence, "ERR_PROVIDER_STEER_UNCONFIRMED");
     item.waitReason = evidence.providerInboxAccepted || item.waitReason === "provider-steer-inbox"
       ? "provider-steer-inbox" : "provider-steer-unconfirmed";
@@ -998,14 +1012,24 @@ export class DeferredInputController {
     item.providerReconciliationStartedAt ||= item.dispatchingAt;
     item.providerReconciliationChecks ??= 0;
     try {
-      await this.persist();
+      if (newInbox) await this.traceAdmissionStep(item, "deferred-steer-inbox-persist", () => this.persist());
+      else await this.persist();
     } catch (error) {
       // A failed projection must not become the next native cancellation's proof.
       restoreWaitState(item, previous);
       throw error;
+    } finally {
+      if (newInbox && owner) owner.savingSteerInbox = false;
     }
     this.onStateChange(item, "reconciling", detail);
     this.schedule(item, this.retryDelayMs);
+    if (newInbox) {
+      // OpenCode owns this input now. Only another steer to the same exact
+      // turn may pass it; ordinary dispatch still waits for settlement.
+      const next = this.oldestForTask(item, { includePending: true, runnableOnly: true, streamMessagesOnly: true,
+        openCodeSteerTarget: item });
+      if (next?.manualOpenCodeSteer) this.schedule(next, 0);
+    }
   }
 
   async queueStreamMessage(item, { rejected = false, unsupportedProvider = null } = {}) {
@@ -1257,7 +1281,8 @@ export class DeferredInputController {
     return blocked;
   }
 
-  oldestForTask(item, { includePending = false, runnableOnly = false, streamMessagesOnly = false } = {}) {
+  oldestForTask(item, { includePending = false, runnableOnly = false, streamMessagesOnly = false,
+    openCodeSteerTarget = null } = {}) {
     const key = this.taskKey(item);
     let oldest = null;
     let oldestAt = Number.POSITIVE_INFINITY;
@@ -1268,6 +1293,12 @@ export class DeferredInputController {
       if (streamMessagesOnly && !streamMessage(candidate)) continue;
       if (!deferredFifoEligible(candidate, this.pendingInputs.has(candidate.id), runnableOnly)) continue;
       if (this.taskKey(candidate) !== key) continue;
+      if (openCodeSteerTarget && candidate.manualOpenCodeSteer && candidate.provider === "opencode"
+        && candidate.threadId === openCodeSteerTarget.threadId && candidate.steerTargetRunId
+        && candidate.steerTargetRunId === openCodeSteerTarget.steerTargetRunId
+        && candidate.steerTargetTurnId && candidate.steerTargetTurnId === openCodeSteerTarget.steerTargetTurnId
+        && candidate.dispatchingAt && candidate.nativeSteerMessageId && candidate.waitReason === "provider-steer-inbox"
+        && !this.processing.get(candidate.id)?.savingSteerInbox) continue;
       const candidateAt = deferredFifoOrder(candidate);
       if (!oldest || candidateAt < oldestAt) {
         oldest = candidate;

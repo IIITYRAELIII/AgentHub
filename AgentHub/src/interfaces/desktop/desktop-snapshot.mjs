@@ -588,6 +588,7 @@ export function createDesktopSnapshotFactory({
         return [{
           itemId: String(message.itemId ?? ""),
           clientUserMessageId,
+          ...(run.provider === "opencode" && role === "user" && message.turnUserSlot === "steer" ? { turnUserSlot: "steer" } : {}),
           ...(String(message.sourceOccurrenceId ?? "").trim()
             ? { sourceOccurrenceId: String(message.sourceOccurrenceId).trim() }
             : {}),
