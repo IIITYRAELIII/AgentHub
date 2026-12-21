@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { createReadStream, renameSync } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { authenticodeCommonName, compareCodexVersions, verifyWindowsAuthenticode } from "../../infrastructure/process/codex-executable.mjs";
+import { authenticodeCommonName, compareCodexVersions, isCodexExecutablePathMissing,
+  verifyWindowsAuthenticode } from "../../infrastructure/process/codex-executable.mjs";
 import { downloadVerifiedCliFile } from "../../infrastructure/process/verified-cli-download.mjs";
 import { captureProcess } from "../../infrastructure/process/process-capture.mjs";
 import { writeTextAtomic } from "../../infrastructure/persistence/state-store.mjs";
@@ -77,8 +78,10 @@ async function probeClaude(command, version, directory, signal) {
 export function createClaudeExecutableUpdates({ config, environment = process.env, platform = process.platform,
   arch = process.arch, request = fetch, verifySignature = verifyPublisher, runProbe = probeClaude,
   writeState = writeTextAtomic } = {}) {
-  if (platform !== "win32" || arch !== "x64" || (config.claudeExecutable || "claude") !== "claude"
-      || config.claudeExecutableArgs?.length || !path.isAbsolute(environment.LOCALAPPDATA || "")) return null;
+  const requested = config.claudeExecutable || "claude";
+  const supportsManualUpdates = requested === "claude" && !config.claudeExecutableArgs?.length;
+  if (platform !== "win32" || arch !== "x64" || !path.isAbsolute(environment.LOCALAPPDATA || "")
+      || (!supportsManualUpdates && !path.isAbsolute(requested))) return null;
   const root = path.join(environment.LOCALAPPDATA, "AgentHub", "toolchains", "claude");
   const manualRoot = path.join(config.dataDir, "claude-executables");
   const stateFile = path.join(config.dataDir, "claude-executable-state.json");
@@ -97,10 +100,10 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
   async function restore() {
     try {
       const current = JSON.parse(await readFile(stateFile, "utf8"));
+      const { backups: savedBackups = [], ...selection } = current;
+      backups = Array.isArray(savedBackups) ? savedBackups.slice(0, 2) : [];
       if (await matchesRelease(rootFor(current), current, verifySignature)) {
-        const { backups: savedBackups = [], ...selection } = current;
         active = selection;
-        backups = Array.isArray(savedBackups) ? savedBackups.slice(0, 2) : [];
         status = "current";
       } else {
         status = "recorded-unavailable";
@@ -126,6 +129,7 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
   }
 
   async function releaseMetadata(version, signal) {
+    if (!versionPattern.test(version)) throw new Error("Invalid Claude Code release version");
     const url = origin + "/" + version;
     const manifest = await (await officialResponse(request, url + "/manifest.json", signal)).json();
     const asset = manifest?.platforms?.["win32-x64"];
@@ -136,7 +140,7 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     return { version, sha256: asset.checksum, size: asset.size };
   }
 
-  async function install({ version, sha256, size }, signal, targetRoot = root) {
+  async function install({ version, sha256, size }, signal, targetRoot = root, repair = false) {
     const url = origin + "/" + version;
     const candidate = { version, sha256, ...(targetRoot === manualRoot && { location: "hub-data" }) };
     await mkdir(targetRoot, { recursive: true });
@@ -157,7 +161,19 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
         if (!(await verifySignature(executable)).valid) throw new Error("Claude Code signature not trusted");
         await runProbe(executable, version, probeDirectory, signal);
         signal.throwIfAborted();
-        try { await rename(directory, path.join(targetRoot, version)); }
+        try {
+          const target = path.join(targetRoot, version);
+          if (repair) {
+            await mkdir(target, { recursive: true });
+            const canonicalRoot = await realpath(targetRoot);
+            if (path.relative(canonicalRoot, await realpath(target)) !== version) {
+              throw new Error("Claude Code repair target changed");
+            }
+            await link(executable, path.join(target, "claude.exe"));
+          } else {
+            await rename(directory, target);
+          }
+        }
         catch (error) { if (!await matchesRelease(targetRoot, candidate, verifySignature)) throw error; }
       }
       signal.throwIfAborted();
@@ -201,15 +217,38 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     }
   }
 
-  async function installedVersion(installed, signal) {
-    if (versionPattern.test(installed?.version)) return installed.version;
+  async function inspectInvocation(installed, signal, { allowMissing = false } = {}) {
     if (!installed?.command) return null;
+    const file = installed.target ?? installed.command;
+    if (allowMissing && path.isAbsolute(file) && await isCodexExecutablePathMissing(file)) return null;
     const result = await captureProcess(installed.command, [...(installed.prefixArgs ?? []), "--version"], {
       env: claudeInvocationEnvironment(installed, environment), timeoutMs: 10_000, maxOutputBytes: 4096, signal,
     });
+    if (allowMissing && result.error?.code === "ENOENT") return null;
     const version = result.stdout.trim().split(/\s+/u)[0];
     if (result.code !== 0 || !versionPattern.test(version)) throw new Error("Не удалось определить версию Claude Code");
     return version;
+  }
+
+  async function installedVersion(installed, signal) {
+    return versionPattern.test(installed?.version) ? installed.version : inspectInvocation(installed, signal);
+  }
+
+  async function recommendedStatus(installed, signal, { missingOnly = false } = {}) {
+    if (!supportsManualUpdates && installed?.source === "configured") {
+      // The explicit command stays in charge if Windows can resolve it.
+      const version = await inspectInvocation(installed, signal, { allowMissing: true });
+      return version === null ? { missing: true } : { supported: false };
+    }
+    if (missingOnly && path.isAbsolute(installed?.target ?? installed?.command ?? "")) {
+      const file = await lstat(installed.target ?? installed.command).catch(error => {
+        if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+        return null;
+      });
+      if (file?.isFile()) return { missing: false };
+    }
+    const activeVersion = await inspectInvocation(installed, signal, { allowMissing: true });
+    return { activeVersion, missing: activeVersion === null };
   }
 
   async function checkManual(installed, signal) {
@@ -247,8 +286,8 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     } finally { await rm(stage, { recursive: true, force: true }); }
   }
 
-  async function prepareManual(release, { previous, installed, signal }) {
-    const current = active?.location === "hub-data" ? active : await backupInstalled(installed, signal);
+  async function prepareManual(release, { previous, installed, signal, missing = false }) {
+    const current = missing ? null : active?.location === "hub-data" ? active : await backupInstalled(installed, signal);
     if (previous) {
       for (const backup of backups) {
         if (await matchesRelease(rootFor(backup), backup, verifySignature)) return { current, candidate: backup };
@@ -310,8 +349,28 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
     return { activeVersion: version };
   }
 
+  async function publishMissing(candidate, installed, signal) {
+    if (!(await recommendedStatus(installed, signal, { missingOnly: true })).missing) return;
+    signal.throwIfAborted();
+    await applyManual({ current: null, candidate }, { isIdle: () => !signal.aborted, signal });
+  }
+
   return {
-    restore, tick, invocation, manualStatus, checkManual, prepareManual, applyManual,
+    restore, tick, invocation, manualStatus, checkManual, prepareManual, applyManual, supportsManualUpdates,
+    recommendedStatus, exactRelease: (version, { signal }) => releaseMetadata(version, signal),
+    async restoreLocal({ signal, installed }) {
+      for (const backup of backups) {
+        if (await matchesRelease(rootFor(backup), backup, verifySignature)) {
+          await publishMissing(backup, installed, signal);
+          return true;
+        }
+      }
+      return false;
+    },
+    async recoverMissing(release, { signal, installed }) {
+      const candidate = await install(release, signal, manualRoot, true);
+      await publishMissing(candidate, installed, signal);
+    },
     diagnostics: () => ({ status, activeVersion: active?.version, candidateVersion: prepared?.version,
       previousVersion: backups[0]?.version }),
   };

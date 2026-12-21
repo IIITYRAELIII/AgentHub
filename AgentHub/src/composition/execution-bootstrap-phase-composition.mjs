@@ -14,6 +14,7 @@ import { claimChromiumAppFirstOpen } from "../infrastructure/process/open-chromi
 import { readCodexRolloutActivity } from "../providers/codex/codex-rollout-activity.mjs";
 import { markProgressHeartbeat, PROGRESS_STALLED_AFTER_MS } from "../runtime/progress-heartbeat.mjs";
 import { upgradePanelAfterLocalLaunch } from "../runtime/local-window-panel-upgrade.mjs";
+import { applyInstalledReleaseCliRecommendations } from "../runtime/recommended-provider-cli.mjs";
 import { delay } from "./runtime-timers-composition.mjs";
 import { createAgentHubBootstrapComposition } from "./agent-hub-bootstrap-composition.mjs";
 import { createRuntimeOrchestrationComposition } from "./runtime-orchestration-composition.mjs";
@@ -366,6 +367,11 @@ export function createExecutionBootstrapPhase({
       console.warn("Cannot open the Agent Hub window for the first time:", error.message);
     }
   };
+  let providerCliUpgrade;
+  runtime.runtimeResources.register("drain", {
+    name: "release provider CLI updates",
+    run: () => providerCliUpgrade,
+  });
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,
@@ -409,6 +415,20 @@ export function createExecutionBootstrapPhase({
     warmOpenCodeCatalog: provider.warmOpenCodeCatalog && (commandId => {
       if (!selection.hostState.stopping) return provider.warmOpenCodeCatalog(commandId);
     }),
+    reconcileProviderExecutables: () => {
+      if (selection.hostState.stopping) return;
+      providerCliUpgrade = applyInstalledReleaseCliRecommendations({
+        runtimeRoot: process.env.AGENT_HUB_RUNTIME_ROOT,
+        releaseId: process.env.AGENT_HUB_RELEASE_ID,
+        dataDir: config.dataDir,
+        update: (...args) => provider.providerExecutableUpdates.updateRecommended(...args),
+      }).then(results => {
+        for (const [name, version, result] of results ?? []) {
+          if (result === "retry") console.warn(`Recommended ${name} ${version} update did not complete`);
+        }
+      });
+      return providerCliUpgrade;
+    },
     backfillProviderMetadata: async ({ signal } = {}) => {
       signal?.throwIfAborted();
       const trace = infrastructure.commandTraceService;

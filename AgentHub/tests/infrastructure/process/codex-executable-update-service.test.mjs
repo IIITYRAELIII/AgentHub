@@ -28,6 +28,38 @@ async function fixture(context) {
   return path.join(root, "codex-executable-state.json");
 }
 
+test("Codex without a verified local copy installs the exact recommendation and checks before activation", async t => {
+  const stateFile = await fixture(t);
+  const prior = candidate("0.178.0", "vscode");
+  const exact = candidate("0.179.0", "standalone");
+  const requestedExecutable = path.join(path.dirname(stateFile), "removed-extension", "codex.exe");
+  await writeFile(stateFile, JSON.stringify({ schemaVersion: 1, active: prior, lastKnownGood: prior }));
+  let provisioned = false;
+  const canary = [];
+  const make = (overrides = {}) => new CodexExecutableUpdateService({
+    stateFile, platform: "win32", manualUpdates: true, requestedExecutable,
+    canRecoverUnavailableSelection: () => true,
+    discover: async () => ({
+      candidates: provisioned ? [exact] : [], rejected: [], inspectionComplete: true,
+    }),
+    verifyRecorded: async old => {
+      if (old.path !== prior.path) return old;
+      throw Object.assign(new Error("Old extension vanished"), { code: "ENOENT" });
+    },
+    installMissing: async () => { provisioned = true; return exact.version; },
+    runCanary: async entry => { canary.push(entry.version); return { ok: true }; },
+    ...overrides,
+  });
+  await assert.rejects(make({ installMissing: async () => null }).selectForStart(), /No trusted installed/u);
+  assert.equal(provisioned, false);
+  const service = make();
+  assert.equal(await service.selectForStart(), exact.path);
+  assert.equal(service.diagnostics().manualOverride.path, requestedExecutable);
+  assert.deepEqual(canary, [exact.version]);
+  await service.markStartupSuccess();
+  assert.equal(service.diagnostics().active.version, exact.version);
+});
+
 function service(stateFile, {
   candidates,
   checkDirectPackage,

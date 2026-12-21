@@ -40,6 +40,8 @@ import { createProviderProcessComposition } from "./provider-process-composition
 import { createProviderSnapshotComposition } from "./provider-snapshot-composition.mjs";
 import { createProviderStartupComposition } from "./provider-startup-composition.mjs";
 import { createStorageRetentionComposition } from "./storage-retention-composition.mjs";
+import { hasSavedClaudeLogin } from "../infrastructure/process/provider-saved-login.mjs";
+import { recommendedProviderCli } from "../runtime/recommended-provider-cli-versions.mjs";
 
 export function resumePostTurnWork({
   maintenance,
@@ -607,6 +609,7 @@ export async function createProviderApplicationComposition({
     profileDirectory: path.join(config.dataDir, "opencode"),
     credential: () => process.env.AGENT_HUB_OPENCODE_API_KEY,
     hostIntegrations: readOpenCodeHostIntegrations,
+    recoverMissing: () => providerExecutableUpdates.updateRecommended("opencode", recommendedProviderCli.opencode, { missingOnly: true }),
   });
   const openCodeTerminalProgress = new WeakMap();
   const openCodeWorktreeRecovery = openCodeServer && createOpenCodeWorktreeRecovery({
@@ -731,7 +734,12 @@ export async function createProviderApplicationComposition({
     readCodexThread: api.readCodexThread,
     applyCodexObservedSnapshot: api.applyCodexObservedSnapshot,
     applyCodexActiveSnapshot: api.applyCodexActiveSnapshot,
-    startClaudeTurn: api.startClaudeTurn,
+    startClaudeTurn: async (...args) => {
+      if (claudeUpdates) {
+        await providerExecutableUpdates.updateRecommended("claude", recommendedProviderCli.claude, { missingOnly: true });
+      }
+      return api.startClaudeTurn(...args);
+    },
     steerClaudeTurn: api.steerClaudeTurn,
     claudeTaskSnapshots: providerSnapshots.claudeTaskSnapshots,
     claudeRuntimeOwner,
@@ -797,12 +805,23 @@ export async function createProviderApplicationComposition({
   const providerExecutableUpdates = createProviderExecutableUpdateComposition({
     isReady: () => agentHubRuntimeHealth.snapshot().ready,
     isStopping: () => hostState.stopping,
+    canApplyRecommendations: () => !installerAdmissionClosed(installerCutoverOperation(maintenanceOperations, config.dataDir)),
     activeRuns: () => runtimeData.taskRuns.values().filter(taskRunIsActive),
     owners: {
-      codex: Object.fromEntries(["supported", "status", "check", "prepare", "apply"].map(method =>
+      codex: Object.fromEntries(["supported", "status", "check", "prepare", "apply",
+        "recommendedStatus", "hasSavedLogin", "exactRelease"].map(method =>
         [method, (...args) => ports.codexLifecycle.api.operateExecutableUpdate(method, ...args)])),
       claude: claudeUpdates && {
-        status: () => claudeUpdates.manualStatus(providerProcess.resolveClaudeInvocation()),
+        supported: () => claudeUpdates.supportsManualUpdates,
+        status: () => claudeUpdates.supportsManualUpdates ? claudeUpdates.manualStatus(providerProcess.resolveClaudeInvocation()) : {},
+        recommendedStatus: ({ signal, missingOnly }) => claudeUpdates.recommendedStatus(
+          providerProcess.resolveClaudeInvocation(), signal, { missingOnly }),
+        hasSavedLogin: () => hasSavedClaudeLogin(),
+        exactRelease: claudeUpdates.exactRelease,
+        restoreLocal: options => claudeUpdates.restoreLocal({ ...options, installed: providerProcess.resolveClaudeInvocation() }),
+        recoverMissing: (release, options) => claudeUpdates.recoverMissing(release, {
+          ...options, installed: providerProcess.resolveClaudeInvocation(),
+        }),
         check: ({ signal }) => claudeUpdates.checkManual(providerProcess.resolveClaudeInvocation(), signal),
         prepare: (release, options) => claudeUpdates.prepareManual(release, {
           ...options, installed: providerProcess.resolveClaudeInvocation(),

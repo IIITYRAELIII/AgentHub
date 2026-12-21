@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -72,4 +72,12 @@ test("Claude manual installation checks metadata, retains two verified versions 
   assert.equal(await reopened.applyManual(backup, { ...options, isIdle: () => true }), true);
   assert.equal(reopened.invocation().version, "2.1.3");
   assert.equal(downloads.length, count);
+
+  probeFailure = false;
+  const missing = reopened.invocation();
+  await unlink(missing.command);
+  const exact = await reopened.exactRelease("2.1.3", { signal: options.signal });
+  await reopened.recoverMissing(exact, { installed: missing, signal: options.signal });
+  assert.equal(await readFile(reopened.invocation().command, "utf8"), "Claude 2.1.3");
+  assert.equal(downloads.at(-1), "2.1.3");
 });

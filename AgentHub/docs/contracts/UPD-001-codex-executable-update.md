@@ -132,8 +132,8 @@ availability. See ADR-0138.
   the entire vendor package, including files outside `bin`. Hub never mixes
   files across packages or rewrites an active package. A pre-spawn disappearance uses the
   same single retry decision; no tool/turn/command effect is replayed.
-- The owner checks official release metadata in Accounts. Only a separate
-  Install action labeled with the offered version stages the exact checked
+- The owner checks official release metadata in Accounts. A separate
+  Install action labeled with the offered version stages the exact manually checked
   release. A Restore action labeled with the available backup version selects
   the latest verified backup. Selection and previous-version receipts retain two
   backups per provider. The existing lifecycle admits the switch only when runs
@@ -141,7 +141,8 @@ availability. See ADR-0138.
   existing Thread. Successful Codex activation refreshes the model catalog
   through its existing owner. Stopping Hub or changing the active identity
   fences stale catalog results. Rollback and deferral do not refresh the catalog.
-  No provider update is scheduled at startup or on a periodic timer.
+  No periodic update runs. The installed release's recommendations and
+  recovery of an absent CLI are the automatic triggers described below.
 - A healthy transport is never replaced while a Codex run is active or requires
   recovery. A definitively unavailable recorded bundle with no running provider
   child may be replaced through the same verified owner while saved run lanes
@@ -161,6 +162,34 @@ availability. See ADR-0138.
   identity is not retried until its bytes change.
 - Rollback is bounded to one last-known-good attempt per failed activation; a
   rollback loop cannot keep the Hub startup pending indefinitely.
+
+## Confirmed release recommendations (ADR-HUB-770)
+
+The installed application ships one versioned list of exact recommendations
+for Codex, Claude Code and OpenCode. The release uses version-addressed
+official package metadata and each executable owner's existing archive,
+publisher, compatibility, and activation checks. The list does not consult
+vendor channels to choose versions. The manual Accounts actions still consult
+their existing channels.
+
+An updated Windows x64 Hub reconciles its list in the installed app after
+startup. Installed automatic upgrades require a saved provider login and
+apply only to an absent or older CLI; equal and newer versions stay in place.
+The same admission, activation and rollback owners are used as for manual
+updates. Each provider is independent: failures remain retryable when that
+Hub release is next started; successful and intentionally skipped decisions
+survive restart. Reconciliation does not reapply a completed upgrade after
+the user chooses a backup. A clean installation has no prior-release
+reconciliation.
+
+On first use, a missing CLI can use a verified installed copy or, with saved
+login evidence, install the exact recommendation without waiting for a Hub
+upgrade. A working manual path and the Codex version pin keep their existing
+priority and the configuration is preserved. A definite absence differs from
+an unverified executable, an unreadable directory or a timeout. A provider
+which cannot prove saved login without its CLI does not authorize a download.
+Provider auth and profile files stay with their owners; diagnostics and the
+release receipt contain no credentials. See [ADR-HUB-770](../decisions/ADR-HUB-770-recommended-provider-cli.md).
 
 ## Diagnostics
 
@@ -186,7 +215,11 @@ the missing path, selection failure and the setting to correct.
 A main executable signature refusal reports a bounded Authenticode status.
 Historical member-signature diagnostics in durable state and prior installer
 receipts remain readable. The autonomous Windows installer checks the recorded
-identity before stopping the old runtime. If its main executable is missing, the original installer receipt records a pre-stop refusal. Incomplete enumeration,
+identity before stopping the old runtime. If its main executable is missing,
+the original installer receipt records a pre-stop refusal unless the incoming
+runtime supports exact missing-copy recovery and the unpinned owner has saved
+Codex login. That exception is reported as unchecked; it does not claim that
+the replacement is available. Incomplete enumeration,
 signature timeouts and unavailable inspection do not establish absence. A positive preflight is availability evidence only; normal
 startup still verifies custody, canary requirements and Ready, with existing
 rollback. The preflight neither runs a compatibility canary nor updates

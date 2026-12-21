@@ -120,9 +120,13 @@ export async function verifyManagedOpenCodeUpdate(configDirectory, release, veri
   }
 }
 
-export async function readManagedOpenCodeRelease(minimumVersion, { request = fetch, signal } = {}) {
+export async function readManagedOpenCodeRelease(minimumVersion, { request = fetch, signal, version: exactVersion } = {}) {
+  if (exactVersion !== undefined && !/^2\.\d+\.\d+$/u.test(exactVersion)) {
+    throw new Error("Invalid recommended OpenCode version");
+  }
   const lookup = AbortSignal.timeout(20_000);
-  const response = await request("https://api.github.com/repos/anomalyco/opencode/releases/latest", {
+  const endpoint = exactVersion ? `tags/v${exactVersion}` : "latest";
+  const response = await request(`https://api.github.com/repos/anomalyco/opencode/releases/${endpoint}`, {
     signal: signal ? AbortSignal.any([lookup, signal]) : lookup, redirect: "error",
   });
   if (!response.ok) {
@@ -131,7 +135,11 @@ export async function readManagedOpenCodeRelease(minimumVersion, { request = fet
   }
   const metadata = await response.json();
   const version = /^v(2\.\d+\.\d+)$/u.exec(metadata?.tag_name)?.[1];
-  if (!version || metadata.prerelease || metadata.draft || compareCodexVersions(version, minimumVersion) <= 0) return null;
+  if (exactVersion && (version !== exactVersion || metadata.prerelease || metadata.draft)) {
+    throw new Error("Unexpected exact OpenCode release");
+  }
+  if (!version || metadata.prerelease || metadata.draft
+    || (!exactVersion && compareCodexVersions(version, minimumVersion) <= 0)) return null;
   const asset = metadata.assets?.find(entry => entry.name === "opencode-windows-x64.zip");
   const archiveSha256 = /^sha256:([a-f0-9]{64})$/u.exec(asset?.digest)?.[1];
   if (!archiveSha256 || !Number.isSafeInteger(asset?.size) || asset.size <= 0 || asset.size > 256 * 1024 * 1024) {
