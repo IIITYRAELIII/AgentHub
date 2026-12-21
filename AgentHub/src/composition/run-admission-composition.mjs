@@ -268,6 +268,7 @@ export function createRunAdmissionComposition({
       ...(streamMessageDelivery(item) ? item.deliveryTarget : {}),
       steerTargetRunId: item.steerTargetRunId,
       steerTargetTurnId: item.steerTargetTurnId,
+      ...(item.manualOpenCodeSteer ? { manualOpenCodeSteer: true } : {}),
       ...(item.messageOrigin ? { messageOrigin: item.messageOrigin } : {}),
     };
     return openCodeWorktreeRecovery?.resolveTarget(target) ?? target;
@@ -364,7 +365,8 @@ export function createRunAdmissionComposition({
     },
     findSteered: async (item) => {
       const settled = settledDeferredInput(item);
-      if (settled) return settled;
+      if (settled && (!item.manualOpenCodeSteer || settled.cancelled
+        || (settled.steered && settled.turnId === item.steerTargetTurnId))) return settled;
       if ((!item.dispatchingAt && item.lastErrorCode !== "ERR_PROVIDER_STEER_UNCONFIRMED")
         || !item.clientUserMessageId) return null;
       const exactTurn = await agentProviders.call(
@@ -377,15 +379,16 @@ export function createRunAdmissionComposition({
         return null;
       });
       const turnId = String(exactTurn?.id ?? exactTurn?.turnId ?? "").trim();
-      if (!turnId) return null;
+      if (!turnId || (item.steerTargetTurnId && item.steerTargetTurnId !== turnId)) return null;
       const run = runCoordinator.activeRun(deferredTarget(item));
       return {
         accepted: true,
         steered: true,
-        runId: run?.id ?? null,
+        runId: item.steerTargetRunId ?? run?.id ?? null,
         threadId: deferredTarget(item).threadId,
         turnId,
         clientUserMessageId: item.clientUserMessageId,
+        ...(exactTurn.nativeMessageId ? { nativeMessageId: exactTurn.nativeMessageId } : {}),
       };
     },
     isSteerDispatchBlocked: (item) => {

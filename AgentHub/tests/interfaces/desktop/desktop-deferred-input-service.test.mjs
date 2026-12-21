@@ -12,6 +12,7 @@ import { DesktopDeferredInputService } from "../../../src/interfaces/desktop/des
 import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
+import { restoreDeferredInput } from "../../../src/domain/deferred-input.mjs";
 import { DeferredComposerTransferRegistry } from "../../../src/application/deferred-composer-transfer-registry.mjs";
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
 import { createInterstreamMessage } from "../../../src/domain/interstream-message.mjs";
@@ -566,6 +567,77 @@ test("an existing queued release event steers under its original IDs and an acce
   await assert.rejects(service.handle({ id: original.id, action: "steer" }), /уже отправляется/u);
   assert.equal(calls.length, 1);
   assert.equal(queuedInputs.get(original.id), item);
+});
+
+test("manual OpenCode steer responds before dispatch and reconciles late delivery after restart", async () => {
+  const item = { id: "queued-steer", clientUserMessageId: "original-client-id", provider: "opencode",
+    threadId: "ses_original", conflictKind: "message-intake", input: "clarification" };
+  const pendingInputs = new Map();
+  const queuedInputs = new Map([[item.id, item]]);
+  const posts = [];
+  const scheduled = [];
+  const nativeMessageId = "msg_late_native";
+  const failure = Object.assign(new Error("OpenCode timed out"), { deliveryOutcome: "unknown", nativeMessageId });
+  let now = Date.parse("2026-12-21T09:42:21.862Z");
+  let reservation;
+  const service = createService(item, {
+    pendingInputs, queuedInputs, scheduleQueued: (entry, delay) => scheduled.push([entry.id, delay]),
+    runForTask: () => ({ id: "original-run", turnId: "msg_original", threadId: item.threadId, provider: item.provider }),
+    reserveSteer: async item => { reservation = structuredClone(item); return true; },
+    steerActiveInput: async ({ target }) => {
+      posts.push([target.steerTargetRunId, target.steerTargetTurnId]);
+      throw failure;
+    },
+  });
+  const action = { id: item.id, action: "steer", clientUserMessageId: item.clientUserMessageId };
+  assert.equal((await service.handle(action)).steerPending, true);
+  assert.equal((await service.handle(action)).steerPending, true);
+  assert.deepEqual(posts, []);
+  assert.equal(reservation.steerTargetTurnId, "msg_original");
+  assert.equal(restoreDeferredInput(reservation).destination, "queued");
+  assert.equal(scheduled.length, 1);
+  let checkpoint;
+  const wake = () => ({});
+  const first = new DeferredInputController({
+    pendingInputs, queuedInputs, now: () => now, setTimeoutImpl: wake, clearTimeoutImpl() {},
+    persist: async () => {},
+    persistDispatch: async item => { checkpoint = structuredClone(item); },
+    steer: async item => {
+      posts.push([item.steerTargetRunId, item.steerTargetTurnId, item.clientUserMessageId]);
+      now += 10_000;
+      throw failure;
+    },
+    start: async () => assert.fail("Unknown steer was replayed as a new turn"),
+  });
+  await first.process(item.id);
+  assert.deepEqual(posts, [["original-run", "msg_original", item.clientUserMessageId]]);
+  assert.equal(pendingInputs.size, 0);
+  assert.equal(queuedInputs.get(item.id), item);
+  assert.equal(item.waitReason, "provider-steer-unconfirmed");
+  assert.equal(item.nativeSteerMessageId, nativeMessageId);
+  const restored = restoreDeferredInput(checkpoint);
+  assert.equal(restored.destination, "queued");
+  const restoredQueue = new Map([[item.id, restored.item]]);
+  const confirmations = [];
+  const restarted = new DeferredInputController({
+    pendingInputs: new Map(), queuedInputs: restoredQueue, now: () => now,
+    setTimeoutImpl: wake, clearTimeoutImpl() {}, persist: async () => {}, updateMessage: async () => {},
+    findSteered: async candidate => {
+      assert.equal(candidate.steerTargetTurnId, "msg_original");
+      return now < Date.parse("2026-12-21T09:42:35.084Z") ? null
+        : { steered: true, turnId: "msg_original", runId: "original-run", nativeMessageId };
+    },
+    onStateChange: (_item, state, receipt) => { if (state === "steered") confirmations.push(receipt); },
+    steer: async () => assert.fail("Unknown steer was retried after restart"),
+    start: async () => assert.fail("Unknown steer was replayed after restart"),
+  });
+  await restarted.process(item.id);
+  assert.equal(confirmations.length, 0);
+  now += 3_222;
+  await restarted.process(item.id);
+  await restarted.process(item.id);
+  assert.equal(restoredQueue.size, 0);
+  assert.deepEqual(confirmations.map(receipt => [receipt.turnId, receipt.nativeMessageId]), [["msg_original", nativeMessageId]]);
 });
 
 test("manual steer checkpoints the exact ledger row before the provider and saves the outcome once", async (t) => {

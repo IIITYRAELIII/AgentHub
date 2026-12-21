@@ -7350,7 +7350,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
     result = await control("deferred-input", { id, action: "steer",
       clientTraceId,
       ...(clientUserMessageId ? { clientUserMessageId } : {}) });
-    if (result?.accepted !== true || result.steered !== true
+    if (result?.accepted !== true || (result.steered !== true && result.steerPending !== true)
       || (result.id != null && result.id !== id)
       || (clientUserMessageId && result.clientUserMessageId !== clientUserMessageId)
       || (deferred?.threadId && result.threadId !== deferred.threadId)) {
@@ -7363,6 +7363,10 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
       patchOutgoing(deferredTaskId, clientUserMessageId, deliveryPatch("queued"));
     }
     throw error;
+  }
+  if (result.steerPending === true && result.steered !== true) {
+    agentHub.toast(result.message);
+    return result;
   }
   // A confirmed move retires this queue address even if snapshot readback fails.
   acknowledgedQueueRemovals.add(id);

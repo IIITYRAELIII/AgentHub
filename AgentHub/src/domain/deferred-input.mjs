@@ -151,14 +151,29 @@ export function restoreDeferredInput(item, {
     || !temporaryFiles.every((file) => persistentFile(file))
     ? item
     : { ...item, persistentFiles: true };
-  // An interrupted manual steer has an unknown external outcome. Keep the
-  // durable input for an explicit retry, but never restore a transient UI
-  // "sending" state after the process that owned it has gone away.
   const {
     manualAction: _manualAction,
     composerTransfer: interruptedComposerTransfer,
     ...restoredItem
   } = candidate;
+  if (candidate.provider === "opencode" && candidate.manualAction === "steer") {
+    // The reservation was saved before the POST. A crash is not a refusal.
+    restoredItem.manualOpenCodeSteer = true;
+    restoredItem.conflictKind = "message-steer";
+    if (restoredItem.steerTargetTurnId && restoredItem.clientUserMessageId
+      && (restoredItem.dispatchingAt || restoredItem.waitReason === "provider-steer-scheduled")) {
+      return { destination: "queued", item: restoredItem };
+    }
+    // Older reservations only remembered the Stream. Do not guess a turn.
+    restoredItem.waitReason = "provider-steer-unconfirmed";
+    return { destination: "pending", item: restoredItem };
+  }
+  if (restoredItem.manualOpenCodeSteer && restoredItem.steerTargetTurnId && restoredItem.clientUserMessageId) {
+    if (restoredItem.dispatchingAt && restoredItem.waitReason !== "provider-steer-inbox") {
+      restoredItem.waitReason = "provider-steer-unconfirmed";
+    }
+    return { destination: "queued", item: restoredItem };
+  }
   if (interruptedComposerTransfer && interruptedComposerTransfer.paused !== true) {
     delete restoredItem.paused;
   }

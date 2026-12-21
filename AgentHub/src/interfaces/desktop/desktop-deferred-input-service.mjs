@@ -60,7 +60,8 @@ export class DesktopDeferredInputService {
         commandId: trace.commandId, transport: trace.transport, stage: `deferred-${phase}`,
         metadata: { action: "deferred-input", subaction: TRACED_ACTIONS.has(action) ? action : "unknown",
           ...(trace.wireRequestId ? { wireRequestId: trace.wireRequestId } : {}),
-          ...(action.startsWith("composer-") && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(targetClientUserMessageId)
+          ...((action === "steer" || action.startsWith("composer-"))
+            && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(targetClientUserMessageId)
             ? { targetClientUserMessageId } : {}) },
       }, operation)
       : (_phase, operation) => operation();
@@ -102,6 +103,13 @@ export class DesktopDeferredInputService {
       const completed = action === "steer" ? d.findReceiptByResultId(id)?.result : null;
       if (completed?.steered === true) return completed;
       throw new Error("Сохранённое сообщение уже обработано");
+    }
+    if (item.manualOpenCodeSteer) {
+      if (action === "steer") {
+        if (d.pendingInputs.has(id) && item.steerTargetTurnId) d.scheduleQueued(item, 0);
+        return this.#unconfirmedSteer(item);
+      }
+      throw new Error("OpenCode ещё не подтвердил доставку уточнения.");
     }
     if (action.startsWith("composer-") && TRACED_ACTIONS.has(action)) {
       await measure("composer-ownership", () => d.persistCancellation?.(item, {
@@ -190,42 +198,67 @@ export class DesktopDeferredInputService {
       }
       const destination = d.queuedInputs.has(id) ? "queued" : "pending";
       const previous = this.#itemState(item);
+      const target = this.#binding(item);
+      if (item.provider === "opencode") {
+        const run = d.runForTask(target);
+        if (run?.threadId !== item.threadId || run?.provider !== item.provider || !run?.id || !run?.turnId
+          || !item.clientUserMessageId) {
+          throw new Error("Исходный ход OpenCode больше недоступен для уточнения.");
+        }
+        item.manualOpenCodeSteer = true;
+        item.steerTargetRunId = run.id;
+        item.steerTargetTurnId = run.turnId;
+        item.conflictKind = "message-steer";
+        item.waitReason = "provider-steer-scheduled";
+        delete item.paused;
+        delete item.manualPaused;
+        delete item.lastError;
+        delete item.lastErrorCode;
+      }
       const wasScheduled = d.cancelSchedule(id);
       d.pendingInputs.delete(id);
       d.queuedInputs.delete(id);
       item.manualAction = "steer";
-      d.pendingInputs.set(id, item);
+      (item.manualOpenCodeSteer ? d.queuedInputs : d.pendingInputs).set(id, item);
       try {
         const owned = await measure("steer-reservation", () => d.reserveSteer?.(item));
         if (owned !== true) await save();
       } catch (error) {
         d.pendingInputs.delete(id);
+        d.queuedInputs.delete(id);
         this.#restoreItemState(item, previous);
         (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
         if (wasScheduled) d.scheduleQueued(item, 0);
         throw error;
       }
+      if (item.manualOpenCodeSteer) {
+        delete item.manualAction;
+        d.updateReceipt(item, "queued");
+        d.scheduleQueued(item, 0);
+        return this.#unconfirmedSteer(item);
+      }
+      let result;
       try {
-        const result = await measure("provider-steer", () => d.steerActiveInput({
+        result = await measure("provider-steer", () => d.steerActiveInput({
           input: item.input,
-          target: this.#binding(item),
+          target,
           clientUserMessageId: item.clientUserMessageId,
         }));
-        d.pendingInputs.delete(id);
-        delete item.manualAction;
-        d.updateReceipt(item, "steered", result);
-        await save();
-        await measure("presentation", () => d.updateMessage(item, "⚠️ Сообщение добавлено в текущий ход."));
-        d.scheduleNext(item);
-        return { accepted: true, ...result };
       } catch (error) {
         d.pendingInputs.delete(id);
-        delete item.manualAction;
+        this.#restoreItemState(item, previous);
         (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
         await save();
         if (destination === "queued") d.scheduleQueued(item, 500);
         throw error;
       }
+      d.pendingInputs.delete(id);
+      delete item.manualAction;
+      d.updateReceipt(item, "steered", result);
+      await save();
+      await measure("presentation", () => d.updateMessage(item, "⚠️ Сообщение добавлено в текущий ход."));
+      d.scheduleNext(item);
+      return { accepted: true, ...result };
     }
     if (action === "cancel") {
       if (item.dispatchingAt || d.isProcessing(id)) {
@@ -267,6 +300,7 @@ export class DesktopDeferredInputService {
       d.pendingInputs.delete(id);
       if (action === "queue" && item.conflictKind === "message-steer") {
         item.conflictKind = "message-intake";
+        delete item.steerRequiresDecision;
       }
       delete item.paused;
       delete item.manualPaused;
@@ -569,6 +603,13 @@ export class DesktopDeferredInputService {
       provider: item.provider, projectRoot: item.projectRoot,
       threadId: item.threadId, taskTitle: item.taskTitle,
     };
+  }
+
+  #unconfirmedSteer(item) {
+    return { accepted: true, steerPending: true, id: item.id, clientUserMessageId: item.clientUserMessageId,
+      threadId: item.threadId, turnId: item.steerTargetTurnId, runId: item.steerTargetRunId,
+      message: item.waitReason === "provider-steer-scheduled" ? "Hub сохранил уточнение для текущего хода."
+        : "OpenCode ещё не подтвердил доставку уточнения." };
   }
 
   #bindingKey(item) {

@@ -708,10 +708,11 @@ export class RunCoordinator {
       );
     } catch (error) {
       if (!activeTurnNotSteerable(error)) throw error;
-      throw new Error("Текущий ход уже нельзя изменить; сообщение осталось в очереди", {
+      throw Object.assign(new Error("Текущий ход уже нельзя изменить; сообщение осталось в очереди", {
         cause: error,
-      });
+      }), { deliveryOutcome: error.deliveryOutcome });
     }
+    if (result?.steerPending === true) return result;
     if (existingRun) {
       const messageOrigin = normalizeInterstreamOrigin(target?.messageOrigin);
       const userMessages = Array.isArray(existingRun.userMessages)
@@ -764,6 +765,7 @@ export class RunCoordinator {
       runId: existingRun?.id ?? null,
       threadId: target.threadId,
       turnId: String(result?.turnId ?? existingRun?.turnId ?? "") || null,
+      ...(result?.nativeMessageId ? { nativeMessageId: result.nativeMessageId } : {}),
       clientUserMessageId,
       message: "Сообщение добавлено в текущий ход.",
     };

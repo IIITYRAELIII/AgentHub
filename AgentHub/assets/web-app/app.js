@@ -11047,7 +11047,7 @@ function renderQueueForTask(taskId, container) {
           "aria-description": "Отменить отложенное сообщение",
         }));
       }
-    } else {
+    } else if (!entry.manualOpenCodeSteer) {
       const steerAvailable = Boolean(task?.running && (
         task.activeSteerAvailable || ["codex", "claude"].includes(task.provider)
       ));
@@ -11132,7 +11132,13 @@ function renderQueueForTask(taskId, container) {
     const content = el("div", { class: "queue-content" }, [
       entry.author ? el("strong", { class: "queue-author", text: entry.author }) : null,
       formattedText,
-      manuallyPaused
+      entry.manualOpenCodeSteer
+        ? el("div", { class: "queue-status", text: entry.waitReason === "provider-steer-inbox"
+          ? "OpenCode принял уточнение в очередь текущего хода."
+          : entry.waitReason === "provider-steer-scheduled"
+            ? "Hub сохранил уточнение для текущего хода."
+            : "Hub проверяет, дошло ли уточнение до текущего хода." })
+        : manuallyPaused
         ? el("div", { class: "queue-status", text: 'Сообщение на паузе. Нажми "Продолжить", чтобы вернуть его в очередь.' })
         : entry.waitReason === "provider-thread-active"
         ? el("div", { class: "queue-status", text: "Сообщение в очереди. Hub проверяет, свободен ли чат." })

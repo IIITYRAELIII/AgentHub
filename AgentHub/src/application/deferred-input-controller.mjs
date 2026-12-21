@@ -67,7 +67,7 @@ function steerTargetsOccupancy(item, occupancy) {
 
 function recoverableStreamMessage(item) {
   return streamMessage(item) && item.lastErrorCode === "ERR_PROVIDER_STEER_NOT_DELIVERED"
-    && !item.dispatchingAt && !intentionallyPaused(item)
+    && !item.steerRequiresDecision && !item.dispatchingAt && !intentionallyPaused(item)
     && ["desktop", "desktop-control", "trusted-device", "telegram"].includes(item.clientSource)
     && !item.messageOrigin;
 }
@@ -326,10 +326,17 @@ export class DeferredInputController {
     this.expireCommands?.();
     let queuedItem = this.queuedInputs.get(id);
     const pendingItem = this.pendingInputs.get(id);
-    const item = queuedItem ?? (autoReleasablePendingConflict(pendingItem) || streamMessage(pendingItem) ? pendingItem : null);
-    if (!item || item.composerTransfer?.token || this.processing.has(id)) return;
+    const item = queuedItem ?? (autoReleasablePendingConflict(pendingItem) || streamMessage(pendingItem)
+      || pendingItem?.manualOpenCodeSteer ? pendingItem : null);
+    if (!item || item.manualAction || item.composerTransfer?.token || this.processing.has(id)) return;
     this.processing.add(id);
     try {
+      if (item.manualOpenCodeSteer) {
+        if (item.steerTargetTurnId) await this.processSteer(item, {
+          reconcileOnly: !queuedItem || item.waitReason !== "provider-steer-scheduled",
+        });
+        return;
+      }
       // A live rotation can commit before its queue projection is saved.
       // Reconcile before touching dispatch markers or choosing a lane.
       const recoveredTarget = queuedItem && !intentionallyPaused(item) && !item.dispatchingAt
@@ -721,22 +728,30 @@ export class DeferredInputController {
     }
   }
 
-  async processSteer(item, { readbackChecked = false } = {}) {
+  async processSteer(item, { readbackChecked = false, reconcileOnly = false } = {}) {
     const id = item.id;
-    if (item.dispatchingAt) {
+    if (item.dispatchingAt || reconcileOnly) {
       const recovered = readbackChecked ? null : await this.findSteered(item);
+      if (recovered?.cancelled) {
+        this.queuedInputs.delete(id);
+        this.pendingInputs.delete(id);
+        await this.persist();
+        this.scheduleNextForTask(item);
+        return;
+      }
       if (recovered) {
         await this.finishSteer(item, recovered);
         return;
       }
+      if (!item.dispatchingAt) return;
       const reconciliationStartedAt = Date.parse(String(
         item.providerReconciliationStartedAt ?? item.dispatchingAt ?? "",
       ));
       const reconciliationAgeMs = Number.isFinite(reconciliationStartedAt)
         ? this.now() - reconciliationStartedAt
         : 0;
-      if (reconciliationAgeMs < this.providerReconciliationMaxAgeMs) {
-        item.waitReason = "provider-steer-unconfirmed";
+      if (item.manualOpenCodeSteer || reconciliationAgeMs < this.providerReconciliationMaxAgeMs) {
+        if (item.waitReason !== "provider-steer-inbox") item.waitReason = "provider-steer-unconfirmed";
         item.providerReconciliationStartedAt ||= item.dispatchingAt;
         item.providerReconciliationChecks = Number(item.providerReconciliationChecks ?? 0) + 1;
         this.onStateChange(item, "reconciling");
@@ -780,7 +795,8 @@ export class DeferredInputController {
       commandId: String(item.clientUserMessageId ?? ""),
       stage: "dispatch",
       transport: String(item.clientSource ?? "desktop-control").trim().toLowerCase() || "desktop-control",
-      metadata: { itemId: item.id, operation: "steer" },
+      metadata: { itemId: item.id, operation: "steer",
+        ...(item.manualOpenCodeSteer ? { runId: item.steerTargetRunId, turnId: item.steerTargetTurnId } : {}) },
     });
     try {
       const steered = await this.steer(item);
@@ -804,8 +820,16 @@ export class DeferredInputController {
           queueDepth: this.queuedInputs.size,
           metadata: { errorCode: "ERR_PROVIDER_STEER_NOT_DELIVERED" },
         });
-        if (streamMessage(item)) await this.queueStreamMessage(item, { rejected: true });
+        if (streamMessage(item) && !item.manualOpenCodeSteer) await this.queueStreamMessage(item, { rejected: true });
         else await this.requireSteerDecision(item);
+        return;
+      }
+      if (steered.steerPending === true) {
+        dispatchSpan?.finish({
+          outcome: steered.providerInboxAccepted ? "queued" : "unknown", queueDepth: this.queuedInputs.size,
+          metadata: { nativeMessageId: steered.nativeMessageId },
+        });
+        await this.reconcileSteer(item, steered);
         return;
       }
       dispatchSpan?.finish({
@@ -821,7 +845,7 @@ export class DeferredInputController {
           queueDepth: this.queuedInputs.size,
           metadata: { errorCode: PROVIDER_STEER_UNSUPPORTED_ERROR_CODE },
         });
-        if (streamMessage(item)) {
+        if (streamMessage(item) && !item.manualOpenCodeSteer) {
           await this.queueStreamMessage(item, { unsupportedProvider: item.deliveryTarget?.provider ?? item.provider });
         } else {
           await this.requireSteerDecision(item, error);
@@ -842,16 +866,24 @@ export class DeferredInputController {
         queueDepth: this.queuedInputs.size,
         metadata: { errorCode: safeDeferredError(error, "ERR_PROVIDER_STEER_UNCONFIRMED").code },
       });
-      const detail = safeDeferredError(error, "ERR_PROVIDER_STEER_UNCONFIRMED");
+      await this.reconcileSteer(item, error);
+    }
+  }
+
+  async reconcileSteer(item, evidence) {
+    const detail = safeDeferredError(evidence, "ERR_PROVIDER_STEER_UNCONFIRMED");
+    item.waitReason = evidence.providerInboxAccepted || item.waitReason === "provider-steer-inbox"
+      ? "provider-steer-inbox" : "provider-steer-unconfirmed";
+    if (item.waitReason === "provider-steer-unconfirmed") {
       item.lastErrorCode = detail.code;
       item.lastError = detail.message;
-      item.waitReason = "provider-steer-unconfirmed";
-      item.providerReconciliationStartedAt = item.dispatchingAt;
-      item.providerReconciliationChecks = 0;
-      this.onStateChange(item, "reconciling", detail);
-      await this.persist();
-      this.schedule(item, this.retryDelayMs);
     }
+    if (evidence.nativeMessageId) item.nativeSteerMessageId = evidence.nativeMessageId;
+    item.providerReconciliationStartedAt ||= item.dispatchingAt;
+    item.providerReconciliationChecks ??= 0;
+    this.onStateChange(item, "reconciling", detail);
+    await this.persist();
+    this.schedule(item, this.retryDelayMs);
   }
 
   async queueStreamMessage(item, { rejected = false, unsupportedProvider = null } = {}) {
@@ -889,7 +921,10 @@ export class DeferredInputController {
   async requireSteerDecision(item, error = { code: "ERR_PROVIDER_STEER_NOT_DELIVERED" }) {
     const detail = safeDeferredError(error);
     const previous = Object.getOwnPropertyDescriptors(item);
+    if (item.manualOpenCodeSteer) item.steerRequiresDecision = true;
     delete item.dispatchingAt;
+    delete item.manualOpenCodeSteer;
+    delete item.nativeSteerMessageId;
     delete item.waitReason;
     delete item.blockedChecks;
     delete item.recheckRequested;
@@ -921,7 +956,11 @@ export class DeferredInputController {
   }
 
   async finishSteer(item, steered) {
+    const reconcilingManualSteer = item.manualOpenCodeSteer;
+    const previous = reconcilingManualSteer ? Object.getOwnPropertyDescriptors(item) : null;
+    const wasPending = this.pendingInputs.delete(item.id);
     this.queuedInputs.delete(item.id);
+    delete item.manualOpenCodeSteer;
     delete item.dispatchingAt;
     delete item.lastError;
     delete item.lastErrorCode;
@@ -931,7 +970,20 @@ export class DeferredInputController {
     delete item.providerReconciliationStartedAt;
     delete item.providerReconciliationChecks;
     this.onStateChange(item, "steered", steered);
-    await this.persist();
+    try { await this.persist(); }
+    catch (error) {
+      if (previous) {
+        restoreWaitState(item, previous);
+        (wasPending ? this.pendingInputs : this.queuedInputs).set(item.id, item);
+        this.schedule(item, this.retryDelayMs);
+      }
+      throw error;
+    }
+    if (reconcilingManualSteer) this.commandTrace?.recordBestEffort?.({
+      commandId: item.clientUserMessageId, stage: "deferred-steer-retired",
+      transport: item.clientSource ?? "desktop-control", outcome: "succeeded",
+      metadata: { itemId: item.id, runId: steered.runId, turnId: steered.turnId, nativeMessageId: steered.nativeMessageId },
+    });
     await this.updateMessage(item, `▶️ Уточнение добавлено в текущий ход потока «${item.taskTitle}».`);
     this.scheduleNextForTask(item);
   }

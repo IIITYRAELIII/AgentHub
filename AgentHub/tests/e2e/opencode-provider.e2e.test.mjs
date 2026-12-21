@@ -1011,7 +1011,13 @@ test("OpenCode retains queued input and history after ordinary Close and restart
   skip: !v2Executable || process.platform !== "win32", timeout: 180_000,
 }, (t) => openCodeBrowserFixture(v2Executable, true, t, { closeWorktree: true }));
 
-async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, closeWorktree = false } = {}) {
+test("OpenCode manual steer returns before a held native shell applies it", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 120_000,
+}, t => openCodeBrowserFixture(v2Executable, true, t, { manualSteer: true }));
+
+async function openCodeBrowserFixture(executable, v2, t, {
+  catalogOnly = false, closeWorktree = false, manualSteer = false,
+} = {}) {
   const app = path.resolve(import.meta.dirname, "../..");
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
@@ -1080,6 +1086,16 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
   const terminalAnswer = "Canonical final from OpenCode.\nSecond complete paragraph.";
   const modelRequestedAt = new Map();
   const managedToolOutputs = new Map();
+  const manualRoot = "manual-steer-original-shell";
+  const manualClient = "manual-steer-original-client";
+  const manualText = "Apply the queued clarification";
+  const manualAnswer = "OpenCode applied the clarification";
+  const independentPrompt = "independent-open-code-message";
+  const independentAnswer = "Independent OpenCode response";
+  const shellStarted = path.join(projectRoot, "shell-started");
+  const shellReleased = path.join(projectRoot, "shell-release");
+  const shellFinished = path.join(projectRoot, "shell-finished");
+  let manualModelAt;
   const upstream = createServer((req, res) => {
     void (async () => {
       if (req.method === "GET" && (req.url === "/api.json"
@@ -1153,6 +1169,22 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         return textResponse(res, "compact-summary", "## Objective\n- Retain the fixture context.");
       }
       const id = ++requests;
+      if (manualSteer) {
+        const user = JSON.stringify(input.input.filter(item => item.role === "user"));
+        if (user.includes(independentPrompt)) return textResponse(res, id, independentAnswer);
+        assert.ok(user.includes(manualRoot));
+        if (!input.input.some(item => item.type === "function_call_output")) {
+          const code = "const fs=require('node:fs');fs.writeFileSync('shell-started',String(Date.now()));"
+            + "const tick=setInterval(()=>{if(fs.existsSync('shell-release')){clearInterval(tick);"
+            + "fs.writeFileSync('shell-finished',String(Date.now()));console.log('shell finished');}},25);";
+          return toolResponse(res, id, "shell", { command: `node -e "${code}"`, timeout: 40_000 }, "Holding native shell");
+        }
+        manualModelAt = Date.now();
+        assert.ok(user.includes(manualText), "the next native step received the clarification");
+        assert.ok(user.includes("fixture attachment body"));
+        assert.ok(user.includes("fixture quoted excerpt"));
+        return textResponse(res, id, manualAnswer);
+      }
       if (closeWorktree) {
         const current = JSON.stringify(input.input.findLast(item => item.role === "user"));
         closePrompts.push({ current, context: JSON.stringify(input.input) });
@@ -1257,6 +1289,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       diagnostics: { sentry: { enabled: false, dsn: "" } },
     }));
     const steerProof = path.join(root, "steer-inbox-proof");
+    const manualSteerProof = path.join(root, "manual-steer-proof.jsonl");
     const idleProof = path.join(root, "queue-idle-proof.json");
     const releaseProjection = path.join(root, "release-queue-projection");
     const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
@@ -1389,6 +1422,17 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
               if (queuePrompt) await recordQueuePrompt("accepted", value?.data?.id);
               if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
                 await writeFile(${JSON.stringify(steerProof)}, String(value?.data?.id ?? ""));
+                if (${manualSteer}) {
+                  const id = value?.data?.id;
+                  const receiptAt = Date.now();
+                  const route = endpoint.slice(0, -"/prompt".length);
+                  const { data } = await request(route + "/inbox", { directory: options.directory });
+                  const native = await request(route + "/message/" + id, { directory: options.directory })
+                    .then(result => result.data?.id === id, error => { if (error.status === 404) return false; throw error; });
+                  await appendFile(${JSON.stringify(manualSteerProof)}, JSON.stringify({
+                    id, receiptAt, inInbox: data.some(entry => entry.id === id), inHistory: native,
+                  }) + "\\n");
+                }
               }
               return value;
             };
@@ -1597,6 +1641,85 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     assert.equal(provider, "opencode");
     assert.ok(streamId && threadId);
     const ref = { provider, streamId, threadId };
+    if (manualSteer) {
+      const other = (await control("new-task", { provider, workspaceId })).createdTask;
+      const otherRef = { provider, streamId: other.streamId, threadId: other.threadId };
+      await control("send-message", { ...ref, clientUserMessageId: "manual-steer-original", text: manualRoot });
+      const heldAt = Number(await waitFor(() => readFile(shellStarted, "utf8").catch(() => ""), "native shell started"));
+      const active = await waitFor(async () => {
+        const board = await control("snapshot");
+        return board.tasks.find(task => task.threadId === threadId)?.run;
+      }, "original Hub run");
+      const attachmentRoot = path.join(root, "attachments");
+      await mkdir(attachmentRoot, { recursive: true });
+      const file = path.join(attachmentRoot, createAttachmentStorageName("steer-fixture.txt"));
+      await writeFile(file, "fixture attachment body");
+      const text = `<response-annotations>${JSON.stringify([{ text: "fixture quoted excerpt",
+        annotation: "check this quote" }])}</response-annotations>\n<user-request>${manualText}</user-request>`;
+      const queued = await control("send-message", { ...ref, clientUserMessageId: manualClient, text,
+        attachments: [file], followUpMode: "queue" });
+      assert.equal(queued.queued, true);
+      const tab = id => page.locator(`[data-stream-tab-id="${id}"]:visible`);
+      await tab(streamId).click();
+      const row = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
+      const action = row.getByRole("button", { name: "В текущий ход" });
+      const request = page.waitForRequest(value => value.postDataJSON()?.params?.clientUserMessageId === manualClient
+        && value.postDataJSON()?.params?.action === "steer");
+      const clickedAt = Date.now();
+      await action.click();
+      const wire = await request;
+      const acknowledged = await wire.response();
+      const ackAt = Date.now();
+      assert.equal(acknowledged.ok(), true);
+      const native = await waitFor(async () => {
+        const evidence = await readFile(manualSteerProof, "utf8").catch(() => "");
+        return evidence && JSON.parse(evidence.trim());
+      }, "OpenCode inbox receipt while shell is held");
+      assert.equal(native.inInbox, true);
+      assert.equal(native.inHistory, false);
+      await row.getByText("OpenCode принял уточнение в очередь текущего хода.").waitFor();
+      const inboxPaintAt = Date.now();
+      const repeat = await control("deferred-input", { id: queued.id, action: "steer", clientUserMessageId: manualClient });
+      assert.equal(repeat.steerPending, true);
+      const independentAt = Date.now();
+      await sendAndProve(otherRef, independentPrompt, independentAnswer);
+      await tab(other.streamId).click();
+      await page.getByText(independentAnswer, { exact: true }).first().waitFor();
+      const independentPaintAt = Date.now();
+      await tab(streamId).click();
+      await row.waitFor();
+      const remaining = native.receiptAt + 10_500 - Date.now();
+      if (remaining > 0) await delay(remaining);
+      assert.equal(await readFile(shellFinished, "utf8").catch(() => null), null);
+      const releaseAt = Date.now();
+      await writeFile(shellReleased, "");
+      const terminal = await waitFor(async () => {
+        const history = await control("task-history", { ...ref, limit: 8 });
+        return history.items.find(turn => turn.id === active.turnId && turn.answer === manualAnswer);
+      }, "held original turn completed with its clarification", 20_000);
+      const historyAt = Date.now();
+      await row.waitFor({ state: "detached" });
+      const message = page.locator('[data-role="user"]').filter({ hasText: manualText });
+      await message.waitFor();
+      const paintAt = Date.now();
+      assert.equal(await message.count(), 1);
+      await message.getByText("fixture quoted excerpt", { exact: true }).waitFor();
+      await message.getByText("steer-fixture.txt", { exact: true }).waitFor();
+      const users = terminal.messages.filter(message => message.role === "user");
+      assert.deepEqual(users.map(message => message.clientUserMessageId), ["manual-steer-original", manualClient]);
+      assert.equal(users.at(-1).itemId, native.id);
+      assert.equal((await readFile(manualSteerProof, "utf8")).trim().split("\n").length, 1);
+      assert.equal(requests, 3, "one held shell step, one independent turn, and one continued step");
+      const finishAt = Number(await readFile(shellFinished, "utf8"));
+      assert.ok(ackAt < releaseAt && native.receiptAt < releaseAt && independentPaintAt < releaseAt);
+      assert.ok(finishAt >= releaseAt && manualModelAt >= finishAt && historyAt >= manualModelAt);
+      assert.deepEqual(errors, []);
+      t.diagnostic(JSON.stringify({ wireTraceId: wire.postDataJSON().params.clientTraceId,
+        clientId: manualClient, turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt,
+        inboxAt: native.receiptAt, inboxPaintAt, independentAt, independentPaintAt, releaseAt, finishAt,
+        nextModelAt: manualModelAt, historyAt, paintAt }));
+      return;
+    }
     if (closeWorktree) {
       const settledOperation = async ({ taskOperation }) => waitFor(async () => {
         const { operation } = await control("board-task-read", {
@@ -2521,6 +2644,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     throw owner.failure(error);
   } finally {
     firstDelta.resolve();
+    if (manualSteer) await writeFile(shellReleased, "").catch(() => {});
     await browser?.close();
     if (owner.child?.connected) {
       owner.child.send("shutdown");

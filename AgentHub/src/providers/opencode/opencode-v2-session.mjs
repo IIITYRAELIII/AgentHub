@@ -62,13 +62,13 @@ export async function readOpenCodeV2Turn(request, route, directory, original, si
     cursor = next;
   }
   const steps = [];
-  const steers = new Set();
+  const steers = new Map();
   const stepSteerCounts = new Map();
   let terminal;
   for (const message of messages.reverse()) {
     if (message.type === "user") {
       if (message.metadata?.agentHubTurnId !== original) break;
-      steers.add(message.id);
+      steers.set(message.id, message);
     }
     if (message.type === "assistant") {
       steps.push(message);
