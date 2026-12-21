@@ -1689,12 +1689,30 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       await tab(streamId).click();
       const row = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
       const action = row.getByRole("button", { name: "В текущий ход" });
+      await action.waitFor();
+      const attempts = [];
+      const observeControl = request => {
+        if (request.method() !== "POST" || new URL(request.url()).pathname !== "/api/control") return;
+        const payload = request.postDataJSON();
+        const { action, id, clientUserMessageId } = payload?.params ?? {};
+        if (payload?.action === "deferred-input" || action === "steer") {
+          attempts.push({ action, id, clientUserMessageId });
+        }
+      };
+      page.on("request", observeControl);
       const clickedAt = Date.now();
       const [wire] = await Promise.all([
         page.waitForRequest(value => value.method() === "POST" && new URL(value.url()).pathname === "/api/control"
           && value.postDataJSON()?.params?.id === queued.id && value.postDataJSON()?.params?.action === "steer"),
-        action.click(),
-      ]);
+        action.click({ timeout: 8_000 }),
+      ]).catch(async error => {
+        const { tasks, deferredInputs } = await control("snapshot");
+        const run = tasks.find(task => task.threadId === threadId)?.run;
+        const input = deferredInputs.find(item => item.id === queued.id);
+        t.diagnostic(JSON.stringify({ attempts, clickedAt, turnId: run?.turnId, waitReason: input?.waitReason,
+          state: input?.state, finished: Boolean(await readFile(shellFinished, "utf8").catch(() => null)) }));
+        throw error;
+      }).finally(() => page.off("request", observeControl));
       const acknowledged = await wire.response();
       const ackAt = Date.now();
       const payload = await acknowledged.json();
