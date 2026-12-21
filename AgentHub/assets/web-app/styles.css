@@ -7743,7 +7743,8 @@ html[data-surface="mobile"]
   padding: 0.35rem 1rem;
 }
 
-.msg[data-search-match] {
+.msg[data-search-match],
+.msg-transcript-entry[data-search-match] {
   box-shadow: 0 0 0 2px var(--accent), var(--accent-glow);
 }
 

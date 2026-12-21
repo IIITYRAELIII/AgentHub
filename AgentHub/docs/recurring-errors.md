@@ -286,6 +286,9 @@ final and a browser frame with working cards are separate observations.
   original message, including one outside the loaded or rendered window,
   without creating an extra source card. Test a neighboring item with the
   same text, a wrong hash, pagination, a Stream switch and SQLite reopen.
+  In a retained interrupted-turn card, the inner keyed message owns its
+  disclosed reasoning. Quoting that reasoning must fetch the original native
+  group once and produce a composer quote after exact source verification.
 - **Loaded annotation above the rendered tail.** An addressed final can
   render before its earlier user annotation while the snapshot is deferred.
   Its response citation already has the exact user message key. Reuse the

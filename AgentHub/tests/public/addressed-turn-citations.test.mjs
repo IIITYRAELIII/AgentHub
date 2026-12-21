@@ -353,24 +353,32 @@ test("interrupted history keeps the full ordered transcript on a direct link and
   const { provider, threadId, streamId } = catalog.tasks[0];
   const turnId = "interrupted-exact-turn";
   // IDs and timings deliberately disagree with the saved sequence.
+  const quote = "Цитата 1";
   const messages = [
     { role: "user", itemId: "root", clientUserMessageId: "original", text: "Original request" },
     { role: "agent", itemId: "comment-z", phase: "commentary", text: "First commentary" },
-    { role: "user", itemId: "steer", clientUserMessageId: "follow-up", text: "Original clarification" },
+    { role: "user", itemId: "steer", clientUserMessageId: "follow-up", text: "Original clarification",
+      responseAnnotationRequest: "Original clarification",
+      responseAnnotations: [{ text: "Saved citation source", annotation: "Saved citation note" }],
+      attachments: [{ id: "original-report", name: "Original report.txt", type: "text/plain" }] },
     { role: "agent", itemId: "comment-m", phase: "commentary", text: "Middle commentary" },
-    { role: "agent", itemId: "partial", phase: "partial_answer", text: "Retained partial answer" },
+    { role: "agent", itemId: "partial", phase: "partial_answer", text: quote,
+      responseAnnotationReferences: [{ index: 1, position: { start: 0, end: quote.length },
+        target: { explicitBatch: true, batchScoped: true, clientUserMessageId: "follow-up" } }] },
     { role: "agent", itemId: "comment-a", phase: "commentary", text: "Last commentary" },
   ];
+  const reasoning = { id: "reasoning:native-reasoning", phase: "reasoning",
+    sourceItemId: "native-reasoning", reasoning: "Exact retained reasoning excerpt." };
   const item = { id: turnId, provider, threadId, active: false, completed: false,
     status: "unknown", localExecutionInterrupted: true, terminalRevision: null,
     startedAt: "2026-12-20T12:00:00Z", messages,
-    activityGroups: messages.filter(message => message.role === "agent").map(({ itemId, phase, text }) => ({
+    activityGroups: [reasoning, ...messages.filter(message => message.role === "agent").map(({ itemId, phase, text }) => ({
       id: itemId, sourceItemId: itemId, phase, reasoning: text,
-    })),
+    }))],
     activityCount: 2,
   };
   const secret = "h".repeat(43);
-  const calls = { open: 0, activity: 0, writes: [] };
+  const calls = { open: 0, activity: 0, trace: [], writes: [] };
   const newer = { id: "newer-turn", provider, threadId, completed: true,
     startedAt: "2026-12-20T12:06:00Z",
     messages: [{ itemId: "newer-root", role: "user", text: "Newer ordinary page" }],
@@ -399,6 +407,13 @@ test("interrupted history keeps the full ordered transcript on a direct link and
             ...(addressed ? { messages: [addressed] } : {}) },
           ...(addressed ? { focusedMessage: { provider, threadId, turnId, itemId: addressed.itemId, role: addressed.role } } : {}) };
       }
+      if (action === "task-history" && params.tracePage) {
+        calls.trace.push({
+          provider: params.provider, threadId: params.threadId, streamId: params.streamId,
+          turnId: params.tracePage.turnId, groupId: params.tracePage.groupId,
+        });
+        return { provider, threadId, tracePage: { turnId, groups: [reasoning] } };
+      }
       if (action === "task-history" && params.activityPage) {
         assert.equal(params.activityPage.turnId, turnId);
         calls.activity++;
@@ -426,21 +441,47 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     const address = url + "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId;
     const chat = page.locator("[data-chat-log]");
     const rows = chat.locator('[data-turn-id="interrupted-exact-turn"][data-item-id]');
+    const card = chat.locator(":scope > *").filter({ has: page.locator(
+      '[data-turn-id="interrupted-exact-turn"][data-item-id]'
+    ) });
     async function checkTranscript(interrupted = true) {
       await chat.getByText("Last commentary", { exact: true }).waitFor();
-      assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
+      assert.equal(await card.count(), 1);
+      assert.equal(await card.locator(":scope > .msg-head").count(), 1);
+      assert.equal(await card.locator(".msg-agent").count(), 0);
+      assert.deepEqual(await card.locator("[data-item-id]").evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
         messages.map(message => message.itemId));
-      for (const { text } of messages) assert.equal(await chat.getByText(text, { exact: true }).count(), 1);
-      assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), Number(interrupted));
+      for (const { text } of messages) if (text !== quote) assert.equal(await card.getByText(text, { exact: true }).count(), 1, text);
+      assert.equal(await card.locator('[data-turn-status="interrupted"]').count(), Number(interrupted));
       assert.equal(await chat.locator("[data-answer-end]").count(), 0);
     }
     await page.goto(address);
     await checkTranscript();
     assert.equal(calls.open, 1);
     assert.equal(calls.activity, 0);
+    const clarification = card.locator('[data-item-id="steer"]');
+    await clarification.getByText("Original report.txt", { exact: true }).waitFor();
+    await card.locator('[data-item-id="partial"] [data-response-citation-target]').click();
+    await clarification.locator(".msg-annotation-content.is-citation-target")
+      .getByText("Saved citation source", { exact: true }).waitFor();
     await chat.locator('[data-item-id="comment-a"] [data-turn-history] > summary').click();
     await chat.getByText("Read original files", { exact: true }).waitFor();
     assert.equal(calls.activity, 1);
+    assert.deepEqual(calls.trace, []);
+    const trace = card.locator(".turn-trace-reasoning").getByText(reasoning.reasoning, { exact: true });
+    const added = await trace.evaluate((node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      return window.AgentHub.addSelectedAnnotation();
+    });
+    assert.equal(added, true);
+    assert.deepEqual(calls.trace, [{ provider, threadId, streamId, turnId, groupId: reasoning.id }]);
+    await page.locator("[data-annotations] .annotation-quote")
+      .getByText(reasoning.reasoning, { exact: true }).waitFor();
     await checkTranscript();
     await page.reload();
     await checkTranscript();
@@ -451,8 +492,11 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     assert.equal(calls.open, 2);
     await page.goto(address + "/message/agent/comment-a");
     await checkTranscript();
-    await page.waitForFunction(() => document.activeElement?.dataset.itemId === "comment-a");
-    assert.equal(calls.open, 3);
+    await card.locator('[data-item-id="comment-a"]:focus').waitFor();
+    await page.reload();
+    await checkTranscript();
+    await card.locator('[data-item-id="comment-a"]:focus').waitFor();
+    assert.equal(calls.open, 4);
     assert.deepEqual(calls.writes, []);
     delete item.localExecutionInterrupted;
     item.terminalProjectionPending = true;
