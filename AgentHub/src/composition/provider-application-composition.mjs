@@ -613,6 +613,21 @@ export async function createProviderApplicationComposition({
     dataDir: config.dataDir, workspaceCatalog: workspaceCatalogStore, taskBoard: infrastructure.taskBoard,
     taskGitWorkspaces: infrastructure.taskGitWorkspaces,
   });
+  const openCodeTaskStartOwner = run => {
+    const { taskId, requestId, threadId } = run.openCodeTaskStart;
+    const task = infrastructure.taskBoard.task(taskId);
+    const binding = workspaceCatalogStore.activeThread(run.streamId);
+    if (task.status === "done" || task.startRequestId !== requestId
+        || task.startDestinationStreamId !== run.streamId
+        || (task.startEffectState === "completed" && task.streamId !== run.streamId)
+        || !["admitted", "completed"].includes(task.startEffectState)
+        || threadId !== run.threadId || binding?.provider !== "opencode" || binding.threadId !== threadId
+        || path.relative(run.projectRoot, binding.projectRoot) !== "") {
+      throw new Error("Назначение OpenCode для запуска задачи изменилось");
+    }
+    infrastructure.taskBoard.assertTaskWorkOpen(task.id);
+    return task;
+  };
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
     server: openCodeServer,
     worktreeRecovery: openCodeWorktreeRecovery,
@@ -626,6 +641,19 @@ export async function createProviderApplicationComposition({
     },
     listHubTools: () => hubMcpService.tools(),
     readClaimedProjectRoot: run => hubMcpService.openCodeClaimedProjectRoot(run),
+    assertTaskStartOwner: openCodeTaskStartOwner,
+    async readTaskStartProjectRoot(run) {
+      const task = openCodeTaskStartOwner(run);
+      const { projectRoot } = run.openCodeTaskStart;
+      const source = await infrastructure.taskGitWorkspaces.managedSourceWorkingDirectory(projectRoot, {
+        taskId: task.id, taskNumber: task.taskNumber,
+      });
+      if (!source || path.relative(run.projectRoot, source) !== "") {
+        throw new Error("Рабочая копия задачи OpenCode больше недоступна");
+      }
+      openCodeTaskStartOwner(run);
+      return projectRoot;
+    },
     callHubTool: (run, tool, args, callID) => {
       const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId: run.threadId });
       if (!run.streamId || owner?.streamId !== run.streamId) return null;

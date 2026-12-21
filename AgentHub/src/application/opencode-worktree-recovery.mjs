@@ -1,6 +1,7 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { openCodeRecoveryDirectory } from "../domain/task-project-root.mjs";
 import { taskRepositoryKey } from "../domain/task-git-reference.mjs";
 
 function sameDirectory(left, right) {
@@ -50,28 +51,44 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
         || binding.threadId !== target.threadId || !sameDirectory(binding.projectRoot, target.projectRoot)) {
       return { waitReason: "opencode-directory-missing" };
     }
-    const close = taskBoard.closedWorktreeEvidence({ taskId, streamId: stream.id, workspaceId: stream.workspaceId });
+    const close = taskBoard.closedWorktreeEvidence({
+      taskId, streamId: stream.id, workspaceId: stream.workspaceId, includeRetired: true,
+    });
     if (close?.pending) return { waitReason: "opencode-worktree-closing" };
-    if (!(close?.removedWorktrees ?? []).some(directory => sameDirectory(directory, checkout))
-        || close.completedAtMs < binding.linkedAtMs) return { waitReason: "opencode-directory-missing" };
+    if (!close || close.completedAtMs < binding.linkedAtMs) return { waitReason: "opencode-directory-missing" };
+    const removed = close.removedWorktrees ?? [];
+    const retiredBeforeClose = removed.length === 0;
+    if (!retiredBeforeClose && !removed.some(directory => sameDirectory(directory, checkout))) {
+      return { waitReason: "opencode-directory-missing" };
+    }
 
     const workspace = workspaceCatalog.workspace(stream.workspaceId);
-    const to = workspace?.settings?.workingDirectory?.trim();
-    const streamDirectory = stream.settings?.workingDirectory?.trim();
-    if (!path.isAbsolute(to ?? "") || workspace.archivedAtMs != null
-        || !(close.repositories ?? []).some(repository => sameDirectory(repository, to) && taskRepositoryKey(repository) === repositoryKey)
-        || (streamDirectory && !sameDirectory(streamDirectory, to) && !sameDirectory(streamDirectory, binding.projectRoot))) {
+    const to = openCodeRecoveryDirectory(workspace, stream, binding.projectRoot);
+    if (!workspace || workspace.archivedAtMs != null || !path.isAbsolute(to ?? "")) {
       return { waitReason: "opencode-worktree-closed" };
     }
-    const identity = close.repositoryIdentities?.find(entry => sameDirectory(entry.repository, to))?.identity;
-    if (close.repositoryIdentities != null && !identity) return { waitReason: "opencode-worktree-closed" };
-    const legacyCommit = identity ? null : close.gitReferences?.find(ref => sameDirectory(ref.projectRoot, to))?.resultCommit;
-    const repositoryIdentity = await taskGitWorkspaces.closedWorktreeDestination(to, {
+    const matchesDestination = repository => path.isAbsolute(repository ?? "")
+      && taskRepositoryKey(repository) === repositoryKey
+      && sameDirectory(path.resolve(repository, path.relative(checkout, binding.projectRoot)), to);
+    const references = close.gitReferences ?? [];
+    // A previous delivery may already have retired the checkout. Its Close
+    // still has a Git result whose ancestry can prove the destination.
+    const repository = retiredBeforeClose
+      ? references.find(ref => matchesDestination(ref.projectRoot))?.projectRoot
+      : (close.repositories ?? []).find(matchesDestination);
+    if (!repository) return { waitReason: "opencode-worktree-closed" };
+    const identity = close.repositoryIdentities?.find(entry => sameDirectory(entry.repository, repository))?.identity;
+    if (!retiredBeforeClose && close.repositoryIdentities != null && !identity) {
+      return { waitReason: "opencode-worktree-closed" };
+    }
+    const legacyCommit = identity ? null : references.find(ref => sameDirectory(ref.projectRoot, repository))?.resultCommit;
+    const repositoryIdentity = await taskGitWorkspaces.closedWorktreeDestination(repository, {
       identity, legacyCommit, closedAtMs: close.completedAtMs,
     });
     if (!repositoryIdentity) return { waitReason: "opencode-worktree-closed" };
     return { move: { streamId: stream.id, workspaceId: workspace.id, threadId: binding.threadId,
       linkedAtMs: binding.linkedAtMs, checkout, from: binding.projectRoot, to,
+      ...(sameDirectory(repository, to) ? {} : { repository }),
       closeOperationId: close.operationId, repositoryIdentity } };
   }
 
@@ -86,7 +103,7 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
     const admitted = isDeepStrictEqual(saved, { ...move, state: "reserved" });
     if (saved && !admitted) return { waitReason: "opencode-worktree-closed" };
     const verifyDestination = () => trace("opencode-worktree-verify-repository", async () =>
-      !await fileInfo(move.checkout) && Boolean(await taskGitWorkspaces.closedWorktreeDestination(move.to, {
+      !await fileInfo(move.checkout) && Boolean(await taskGitWorkspaces.closedWorktreeDestination(move.repository ?? move.to, {
         identity: move.repositoryIdentity,
       })));
     const authorize = async () => {

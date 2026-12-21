@@ -5,6 +5,7 @@ import { configureWorkspaceContextRules, DEVELOPER_RULES_MAX_BYTES, developerRul
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { openCodeRecoveryDirectory } from "../../domain/task-project-root.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { archivedArtifactCapsule, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../../domain/task-cleanup-confirmation.mjs";
@@ -2404,12 +2405,10 @@ export class WorkspaceCatalogStore {
     const workspace = this.workspace(move.workspaceId);
     const current = this.activeThread(move.streamId);
     if (!stream || stream.archivedAtMs != null || stream.workspaceId !== move.workspaceId
-        || !workspace || workspace.archivedAtMs != null || workspace.settings?.workingDirectory?.trim() !== move.to
+        || !workspace || workspace.archivedAtMs != null
+        || openCodeRecoveryDirectory(workspace, stream, move.from) !== move.to
         || !current || current.provider !== "opencode" || current.threadId !== move.threadId
         || current.linkedAtMs !== move.linkedAtMs) return null;
-    const streamDirectory = stream.settings?.workingDirectory?.trim();
-    if (streamDirectory && path.relative(streamDirectory, move.from) !== ""
-        && path.relative(streamDirectory, move.to) !== "") return null;
     return current;
   }
 
@@ -2435,6 +2434,11 @@ export class WorkspaceCatalogStore {
           UPDATE hub_threads SET project_root = ?, updated_at_ms = ?
           WHERE provider = 'opencode' AND provider_thread_id = ? AND stream_id = ?
         `).run(move.to, this.#nowMs(), move.threadId, move.streamId);
+        const settings = { ...this.stream(move.streamId).settings };
+        if (settings.workingDirectory?.trim() && path.relative(settings.workingDirectory.trim(), move.from) === "") {
+          delete settings.workingDirectory;
+          this.updateStreamSettings(move.streamId, settings);
+        }
       }
       this.setMeta(this.#openCodeWorktreeMoveKey(move.threadId), JSON.stringify({ ...move, state }));
       return true;

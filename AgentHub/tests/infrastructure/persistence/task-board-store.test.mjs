@@ -632,6 +632,36 @@ test("OpenCode Claim from another folder leaves an exact Task Continue available
   assert.equal(store.claimBindingForOperation(source.operationId).threadId, source.threadId);
 });
 
+test("retired worktree evidence retains the original direct Close and exact Git result", async t => {
+  const store = await fixture(t);
+  const scope = { workspaceId: "workspace", streamId: "stream" };
+  const task = store.create({ text: "Retired checkout", bucket: "workspace", workspaceId: scope.workspaceId });
+  store.claim(task.id, { ...scope, provider: "opencode", threadId: "ses_previous",
+    turnId: "msg_previous", operationId: "claim-retired" });
+  const resultCommit = "a".repeat(40);
+  const projectRoot = path.resolve("fixture-repository");
+  const recorded = store.recordTaskGitReference({ taskId: task.id, projectRoot, branch: "HUB-769",
+    resultSnapshot: { repoRoot: projectRoot, tree: resultCommit } });
+  const operationId = "close-retired";
+  const evidence = { directClose: true, targets: { repositories: [projectRoot] } };
+  const request = { ...scope, taskId: task.id };
+  store.beginLifecycleTransition(task.id, {
+    operationId, kind: "complete", expectedRevision: recorded.revision, evidence,
+  });
+  assert.deepEqual(store.closedWorktreeEvidence({ ...request, includeRetired: true }), { pending: true });
+  const completed = store.finalizeCleanupTransition(operationId, {
+    receiptEvidence: { ...evidence, removed: { worktrees: [] } },
+  });
+  assert.equal(completed.status, "done");
+  assert.equal(store.closedWorktreeEvidence(request), null);
+  const closed = store.closedWorktreeEvidence({ ...request, includeRetired: true });
+  assert.equal(closed.operationId, operationId);
+  assert.deepEqual(closed.removedWorktrees, []);
+  assert.deepEqual(closed.gitReferences, [{ projectRoot, branch: "HUB-769", resultCommit }]);
+  assert.equal(store.closedWorktreeEvidence({ ...request, streamId: "foreign", includeRetired: true }), null);
+  assert.deepEqual(store.lifecycleOutcome(operationId).result.evidence.removed, { worktrees: [] });
+});
+
 test("workflow transition atomically CAS-commits status and exact Git references", async (t) => {
   const store = await fixture(t);
   const created = store.create({ text: "Atomic transition" });

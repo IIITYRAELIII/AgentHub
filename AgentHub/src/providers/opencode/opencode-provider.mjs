@@ -172,7 +172,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   measureAccount = (_trace, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
-  listHubTools, callHubTool, readClaimedProjectRoot,
+  listHubTools, callHubTool, readClaimedProjectRoot, readTaskStartProjectRoot, assertTaskStartOwner,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   const transientCompactionBilling = new Map();
@@ -191,10 +191,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling)
     && !hasNativeCompaction();
 
-  if (readClaimedProjectRoot) server.mayUseClaimedWorktree = (sessionID, resources) => {
+  if (readClaimedProjectRoot || readTaskStartProjectRoot) server.mayUseClaimedWorktree = (sessionID, resources) => {
     const state = active.get(sessionID);
     if (!state?.posting || state.settling || !server.ownsConnection(state.connection)) return false;
-    const root = readClaimedProjectRoot(state.run);
+    let root = readClaimedProjectRoot?.(state.run);
+    if (!root && state.taskStartRoot) {
+      try { assertTaskStartOwner?.(state.run); } catch { return false; }
+      root = state.taskStartRoot;
+    }
     return Boolean(root && resources.length && resources.every(resource => {
       // OpenCode requests a directory as "absolute/path/*".
       const directory = resource.endsWith("/*") ? resource.slice(0, -2) : resource;
@@ -853,6 +857,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     let prepared;
     let model;
     let system;
+    let taskStartRoot;
     try {
       const originalParts = await messageParts(input);
       const hasPdf = originalParts.some(part => part.type === "file" && part.mime === PDF_MIME);
@@ -867,6 +872,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         throw error;
       }
       system = await resolveSystemInstructions(run);
+      if (run.openCodeTaskStart) {
+        taskStartRoot = await readTaskStartProjectRoot?.(run);
+        if (!taskStartRoot) throw new Error("Рабочая копия задачи OpenCode больше недоступна");
+        const instruction = "For this Task turn, use the Task checkout "
+          + JSON.stringify(taskStartRoot) + " for file paths and shell workdir.";
+        system = system ? system + "\n\n" + instruction : instruction;
+      }
       do {
         prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
           async (connection, signal) => {
@@ -887,6 +899,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         }
         if (server.ownsConnection(prepared.connection)) break;
       } while (true);
+      if (taskStartRoot && !prepared.connection.v2) {
+        throw new Error("Для запуска задачи с отдельной рабочей копией нужен OpenCode 2.4.5");
+      }
       if (parts.some(part => part.type === "file" && OPEN_CODE_IMAGE_TYPES.has(part.mime)) && model.acceptsImages !== true) {
         throw attachmentError("ERR_OPENCODE_MODEL_NO_IMAGE", "Выбранная модель OpenCode не принимает изображения.");
       }
@@ -914,7 +929,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     void admission.promise.catch(() => {});
     const { spendGeneration, spendScope } = model.providerID === "openai" ? openAISpendState(connection, run) : {};
     const state = {
-      run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
+      run, turnId, connection, directory, taskStartRoot, accepted: false, assistantIds: new Set(), parts: new Map(),
       spendGeneration, spendScope, spendAssistantStarts: spendGeneration ? new Map() : null, model,
       accept(at) {
         if (this.accepted) return;
@@ -946,6 +961,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
               state.accept(retained.time?.created);
             } else {
               await prepareV2Turn(state, model, system, v2Route);
+              if (state.taskStartRoot) assertTaskStartOwner?.(run);
               if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
               dispatched = true;
               state.posting = true;

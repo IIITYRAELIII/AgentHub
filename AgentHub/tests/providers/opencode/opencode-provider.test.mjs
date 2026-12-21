@@ -108,6 +108,65 @@ test("a closed OpenCode worktree cannot move after its authorized binding change
   });
 });
 
+test("OpenCode moves a retired Task checkout only with exact Close evidence", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "hub-opencode-retired-"));
+  const catalog = new WorkspaceCatalogStore({ databaseFile: path.join(dataDir, "journal.sqlite") });
+  t.after(async () => { catalog.close(); await rm(dataDir, { recursive: true, force: true }); });
+  await catalog.load();
+  const repository = path.join(dataDir, "registered");
+  const to = path.join(repository, "nested");
+  await mkdir(to, { recursive: true });
+  const taskId = "retired-task";
+  const from = path.join(dataDir, "task-worktrees", taskId, taskRepositoryKey(repository), "nested");
+  const { workspace, stream } = catalog.createWorkspaceWithStream({
+    name: "Original", settings: { workingDirectory: to },
+  });
+  catalog.updateStreamSettings(stream.id, { workingDirectory: from, model: "fixture-model" });
+  const target = { provider: "opencode", threadId: "ses_retired", streamId: stream.id, projectRoot: from };
+  catalog.bindThread({ ...target, source: "created" });
+
+  const repositoryIdentity = { root: { ino: "101" }, admin: { ino: "102" } };
+  const gitReference = { projectRoot: repository, resultCommit: "a".repeat(40) };
+  const close = { operationId: "close-retired", completedAtMs: Date.now(), removedWorktrees: [], gitReferences: [] };
+  let sameRepository = false;
+  const recovery = createOpenCodeWorktreeRecovery({
+    dataDir, workspaceCatalog: createWorkspaceCatalogMutationOwner(catalog),
+    taskBoard: { closedWorktreeEvidence(scope) {
+      assert.deepEqual(scope, { taskId, streamId: stream.id, workspaceId: workspace.id, includeRetired: true });
+      return close;
+    } },
+    taskGitWorkspaces: { async closedWorktreeDestination(root, proof) {
+      assert.equal(root, repository);
+      if (proof.identity) assert.deepEqual(proof.identity, repositoryIdentity);
+      else assert.deepEqual(proof, { identity: undefined, legacyCommit: gitReference.resultCommit,
+        closedAtMs: close.completedAtMs });
+      return sameRepository ? repositoryIdentity : null;
+    } },
+  });
+  let moves = 0;
+  const relocate = async (move, { authorize, ownsReservation }) => {
+    assert.equal(move.to, to);
+    assert.equal(move.repository, repository);
+    assert.equal(await authorize(), true);
+    assert.equal(ownsReservation(), true);
+    moves += 1;
+    return "confirmed";
+  };
+  const recover = () => recovery.recoverMissing(target, relocate, (_stage, read) => read());
+  assert.deepEqual(await recover(), { waitReason: "opencode-worktree-closed" });
+  close.gitReferences.push(gitReference);
+  assert.deepEqual(await recover(), { waitReason: "opencode-worktree-closed" });
+  assert.equal(moves, 0);
+  sameRepository = true;
+  assert.deepEqual(await recover(), { directory: to });
+  assert.deepEqual(await recover(), { directory: to });
+  assert.equal(moves, 1);
+  assert.equal(catalog.activeThread(stream.id).threadId, target.threadId);
+  assert.equal(catalog.thread(target).projectRoot, to);
+  assert.deepEqual(catalog.stream(stream.id).settings, { model: "fixture-model" });
+  assert.equal(catalog.openCodeWorktreeMove(target.threadId).closeOperationId, close.operationId);
+});
+
 test("saved accounts and budget mutations finish before a held native catalog", async () => {
   const held = Promise.withResolvers();
   const readingCatalog = Promise.withResolvers();
@@ -450,21 +509,26 @@ for (const mode of ["foreign only", "exact and foreign", "exact only", "absent",
   });
 }
 
-function v2DeliveryFixture({ losePromptResponse = false } = {}) {
+function v2DeliveryFixture({ losePromptResponse = false, onRequest, separateTerminals = false } = {}) {
   const threadId = "ses_v2_delivery";
   const target = { provider: "opencode", threadId, streamId: "stream", projectRoot: "fixture" };
   const route = "/api/session/" + threadId;
   const posts = [];
-  const terminal = Promise.withResolvers();
+  let terminal = Promise.withResolvers();
   let original, visible = false, ended = false, external = false;
   const connection = { v2: true, lifetime: new AbortController().signal, assertHubPlugin: async () => {},
-    async request(endpoint, { method, body } = {}) {
+    async request(endpoint, { method, body, directory } = {}) {
+      onRequest?.(endpoint, { method, body, directory });
       if (endpoint === route) return { data: { id: threadId, location: { directory: "fixture" } } };
       if (endpoint === "/api/session/active") return { data: external || (visible && !ended) ? { [threadId]: { type: "running" } } : {} };
       if (endpoint === route + "/inbox") return { data: [] };
       if (/\/(?:instructions\/entries\/agent-hub|model|agent)$/u.test(endpoint)) return {};
       if (endpoint.endsWith("/wait")) return terminal.promise;
       if (endpoint === route + "/prompt" && method === "POST") {
+        if (ended && separateTerminals) {
+          terminal = Promise.withResolvers();
+          ended = false;
+        }
         posts.push(body);
         original = { id: body.id, sessionID: threadId, type: "user", time: { created: 1 } };
         if (losePromptResponse) throw new Error("Response lost before native projection");
@@ -487,10 +551,12 @@ function v2DeliveryFixture({ losePromptResponse = false } = {}) {
     },
   };
   const completed = [];
-  const server = { connect: () => connection, ownsConnection: value => value === connection };
+  const server = { connect: () => connection, ownsConnection: value => value === connection,
+    assertDirectory: async directory => directory };
   return {
     target, posts, completed, server,
-    makeProvider: ({ beforeComplete } = {}) => providerFor(server, {
+    makeProvider: ({ beforeComplete, ...overrides } = {}) => providerFor(server, {
+      server, ...overrides,
       complete: async (_run, outcome) => {
         await beforeComplete?.(outcome, _run);
         completed.push(outcome);
@@ -500,6 +566,68 @@ function v2DeliveryFixture({ losePromptResponse = false } = {}) {
     setExternalActivity(value) { external = value; },
   };
 }
+
+test("OpenCode Start grants only the issued checkout for the exact turn", async () => {
+  const checkout = path.resolve("fixture-task");
+  const sibling = checkout + "-foreign";
+  const requests = [];
+  let verifyOwner = true;
+  let checkedOut = 0;
+  let fixture;
+  fixture = v2DeliveryFixture({ separateTerminals: true, onRequest(endpoint, request) {
+    requests.push({ endpoint, ...request });
+    if (endpoint.endsWith("/prompt")) {
+      const allowed = root => fixture.server.mayUseClaimedWorktree(fixture.target.threadId, [root]);
+      assert.equal(allowed(checkout), fixture.posts.length === 0);
+      assert.equal(allowed(sibling), false);
+      if (fixture.posts.length === 0) {
+        verifyOwner = false;
+        assert.equal(allowed(checkout), false);
+        verifyOwner = true;
+      }
+    }
+  } });
+  const provider = fixture.makeProvider({
+    resolveSystemInstructions: async () => "Permanent instructions",
+    readTaskStartProjectRoot: async () => { checkedOut += 1; return checkout; },
+    assertTaskStartOwner() {
+      if (!verifyOwner) throw new Error("Task ownership changed");
+    },
+  });
+  const { threadId } = fixture.target;
+  const first = { ...run("start", threadId), openCodeTaskStart: { projectRoot: checkout } };
+  await provider.launchTurn(first, "Start Task");
+  fixture.publishTerminal();
+  await nextEventLoopTurn();
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+
+  await provider.launchTurn(run("ordinary", threadId), "Normal chat");
+  fixture.publishTerminal();
+  await nextEventLoopTurn();
+  assert.equal(checkedOut, 1);
+  assert.equal(fixture.posts.length, 2);
+  assert.deepEqual(requests.filter(request => request.endpoint.endsWith("/prompt")).map(request => request.directory),
+    ["fixture", "fixture"]);
+  const instructions = requests.filter(request => request.endpoint.endsWith("/instructions/entries/agent-hub"));
+  assert.ok(instructions[0].body.value.includes(JSON.stringify(checkout)));
+  assert.equal(instructions[1].body.value, "Permanent instructions");
+});
+
+test("OpenCode Start changes no native input when ownership is revoked during preflight", async () => {
+  let revoked = false;
+  const fixture = v2DeliveryFixture({ onRequest(endpoint) {
+    if (endpoint.endsWith("/agent")) revoked = true;
+  } });
+  const provider = fixture.makeProvider({
+    readTaskStartProjectRoot: async () => path.resolve("fixture-task"),
+    assertTaskStartOwner() {
+      if (revoked) throw new Error("Task ownership changed");
+    },
+  });
+  const first = { ...run("start", fixture.target.threadId), openCodeTaskStart: {} };
+  await assert.rejects(() => provider.launchTurn(first, "Start Task"), { deliveryOutcome: "not-sent" });
+  assert.equal(fixture.posts.length, 0);
+});
 
 test("V2 reconciles a late original after losing the prompt response without a second POST", async t => {
   const fixture = v2DeliveryFixture({ losePromptResponse: true });

@@ -1,9 +1,17 @@
+import path from "node:path";
 import { taskRepositoryKey } from "./task-git-reference.mjs";
 
 export function taskProjectRoot({ workspace, stream = null } = {}) {
   return String(stream?.settings?.workingDirectory ?? "").trim()
     || String(workspace?.settings?.workingDirectory ?? "").trim()
     || null;
+}
+
+export function openCodeRecoveryDirectory(workspace, stream, previous) {
+  const configured = stream?.settings?.workingDirectory?.trim();
+  return configured && path.relative(configured, previous) === ""
+    ? taskProjectRoot({ workspace })
+    : taskProjectRoot({ workspace, stream });
 }
 
 export function projectRootForTaskSelection(binding, findProject) {

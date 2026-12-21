@@ -195,6 +195,7 @@ export class DesktopTaskService {
       provider: entry.provider,
       projectRoot: entry.projectRoot,
       sessionCwd: entry.sessionCwd ?? null,
+      ...(launchTarget && context.openCodeTaskStart ? { openCodeTaskStart: context.openCodeTaskStart } : {}),
       threadId: entry.threadId,
       taskTitle: taskDisplayTitle(entry),
       modelId,

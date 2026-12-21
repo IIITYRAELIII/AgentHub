@@ -341,7 +341,7 @@ test("TaskBoardLaunchService falls back from an empty Stream root to the Workspa
   ]);
 });
 
-test("Task Worktree Start preserves OpenCode and pins send to the returned Thread", async () => {
+test("OpenCode Start replaces an obsolete binding with the configured directory and scopes the checkout", async () => {
   const { launch, calls, streams, threads } = fixture({ gitWorktree: true });
   streams.set("stream-1", { id: "stream-1", workspaceId: "workspace-1", settings: { provider: "opencode" } });
   threads.set("stream-1", {
@@ -352,17 +352,39 @@ test("Task Worktree Start preserves OpenCode and pins send to the returned Threa
   });
   const [, send, context] = calls.find(([kind]) => kind === "send");
   assert.equal(send.provider, "opencode");
-  assert.equal(send.projectRoot, "D:/task-worktree");
+  assert.equal(send.projectRoot, "D:/workspace");
   assert.equal(send.followUpMode, "queue");
   assert.equal(send.threadId, result.target.threadId);
   assert.notEqual(send.threadId, "ses_old");
   assert.deepEqual(context.taskBoardLaunchTarget, result.target);
+  assert.deepEqual(context.openCodeTaskStart, {
+    taskId: "board-1", requestId: "worktree-continue", threadId: result.target.threadId, projectRoot: "D:/task-worktree",
+  });
+  const [, , create] = calls.find(([, command]) => command === "task.create");
+  assert.equal(create.workingDirectory, "D:/workspace");
+  assert.equal(create.handoffReason, undefined);
 });
 
-test("OpenCode reassignment waits for the former executor and launches once from the Task worktree", async () => {
+test("OpenCode Start reuses the configured Thread and issues a separate checkout", async () => {
+  const { launch, calls, streams, threads } = fixture({ gitWorktree: true });
+  const streamId = "stream-1";
+  streams.set(streamId, { id: streamId, workspaceId: "workspace-1", settings: {
+    provider: "opencode", workingDirectory: "D:/stream",
+  } });
+  const target = { streamId, provider: "opencode", threadId: "ses_configured", projectRoot: "D:/stream" };
+  threads.set(streamId, target);
+  const started = await launch.start({ id: "board-1", workspaceId: "workspace-1", streamId, launchRequestId: "start" });
+  assert.deepEqual(started.target, target);
+  assert.deepEqual(calls.find(([kind]) => kind === "git-worktree"), ["git-worktree", "board-1", "D:/stream"]);
+  assert.equal(calls.find(([, command]) => command === "task.create"), undefined);
+  const [, , context] = calls.find(([kind]) => kind === "send");
+  assert.equal(context.openCodeTaskStart.threadId, target.threadId);
+  assert.equal(context.openCodeTaskStart.projectRoot, "D:/task-worktree");
+});
+
+test("OpenCode reassignment waits for the former executor and launches once in the configured Thread", async () => {
   const activeRuns = [{ streamId: "stream-old" }];
   const { launch, task, calls, streams, threads } = fixture({ gitWorktree: true, started: true, activeRuns });
-  launch.taskGitWorkspaces.managedRepositoryRoot = async () => null;
   streams.set("stream-new", { id: "stream-new", workspaceId: "workspace-1", settings: { provider: "opencode" } });
   threads.set("stream-new", { streamId: "stream-new", provider: "opencode", threadId: "ses_old", projectRoot: "D:/outside" });
   const request = { id: task.id, workspaceId: "workspace-1", streamId: "stream-new" };
@@ -374,24 +396,17 @@ test("OpenCode reassignment waits for the former executor and launches once from
   activeRuns.length = 0;
   const started = await launch.start({ ...request, launchRequestId: "continue", message: "Recorded handoff text" });
   assert.equal(started.target.provider, "opencode");
-  assert.equal(started.target.projectRoot, "D:/task-worktree");
+  assert.equal(started.target.projectRoot, "D:/workspace");
   assert.deepEqual(calls.filter(([kind]) => kind === "send").map(([, send]) => send.text), ["Recorded handoff text"]);
 });
 
-for (const change of ["stable", "thread", "worktree"]) {
-  test(`OpenCode assignment context is bound to the verified worktree: ${change}`, async () => {
+for (const change of ["stable", "thread", "directory"]) {
+  test(`OpenCode assignment context uses the exact Thread without granting the Task checkout: ${change}`, async () => {
     const { launch, task, calls, streams, threads } = fixture({ gitWorktree: true, started: true });
     const streamId = "stream-new";
     streams.set(streamId, { id: streamId, workspaceId: "workspace-1", settings: { provider: "opencode" } });
-    const target = { streamId, provider: "opencode", threadId: "ses_verified", projectRoot: "D:/task-worktree" };
+    const target = { streamId, provider: "opencode", threadId: "ses_verified", projectRoot: "D:/workspace" };
     threads.set(streamId, target);
-    const lookupStarted = Promise.withResolvers();
-    const releaseLookup = Promise.withResolvers();
-    launch.taskGitWorkspaces.managedRepositoryRoot = async root => {
-      assert.equal(root, target.projectRoot);
-      lookupStarted.resolve();
-      return releaseLookup.promise;
-    };
     const currentThread = () => threads.get(streamId);
     const desktop = new DesktopTaskService({
       catalog: () => [currentThread()],
@@ -403,18 +418,18 @@ for (const change of ["stable", "thread", "worktree"]) {
     });
     const deliveries = [];
     launch.sendMessage = async (params, context) => {
+      if (params.taskReferences[0].intent === "context") {
+        assert.equal(context.openCodeTaskStart, null);
+        if (change === "thread") threads.set(streamId, { ...target, threadId: "ses_other_task" });
+        if (change === "directory") threads.set(streamId, { ...target, projectRoot: "D:/other-directory" });
+      }
       const route = await desktop.resolveTarget(params, context);
       deliveries.push({ ...route, followUpMode: params.followUpMode, references: params.taskReferences });
       return { accepted: true, threadId: route.threadId };
     };
 
-    const turn = launch.start({ id: task.id, streamId, reassign: true, allowAutomaticLaunch: false,
+    const result = await launch.start({ id: task.id, streamId, reassign: true, allowAutomaticLaunch: false,
       launchRequestId: "assign-context", message: "Handoff context" });
-    await lookupStarted.promise;
-    if (change === "thread") threads.set(streamId, { ...target, threadId: "ses_other_task" });
-    if (change === "worktree") threads.set(streamId, { ...target, projectRoot: "D:/other-worktree" });
-    releaseLookup.resolve("D:/workspace");
-    const result = await turn;
 
     assert.equal(result.task.streamId, streamId);
     assert.equal(result.assignment.launchStatus, "separate-start");

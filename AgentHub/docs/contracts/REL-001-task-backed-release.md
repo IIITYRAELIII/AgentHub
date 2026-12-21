@@ -478,6 +478,12 @@ Claim returns the canonical managed checkout with its claim/custody binding.
 For OpenCode 2.4.5 an active Claim also makes the returned worktree available
 to native tools in the exact claiming turn. The original native session and
 its Location remain the owners of history and message routing. See ADR-HUB-676.
+Dashboard Start and Continue keep the OpenCode Thread at the configured Stream
+directory or its Workspace fallback. The admitted start gives only its exact
+turn access to the issued Task checkout through the native Claim scope.
+A retained native Thread whose checkout is gone can move in place after an
+exact direct Close and verification of the registered repository. See
+[ADR-HUB-769](../decisions/ADR-HUB-769-opencode-start-directory.md).
 An ordinary Claim owns its Task worktree and refs. Its first base ref is created
 in a Git transaction that compares the accepted main commit. Ordinary Accept
 records the committed Integrate in current dev history under the existing

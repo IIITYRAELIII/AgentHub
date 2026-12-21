@@ -406,6 +406,7 @@ export class RunCoordinator {
       projectRoot: item.projectRoot,
       threadId: item.threadId,
       taskTitle: item.taskTitle,
+      ...(item.openCodeTaskStart ? { openCodeTaskStart: item.openCodeTaskStart } : {}),
       chatId: item.chatId,
       modelId: item.modelId,
       reasoningId: item.reasoningId,

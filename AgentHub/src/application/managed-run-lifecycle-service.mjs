@@ -151,6 +151,7 @@ export class ManagedRunLifecycleService {
       projectRoot,
       projectName: project?.name ?? path.basename(projectRoot),
       sessionCwd: target?.sessionCwd ?? null,
+      ...(provider === "opencode" && target?.openCodeTaskStart ? { openCodeTaskStart: target.openCodeTaskStart } : {}),
       threadId: targetThreadId,
       taskTitle,
       promptPreview: rawPrompt,
