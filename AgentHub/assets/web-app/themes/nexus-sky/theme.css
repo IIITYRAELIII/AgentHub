@@ -35,7 +35,7 @@ html[data-theme="nexus-sky"] {
   --dialog-tab-active-background: linear-gradient(130deg, #bce7ff, #d5dff9);
   --dialog-tab-active-shadow: inset 0 0 0 1px #4397bc, 0 2px 8px rgb(43 121 170 / 16%);
   --nexus-panel-image: var(--nexus-sky-image, url("./interweave.png"));
-  --nexus-ambient: radial-gradient(ellipse at 2% 74%, #b4e8fb, transparent 56%), radial-gradient(ellipse at 95% 16%, #ced8fa, transparent 60%), linear-gradient(140deg, #dfedfa, #d1e5f7);
+  --nexus-ambient: linear-gradient(125deg, #098fc4, #1e67c8 65%, #314fb3);
   --nexus-panel-shadow: inset 0 1px 1px #fff, 0 5px 16px rgb(49 96 138 / 14%);
   --shell-header-background: var(--nexus-panel-image) center / cover fixed no-repeat;
   --shell-header-border: 1px solid var(--line);
@@ -75,7 +75,7 @@ html[data-theme="nexus-sky"] {
 }
 
 html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
-  .activity-rail-head { background: var(--dialog-chrome); }
+  .activity-rail-head { background: var(--dialog-header-fill, var(--dialog-chrome)); }
   .task-rail, .activity-rail { background: rgb(238 248 255 / 48%); }
   .task-workspace-name, .activity-rail header, .activity-section-head, .activity-stream-empty, .workspace-task-empty {
     color: var(--text);
@@ -99,6 +99,66 @@ html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
 
 @media (min-width: 860px) {
   html:root[data-theme="nexus-sky"][data-view="chat"][data-surface="desktop"] {
+    --text: #102e48;
+    --text-soft: #143550;
+    --text-muted: #254660;
+    --text-faint: #315570;
+    --sky-edge: #e1ffff;
+    --sky-facet: linear-gradient(115deg, #ddfafff5, #b8eaffec 47%, #aadfffe8 47.4%, #bedcffed);
+    --sky-shadow: inset 0 1px 0 white, inset 0 -2px 0 #3187c83d, 0 3px 9px #0a519335;
+    --nexus-panel-shadow: 0 5px 12px #10548350, inset 0 1px 0 #fff;
+    --shell-panel-border: 1px solid var(--sky-edge);
+    --dialog-canvas: transparent;
+    --dialog-header-fill: linear-gradient(125deg, #dbf9ffed, #a2defff5 54%, #b1cefff0);
+    --shell-view-switch-background: var(--dialog-header-fill);
+    --shell-control-background: var(--dialog-header-fill);
+    --dialog-tab-background: transparent;
+    --dialog-tab-active-background: linear-gradient(120deg, #f9ffff, #ddfbff);
+    --dialog-tab-active-shadow: inset 0 0 0 1px #0587ba;
+    --dialog-bubble-user: linear-gradient(105deg, #aff2ff, #94ceff);
+    --dialog-bubble-agent: var(--sky-facet);
+
+    .task-rail, .activity-rail, .chat { background: transparent; }
+    .task-rail-head, .activity-rail-head, .stream-tabs { border-bottom-color: var(--sky-edge) !important; }
+    .stream-chat-header { background: linear-gradient(110deg, #b7efffe6, #88d5fff2 50%, #a7d1ffed); }
+    .activity-section-head, .workspace-task-section > header {
+      background: #c1efffe8;
+      border-radius: 7px;
+      padding-inline: 6px;
+      color: #12344f;
+    }
+    .activity-section-head { margin: 4px 6px; }
+    .task-workspace-name, .activity-rail header, .activity-section-head, .activity-stream-empty, .workspace-task-empty {
+      text-shadow: none;
+    }
+    .stream-chat-identity, .stream-chat-meta, .msg-body, .stream-tab-title, .board-task-title { color: #102f4c; }
+    .msg-user .msg-head, .msg-user .msg-meta { color: #092a45; text-shadow: 0 0 3px #fff; }
+    .chat-log .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live, .msg-user-bubble {
+      border-color: var(--sky-edge);
+      box-shadow: var(--sky-shadow);
+    }
+    .task-workspace-item, .workspace-task-list .board-task-card, .composer {
+      background: var(--sky-facet);
+      border: 1px solid var(--sky-edge);
+      box-shadow: var(--sky-shadow);
+      backdrop-filter: none;
+    }
+    .composer:focus-within { border-color: var(--accent-line); box-shadow: var(--accent-glow); }
+    .activity-stream-item {
+      --shell-stream-tab-background: var(--sky-facet);
+      --shell-stream-tab-active-background: var(--dialog-tab-active-background);
+      --shell-stream-tab-border: 1px solid var(--sky-edge);
+      --shell-stream-tab-shadow: var(--sky-shadow);
+      --shell-stream-card-background: transparent;
+      --shell-stream-card-border: 1px solid transparent;
+      --shell-stream-card-shadow: none;
+    }
+    .task-workspace-item[data-selected] {
+      background: var(--dialog-tab-active-background);
+      border-color: #0587ba;
+      box-shadow: var(--dialog-tab-active-shadow);
+    }
+
     .task-rail::before, .activity-rail::before, .chat::before {
       background-color: var(--bg);
       background-image: var(--nexus-panel-image);

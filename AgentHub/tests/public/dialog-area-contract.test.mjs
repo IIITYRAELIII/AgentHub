@@ -27,13 +27,14 @@ test("chat headers have equal heights and center stream tabs in every theme", as
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, id);
       await page.locator(".stream-tabs .stream-tab[data-current]").waitFor({ state: "visible" });
       await page.locator("[data-activity-task-toggle]").waitFor({ state: "visible" });
-      const { headers, searchGap, controlsReachable, above, below } = await page.evaluate(() => {
+      const { headers, searchHidden, listGap, controlsReachable, above, below } = await page.evaluate(() => {
         const strip = document.querySelector(".stream-tabs");
         const bounds = strip.getBoundingClientRect();
         const card = strip.querySelector(".stream-tab[data-current]").getBoundingClientRect();
         const style = getComputedStyle(strip);
         const workspace = document.querySelector(".task-rail > .task-rail-head");
         const search = document.querySelector(".task-rail > .task-search");
+        const firstWorkspace = document.querySelector(".task-rail > .task-list .task-workspace-item");
         const headers = [strip, workspace, document.querySelector(".activity-rail-head")].map(node => {
           const { top, height } = node.getBoundingClientRect();
           const { backgroundColor, backgroundImage } = getComputedStyle(node);
@@ -41,8 +42,9 @@ test("chat headers have equal heights and center stream tabs in every theme", as
         });
         return {
           headers,
-          searchGap: search.getBoundingClientRect().top - workspace.getBoundingClientRect().bottom,
-          controlsReachable: [...workspace.querySelectorAll("button"), search.querySelector("input")].every(control => {
+          searchHidden: !search.getClientRects().length,
+          listGap: firstWorkspace.getBoundingClientRect().top - workspace.getBoundingClientRect().bottom,
+          controlsReachable: [...workspace.querySelectorAll("button"), firstWorkspace].every(control => {
             const rect = control.getBoundingClientRect();
             return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
           }),
@@ -50,10 +52,14 @@ test("chat headers have equal heights and center stream tabs in every theme", as
           below: bounds.bottom - card.bottom - parseFloat(style.borderBottomWidth),
         };
       });
-      assert.deepEqual(headers[1], headers[0], id + " Workspaces header");
+      // Orange deliberately lets the Workspace sidebar show through its header.
+      assert.deepEqual(headers[1], id === "orange"
+        ? { ...headers[0], backgroundColor: "rgba(0, 0, 0, 0)", backgroundImage: "none" }
+        : headers[0], id + " Workspaces header");
       assert.deepEqual(headers[2], headers[0], id + " activity header");
-      assert.equal(searchGap, 6, id + " Workspace search gap");
-      assert.ok(controlsReachable, id + " Workspace buttons and search must receive clicks");
+      assert.ok(searchHidden, id + " desktop Workspace search is hidden");
+      assert.equal(listGap, 6, id + " Workspace list gap");
+      assert.ok(controlsReachable, id + " Workspace buttons and first row must receive clicks");
       assert.ok(above > 0 && Math.abs(above - below) <= 1, `${id}: ${above}px above, ${below}px below`);
       const tasks = page.locator("[data-activity-task-toggle]");
       const streams = page.locator("[data-activity-rail-toggle]");

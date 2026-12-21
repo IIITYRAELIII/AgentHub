@@ -236,6 +236,13 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         ...targets.map((file, index) => `[file-${index}](<${file.replaceAll("\\", "/")}>)`),
         `[local-folder](<${workspace.replaceAll("\\", "/")}>)`,
         "[relative-vector](Vector.SVG)",
+        '![Сравнение вариантов](<' + targets[1].replaceAll("\\", "/") + '> "hub-result")',
+        "![Вектор](Vector.SVG)",
+        "![Недоступно](missing.png)",
+        "\\![Экранировано](Vector.SVG)",
+        "\x60![Пример](Vector.SVG)\x60",
+        "![Текст](Module.bsl)",
+        "![Удалённый](" + remoteOrigin + "/ANIMATION.GIF)",
         "[ordinary-tiff-file](photo.TIFF)",
         ...documents.map(([name]) => `[${name}](${name})`),
         "[bsl-range](Module.bsl:2-3)",
@@ -313,6 +320,19 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       await page.keyboard.press("Escape");
       await viewer.waitFor({ state: "hidden" });
     }
+    for (const [label, width] of [["Сравнение вариантов", 1], ["Вектор", 8]]) {
+      const link = page.getByRole("link", { name: label, exact: true });
+      await link.scrollIntoViewIfNeeded({ timeout: 3000 });
+      await link.locator("img").waitFor({ timeout: 3000 });
+      assert.equal(await link.locator("img").evaluate(node => node.naturalWidth), width);
+      assert.equal(await link.evaluate(node => node.parentElement.textContent.includes("!")), false);
+      await openImage(label, width);
+    }
+    const unavailable = page.getByRole("link", { name: "Недоступно", exact: true });
+    await unavailable.waitFor();
+    assert.equal(await unavailable.textContent(), "Недоступно");
+    assert.equal(await page.locator('.msg-body img[alt="Пример"], .msg-body img[alt="Экранировано"], .msg-body img[alt="Текст"]').count(), 0);
+    assert.deepEqual(remoteRequests, []);
     await openImage("file-1", 1);
     await openImage("relative-vector", 8);
     await openImage("uri-gif", 8);
@@ -534,7 +554,7 @@ test("real Edge opens images and documents in live and retained commentary", { t
   const externalPng = "https://image-review.invalid/remote.png";
   const commentary = (id, label) => ({
     id, phase: "commentary",
-    reasoning: `[${label}](new.png) · [Notes](notes.md) · [Source](./Module.bsl) · [External PNG](${externalPng})`,
+    reasoning: `![Вставка](new.png) · [${label}](new.png) · [Notes](notes.md) · [Source](./Module.bsl) · [External PNG](${externalPng})`,
     activities: [],
   });
   const source = 'Сообщить("Привет");\n';
@@ -593,6 +613,13 @@ test("real Edge opens images and documents in live and retained commentary", { t
     await retained.locator("summary").click();
     for (const [scope, label] of [[retained, "Retained PNG"], [chat.locator("[data-chat-live]"), "Live PNG"]]) {
       const link = scope.getByRole("link", { name: label, exact: true });
+      const inline = scope.getByRole("link", { name: "Вставка", exact: true });
+      await inline.locator("img").waitFor({ timeout: 3000 });
+      await inline.click();
+      await image.waitFor({ timeout: 3000 });
+      assert.equal(await image.evaluate(node => node.naturalWidth), 1);
+      await page.keyboard.press("Escape");
+      await viewer.waitFor({ state: "hidden" });
       await link.click();
       await viewer.waitFor({ state: "visible", timeout: 3000 }).catch(async error => {
         throw new Error(`${label}: image viewer stayed closed (file menu visible: ${await menu.isVisible()})`, { cause: error });
@@ -636,6 +663,9 @@ test("real Edge opens images and documents in live and retained commentary", { t
 test("VS Code follows a positioned file link through the authenticated preview route", { timeout: 30_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-vscode-source-"));
   const file = path.join(root, "Module.bsl");
+  const picture = path.join(root, "comparison.png");
+  await writeFile(picture, Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=", "base64"));
   const lines = Array.from({ length: 300 }, (_, index) => `Сообщить("Привет ${index + 1}");`);
   const text = lines.join("\n");
   const windows1251 = Buffer.from(text, "latin1");
@@ -659,7 +689,8 @@ test("VS Code follows a positioned file link through the authenticated preview r
       provider: "codex", threadId: "thread-a", streamId: "stream-a",
       items: [{ id: "source-turn", completed: true, status: "completed", terminalRevision: 1,
         messages: [{ role: "agent", phase: "final_answer", itemId: "source-answer",
-          text: `[source-range](vscode://file/${encodeURI(file.replaceAll("\\", "/"))}:270-272)` }] }],
+          text: `[source-range](vscode://file/${encodeURI(file.replaceAll("\\", "/"))}:270-272)\n\n`
+            + `<details>\n<summary>Preview</summary>\n\n![Сравнение вариантов](/${picture.replaceAll("\\", "/")} "hub-result")\n\n</details>` }] }],
       start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "source",
     };
     const diagnostics = await openFixture(page, { fixtureHistory: history, fixtureOrigin });
@@ -685,6 +716,10 @@ test("VS Code follows a positioned file link through the authenticated preview r
     });
     const link = page.getByRole("link", { name: "source-range", exact: true });
     await link.waitFor();
+    await page.locator(".msg-body summary").filter({ hasText: "Preview" }).click();
+    const inline = page.getByRole("img", { name: "Сравнение вариантов", exact: true });
+    await inline.waitFor();
+    assert.equal(await inline.evaluate(node => node.naturalWidth), 1);
     const [response] = await Promise.all([
       page.waitForResponse(response => new URL(response.url()).pathname === "/api/workspace-file"),
       link.click(),
@@ -816,7 +851,7 @@ test("a trusted browser previews historical workspace files from the Hub domain 
   const initial = snapshot();
   const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
     items: [{ id: "image-link-turn", completed: true, status: "completed", terminalRevision: 1,
-      answer: `[Past PNG](<${imagePath.replaceAll("\\", "/")}>)\n\n[Past SVG](<${vectorPath.replaceAll("\\", "/")}>)\n\n[Past BSL](<${textPath.replaceAll("\\", "/")}>)` }],
+      answer: `![В чате](<${imagePath.replaceAll("\\", "/")}> "hub-result")\n\n[Past PNG](<${imagePath.replaceAll("\\", "/")}>)\n\n[Past SVG](<${vectorPath.replaceAll("\\", "/")}>)\n\n[Past BSL](<${textPath.replaceAll("\\", "/")}>)` }],
     start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "domain-image-link" };
   const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), deviceStore, localAccessSecret: "m".repeat(43),
     controlHandler: async ({ action }) => {
@@ -889,6 +924,11 @@ test("a trusted browser previews historical workspace files from the Hub domain 
       }, null, { timeout: 5000 });
       assert.equal(await image.evaluate(node => node.naturalWidth), width, await viewer.textContent());
     };
+    const inline = page.getByRole("img", { name: "В чате", exact: true });
+    await inline.waitFor({ timeout: 5000 });
+    assert.equal(await inline.evaluate(node => node.naturalWidth), 1);
+    assert.equal(new URL(await inline.getAttribute("src"), origin).origin, origin);
+    assert.ok(imageRequests.some(entry => entry.dest === "empty" && entry.authorization === null));
     await openImage("Past PNG", 1);
     const previewUrl = await image.evaluate(node => node.src);
     assert.equal(new URL(previewUrl).origin, origin);

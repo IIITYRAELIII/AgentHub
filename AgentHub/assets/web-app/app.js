@@ -7558,7 +7558,7 @@ function showAttachmentViewerDocument({ content, generation, index = 0 }) {
     return true;
   }
   if (typeof content.markdown === "string") {
-    renderMarkdown(attachmentViewerDocument, content.markdown, {});
+    renderMarkdown(attachmentViewerDocument, content.markdown, { inlineImages: false });
   } else {
     attachmentViewerDocument.replaceChildren(content.node);
   }
@@ -8778,12 +8778,40 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
+function observeMarkdownImage(link, preview, label) {
+  // Keep the usable link until the image actually decodes, including on failure.
+  loadVisibleAttachmentThumbnail(link, () => {
+    if (!link.isConnected) return;
+    const render = source => {
+      if (!link.isConnected) return;
+      const image = el("img", { alt: label, decoding: "async", referrerPolicy: "no-referrer" });
+      const transient = source instanceof Blob;
+      const url = transient ? URL.createObjectURL(source) : source;
+      image.onload = image.onerror = event => {
+        if (transient) URL.revokeObjectURL(url);
+        image.onload = image.onerror = null;
+        if (event.type === "load" && link.isConnected) {
+          link.classList.add("inline-image-link");
+          link.replaceChildren(image);
+        }
+      };
+      image.src = url;
+    };
+    if (preview.localPath) emit("resource:inline-image", { localPath: preview.localPath, render });
+    else render(preview.url);
+  });
+}
+
 function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true, literal = false } = {}) {
   const parts = MessageView.markdownLinkToken(token);
   const linkTitle = parts?.title;
   const result = linkTitle === "hub-result";
-  const targetLink = parts && !(result && literal) && resolveLink(parts.destination);
-  if (!targetLink) {
+  const image = token.startsWith("![");
+  const targetLink = parts && !((result || image) && literal) && resolveLink(parts.destination);
+  const preview = image && targetLink && resourceInteractions.imageLinkPreview({
+    href: targetLink.href, localPath: targetLink.localPath, type: targetLink.imageMime,
+  });
+  if (!targetLink || (image && !preview)) {
     target.append(document.createTextNode(token));
     return null;
   }
@@ -8794,16 +8822,21 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
     rel: sameTab || targetLink.turnLink ? null : "noopener noreferrer",
     title: result && targetLink.absolutePath ? targetLink.absolutePath : linkTitle,
   });
+  const label = parts.label || preview?.name || "Изображение";
   if (result) {
     link.dataset.hubResult = "";
-    link.append(el("strong", { text: parts.label }));
-  } else link.textContent = parts.label;
+    link.append(el("strong", { text: label }));
+  } else link.textContent = label;
   if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
   if (targetLink.turnLink) link.dataset.agentHubTurnLink = "";
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
   if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
   target.append(link);
-  if (showLocalActions) appendLocalResourceOverflow(target, link, targetLink, parts.label);
+  if (showLocalActions) appendLocalResourceOverflow(target, link, targetLink, label);
+  // External links still require a click. Rendering chat must not contact third parties.
+  if (preview && (preview.localPath || (targetLink.imageMime && link.origin === location.origin))) {
+    observeMarkdownImage(link, preview, label);
+  }
   return link;
 }
 
@@ -8863,9 +8896,9 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
       appendInlineMarkdown(emphasis, token.slice(1, -1), fileContext);
       target.append(emphasis);
     } else {
-      const prefix = token.includes('"hub-result"') ? text.slice(0, match.index) : "";
+      const prefix = token.startsWith("![") || token.includes('"hub-result"') ? text.slice(0, match.index) : "";
       appendMarkdownLinkToken(target, token, value => markdownLink(value, fileContext), {
-        literal: MessageView.markdownLinkLiteral(prefix),
+        literal: MessageView.markdownLinkLiteral(prefix) || (token.startsWith("![") && fileContext.inlineImages === false),
       });
     }
     cursor = match.index + token.length;
