@@ -722,10 +722,51 @@ test("a full chat window does not replay older completed turns it would immediat
   } finally {
     await journal.close();
   }
-  const find = () => store.missingRecentHistoryTurns([task], { maximumPayloadBytes: 1024 * 1024 });
-  assert.deepEqual(find().map(candidate => candidate.turnId), [inWindow.id]);
+  const measured = [];
+  const timing = { worker: stage => sample => measured.push({ stage, ...sample }) };
+  const find = () => store.missingRecentHistoryTurns([task], { maximumPayloadBytes: 1024 * 1024, timing });
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [inWindow.id]);
   assert.equal(store.historyTurn({ ...task, turnId: prior.id }), null);
-  assert.deepEqual(find().map(candidate => candidate.turnId), [inWindow.id]);
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [inWindow.id]);
+  assert.equal(measured.length, 2);
+  assert.ok(measured.every(sample => sample.stage === "history-missing-turn-candidates-worker"
+    && sample.outcome === "succeeded" && sample.finishedAtMs >= sample.startedAtMs));
+});
+
+test("a cold first page is independent of another history recovery lookup", async () => {
+  const discovery = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const replayed = [];
+  const references = [task];
+  const committed = { items: [{ turn: { id: "retained" } }] };
+  const candidate = { ...task, turnId: "missing" };
+  let lookups = 0;
+  const projection = createDesktopHistoryProjection({
+    taskSyncStore: {
+      readHistoryPage: async () => committed,
+      missingRecentHistoryTurns: async () => {
+        lookups++;
+        started.resolve();
+        return discovery.promise;
+      },
+    },
+    turnEndDelivery: { async restoreMissingHistoryTurn(identity) { replayed.push(identity); } },
+  });
+  const refresh = projection.readHistoryPage(references);
+  try {
+    await started.promise;
+    const anotherRefresh = projection.readHistoryPage(references);
+    assert.equal(await projection.readHistoryPage(references, { deferRecovery: true }), committed);
+    assert.equal(lookups, 1);
+    discovery.resolve([candidate]);
+    assert.equal((await refresh).recoveryDeferred, true);
+    assert.equal((await anotherRefresh).recoveryDeferred, true);
+    assert.equal(await projection.waitForHistoryRecovery(references), false);
+    assert.deepEqual(replayed, [candidate]);
+  } finally {
+    discovery.resolve([]);
+    await refresh;
+  }
 });
 
 test("cold read returns before exact terminal identity recovery enters the writer", async (t) => {

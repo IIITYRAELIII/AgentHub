@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { committedAnswerReferences } from "./ready-answer-index.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
+import { TaskHistoryRecoveryReader } from "./task-history-recovery-reader.mjs";
 import {
   chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision,
 } from "./chat-result-index.mjs";
@@ -1688,6 +1689,7 @@ export class LocalTaskSyncStore {
   #mutations = new AsyncSqliteMutationQueue();
   #writeHistoryInWorker;
   #historyWriter;
+  #historyRecoveryReader;
   #mutationTimeoutMs;
   #revision = 0;
 
@@ -3441,61 +3443,19 @@ export class LocalTaskSyncStore {
     };
   }
 
-  missingRecentHistoryTurns(references, { maximumPayloadBytes }) {
-    if (!existsSync(this.#terminalDatabaseFile)) return [];
-    if (!this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal_records' AND type = 'table'").get()) {
-      return [];
+  missingRecentHistoryTurns(references, { maximumPayloadBytes, timing }) {
+    if (!this.#database) throw new Error("Task history store is closed");
+    if (!this.#historyRecoveryReader || this.#historyRecoveryReader.exited) {
+      this.#historyRecoveryReader = new TaskHistoryRecoveryReader({
+        databaseFile: this.#databaseFile,
+        terminalDatabaseFile: this.#terminalDatabaseFile,
+        historyLimit: this.#historyLimit,
+      });
     }
-    // Position is part of the compact turn-ID index. Find the boundary there
-    // before fetching timestamps from the one row that owns them.
-    const retainedWindow = this.#database.prepare(`
-      SELECT started_at, completed_at FROM task_read_model_turns
-      WHERE provider = ? AND thread_id = ? AND position = (
-        SELECT position FROM task_read_model_turns INDEXED BY task_read_model_turns_id
-        WHERE provider = ? AND thread_id = ? ORDER BY position DESC LIMIT 1 OFFSET ?
-      )
-    `);
-    const missing = this.#database.prepare(`
-      WITH recent AS MATERIALIZED (
-        SELECT turn_id FROM journal_records INDEXED BY journal_records_task_idx
-        WHERE provider = ? AND task_thread_id = ? AND thread_id = ? AND completed_at_ms >= ?
-        ORDER BY completed_at_ms DESC LIMIT ?
-      )
-      SELECT recent.turn_id AS turnId FROM recent
-      WHERE NOT EXISTS (
-        SELECT 1 FROM task_read_model_turns INDEXED BY task_read_model_turns_id
-        WHERE provider = ? AND thread_id = ? AND id = recent.turn_id
-      )
-    `);
-    const terminals = new DatabaseSync(this.#terminalDatabaseFile, { readOnly: true });
-    try {
-      if (!terminals.prepare("SELECT 1 FROM pragma_table_info('provider_turn_terminals') WHERE name = 'payload_bytes'").get()) {
-        return [];
-      }
-      const eligible = terminals.prepare(`
-        SELECT 1 FROM provider_turn_terminals
-        WHERE provider = ? AND thread_id = ? AND turn_id = ?
-          AND payload_bytes BETWEEN 1 AND ?
-      `);
-      const identities = [];
-      for (const { provider, threadId } of normalizedHistoryReferences(references).toReversed()) {
-        // Replay inserts before the first later position, then keeps the
-        // tail. With a full window, a turn that ended before the first retained
-        // turn began would be inserted and immediately evicted.
-        const firstRetained = retainedWindow.get(provider, threadId, provider, threadId, this.#historyLimit - 1);
-        const firstStart = Date.parse(firstRetained?.started_at || firstRetained?.completed_at);
-        for (const { turnId } of missing.iterate(provider, threadId, threadId,
-          Number.isFinite(firstStart) ? firstStart : Number.MIN_SAFE_INTEGER,
-          this.#historyLimit, provider, threadId)) {
-          if (!eligible.get(provider, threadId, turnId, maximumPayloadBytes)) continue;
-          identities.push({ provider, threadId, turnId });
-          if (identities.length === 4) return identities;
-        }
-      }
-      return identities;
-    } finally {
-      terminals.close();
-    }
+    return this.#historyRecoveryReader.read(
+      normalizedHistoryReferences(references).toReversed(), maximumPayloadBytes,
+      timing?.worker?.("history-missing-turn-candidates-worker"),
+    );
   }
 
   #retainedRolloutKey({ provider, threadId, turn }) {
@@ -3795,6 +3755,9 @@ export class LocalTaskSyncStore {
     this.#database = null;
     const writer = this.#historyWriter;
     this.#historyWriter = null;
+    const reader = this.#historyRecoveryReader;
+    this.#historyRecoveryReader = null;
+    if (reader) return Promise.all([reader.close(), writer?.close()]);
     return writer?.close();
   }
 }

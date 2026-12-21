@@ -410,6 +410,7 @@ export function createDesktopHistoryProjection({
 }) {
   const recovering = new Map();
   const recoveringPages = new Map();
+  const checkingPages = new Map();
   const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
   const recover = (identity, timing) => {
     const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId]);
@@ -493,10 +494,17 @@ export function createDesktopHistoryProjection({
         const { recoveryDeferred, ...committed } = page;
         return committed;
       }
-      const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
-        maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
-      });
-      const candidates = timing ? timing.sync("history-missing-turn-candidates", findCandidates) : findCandidates();
+      let checking = checkingPages.get(key);
+      if (!checking) {
+        const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
+          maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES, timing,
+        });
+        checking = Promise.resolve(timing ? timing.measure("history-missing-turn-candidates", findCandidates) : findCandidates())
+          .finally(() => checkingPages.delete(key));
+        checkingPages.set(key, checking);
+      }
+      const candidates = await checking;
+      if (recoveringPages.has(key)) return { ...page, recoveryDeferred: true };
       if (!candidates.length && !page.recoveryDeferred) return page;
       const operation = Promise.resolve().then(async () => {
         for (const identity of candidates) {
