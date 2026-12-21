@@ -72,6 +72,7 @@ test("agent preferences restore and validate both providers in one state owner",
   });
   assert.deepEqual(store.snapshot(), {
     voiceInputLanguage: null,
+    textPreviewWordWrap: false,
     codexModel: "terra",
     codexCatalogInitialized: false,
     codexCatalogSeen: [],

@@ -722,6 +722,199 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   }
 });
 
+test("text preview changes wrap immediately and restores the shared choice in a fresh client", { timeout: 30_000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-preview-wrap-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const log = `  Обработка заявки: ${"подготовка источника ".repeat(9)}\r\n\t${"x".repeat(110)}\r\nГотово.`;
+  const sourceLines = [
+    ...Array.from({ length: 55 }, (_, index) => `Создана запись журнала ${index + 1}`),
+    "предыдущая строка ".repeat(14),
+    `\t  ${"адресная строка журнала ".repeat(12)}`,
+    "",
+    "Контрольная строка после диапазона",
+    ...Array.from({ length: 40 }, (_, index) => `Следующее событие ${index + 1}`),
+  ];
+  const source = sourceLines.join("\r\n");
+  await Promise.all([
+    writeFile(path.join(root, "REVIEW.log"), log),
+    writeFile(path.join(root, "source.log"), source),
+    writeFile(path.join(root, "notes.md"), "# Обычный Markdown"),
+  ]);
+  const initial = snapshot();
+  Object.assign(initial.tasks[0], { projectRoot: root, sessionCwd: root });
+  const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    items: [{ id: "file-wrap-turn", completed: true, status: "completed", terminalRevision: 1,
+      answer: "[Лог](REVIEW.log) · [Диапазон](source.log:57-58) · [Пустая строка](source.log:58) · [Диапазон с пустой первой строкой](source.log:58-59) · [Markdown](notes.md)" }],
+    start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "file-wrap" };
+  const firstWrite = Promise.withResolvers();
+  const releaseWrite = Promise.withResolvers();
+  const writes = [];
+  const secret = "w".repeat(43);
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret,
+    controlHandler: async ({ action, params }) => {
+      if (action === "update-setting") {
+        assert.deepEqual({ name: params.name, stream: params.streamId }, { name: "textPreviewWordWrap", stream: undefined });
+        writes.push(params.value);
+        if (writes.length === 1) {
+          firstWrite.resolve();
+          await releaseWrite.promise;
+        }
+        initial.settings.textPreviewWordWrap = params.value;
+        return { ...initial, setting: { name: params.name, value: String(params.value), changed: true } };
+      }
+      if (action === "task-history") return history;
+      if (action === "open-task") return { history, snapshot: initial };
+      if (action === "runtime-health") return { ok: true, ready: true };
+      return initial;
+    } });
+  let browser;
+  try {
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const errors = [];
+    async function openChat(width) {
+      const context = await browser.newContext({ viewport: { width, height: 760 } });
+      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(url).origin });
+      assert.equal((await context.request.post(`${url}api/local-session`, {
+        headers: { Authorization: `local ${secret}` }, data: {},
+      })).status(), 200);
+      const page = await context.newPage();
+      page.setDefaultTimeout(5000);
+      page.on("pageerror", error => errors.push(error.message));
+      await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+      await page.goto(`${url}#/chat/codex/thread-a`);
+      return { page, context };
+    }
+    let client = await openChat(820);
+    const dialog = () => client.page.locator("[data-attachment-viewer]");
+    const panel = () => dialog().locator("[data-attachment-viewer-document]");
+    const wrap = () => dialog().getByRole("button", { name: "Переносить по словам" });
+    const open = async name => {
+      await client.page.getByRole("link", { name, exact: true }).click();
+      await panel().waitFor();
+    };
+    const close = () => dialog().getByRole("button", { name: "Вернуться в чат" }).click();
+    const horizontalOverflow = () => panel().evaluate(node => node.scrollWidth > node.clientWidth);
+    async function checkCopy(expected) {
+      await panel().locator("pre").evaluate(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      });
+      await client.page.keyboard.press("Control+c");
+      const copied = await client.page.evaluate(() => navigator.clipboard.readText());
+      assert.equal(copied.replace(/\r\n/gu, "\n"), expected.replace(/\r\n/gu, "\n"));
+      await client.page.evaluate(() => getSelection().removeAllRanges());
+    }
+    async function checkRange(wrapped, blank = false) {
+      const mark = panel().locator("pre > mark");
+      assert.equal(await mark.textContent(), blank ? "" : sourceLines.slice(56, 58).join("\n"));
+      const layout = await mark.evaluate(node => {
+        const source = node.parentElement;
+        const view = source.parentElement.getBoundingClientRect();
+        const band = getComputedStyle(source, "::before");
+        const top = source.getBoundingClientRect().top + source.clientTop + parseFloat(band.top);
+        const height = parseFloat(band.blockSize);
+        const bounds = node.getBoundingClientRect();
+        const lastCharacter = node.textContent.trimEnd().length;
+        const lastGlyph = document.createRange();
+        if (lastCharacter) {
+          lastGlyph.setStart(node.firstChild, lastCharacter - 1);
+          lastGlyph.setEnd(node.firstChild, lastCharacter);
+        }
+        return { top, height, markTop: bounds.top, markBottom: bounds.bottom, viewTop: view.top, viewBottom: view.bottom,
+          lastGlyphBottom: lastGlyph.getBoundingClientRect().bottom };
+      });
+      assert.ok(layout.top >= layout.viewTop && layout.top < layout.viewBottom, JSON.stringify(layout));
+      assert.ok(layout.markTop >= layout.top && layout.markBottom <= layout.top + layout.height, JSON.stringify(layout));
+      if (!blank) assert.equal(layout.height > 40, wrapped, JSON.stringify(layout));
+      else assert.equal(layout.height, 20);
+      if (!blank) assert.ok(layout.top + layout.height - layout.lastGlyphBottom >= 20,
+        `the final blank row stays highlighted: ${JSON.stringify(layout)}`);
+      await checkCopy(source);
+    }
+
+    await open("Лог");
+    assert.equal(await wrap().textContent(), "≡↵");
+    assert.equal(await horizontalOverflow(), true);
+    await checkCopy(log);
+    await wrap().click();
+    await firstWrite.promise;
+    assert.equal(await wrap().textContent(), "≡");
+    assert.equal(await horizontalOverflow(), false);
+    await checkCopy(log);
+    releaseWrite.resolve();
+    await close();
+    await open("Диапазон");
+    await checkRange(true);
+    if (process.env.AGENT_HUB_WRAP_SCREENSHOT) {
+      await client.page.screenshot({ path: process.env.AGENT_HUB_WRAP_SCREENSHOT });
+    }
+    await client.page.evaluate(() => {
+      const open = window.open;
+      window.open = url => {
+        window.fixtureWrapEditorUrl = url;
+        window.open = open;
+      };
+    });
+    await dialog().getByRole("button", { name: "Открыть файл", exact: true }).click();
+    assert.match(decodeURI(await client.page.evaluate(() => window.fixtureWrapEditorUrl)), /^vscode:\/\/file\/.*source\.log:57$/u);
+    const download = client.page.waitForEvent("download");
+    await dialog().getByRole("button", { name: "Скачать", exact: true }).click();
+    assert.deepEqual(await readFile(await (await download).path()), Buffer.from(source));
+    await close();
+    await open("Пустая строка");
+    await checkRange(true, true);
+    await close();
+    await open("Диапазон с пустой первой строкой");
+    const leadingBlank = panel().locator("pre > mark");
+    assert.equal(await leadingBlank.textContent(), sourceLines.slice(57, 59).join("\n"));
+    const layout = await leadingBlank.evaluate(node => {
+      const source = node.parentElement;
+      const view = source.parentElement;
+      const band = getComputedStyle(source, "::before");
+      const top = source.getBoundingClientRect().top + source.clientTop + parseFloat(band.top);
+      const height = parseFloat(band.blockSize);
+      const [blankRow, textRow] = node.getClientRects();
+      const lineHeight = parseFloat(getComputedStyle(source).lineHeight);
+      return { top, height, lineHeight, blankTop: blankRow.top, textBottom: textRow.bottom,
+        anchor: view.getBoundingClientRect().top + view.clientHeight / 3 };
+    });
+    assert.equal(layout.height, 2 * layout.lineHeight, JSON.stringify(layout));
+    assert.ok(layout.top <= layout.blankTop && layout.textBottom <= layout.top + layout.height, JSON.stringify(layout));
+    assert.ok(Math.abs(layout.top - layout.anchor) < 2, JSON.stringify(layout));
+    await checkCopy(source);
+    if (process.env.AGENT_HUB_WRAP_LEADING_BLANK_SCREENSHOT) {
+      await client.page.screenshot({ path: process.env.AGENT_HUB_WRAP_LEADING_BLANK_SCREENSHOT });
+    }
+    await client.context.close();
+
+    client = await openChat(460);
+    await open("Диапазон");
+    assert.equal(await wrap().getAttribute("aria-pressed"), "true");
+    assert.equal(await horizontalOverflow(), false);
+    await checkRange(true);
+    const savedOff = client.page.waitForResponse(response =>
+      response.url().endsWith("/api/control") && response.request().postDataJSON()?.action === "update-setting");
+    await wrap().click();
+    assert.equal((await savedOff).ok(), true);
+    assert.equal(await wrap().textContent(), "≡↵");
+    assert.equal(await horizontalOverflow(), true);
+    await checkRange(false);
+    await close();
+    await open("Markdown");
+    await panel().getByRole("heading", { name: "Обычный Markdown" }).waitFor();
+    assert.equal(await wrap().count(), 0);
+    assert.deepEqual(writes, [true, false]);
+    assert.deepEqual(errors, []);
+  } finally {
+    releaseWrite.resolve();
+    await browser?.close();
+    await server.close();
+  }
+});
+
 test("real Edge opens images and documents in live and retained commentary", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-commentary-image-"));
   t.after(() => rm(root, { recursive: true, force: true }));

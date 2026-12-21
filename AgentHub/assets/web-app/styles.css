@@ -9540,6 +9540,17 @@ button.attachment-preparing-label {
   width: max-content;
 }
 
+.attachment-viewer-document.is-wrapped-source {
+  width: 100%;
+}
+
+.attachment-viewer-document.is-wrapped-source > .attachment-viewer-source {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  width: 100%;
+}
+
 .attachment-viewer-source:has(> mark) {
   line-height: 20px;
   position: relative;
@@ -9547,10 +9558,10 @@ button.attachment-preparing-label {
 
 .attachment-viewer-source:has(> mark)::before {
   background: var(--accent-soft);
-  block-size: calc(var(--source-line-count) * 1lh);
+  block-size: calc(var(--source-painted-line-count, var(--source-line-count)) * 1lh);
   box-shadow: inset 3px 0 var(--accent);
   content: "";
-  inset-block-start: calc(var(--source-line-offset) * 1lh + var(--source-block-padding, 0px));
+  inset-block-start: calc(var(--source-painted-line-offset, var(--source-line-offset)) * 1lh + var(--source-block-padding, 0px));
   inset-inline: 0;
   pointer-events: none;
   position: absolute;
@@ -9600,6 +9611,16 @@ button.attachment-preparing-label {
 .attachment-viewer-file-action:hover,
 .attachment-viewer-file-action:focus-visible {
   text-decoration: underline;
+}
+
+.attachment-viewer-wrap {
+  border-radius: 0.35rem;
+  flex: 0 0 auto;
+  min-inline-size: 2.5rem;
+}
+
+.attachment-viewer-wrap[aria-pressed="true"] {
+  background: rgba(244, 248, 250, 0.18);
 }
 
 .attachment-viewer-loading {
@@ -9700,6 +9721,12 @@ button.attachment-preparing-label {
 .attachment-viewer-caption [data-attachment-viewer-counter] {
   color: rgba(244, 248, 250, 0.78);
   flex: 0 0 auto;
+}
+
+@media (max-width: 35rem) {
+  .attachment-viewer-caption:has(> .attachment-viewer-wrap:not([hidden])) {
+    gap: 0.25rem;
+  }
 }
 
 .resource-context-menu {

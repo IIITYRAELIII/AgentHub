@@ -127,6 +127,7 @@
       quickMessageActionMode: settings.quickMessageActionMode === "send" ? "send" : "insert",
       voiceInputLanguage: settings.voiceInputLanguage ?? null,
       voiceInputLanguages: settings.voiceInputLanguages ?? [],
+      textPreviewWordWrap: settings.textPreviewWordWrap === true,
     };
   }
 

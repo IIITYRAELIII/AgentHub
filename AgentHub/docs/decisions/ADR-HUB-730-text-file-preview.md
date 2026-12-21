@@ -19,3 +19,8 @@ decoder accepts valid UTF-8, BOM-marked UTF-16 and Windows-1251 with Cyrillic
 and text-like whitespace or punctuation. It rejects non-text control characters.
 New plain text previews render literal source in the existing viewer, including
 line and range highlighting. The formatted viewers and download bytes are unchanged.
+
+The plain-text footer's word-wrap toggle uses the shared Hub preferences owner.
+A missing preference keeps horizontal scrolling. Wrapping changes display only:
+soft breaks don't enter the source or clipboard, and line links still count
+original line endings. The highlight uses rendered rows when wrapping is on.

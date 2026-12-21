@@ -554,6 +554,7 @@ const attachmentViewer = document.querySelector("[data-attachment-viewer]");
 const attachmentViewerStage = document.querySelector(".attachment-viewer-stage");
 const attachmentViewerImage = document.querySelector("[data-attachment-viewer-image]");
 const attachmentViewerDocument = document.querySelector("[data-attachment-viewer-document]");
+const attachmentViewerWrap = document.querySelector("[data-attachment-viewer-wrap]");
 const attachmentViewerOriginal = document.querySelector("[data-attachment-viewer-original]");
 const attachmentViewerSave = document.querySelector("[data-attachment-viewer-save]");
 const documentPreview = window.AgentHubDocumentPreview;
@@ -7389,6 +7390,8 @@ let attachmentViewerGeneration = 0;
 let attachmentViewerLoadTimer = null;
 let attachmentViewerDeadlineAt = 0;
 let attachmentViewerTrace = null;
+let pendingTextPreviewWordWrap = null;
+let attachmentViewerSourceResize = null;
 const ATTACHMENT_VIEWER_LOAD_TIMEOUT_MS = Math.max(
   1,
   Number(window.__agentHubAttachmentViewerLoadTimeoutMs) || 30_000,
@@ -7460,6 +7463,8 @@ function finishAttachmentViewerTrace(outcome, failureKind) {
 }
 
 function disposeAttachmentViewerResource(generation = attachmentViewerGeneration) {
+  attachmentViewerSourceResize?.disconnect();
+  attachmentViewerSourceResize = null;
   finishAttachmentViewerTrace("cancelled", "superseded");
   document.dispatchEvent(new CustomEvent("agenthub:attachment-viewer-dispose", {
     detail: { generation, index: attachmentViewerIndex },
@@ -7557,6 +7562,7 @@ function openAttachmentViewer({
   attachmentViewerDocument.replaceChildren();
   attachmentViewerDocument.hidden = true;
   attachmentViewerDocument.classList.remove("is-pdf");
+  syncAttachmentViewerWordWrap();
   attachmentViewer.setAttribute("aria-label", file ? "Предпросмотр файла" : "Просмотр изображения");
   attachmentViewer.classList.toggle("is-document", Boolean(file));
   attachmentViewerGallery = file ? [{ name }] : resourceInteractions.imageGallery(
@@ -7644,17 +7650,37 @@ function showAttachmentViewerDocument({ content, generation, index = 0 }) {
   if (settled && !attachmentViewerDocument.hidden) {
     attachmentViewerDocument.scrollTop = 0;
     attachmentViewerDocument.scrollLeft = 0;
+    syncAttachmentViewerWordWrap({ position: true });
     if (content.firstLineOffset !== undefined) {
-      const source = content.node;
-      const style = getComputedStyle(source);
-      const padding = style.paddingBlockStart;
-      source.style.setProperty("--source-block-padding", padding);
-      const top = source.getBoundingClientRect().top - attachmentViewerDocument.getBoundingClientRect().top
-        + source.clientTop + parseFloat(padding) + parseFloat(style.lineHeight) * content.firstLineOffset;
-      attachmentViewerDocument.scrollTop = Math.max(0, top - attachmentViewerDocument.clientHeight / 3);
+      attachmentViewerSourceResize = new ResizeObserver(() => syncAttachmentViewerHighlight(content.node));
+      attachmentViewerSourceResize.observe(content.node);
     }
   }
   return settled;
+}
+
+function textPreviewWordWrap() {
+  return pendingTextPreviewWordWrap ?? (state.selection.textPreviewWordWrap === true);
+}
+
+function syncAttachmentViewerHighlight(source, { position = false } = {}) {
+  if (attachmentViewerDocument.hidden || source.parentElement !== attachmentViewerDocument) return;
+  const offset = window.AgentHubDocumentPreview.sourceHighlightOffset(source, textPreviewWordWrap());
+  if (position) {
+    const top = source.getBoundingClientRect().top - attachmentViewerDocument.getBoundingClientRect().top;
+    attachmentViewerDocument.scrollTop += top + offset - attachmentViewerDocument.clientHeight / 3;
+  }
+}
+
+function syncAttachmentViewerWordWrap({ position = false } = {}) {
+  const source = attachmentViewerDocument.querySelector(":scope > .attachment-viewer-source");
+  const enabled = textPreviewWordWrap();
+  attachmentViewerWrap.hidden = !source || attachmentViewerDocument.hidden;
+  attachmentViewerWrap.textContent = enabled ? "≡" : "≡↵";
+  attachmentViewerWrap.title = enabled ? "Отключить перенос по словам" : "Переносить по словам";
+  attachmentViewerWrap.setAttribute("aria-pressed", String(enabled));
+  attachmentViewerDocument.classList.toggle("is-wrapped-source", Boolean(source) && enabled);
+  if (source?.querySelector("mark")) syncAttachmentViewerHighlight(source, { position });
 }
 
 function failAttachmentViewer({
@@ -7754,6 +7780,19 @@ function navigateBack() {
 }
 
 attachmentViewerClose.addEventListener("click", closeAttachmentViewer);
+attachmentViewerWrap.addEventListener("click", async () => {
+  const saveInProgress = pendingTextPreviewWordWrap !== null;
+  pendingTextPreviewWordWrap = !textPreviewWordWrap();
+  syncAttachmentViewerWordWrap({ position: true });
+  if (saveInProgress) return;
+  let value;
+  do {
+    value = pendingTextPreviewWordWrap;
+    await new Promise(settled => emit("selection:set", { key: "textPreviewWordWrap", value, settled }));
+  } while (value !== pendingTextPreviewWordWrap);
+  pendingTextPreviewWordWrap = null;
+  syncAttachmentViewerWordWrap({ position: value !== textPreviewWordWrap() });
+});
 attachmentViewerOriginal.addEventListener("click", () => {
   const resource = attachmentViewerFile?.resource;
   if (resource) emit(resource.kind === "attachment" ? "attachment:open-original" : "resource:open-editor", { resource });
@@ -16292,7 +16331,9 @@ const AgentHub = {
       && !sameData(state.selection.pinnedWorkspaceStreams, incoming.pinnedWorkspaceStreams);
     const next = { ...state.selection, ...incoming };
     if (sameData(state.selection, next)) return;
+    const previousWordWrap = textPreviewWordWrap();
     state.selection = next;
+    if (textPreviewWordWrap() !== previousWordWrap) syncAttachmentViewerWordWrap({ position: true });
     const previousActivityPeriod = activityRecentPeriodMinutes;
     if (Object.hasOwn(incoming, "activityRecentMinutes")) {
       applyActivityRecentPeriod(incoming.activityRecentMinutes);

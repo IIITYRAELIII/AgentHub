@@ -573,6 +573,10 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   with a transient URL, and plain text, including JavaScript source, stays
   inert. A local text link ending in `:line`, `:line:column`, or `:line-endLine`
   opens the source at the addressed line or inclusive range and highlights it.
+  One saved Hub preference controls visual word wrapping in all plain-text
+  previews. The previous horizontal-scroll layout is the default. Soft wraps
+  preserve source text, selection and logical line addresses; a marked range
+  includes all of its displayed rows, including a linked blank row.
   Closing restores the chat and its focus. The original-file and download
   actions still use their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md)
   and [ADR-HUB-730](../decisions/ADR-HUB-730-text-file-preview.md).

@@ -552,6 +552,7 @@ function fixture(overrides = {}) {
         streamCardFixedWidth: 237,
         streamCardGapEnabled: true,
         quickMessageActionMode: "send",
+        textPreviewWordWrap: overrides.textPreviewWordWrap,
         quickMessages: {
           global: [{ label: "Пинг", text: "пинг" }],
           streams: { "stream-1": [{ label: "релизь", text: "релизь" }] },
@@ -619,6 +620,14 @@ function fixture(overrides = {}) {
   }, state);
   return { ...factory, state, selected, run, entry };
 }
+
+test("desktop full and compact snapshots publish the shared text preview setting", async () => {
+  const legacy = fixture();
+  assert.equal((await legacy.desktopSnapshot()).settings.textPreviewWordWrap, false);
+  const saved = fixture({ textPreviewWordWrap: true });
+  assert.equal((await saved.desktopSnapshot()).settings.textPreviewWordWrap, true);
+  assert.equal((await saved.desktopSnapshot({ snapshotProtocol: 4, compactSnapshot: true })).settings.textPreviewWordWrap, true);
+});
 
 test("DashBot remains selectable without live or completed activity while the ordinary stream stays active", async () => {
   const background = { stream: id => id === "service", thread: ref => ref?.threadId === "dashbot" };

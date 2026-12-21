@@ -268,11 +268,44 @@
     node.style.setProperty("--source-line-count", lastLine - firstLineOffset);
     const highlight = document.createElement("mark");
     const stop = end === -1 ? source.length : end;
+    highlight.toggleAttribute("data-trailing-blank-line", start < stop && source[stop - 1] === "\n");
     highlight.textContent = source.slice(start, stop);
     // Keep every real newline in the same inline text flow, including at the
     // highlight boundaries, so the source remains selectable verbatim.
     node.append(source.slice(0, start), highlight, source.slice(stop));
     return { node, firstLineOffset };
+  }
+
+  function sourceHighlightOffset(source, wrapped) {
+    const style = getComputedStyle(source);
+    const padding = parseFloat(style.paddingBlockStart);
+    const lineHeight = parseFloat(style.lineHeight);
+    const logicalOffset = Number(source.style.getPropertyValue("--source-line-offset"));
+    let offset = logicalOffset;
+    source.style.setProperty("--source-block-padding", style.paddingBlockStart);
+    if (wrapped) {
+      const mark = source.querySelector("mark");
+      // The bounding box drops zero-width fragments, including leading blank rows.
+      const fragments = mark.getClientRects();
+      let firstTop = fragments[0]?.top ?? mark.getBoundingClientRect().top;
+      let lastTop = firstTop;
+      for (let index = 1; index < fragments.length; index += 1) {
+        firstTop = Math.min(firstTop, fragments[index].top);
+        lastTop = Math.max(lastTop, fragments[index].top);
+      }
+      const blockTop = source.getBoundingClientRect().top + source.clientTop + padding;
+      // Inline fragment coordinates follow the font; round to visual rows.
+      offset = Math.max(0, Math.round((firstTop - blockTop) / lineHeight));
+      // The last newline has an inline fragment on the preceding row; the
+      // selected blank row after it has no glyph box of its own.
+      const rows = 1 + Math.round((lastTop - firstTop) / lineHeight);
+      source.style.setProperty("--source-painted-line-count", rows + Number(mark.hasAttribute("data-trailing-blank-line")));
+      source.style.setProperty("--source-painted-line-offset", offset);
+    } else {
+      source.style.removeProperty("--source-painted-line-count");
+      source.style.removeProperty("--source-painted-line-offset");
+    }
+    return source.clientTop + padding + offset * lineHeight;
   }
 
   async function content(blob, format, location) {
@@ -301,5 +334,5 @@
     return sourceContent(text);
   }
 
-  window.AgentHubDocumentPreview = Object.freeze({ kind, canPreview, maxBytes, boundedBlob, content });
+  window.AgentHubDocumentPreview = Object.freeze({ kind, canPreview, maxBytes, boundedBlob, content, sourceHighlightOffset });
 })();

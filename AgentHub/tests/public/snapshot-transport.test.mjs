@@ -232,8 +232,9 @@ test("snapshot transport maps persisted stream UI settings into selection", asyn
     streamCardFixedWidth: 240,
     streamCardGapEnabled: true,
     quickMessageActionMode: "send",
-    voiceInputLanguage: "ru-RU",
-    voiceInputLanguages: ["en-US", "ru-RU"],
+     voiceInputLanguage: "ru-RU",
+     voiceInputLanguages: ["en-US", "ru-RU"],
+     textPreviewWordWrap: true,
     pinnedWorkspaceStreams: { "workspace-1": ["stream-release-manager"] },
     quickMessages: {
       global: [{ label: "Пинг", text: "пинг" }],
@@ -241,8 +242,9 @@ test("snapshot transport maps persisted stream UI settings into selection", asyn
       workspaces: {},
     },
   }, {
-    model: "stream-model",
-    voiceInputLanguage: "en-US",
+     model: "stream-model",
+     voiceInputLanguage: "en-US",
+     textPreviewWordWrap: false,
   })), {
     provider: "codex",
     model: "stream-model",
@@ -256,8 +258,9 @@ test("snapshot transport maps persisted stream UI settings into selection", asyn
     streamCardFixedWidth: 240,
     streamCardGapEnabled: true,
     quickMessageActionMode: "send",
-    voiceInputLanguage: "ru-RU",
-    voiceInputLanguages: ["en-US", "ru-RU"],
+     voiceInputLanguage: "ru-RU",
+     voiceInputLanguages: ["en-US", "ru-RU"],
+     textPreviewWordWrap: true,
     pinnedWorkspaceStreams: { "workspace-1": ["stream-release-manager"] },
     quickMessages: {
       global: [{ label: "Пинг", text: "пинг" }],
@@ -267,6 +270,7 @@ test("snapshot transport maps persisted stream UI settings into selection", asyn
   });
 
   assert.equal(api.selectionFromSnapshotSettings({ quickMessageActionMode: "invalid" }).quickMessageActionMode, "insert");
+  assert.equal(api.selectionFromSnapshotSettings().textPreviewWordWrap, false);
   assert.equal(api.selectionFromSnapshotSettings(
     { quickMessageActionMode: "send" },
     { quickMessageActionMode: "insert" },
