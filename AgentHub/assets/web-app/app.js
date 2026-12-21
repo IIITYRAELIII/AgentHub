@@ -11138,11 +11138,9 @@ function renderQueueForTask(taskId, container) {
       entry.author ? el("strong", { class: "queue-author", text: entry.author }) : null,
       formattedText,
       entry.manualOpenCodeSteer
-        ? el("div", { class: "queue-status", text: entry.waitReason === "provider-steer-inbox"
-          ? "OpenCode принял уточнение в очередь текущего хода."
-          : entry.waitReason === "provider-steer-scheduled"
-            ? "Hub сохранил уточнение для текущего хода."
-            : "Hub проверяет, дошло ли уточнение до текущего хода." })
+        ? entry.waitReason === "provider-steer-unconfirmed"
+          ? el("div", { class: "queue-status", text: "Hub проверяет, дошло ли уточнение до текущего хода." })
+          : null
         : manuallyPaused
         ? el("div", { class: "queue-status", text: 'Сообщение на паузе. Нажми "Продолжить", чтобы вернуть его в очередь.' })
         : entry.waitReason === "provider-thread-active"

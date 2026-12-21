@@ -7377,7 +7377,6 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
     throw error;
   }
   if (result.steerPending === true && result.steered !== true) {
-    agentHub.toast(result.message);
     return result;
   }
   // A confirmed move retires this queue address even if snapshot readback fails.

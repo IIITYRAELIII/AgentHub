@@ -942,9 +942,12 @@ action is absent from both definite and unknown exact-steer decisions, and the
 server rejects a forged generic retarget action. An unknown provider effect
 remains fail-closed and does not expose the after-turn conversion.
 For a manual OpenCode steer, Hub acknowledgement confirms the durable
-reservation for the original run. A confirmed native inbox receipt shows
-waiting in OpenCode; only the exact native user occurrence in the original
-turn retires the queue row and projects the clarification into that turn.
+reservation for the original run. The queue row keeps the input visible while
+it waits for OpenCode or is in its inbox, without an acknowledgement toast or
+an additional status caption in either ordinary waiting state. Unconfirmed
+delivery and actual errors retain their feedback. Only the exact native user
+occurrence in the original turn retires the queue row and projects the
+clarification into that turn.
 The request does not wait for an executing tool or model step. A restart
 after the dispatch checkpoint resumes exact readback without sending again.
 Ordinary Stream input instead follows MSG-001's current-or-queue transition;

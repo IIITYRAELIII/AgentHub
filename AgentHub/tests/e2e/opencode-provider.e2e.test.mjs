@@ -1090,6 +1090,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
   const independentAnswer = "Independent OpenCode response";
   const shellStarted = path.join(projectRoot, "shell-started");
   const shellReleased = path.join(projectRoot, "shell-release");
+  const manualSteerSend = path.join(root, "manual-steer-send");
   const shellFinished = path.join(projectRoot, "shell-finished");
   const releaseManualAnswer = Promise.withResolvers();
   let manualModelAt;
@@ -1429,7 +1430,12 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
               const recordQueuePrompt = (phase, id) => appendFile(${JSON.stringify(queueAdmissionProof)},
                 JSON.stringify({ phase, id, at: Date.now() }) + ${JSON.stringify("\n")});
               if (queuePrompt) await recordQueuePrompt("request", options.body.id);
-               const value = await request(endpoint, options);
+                if (${manualSteer} && endpoint.endsWith("/prompt") && options.body?.resume === false) {
+                  while (!await stat(${JSON.stringify(manualSteerSend)}).catch(() => null)) {
+                    await delay(20, undefined, { signal: connection.lifetime });
+                  }
+                }
+                const value = await request(endpoint, options);
                if (moving && behavior === "cold") {
                  lostMoveRoute = endpoint.slice(0, -5);
                  await writeFile(${JSON.stringify(closeMoveBehavior)}, "cold-applied");
@@ -1694,6 +1700,23 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const row = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
       const action = row.getByRole("button", { name: "В текущий ход" });
       await action.waitFor();
+      await page.evaluate(id => {
+        const applyQueue = window.AgentHub.setQueue;
+        window.AgentHub.setQueue = function (taskId, entries) {
+          const result = applyQueue.call(this, taskId, entries);
+          for (const entry of entries ?? []) {
+            if (entry.id === id) document.documentElement.dataset.fixtureSteerWait = entry.waitReason ?? "";
+          }
+          return result;
+        };
+      }, queued.id);
+      const expectQuietQueue = async reason => {
+        await page.waitForFunction(value => document.documentElement.dataset.fixtureSteerWait === value, reason);
+        await row.getByText(manualText, { exact: true }).waitFor();
+        assert.equal(await row.locator(".queue-status").count(), 0);
+        assert.equal(await page.getByText("Hub сохранил уточнение для текущего хода.", { exact: true }).count(), 0);
+        assert.equal(await page.getByText("OpenCode принял уточнение в очередь текущего хода.", { exact: true }).count(), 0);
+      };
       const attempts = [];
       const observeControl = request => {
         if (request.method() !== "POST" || new URL(request.url()).pathname !== "/api/control") return;
@@ -1723,13 +1746,15 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       if (!acknowledged.ok()) t.diagnostic(JSON.stringify({ clickedAt, ackAt, status: acknowledged.status() }));
       assert.equal(acknowledged.ok(), true, payload.error);
       assert.equal(payload.result?.steerPending, true, "HTTP acknowledges storage without claiming native delivery");
+      await expectQuietQueue("provider-steer-scheduled");
+      await writeFile(manualSteerSend, "");
       const native = await waitFor(async () => {
         const evidence = await readFile(manualSteerProof, "utf8").catch(() => "");
         return evidence && JSON.parse(evidence.trim());
       }, "OpenCode inbox receipt while shell is held");
       assert.equal(native.inInbox, true);
       assert.equal(native.inHistory, false);
-      await row.getByText("OpenCode принял уточнение в очередь текущего хода.").waitFor();
+      await expectQuietQueue("provider-steer-inbox");
       const inboxPaintAt = Date.now();
       const repeat = await control("deferred-input", { id: queued.id, action: "steer", clientUserMessageId: manualClient });
       assert.equal(repeat.steerPending, true);
@@ -2792,7 +2817,10 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
   } finally {
     firstDelta.resolve();
     releaseManualAnswer.resolve();
-    if (manualSteer) await writeFile(shellReleased, "").catch(() => {});
+    if (manualSteer) {
+      await writeFile(manualSteerSend, "").catch(() => {});
+      await writeFile(shellReleased, "").catch(() => {});
+    }
     await browser?.close();
     if (owner.child?.connected) {
       owner.child.send("shutdown");
