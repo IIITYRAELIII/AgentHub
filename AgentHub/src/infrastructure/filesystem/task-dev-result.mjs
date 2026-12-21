@@ -60,6 +60,25 @@ export async function removeDevResult(git, { head, effects, resolveConflict }) {
   return tree;
 }
 
+async function changedDevPaths(git, before, after, options = []) {
+  const paths = await git(["diff-tree", "--no-commit-id", "-r", ...options,
+    "--name-only", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none",
+    "--no-ext-diff", "--no-textconv", before, after, "--"], { rawOutput: true });
+  // Keep the Git path bytes distinct even for names that are invalid UTF-8.
+  return paths.toString("latin1").split("\0").filter(Boolean);
+}
+
+async function retainsIntegratedPaths(git, tree, effects) {
+  // Include tree entries so a previously affected path replacing a directory
+  // (or replaced by one) cannot hide a change below that path.
+  const changed = new Set(await changedDevPaths(git, effects.at(-1).after, tree, ["-t"]));
+  if (!changed.size) return true;
+  for (const { before, after } of effects) {
+    if ((await changedDevPaths(git, before, after)).some(path => changed.has(path))) return false;
+  }
+  return true;
+}
+
 export async function verifyDevResult(git, { head, tree, resultCommit, results }) {
   const receipt = results.at(-1);
   if (receipt?.resultCommit !== resultCommit || await git(["merge-base", resultCommit, head]) !== resultCommit) {
@@ -68,6 +87,15 @@ export async function verifyDevResult(git, { head, tree, resultCommit, results }
   }
   const effects = await devResultEffects(git, { head, results });
   const latest = effects.at(-1);
+  const verified = { resultCommit, integrationOperationId: receipt.operationId, devCommit: head, devTree: tree };
+  // Later Integrates can incorporate intervening changes that prevent reversing
+  // an earlier delta. Compare the tested tree entries without undoing those changes.
+  const integrated = results.findLast(result => !result.alreadyIntegrated);
+  if (effects.length > 1 && integrated?.devCommit === latest.after && integrated.resultCommit === resultCommit
+      && await devTree(git, head) === tree
+      && (latest.after === head || await retainsIntegratedPaths(git, tree, effects))) {
+    return verified;
+  }
   let base;
   if (effects.length === 1) base = latest.before;
   else if (latest) base = await removeDevResult(git, { head: latest.after, effects });
@@ -76,7 +104,7 @@ export async function verifyDevResult(git, { head, tree, resultCommit, results }
     throw Object.assign(new Error("The tested integration is no longer represented in dev"),
       { code: "TASK_DEV_RESULT_MISSING" });
   }
-  return { resultCommit, integrationOperationId: receipt.operationId, devCommit: head, devTree: tree };
+  return verified;
 }
 
 export async function restoreDevResult(git, { head, deferred, resultCommit, sourceBase, resolveConflict }) {

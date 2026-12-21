@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -139,6 +139,97 @@ test("dev workflow accepts without editing Git and defers the effective result a
   assert.equal((await status(a, "blocked", "second-defer")).gitWithdrawal.removedIntegrations.length, 1);
   assert.equal(await git(f.primary, "ls-tree", "dev", "a.txt"), "");
 });
+
+
+for (const advanced of [false, true]) {
+  test(`Accept verifies overlapping Integrates ${advanced ? "after dev advances" : "at the exact dev head"}`, async t => {
+    const f = await fixture(t);
+    const task = f.store.create({ text: "Repeated Integrate", bucket: "workspace", workspaceId: f.workspace.id });
+    const { projectRoot: worktree, branch, baseCommit } = await f.taskGitWorkspaces.prepare({
+      taskId: task.id, taskNumber: task.taskNumber, projectRoot: f.primary,
+    });
+    const dev = (await f.taskGitWorkspaces.prepareDev(f.primary)).projectRoot;
+    const status = (value, operationId) => f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: value, operationId });
+    const mergeSource = () => git(dev, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+      "merge", "--no-ff", "--no-edit", branch);
+    async function recordIntegrate(operationId, devBeforeCommit) {
+      const resultCommit = await git(worktree, "rev-parse", "HEAD");
+      const devHeadCommit = await git(dev, "rev-parse", "HEAD");
+      f.store.beginLifecycleTransition(task.id, {
+        operationId, targetWorkflowStatus: "testing", expectedRevision: f.store.task(task.id).revision,
+      });
+      f.store.commitWorkflowTransition({ operationId,
+        gitReferences: [{ projectRoot: f.primary, branch, resultCommit }],
+        evidence: { outcome: "integrated", resultCommit, devHeadCommit, devBeforeCommit, response: {
+          gitWorkspace: { branch, baseCommit, headCommit: resultCommit },
+          gitIntegration: { integrated: true, devHeadCommit },
+        } },
+      });
+      return resultCommit;
+    }
+
+    await writeFile(path.join(dev, "foreign.txt"), "foreign\n");
+    await commit(dev, "first effect of another Task");
+    const firstParent = await git(dev, "rev-parse", "HEAD");
+    await rename(path.join(worktree, "app.txt"), path.join(worktree, "renamed.txt"));
+    await writeFile(path.join(worktree, "shared.txt"), "first\n");
+    await writeFile(path.join(worktree, "foreign.txt"), "first side\n");
+    await commit(worktree, "first Task source");
+    await assert.rejects(mergeSource(), error => /CONFLICT.*foreign\.txt/u.test(error.stdout));
+    await writeFile(path.join(dev, "foreign.txt"), "first side\nforeign\nresolved\n");
+    await commit(dev, "resolve first Task effect");
+    await recordIntegrate("first-integrate", firstParent);
+
+    await writeFile(path.join(dev, "shared.txt"), "first\nforeign side\n");
+    await commit(dev, "later effect of another Task");
+    const secondParent = await git(dev, "rev-parse", "HEAD");
+
+    await writeFile(path.join(worktree, "second.txt"), "second\n");
+    await commit(worktree, "second Task source");
+    await mergeSource();
+    const result = await recordIntegrate("second-integrate", secondParent);
+    const testedHead = await git(dev, "rev-parse", "HEAD");
+    assert.equal(f.store.taskDevHistory(task.id, f.primary).results.length, 2);
+    assert.equal(await git(dev, "show", "HEAD:foreign.txt"), "first side\nforeign\nresolved");
+    assert.equal(await git(dev, "show", "HEAD:shared.txt"), "first\nforeign side");
+    assert.equal(await git(dev, "ls-tree", "HEAD", "app.txt"), "");
+
+    await assert.rejects(status("blocked", "defer-overlap"), { code: "TASK_DEV_RESULT_CONFLICT" });
+    assert.equal(f.store.task(task.id).workflowStatus, "testing");
+    assert.equal(await git(dev, "rev-parse", "HEAD"), testedHead);
+
+    if (advanced) {
+      await writeFile(path.join(dev, "unrelated.txt"), "later\n");
+      await commit(dev, "disjoint advance of dev");
+      for (const [file, content] of [
+        ["app.txt", "main\n"], ["renamed.txt", null], ["foreign.txt", "first side\nforeign\n"],
+      ]) {
+        if (content === null) await rm(path.join(dev, file));
+        else await writeFile(path.join(dev, file), content);
+        await commit(dev, `lose earlier effect at ${file}`);
+        const driftedRefs = await git(f.primary, "show-ref");
+        await git(dev, "merge-base", "--is-ancestor", result, "HEAD");
+        await assert.rejects(status("awaiting_implementation", `reject-${file}`), /conflicting changes|no longer represented/u);
+        assert.equal(f.store.task(task.id).workflowStatus, "testing");
+        assert.equal(await git(f.primary, "show-ref"), driftedRefs);
+        await git(dev, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "revert", "--no-edit", "HEAD");
+      }
+    }
+
+    const head = await git(dev, "rev-parse", "HEAD");
+    const tree = await git(dev, "rev-parse", "HEAD^{tree}");
+    const refs = await git(f.primary, "show-ref");
+    const accepted = await status("awaiting_implementation", "accept-tested-effect");
+    assert.equal(accepted.task.workflowStatus, "awaiting_implementation");
+    assert.deepEqual(accepted.devAcceptance, {
+      taskId: task.id, repositoryRoot: f.primary, resultCommit: result, integrationOperationId: "second-integrate",
+      devCommit: head, devTree: tree,
+    });
+    assert.equal(await git(f.primary, "show-ref"), refs);
+    assert.equal(await git(dev, "rev-parse", "HEAD^{tree}"), tree);
+    assert.equal(await git(dev, "status", "--porcelain"), "");
+  });
+}
 
 test("dev Defer conflict leaves dev and Test intact and retries a committed Git resolution", async t => {
   const f = await fixture(t);
