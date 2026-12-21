@@ -395,6 +395,7 @@ export function createDesktopSnapshotFactory({
         id: result.id ?? null,
         runId: result.runId ?? null,
         turnId: result.turnId ?? null,
+        ...(result.steered === true && result.nativeMessageId ? { nativeMessageId: result.nativeMessageId } : {}),
         deliveredAt: result.deliveredAt ?? null,
         message: result.message ?? null,
         displayText: envelope?.text ?? displayText,

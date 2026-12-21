@@ -1676,9 +1676,11 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       await mkdir(attachmentRoot, { recursive: true });
       const file = path.join(attachmentRoot, createAttachmentStorageName("steer-fixture.txt"));
       await writeFile(file, "fixture attachment body");
-      const text = `<response-annotations>${JSON.stringify([{ text: "fixture quoted excerpt",
-        annotation: "check this quote" }])}</response-annotations>\n<user-request>${manualText}</user-request>`;
+      const responseAnnotations = [{ text: "fixture quoted excerpt", annotation: "check this quote" }];
+      const text = `# Response annotations:\n<response-annotations>\n${JSON.stringify(responseAnnotations)}`
+        + `\n</response-annotations>\n\n## My request:\n${manualText}`;
       const queued = await control("send-message", { ...ref, clientUserMessageId: manualClient, text,
+        displayText: manualText, responseAnnotations, responseAnnotationRequest: manualText,
         attachments: [file], followUpMode: "queue" });
       assert.equal(queued.queued, true);
       const tab = id => page.locator(`[data-stream-tab-id="${id}"]:visible`);
@@ -1687,11 +1689,12 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       await tab(streamId).click();
       const row = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
       const action = row.getByRole("button", { name: "В текущий ход" });
-      const request = page.waitForRequest(value => value.method() === "POST" && new URL(value.url()).pathname === "/api/control"
-        && value.postDataJSON()?.params?.clientUserMessageId === manualClient && value.postDataJSON()?.params?.action === "steer");
       const clickedAt = Date.now();
-      await action.click();
-      const wire = await request;
+      const [wire] = await Promise.all([
+        page.waitForRequest(value => value.method() === "POST" && new URL(value.url()).pathname === "/api/control"
+          && value.postDataJSON()?.params?.id === queued.id && value.postDataJSON()?.params?.action === "steer"),
+        action.click(),
+      ]);
       const acknowledged = await wire.response();
       const ackAt = Date.now();
       const payload = await acknowledged.json();
@@ -1721,12 +1724,13 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const releaseAt = Date.now();
       await writeFile(shellReleased, "");
       await row.waitFor({ state: "detached" });
-      await waitFor(async () => {
+      const liveUser = await waitFor(async () => {
         const { tasks } = await control("snapshot");
         const run = tasks.find(task => task.threadId === threadId)?.run;
-        return run?.turnId === active.turnId && run.userMessages.some(user =>
+        return run?.turnId === active.turnId && run.userMessages.find(user =>
           user.itemId === native.id && user.clientUserMessageId === manualClient);
       }, "exact clarification in the live Hub snapshot");
+      assert.deepEqual(liveUser.responseAnnotations, responseAnnotations);
       const message = page.locator(
         `:is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id="${native.id}"]:visible`,
       );
@@ -1745,26 +1749,73 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const users = terminal.messages.filter(message => message.role === "user");
       assert.deepEqual(users.map(message => message.clientUserMessageId), ["manual-steer-original", manualClient]);
       assert.equal(users.at(-1).itemId, native.id);
+      assert.deepEqual(users.at(-1).responseAnnotations, responseAnnotations);
       assert.equal((await readFile(manualSteerProof, "utf8")).trim().split("\n").length, 1);
       assert.equal(requests, 3, "one held shell step, one independent turn, and one continued step");
       const finishAt = Number(await readFile(shellFinished, "utf8"));
       const database = new DatabaseSync(path.join(dataDir, "opencode", heldShellProfile, "data/opencode/opencode.db"),
         { readOnly: true });
       let nativeAt;
+      let previousStepAt;
       try {
-        const stored = database.prepare(`SELECT time_created, json_extract(data, '$.metadata.agentHubTurnId') AS turn
+        const stored = database.prepare(`SELECT seq, time_created, json_extract(data, '$.metadata.agentHubTurnId') AS turn
           FROM session_message WHERE session_id=? AND id=? AND type='user'`).get(threadId, native.id);
         assert.equal(stored.turn, active.turnId);
         nativeAt = stored.time_created;
+        previousStepAt = database.prepare(`SELECT json_extract(data, '$.time.completed') AS at
+          FROM session_message WHERE session_id=? AND seq<? AND type='assistant' ORDER BY seq DESC LIMIT 1`)
+          .get(threadId, stored.seq)?.at;
       } finally { database.close(); }
       assert.ok(ackAt < releaseAt && native.receiptAt < releaseAt && independentPaintAt < releaseAt);
-      assert.ok(finishAt >= releaseAt && nativeAt >= finishAt && manualModelAt >= nativeAt && paintAt >= nativeAt
-        && historyAt >= paintAt);
+      assert.ok(finishAt >= releaseAt && previousStepAt >= finishAt && nativeAt >= previousStepAt
+        && manualModelAt >= nativeAt && paintAt >= nativeAt && historyAt >= paintAt);
+      const wireTraceId = wire.postDataJSON().params.clientTraceId;
+      const traces = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+      let timing;
+      try {
+        const readTrace = traces.prepare(`SELECT stage, outcome, observed_at_ms AS at, metadata_json
+          FROM command_trace_spans WHERE command_id = ? ORDER BY sequence`);
+        timing = await waitFor(() => {
+          const action = readTrace.all(wireTraceId);
+          const delivery = readTrace.all(manualClient);
+          const saved = action.find(row => row.stage === "deferred-steer-reservation" && row.outcome === "succeeded");
+          const nativeSpans = delivery.filter(row => row.stage === "opencode-steer-native");
+          const sent = nativeSpans.find(row => row.outcome === "started");
+          const queued = nativeSpans.find(row => row.outcome === "queued");
+          const applied = nativeSpans.find(row => row.outcome === "succeeded");
+          const retired = delivery.find(row => row.stage === "deferred-steer-retired" && row.outcome === "succeeded");
+          const painted = delivery.find(row => row.stage === "ui-render" && row.outcome === "succeeded"
+            && JSON.parse(row.metadata_json).action === "opencode-steer-message-paint");
+          if (!saved || !sent || !queued || !applied || !retired || !painted) return null;
+          assert.equal(JSON.parse(saved.metadata_json).targetClientUserMessageId, manualClient);
+          for (const row of [sent, queued, applied, retired]) {
+            const { runId, turnId, nativeMessageId } = JSON.parse(row.metadata_json);
+            assert.deepEqual({ runId, turnId, nativeMessageId }, {
+              runId: active.id, turnId: active.turnId, nativeMessageId: native.id,
+            });
+          }
+          const nativeTiming = JSON.parse(applied.metadata_json);
+          assert.equal(nativeTiming.previousStepCompletedAtMs, previousStepAt);
+          assert.equal(nativeTiming.nativeAcceptedAtMs, nativeAt);
+          const paint = JSON.parse(painted.metadata_json);
+          assert.equal(paint.turnId, active.turnId);
+          assert.equal(paint.nativeMessageId, native.id);
+          return { savedAt: saved.at, sendAt: sent.at, inboxTraceAt: queued.at, retiredAt: retired.at, paintTraceAt: painted.at };
+        }, "linked reservation, native delivery and paint traces").catch(error => {
+          const stages = id => readTrace.all(id).map(({ stage, outcome, metadata_json }) => ({
+            stage, outcome, action: JSON.parse(metadata_json).action,
+          }));
+          t.diagnostic(JSON.stringify({ action: stages(wireTraceId), delivery: stages(manualClient) }));
+          throw error;
+        });
+      } finally { traces.close(); }
+      assert.ok(timing.savedAt <= ackAt && timing.savedAt <= timing.sendAt && timing.sendAt <= native.receiptAt);
+      assert.ok(nativeAt <= timing.retiredAt && nativeAt <= timing.paintTraceAt);
       assert.deepEqual(errors, []);
-      t.diagnostic(JSON.stringify({ wireTraceId: wire.postDataJSON().params.clientTraceId,
-        clientId: manualClient, turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt,
+      t.diagnostic(JSON.stringify({ wireTraceId, clientId: manualClient, threadId, runId: active.id,
+        turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt, ...timing,
         inboxAt: native.receiptAt, inboxPaintAt, independentAt, independentPaintAt, releaseAt, finishAt,
-        nativeAt, nextModelAt: manualModelAt, historyAt, paintAt }));
+        previousStepAt, nativeAt, nextModelAt: manualModelAt, historyAt, paintAt }));
     }
     const ref = { provider, streamId, threadId };
     if (closeWorktree) {

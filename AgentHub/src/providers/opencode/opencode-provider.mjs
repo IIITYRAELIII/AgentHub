@@ -171,6 +171,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
   observeTerminal = () => {},
   pendingManualSteers = () => [],
+  wakeManualSteer = () => {},
   runForSteer = () => null,
   traceSteer = () => {},
   measureAccount = (_trace, _stage, operation) => operation(),
@@ -738,6 +739,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           time: Number.isFinite(native.time?.created) ? new Date(native.time.created).toISOString() : null,
           ...(item.persistentFiles ? { attachments: (item.temporaryFiles ?? []).map(attachmentDescriptor) } : {}),
         });
+        if (item.dispatchingAt) wakeManualSteer(item);
         added = true;
       }
       if (added) {

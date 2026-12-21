@@ -4044,7 +4044,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
           );
           const rendered = Array.from(users)
             .some(row => row.dataset.turnId === turnId && row.dataset.itemId === nativeMessageId && row.getClientRects().length);
-          return { outcome: rendered ? "succeeded" : "deferred", metadata: { rendered } };
+          return { outcome: rendered ? "succeeded" : "cancelled", metadata: { rendered } };
         }, showingQueue);
     }
   }
