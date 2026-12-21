@@ -14,9 +14,40 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { ProviderRunTerminalStore } from "../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
 import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { readCodexTurnUsage } from "../../src/providers/codex/codex-turn-usage.mjs";
+import { openCodeTerminalFailureFields } from "../../src/providers/opencode/opencode-v2-session.mjs";
 import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { PersistentDeliveryOutbox } from "../../src/infrastructure/persistence/delivery-outbox.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
+
+test("credential-bearing provider diagnostics are reduced to a typed reason before SQLite commit and reopen", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-failure-credentials-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const reopened = new ProviderTurnTerminalStore({ dataDir, readOnly: true });
+  const basic = Buffer.from("fixture-user:fixture-password").toString("base64");
+  const opaque = "demo-opaque-service-value-not-a-real-key";
+  const vendor = "AIza" + "Ab7Km9Yt0pQ2rV5WxC8DEfgH1jL6NsU3z";
+  for (const [turnId, message, publicDetail] of [
+    ["basic", `Access denied. Author\u001b[31mization: Basic ${basic}`, "invalid_credentials"],
+    ["opaque", `Invalid API key "${opaque}" was supplied.`, "invalid_credentials"],
+    ["vendor", `Provider refused ${vendor}`, "invalid_credentials: Provider refused [данные скрыты]"],
+  ]) {
+    const identity = { provider: "opencode", threadId: "ses_fixture", turnId };
+    const fields = openCodeTerminalFailureFields({
+      response: { body: JSON.stringify({ error: { code: "invalid_credentials", message } }) },
+    }, "failed");
+    assert.equal(fields.terminalFailureDetail, publicDetail);
+    const { terminal: committed, outbox } = await terminal.commit({ ...identity, ...fields,
+      status: "failed", completedAt: "2026-12-19T19:51:18.210Z", finalAnswer: "" });
+    const durable = await reopened.get(identity);
+    for (const value of [fields, committed, outbox, durable]) {
+      const text = JSON.stringify(value);
+      for (const secret of [basic, opaque, vendor]) assert.ok(!text.includes(secret), turnId);
+    }
+    assert.equal(durable.payload.completion.terminalFailureDetail, publicDetail);
+    assert.equal(durable.lastMessage.text, "");
+  }
+});
 
 test("terminal history and delivery read the acknowledged revision without reloading the terminal or writing the command again", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-revision-"));

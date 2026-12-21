@@ -8,15 +8,21 @@ export function normalizeTerminalFailureCode(code, status) {
 export function normalizeTerminalFailureDetail(detail, status) {
   if (status !== "failed" || typeof detail !== "string") return null;
   // Keep the diagnostic line, without transport dumps, request bodies or credentials.
-  const line = detail.trim().split(/\r\n?|\n/u, 1)[0];
-  const text = line
+  const line = detail.trim().split(/\r\n?|\n|\u2028|\u2029/u, 1)[0]
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, "")
-    .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+    .replace(/[\p{Cc}\p{Cf}]/gu, " ");
+  // These fields can contain arbitrary opaque credentials, with or without
+  // quotes or a recognizable prefix. Keep only the independently typed error.
+  if (/\b(?:authorization|bearer|api[ _-]*keys?|passwords?|secrets?|credentials?|access[ _-]*tokens?|refresh[ _-]*tokens?)\b/iu.test(line)) {
+    return null;
+  }
+  const text = line
     .replace(/\s*(?:\{|\b(?:request|response)[ _-]?(?:body|headers)\s*[:=]).*$/iu, "")
     .replace(/\b(?:https?|wss?|file):\/\/[^\s"'<>]+/giu, "[ссылка скрыта]")
-    .replace(/\b(?:authorization|api[ _-]?key|token|password|secret|project(?:[ _-]?id)?|organization(?:[ _-]?id)?)\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
+    .replace(/\b(?:token|project(?:[ _-]?id)?|organization(?:[ _-]?id)?)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
       "[данные скрыты]")
-    .replace(/\bbearer\s+[A-Za-z0-9._~+/-]+=*/giu, "[данные скрыты]")
+    .replace(/\b(?:AIza[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/gu,
+      "[данные скрыты]")
     .replace(/\b(?:sk|rk|org|proj|project|organization|acct|req|resp)[-_][A-Za-z0-9_-]+\b/giu, "[данные скрыты]")
     .trim();
   return text ? text.slice(0, 500) : null;

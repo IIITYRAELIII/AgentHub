@@ -252,8 +252,8 @@ export class TerminalTurnCommitService {
     } else if (completionIdentity.clientUserMessageId) {
       durableCompletion.clientUserMessageId = completionIdentity.clientUserMessageId;
     }
-    const body = finalAnswer || String(completion.message?.text ?? "").trim()
-      || (durableCompletion.status === "failed" ? "Ход завершился с ошибкой." : "");
+    const body = durableCompletion.status === "failed"
+      ? finalAnswer : finalAnswer || String(completion.message?.text ?? "").trim();
     const lastMessage = completion.aggregateOnly ? null : {
       text: body,
       updatedAt: completion.completedAt,
@@ -354,7 +354,7 @@ export class TerminalTurnCommitService {
       status,
       finalAnswer: answer,
       usageIdentity: current.usageIdentity,
-      lastMessage: answer || status === "failed" ? { text: answer || "Ход завершился с ошибкой.", updatedAt: completedAt, status,
+      lastMessage: answer || status === "failed" ? { text: answer, updatedAt: completedAt, status,
         startedAt: completion.startedAt ?? null, ...terminalFailureFields(completion) } : null,
       payload: { ...structuredClone(current.payload), completion, history },
       expectedTerminalRevision: current.terminalRevision,

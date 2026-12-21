@@ -155,14 +155,16 @@ export function openCodeTerminalFailureFields(error, status) {
     try { apiError = JSON.parse(body)?.error; }
     catch { /* A non-JSON body is not a diagnostic to expose. */ }
   }
-  const code = typeof apiError?.code === "string" && /^[a-z][a-z0-9_.-]{0,63}$/iu.test(apiError.code)
+  const code = typeof apiError?.code === "string" && /^[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)+$/u.test(apiError.code)
+    && apiError.code.length <= 64
     ? apiError.code : null;
   const message = normalizeTerminalFailureDetail(apiError?.message, status)
     ?? normalizeTerminalFailureDetail(data.message, status);
   const type = error.type ?? error.name;
+  const typeLabel = typeof type === "string" && /^[a-z][a-z0-9_.-]{0,63}$/iu.test(type) ? type : "";
   const httpStatus = data.response?.status ?? data.statusCode;
   const diagnosis = message || (Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599
-    ? `HTTP ${httpStatus}` : typeof type === "string" ? type : "");
+    ? `HTTP ${httpStatus}` : typeLabel);
   return terminalFailureFields({
     terminalFailureCode: code,
     terminalFailureDetail: code === "api_key_spend_limit_exceeded" ? null

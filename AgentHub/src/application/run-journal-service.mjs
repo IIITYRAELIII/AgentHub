@@ -87,12 +87,12 @@ export class RunJournalService {
       this.#revision += 1;
       return true;
     }
-    if (!value) return false;
-    const authoritativeUpdatedAt = normalizedIsoTimestamp(updatedAt);
-    const startedAt = normalizedIsoTimestamp(run.startedAt);
     const sameTurn = Boolean(turnId) && current?.turnId === turnId;
     const terminalStatus = normalizeProviderRunTerminalStatus(run.providerTerminalStatus ?? run.status)
       ?? (sameTurn ? normalizeProviderRunTerminalStatus(current?.status) : null);
+    if (!value && !(terminalStatus === "failed" && turnId && Number(terminalRevision) > 0)) return false;
+    const authoritativeUpdatedAt = normalizedIsoTimestamp(updatedAt);
+    const startedAt = normalizedIsoTimestamp(run.startedAt);
     if (sameTurn && Number(terminalRevision) > 0
       && Number(current.terminalRevision) > Number(terminalRevision)) return false;
     const currentStartedAt = normalizedIsoTimestamp(current?.startedAt);

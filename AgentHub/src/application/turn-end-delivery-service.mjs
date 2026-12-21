@@ -242,10 +242,11 @@ export class TurnEndDeliveryService {
 
   rememberCompletion(completion, body = "") {
     if (!completion || completion.aggregateOnly) return false;
-    const notificationBody = String(body || completion.finalAnswer
-      || completion.message?.text || fallbackTurnEndMessage(completion.status)).trim();
-    if (!notificationBody) return false;
-    const responseAnnotationReferences = notificationBody === String(completion.finalAnswer ?? "").trim()
+    const finalAnswer = String(completion.finalAnswer ?? "").trim();
+    const answer = completion.status === "failed" ? finalAnswer
+      : String(body || finalAnswer || completion.message?.text || fallbackTurnEndMessage(completion.status)).trim();
+    if (!answer && (completion.status !== "failed" || !Number(completion.terminalRevision))) return false;
+    const responseAnnotationReferences = answer === finalAnswer
       ? normalizedCodexResponseAnnotationReferences(completion.responseAnnotationReferences) : [];
     this.rememberLastMessage({
       streamId: completion.streamId ?? null,
@@ -260,7 +261,7 @@ export class TurnEndDeliveryService {
       userMessages: completion.userMessages,
       clientUserMessageId: completion.clientUserMessageId,
       status: completion.status,
-    }, notificationBody, {
+    }, answer, {
       ...(responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       updatedAt: completion.completedAt,
       terminalFailureCode: completion.terminalFailureCode,
@@ -376,7 +377,7 @@ export class TurnEndDeliveryService {
 
   async #persistTerminalHistory(history, completion, body, { historyOnly = false, onHistoryWriteTiming } = {}) {
     const result = await this.persistHistory(history, {
-      answer: completion.status === "failed" ? completion.finalAnswer || completion.message?.text || "" : body,
+      answer: completion.status === "failed" ? completion.finalAnswer || "" : body,
       status: completion.status, active: false,
       ...(completion.terminalFailureCode ? { terminalFailureCode: completion.terminalFailureCode } : {}),
       ...(completion.terminalFailureDetail ? { terminalFailureDetail: completion.terminalFailureDetail } : {}),
