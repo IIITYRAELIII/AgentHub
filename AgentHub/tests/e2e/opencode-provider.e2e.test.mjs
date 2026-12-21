@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { callDesktopControl } from "../../desktop-control.mjs";
 import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
 import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
 import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { responseAnnotationSourceMessageKey } from "../../src/domain/response-annotation-source.mjs";
@@ -1039,6 +1040,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
   let page;
   let requests = 0;
   const closePrompts = [];
+  const managedDirectories = new Map();
   let anthropicRequests = 0;
   let summaryRequests = 0;
   const globalRule = "fixture-global-rule";
@@ -1153,9 +1155,34 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         return textResponse(res, "compact-summary", "## Objective\n- Retain the fixture context.");
       }
       const id = ++requests;
+      const taskHint = () => {
+        const instructions = [input.instructions, ...input.input.filter(item =>
+          ["developer", "system", "user"].includes(item.role)).map(item => item.content)].flatMap(content =>
+          Array.isArray(content) ? content.map(part => part.text) : [content]).join("\n");
+        const matches = [...instructions.matchAll(/For this Task turn, use the Task checkout ("(?:[^"\\]|\\.)*")/gu)];
+        assert.ok(matches.length, "the native model receives the checkout separately from session Location");
+        return JSON.parse(matches.at(-1)[1]);
+      };
+      const lastUser = input.input.findLastIndex(item => item.role === "user");
+      const currentOutput = input.input.slice(lastUser + 1).findLast(item => item.type === "function_call_output");
       if (closeWorktree) {
         const current = JSON.stringify(input.input.findLast(item => item.role === "user"));
         closePrompts.push({ current, context: JSON.stringify(input.input) });
+        if (current.includes("stable-start")) {
+          if (!currentOutput) {
+            const workdir = taskHint();
+            managedDirectories.set("stable", workdir);
+            const command = `node -e "require('node:fs').appendFileSync('app.txt','stable-start'+String.fromCharCode(10));console.log('edited')"`;
+            return toolResponse(res, id, "shell", { command, workdir });
+          }
+          assert.match(JSON.stringify(currentOutput), /edited/u);
+        }
+        if (current.includes("ordinary-before-close")) {
+          if (!currentOutput) return toolResponse(res, id, "read", {
+            path: path.join(managedDirectories.get("stable"), "app.txt"),
+          });
+          assert.match(JSON.stringify(currentOutput), /external_directory/u);
+        }
         const annotation = current.includes("close-fixture-cold-queued")
           ? ':agent-annotation{index="1" batch="close-fixture-cold-queued"} ' : "";
         return textResponse(res, id, `${annotation}Close fixture answer ${id}`);
@@ -1172,13 +1199,15 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         JSON.stringify(input.input.findLast(item => item.role === "user")));
       if (managedProbe) {
         const label = managedProbe[1];
-        const result = input.input.findLast(item => item.type === "function_call_output");
+        const result = currentOutput;
         if (!result) {
           assert.ok(input.tools.some(tool => tool.name === "shell"));
           const program = "const f=require('node:fs');const g=require('node:child_process');"
             + "console.log(g.execSync('git branch --show-current').toString().trim());"
             + `const txt=f.readFileSync('app.txt','utf8');f.writeFileSync('app.txt',txt+'native-${label}\\n');console.log(txt+'native-${label}');`;
-          return toolResponse(res, id, "shell", { command: `node -e "${program}"` }, "Managed worktree commentary");
+          const workdir = taskHint();
+          managedDirectories.set(label, workdir);
+          return toolResponse(res, id, "shell", { command: `node -e "${program}"`, workdir }, "Managed worktree commentary");
         }
         managedToolOutputs.set(label, JSON.stringify(result));
         return multipartTextResponse(res, id, [
@@ -1622,24 +1651,73 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       };
       const moves = async () => (await readFile(closeMoveProof, "utf8").catch(() => ""))
         .trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+      const stable = await settledOperation(await control("board-task-create", {
+        workspaceId, text: "Stable OpenCode Start fixture", operationId: "stable-start-card",
+      }));
+      const checkoutOf = id => path.join(dataDir, "task-worktrees", id, taskRepositoryKey(projectRoot));
+      await control("update-stream-settings", { streamId, mergeSettings: true, settings: { mode: "default", autoApprove: true } });
+      await control("board-task-start", {
+        id: stable.id, workspaceId, streamId, launchRequestId: "stable-start", message: "stable-start",
+      });
+      assert.deepEqual({ ...activeBinding() }, { threadId, projectRoot });
+      const stableHistory = () => control("task-history", { ...ref, projectRoot, limit: 10 });
+      const stableTurn = await waitFor(async () => (await stableHistory()).items.find(item =>
+        item.completed && item.answer === "Close fixture answer 2"), "stable Start terminal");
+      assert.equal(managedDirectories.get("stable"), checkoutOf(stable.id));
+      assert.equal(await readFile(path.join(checkoutOf(stable.id), "app.txt"), "utf8"), "main\nstable-start\n");
+      assert.equal(await readFile(path.join(projectRoot, "app.txt"), "utf8"), "main\n");
+      const ordinary = async (label, answer) => {
+        await control("send-message", { ...ref, clientUserMessageId: label, text: label });
+        const turn = await waitFor(async () => (await stableHistory()).items.find(item =>
+          item.completed && item.answer === answer), label);
+        assert.deepEqual({ ...activeBinding() }, { threadId, projectRoot });
+        return turn;
+      };
+      await ordinary("ordinary-before-close", "Close fixture answer 4");
+      await settledOperation(await control("board-task-complete", {
+        id: stable.id, operationId: "stable-start-close",
+      }));
+      await assert.rejects(stat(checkoutOf(stable.id)), { code: "ENOENT" });
+      await restart();
+      await ordinary("ordinary-after-close-and-restart", "Close fixture answer 5");
+      const stableMessage = stableTurn.messages.find(message => message.role === "agent");
+      const stableAddress = { provider, threadId, turnId: stableTurn.id, itemId: stableMessage.itemId, role: "agent" };
+      const stableHash = "sha256:" + createHash("sha256").update(stableMessage.text).digest("hex");
+      const { annotationSource } = await control("task-history", { ...ref, projectRoot, annotationSource: {
+        version: 2, ...stableAddress, messageKey: responseAnnotationSourceMessageKey(stableAddress),
+        surfaceKind: "message-body", surfaceIndex: 0, start: 0, end: stableMessage.text.length,
+        contentHash: stableHash, surfaceHash: stableHash, selectionHash: stableHash,
+      } });
+      assert.equal(annotationSource?.itemId, stableMessage.itemId);
+      assert.equal(annotationSource.text, stableMessage.text);
+      assert.equal((await moves()).length, 0);
+      t.diagnostic(JSON.stringify({ stableStartThread: threadId, nativeMoves: 0, requests }));
+
       let foreignWorktree;
       for (const scenario of ["warm", "cold", "late", "replaced"]) {
         const cold = scenario === "cold";
         const label = `close-fixture-${scenario}`;
-        const initialRequests = requests;
         const card = await settledOperation(await control("board-task-create", {
           workspaceId, text: label, operationId: `${label}-card`,
         }));
+        const setupRequest = requests;
         await control("board-task-start", {
-          id: card.id, workspaceId, streamId, launchRequestId: `${label}-start`,
-          clientUserMessageId: `${label}-start`, message: `${label}-start`,
+          id: card.id, workspaceId, streamId, launchRequestId: `${label}-setup`,
+          clientUserMessageId: `${label}-setup`, message: `${label}-setup`,
           settings: { provider: "opencode", mode: "default" },
         });
-        const bound = await waitFor(() => {
-          const current = activeBinding();
-          return current?.projectRoot.includes(card.id) && current;
-        }, "Close fixture worktree bound");
+        const setup = activeBinding();
+        await waitFor(async () => (await control("task-history", {
+          streamId, provider, threadId: setup.threadId, projectRoot, limit: 10,
+        })).items.find(item => item.completed && item.answer === `Close fixture answer ${setupRequest + 1}`), "legacy fixture Task assigned");
+        // Seed the durable binding and native Location produced by old versions.
+        const bound = (await control("new-task", { provider, workspaceId, streamId,
+          workingDirectory: checkoutOf(card.id) })).createdTask;
+        assert.equal(bound.projectRoot, checkoutOf(card.id));
+        assert.equal(activeBinding().threadId, bound.threadId);
+        const initialRequests = requests;
         const target = { streamId, provider, threadId: bound.threadId };
+        await control("send-message", { ...target, clientUserMessageId: `${label}-start`, text: `${label}-start` });
         if (scenario === "warm") {
           foreignWorktree = (await control("new-task", {
             provider, workspaceId, settings: { workingDirectory: bound.projectRoot },
@@ -1777,7 +1855,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         assert.match(refusal.lastError, /Рабочая папка OpenCode недоступна.*Продолжить/u);
       }
       assert.equal((await moves()).length, 3);
-      assert.equal(requests, 7);
+      assert.equal(requests, 16);
       return;
     }
     await control("update-stream-rules", { streamId, content: originalRule });
@@ -2047,6 +2125,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.equal(summaryRequests, 1);
       assert.equal(requests, 4);
       t.diagnostic("Edge /compact retained the native completion of the selected OpenCode session.");
+      await control("update-stream-settings", { streamId, mergeSettings: true, settings: { mode: "default", autoApprove: true } });
       const managed = [];
       for (const label of ["existing", "new", "transfer"]) {
         const marker = `native-managed-${label}`;
@@ -2080,8 +2159,10 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
             WHERE stream_id = ? AND detached_at_ms IS NULL ORDER BY position DESC LIMIT 1`).get(destinationId);
         } finally { journal.close(); }
         assert.equal(target?.provider, "opencode");
-        assert.notEqual(target.threadId, threadId);
-        assert.ok(target.projectRoot.includes(taskId));
+        assert.equal(target.projectRoot, projectRoot);
+        if (label === "existing") assert.equal(target.threadId, threadId);
+        if (label === "new") assert.notEqual(target.threadId, threadId);
+        if (label === "transfer") assert.equal(target.threadId, managed[1].threadId);
         const read = (params = {}) => control("task-history", {
           provider: target.provider, threadId: target.threadId, limit: 10, ...params,
         });
@@ -2095,10 +2176,12 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         assert.ok(activityPage.entries.some(activity => activity.label === "shell" && activity.status === "completed"));
         assert.deepEqual(turn.messages.filter(message => message.role === "agent").map(message => message.text), [turn.answer]);
         const previous = label === "transfer" ? "native-existing\n" : "";
-        assert.equal(await readFile(path.join(target.projectRoot, "app.txt"), "utf8"), `main\n${previous}native-${label}\n`);
+        const workdir = managedDirectories.get(label);
+        assert.ok(workdir?.includes(taskId));
+        assert.equal(await readFile(path.join(workdir, "app.txt"), "utf8"), `main\n${previous}native-${label}\n`);
         assert.equal(await readFile(path.join(projectRoot, "app.txt"), "utf8"), "main\n");
         const gitBranch = spawnSync("git", ["branch", "--show-current"], {
-          cwd: target.projectRoot, windowsHide: true, encoding: "utf8",
+          cwd: workdir, windowsHide: true, encoding: "utf8",
         });
         assert.equal(gitBranch.status, 0);
         assert.ok(gitBranch.stdout.trim() && gitBranch.stdout.trim() !== "main");
@@ -2115,7 +2198,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
           t.diagnostic(JSON.stringify({ commandId: marker, targetResolutionMs: end.at - start.at,
             threadId: target.threadId, branch: gitBranch.stdout.trim(), terminalId: turn.id }));
         } finally { traces.close(); }
-        managed.push({ read, turn, taskId, streamId: destinationId });
+        managed.push({ read, turn, taskId, threadId: target.threadId, streamId: destinationId });
       }
       assert.equal(requests, 10);
       const terminalTarget = managed.at(-1).streamId;

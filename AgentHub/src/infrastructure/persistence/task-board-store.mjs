@@ -56,9 +56,12 @@ import {
 
 const NOTES_COLUMN_ID = "notes";
 
-const DIRECT_CLOSE_WITH_REMOVED_WORKTREES = `
+const DIRECT_CLOSE = `
   o.kind = 'complete'
   AND json_extract(o.result_json, '$.evidence.directClose') = 1
+`;
+const DIRECT_CLOSE_WITH_REMOVED_WORKTREES = `
+  ${DIRECT_CLOSE}
   AND json_array_length(o.result_json, '$.evidence.removed.worktrees') > 0
 `;
 
@@ -3649,7 +3652,7 @@ export class TaskBoardStore {
     });
   }
 
-  closedWorktreeEvidence({ taskId, streamId, workspaceId }) {
+  closedWorktreeEvidence({ taskId, streamId, workspaceId, includeRetired = false }) {
     return this.#withDatabase(database => {
       const pending = database.prepare(`
         SELECT 1 FROM hub_task_lifecycle_transitions AS t JOIN hub_board_tasks AS b ON b.id = t.task_id
@@ -3663,14 +3666,14 @@ export class TaskBoardStore {
           json_extract(o.result_json, '$.evidence.targets.repositories') AS repositories,
           json_extract(o.result_json, '$.result.gitReferences') AS gitReferences
         FROM hub_task_lifecycle_outcomes AS o JOIN hub_board_tasks AS b ON b.id = o.task_id
-        WHERE o.task_id = ? AND ${DIRECT_CLOSE_WITH_REMOVED_WORKTREES} AND b.status = 'done'
+        WHERE o.task_id = ? AND ${includeRetired ? DIRECT_CLOSE : DIRECT_CLOSE_WITH_REMOVED_WORKTREES} AND b.status = 'done'
           AND b.stream_id = ? AND b.workspace_id = ?
           AND json_extract(o.result_json, '$.result.streamId') = b.stream_id
           AND json_extract(o.result_json, '$.result.workspaceId') = b.workspace_id
         ORDER BY o.completed_at_ms DESC, o.operation_id DESC LIMIT 1
       `).get(taskId, streamId, workspaceId);
       if (row) return { operationId: row.operation_id, completedAtMs: row.completed_at_ms,
-        removedWorktrees: JSON.parse(row.worktrees), repositories: JSON.parse(row.repositories ?? "[]"),
+        removedWorktrees: JSON.parse(row.worktrees ?? "[]"), repositories: JSON.parse(row.repositories ?? "[]"),
         repositoryIdentities: JSON.parse(row.repositoryIdentities ?? "null"),
         gitReferences: JSON.parse(row.gitReferences ?? "[]") };
       return pending ? { pending: true } : null;

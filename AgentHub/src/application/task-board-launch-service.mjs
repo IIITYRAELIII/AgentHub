@@ -106,7 +106,12 @@ export class TaskBoardLaunchService {
     const provider = params.provider || (requestedStream && this.workspaceCatalog.activeThread(requestedStreamId)?.provider)
       || streamSettings?.provider || "codex";
     const explicitCodexDirectory = provider === "codex" ? String(streamSettings?.workingDirectory ?? "").trim() : "";
-    const sourceRoot = explicitCodexDirectory || taskProjectRoot({ workspace, stream: requestedStream });
+    const sourceRoot = explicitCodexDirectory || taskProjectRoot({
+      workspace, stream: provider === "opencode" ? { settings: streamSettings } : requestedStream,
+    });
+    if (provider === "opencode" && this.taskGitWorkspaces?.worktreeTaskScope?.(sourceRoot)) {
+      throw new TaskLifecycleBeginRejectedError("Выбери постоянную рабочую папку OpenCode в настройках потока");
+    }
     const gitWorkspace = this.taskGitWorkspaces && sourceRoot
       ? await this.taskGitWorkspaces.prepare({
           taskId: task.id, taskNumber: task.taskNumber, projectRoot: sourceRoot,
@@ -116,10 +121,10 @@ export class TaskBoardLaunchService {
     const launchParams = {
       ...params,
       ...(explicitCodexDirectory || gitWorkspace ? {
-        workingDirectory: explicitCodexDirectory || gitWorkspace.projectRoot,
+        workingDirectory: provider === "opencode" ? sourceRoot : explicitCodexDirectory || gitWorkspace.projectRoot,
       } : {}),
     };
-    if (requestedStreamId && this.#openCodeRebindBusy(requestedStreamId, gitWorkspace)) {
+    if (requestedStreamId && this.#openCodeRebindBusy(requestedStreamId, launchParams.workingDirectory, gitWorkspace)) {
       throw new TaskLifecycleBeginRejectedError("Поток назначения ещё выполняет ход или имеет очередь задач");
     }
     return this.#resumeDurableLaunch({
@@ -170,20 +175,17 @@ export class TaskBoardLaunchService {
       if (!stillAssigned() || !message.trim()) return reply;
       const target = this.workspaceCatalog.activeThread(streamId);
       if (!target) return { ...reply, assignment: { ...reply.assignment, messageStatus: "requires-thread" } };
-      const verifyOpenCodeWorktree = target.provider === "opencode"
-        && Boolean(taskProjectRoot({ workspace, stream: this.workspaceCatalog.stream(streamId) }))
-        && typeof this.taskGitWorkspaces?.managedRepositoryRoot === "function";
-      if (verifyOpenCodeWorktree && !await this.taskGitWorkspaces.managedRepositoryRoot(target.projectRoot, {
-        taskId: task.id, taskNumber: task.taskNumber,
-      })) {
+      const configuredDirectory = taskProjectRoot({ workspace, stream: this.workspaceCatalog.stream(streamId) });
+      const exactOpenCodeTarget = target.provider === "opencode" && Boolean(configuredDirectory);
+      if (exactOpenCodeTarget && !samePath(target.projectRoot, configuredDirectory)) {
         return { ...reply, target, assignment: { ...reply.assignment, messageStatus: "requires-worktree-start" } };
       }
       if (!stillAssigned()) return reply;
       try {
-        const delivery = await this.#send(assigned.task, target, params, requestId, context, "context", verifyOpenCodeWorktree);
+        const delivery = await this.#send(assigned.task, target, params, requestId, context, "context", exactOpenCodeTarget);
         return { ...reply, target, delivery };
       } catch (error) {
-        if (!(error instanceof TaskBoardTargetChangedError) || !verifyOpenCodeWorktree) throw error;
+        if (!(error instanceof TaskBoardTargetChangedError) || !exactOpenCodeTarget) throw error;
         return { ...reply, assignment: { ...reply.assignment, messageStatus: "target-changed" } };
       }
     } catch (error) {
@@ -262,7 +264,7 @@ export class TaskBoardLaunchService {
     assertLaunchOwner();
     const clientTraceId = String(params.clientUserMessageId ?? context.commandId ?? "").trim()
       || `board-task:${task.id}:${launchRequestId}`;
-    if (this.#openCodeRebindBusy(stream.id, gitWorkspace)) {
+    if (this.#openCodeRebindBusy(stream.id, params.workingDirectory, gitWorkspace)) {
       await this.#mutation(() => this.taskBoard.cancelPreparedStart({
         id: admitted.id, requestId: launchRequestId, attemptId, expectedRevision: admitted.revision,
       }), launchRequestId);
@@ -281,7 +283,11 @@ export class TaskBoardLaunchService {
     let delivery;
     try {
       const exactOpenCodeTarget = target.provider === "opencode" && Boolean(gitWorkspace?.projectRoot);
-      delivery = await this.#send(admitted, target, params, launchRequestId, context, "start", exactOpenCodeTarget);
+      const openCodeTaskStart = exactOpenCodeTarget
+        ? { taskId: task.id, requestId: launchRequestId, threadId: target.threadId, projectRoot: gitWorkspace.projectRoot }
+        : null;
+      delivery = await this.#send(admitted, target, params, launchRequestId, context, "start",
+        exactOpenCodeTarget, openCodeTaskStart);
     } finally {
       this.#inFlightStarts.delete(task.id);
     }
@@ -325,10 +331,12 @@ export class TaskBoardLaunchService {
         taskId: task.id,
         taskNumber: task.taskNumber,
         ...(taskBoardOpenCode ? { clientTraceId: context.clientTraceId } : {}),
-        ...(params.settings ? { settings: params.settings } : {}),
+        ...(params.settings ? { settings: taskBoardOpenCode
+          ? { ...params.settings, workingDirectory: stream.settings?.workingDirectory ?? "" }
+          : params.settings } : {}),
         ...(params.workingDirectory ? {
           workingDirectory: params.workingDirectory,
-          ...(configuredCodex ? {} : { handoffReason: "Task Git worktree" }),
+          ...(configuredCodex || taskBoardOpenCode ? {} : { handoffReason: "Task Git worktree" }),
         } : {}),
       }, selectionContext);
       target = created.createdTask;
@@ -336,19 +344,19 @@ export class TaskBoardLaunchService {
     if (taskBoardOpenCode && (target?.provider !== provider
         || !target.threadId || target.streamId !== stream.id
         || !samePath(target.projectRoot, params.workingDirectory))) {
-      throw new Error("OpenCode не подтвердил рабочую директорию задачи");
+      throw new Error("OpenCode не подтвердил постоянную рабочую папку потока");
     }
     return target;
   }
 
-  #openCodeRebindBusy(streamId, gitWorkspace) {
+  #openCodeRebindBusy(streamId, workingDirectory, gitWorkspace) {
     if (!gitWorkspace?.projectRoot) return false;
     const current = this.workspaceCatalog.activeThread(streamId);
-    return current?.provider === "opencode" && !samePath(current.projectRoot, gitWorkspace.projectRoot)
+    return current?.provider === "opencode" && !samePath(current.projectRoot, workingDirectory)
       && this.#executorBusy(streamId);
   }
 
-  #send(task, target, params, requestId, context, intent, exactOpenCodeTarget) {
+  #send(task, target, params, requestId, context, intent, exactOpenCodeTarget, openCodeTaskStart = null) {
     return this.sendMessage({
       text: String(params.message ?? ""),
       displayText: `Task: ${taskDisplayTitle(task)}`,
@@ -360,6 +368,6 @@ export class TaskBoardLaunchService {
       clientUserMessageId: String(params.clientUserMessageId ?? context?.commandId ?? "").trim()
         || `board-task:${task.id}:${requestId}`,
       followUpMode: exactOpenCodeTarget ? "queue" : String(params.followUpMode ?? "").trim(),
-    }, exactOpenCodeTarget ? { ...context, taskBoardLaunchTarget: target } : context);
+    }, exactOpenCodeTarget ? { ...context, taskBoardLaunchTarget: target, openCodeTaskStart } : context);
   }
 }

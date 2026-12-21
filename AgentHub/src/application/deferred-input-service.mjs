@@ -104,6 +104,7 @@ export class DeferredInputService {
       projectRoot: target.projectRoot,
       threadId: target.threadId,
       taskTitle: target.taskTitle,
+      ...(target.openCodeTaskStart ? { openCodeTaskStart: target.openCodeTaskStart } : {}),
       modelId: target.modelId,
       reasoningId: target.reasoningId,
       collaborationMode: target.collaborationMode,

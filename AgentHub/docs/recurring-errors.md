@@ -553,6 +553,13 @@ original Thread must open and launch using the retained Close evidence.
 Exercise Workspace cwd inheritance with a live checkout and
 after removal, including with full Codex access enabled.
 
+For OpenCode Dashboard Start and Continue, compare the native Location and
+the shell workdir. The existing Stream Thread keeps its configured Location
+while the exact Task turn uses the issued checkout. Verify ordinary chat and
+the original message address after Close and restart. For old bindings cover
+retirement before Close, the exact retained Git result, and a replaced
+repository at the same path.
+
 ### R36. Extraction breaks startup wiring
 Place dependencies in the existing composition root according to when callers
 need them. Test the real startup entry point to Ready, including the changed
