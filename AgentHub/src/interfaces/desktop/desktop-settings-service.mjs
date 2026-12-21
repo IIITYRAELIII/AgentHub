@@ -151,6 +151,11 @@ export class DesktopSettingsService {
       await d.saveState();
     } else if (name === "voiceInputLanguage") {
       changed = await this.#updateVoiceLanguage(value, params.initialize === true);
+    } else if (name === "textPreviewWordWrap") {
+      if (!["true", "false"].includes(value)) throw new Error("Неизвестный режим переноса текста");
+      const enabled = value === "true";
+      changed = d.preferences.textPreviewWordWrap !== enabled;
+      await d.saveState({ snapshotMutation: d.preferences.stageTextPreviewWordWrap(enabled) });
     } else if (name === "project") {
       const index = d.findProjectIndex(value);
       if (index < 0) throw new Error("Проект не найден");

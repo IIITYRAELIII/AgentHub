@@ -5,6 +5,24 @@ import { AgentPreferencesStore } from "../../../src/application/agent-preference
 import { HubRuntimeStateCoordinator } from "../../../src/application/hub-runtime-state-coordinator.mjs";
 import { createVoiceDictationService } from "../../../src/application/voice-dictation-service.mjs";
 
+function sharedSettingDependencies(saveState, snapshot) {
+  const noop = () => {};
+  return {
+    isSelected: () => false, selectedTask: () => ({}), switchProvider: noop, isCodex: noop,
+    threadId: noop, isCompacting: noop, switchCodexModel: noop, switchClaudeModel: noop,
+    updateCodexThreadSettings: noop, createCodexThread: noop, saveState,
+    getCodexReasoning: noop, setCodexReasoning: noop, getClaudeReasoning: noop, setClaudeReasoning: noop,
+    getCodexMode: noop, setCodexMode: noop, getClaudeMode: noop, setClaudeMode: noop,
+    getAutoApprove: noop, setAutoApprove: noop, getIncludeClaudeUsage: noop, setIncludeClaudeUsage: noop,
+    getActivityRecentMinutes: noop, setActivityRecentMinutes: noop, getStreamOrderMode: noop, setStreamOrderMode: noop,
+    getStreamCardWidthMode: noop, setStreamCardWidthMode: noop, getStreamCardFixedWidth: noop, setStreamCardFixedWidth: noop,
+    getStreamCardGapEnabled: noop, setStreamCardGapEnabled: noop,
+    getPinnedWorkspaceStreams: noop, setPinnedWorkspaceStreams: noop,
+    getQuickMessages: noop, setQuickMessages: noop, getQuickMessageActionMode: noop, setQuickMessageActionMode: noop,
+    projectUsage: noop, findProjectIndex: noop, switchProject: noop, snapshot,
+  };
+}
+
 test("Desktop settings service saves the dictation language independently of Stream selection", async () => {
   let preferences = new AgentPreferencesStore({ normalizeCodexModel: value => value });
   const saved = [];
@@ -21,22 +39,8 @@ test("Desktop settings service saves the dictation language independently of Str
       saved.push(snapshot);
     } },
   });
-  const noop = () => {};
-  const dependencies = {
-    isSelected: () => false, selectedTask: () => ({}), switchProvider: noop, isCodex: noop,
-    threadId: noop, isCompacting: noop, switchCodexModel: noop, switchClaudeModel: noop,
-    updateCodexThreadSettings: noop, createCodexThread: noop, saveState: options => coordinator.save(options),
-    getCodexReasoning: noop, setCodexReasoning: noop, getClaudeReasoning: noop, setClaudeReasoning: noop,
-    getCodexMode: noop, setCodexMode: noop, getClaudeMode: noop, setClaudeMode: noop,
-    getAutoApprove: noop, setAutoApprove: noop, getIncludeClaudeUsage: noop, setIncludeClaudeUsage: noop,
-    getActivityRecentMinutes: noop, setActivityRecentMinutes: noop, getStreamOrderMode: noop, setStreamOrderMode: noop,
-    getStreamCardWidthMode: noop, setStreamCardWidthMode: noop, getStreamCardFixedWidth: noop, setStreamCardFixedWidth: noop,
-    getStreamCardGapEnabled: noop, setStreamCardGapEnabled: noop,
-    getPinnedWorkspaceStreams: noop, setPinnedWorkspaceStreams: noop,
-    getQuickMessages: noop, setQuickMessages: noop, getQuickMessageActionMode: noop, setQuickMessageActionMode: noop,
-    projectUsage: noop, findProjectIndex: noop, switchProject: noop,
-    snapshot: async () => ({ settings: { voiceInputLanguage: preferences.voiceInputLanguage } }),
-  };
+  const dependencies = sharedSettingDependencies(options => coordinator.save(options),
+    async () => ({ settings: { voiceInputLanguage: preferences.voiceInputLanguage } }));
   const service = new DesktopSettingsService({ ...dependencies, preferences });
   const setting = { name: "voiceInputLanguage" };
   const firstUse = { ...setting, value: "en-US", initialize: true };
@@ -71,6 +75,40 @@ test("Desktop settings service saves the dictation language independently of Str
   assert.equal(result.settings.voiceInputLanguage, "ru-RU");
   assert.equal((await restored.update(firstUse)).settings.voiceInputLanguage, "ru-RU");
   assert.deepEqual(saved.map(snapshot => snapshot.voiceInputLanguage), [null, "en-US", "ru-RU"]);
+});
+
+test("text preview wrap is an independent setting committed with the shared runtime preferences", async () => {
+  const preferences = new AgentPreferencesStore({ normalizeCodexModel: value => value });
+  preferences.restore({ voiceInputLanguage: "ru-RU" });
+  assert.equal(preferences.textPreviewWordWrap, false);
+  let persisted;
+  let unavailable = false;
+  const coordinator = new HubRuntimeStateCoordinator({
+    createSnapshot: () => preferences.snapshot(),
+    store: { async save(snapshot) {
+      if (unavailable) throw new Error("SQLITE_BUSY");
+      persisted = JSON.stringify(snapshot);
+    } },
+  });
+  const service = new DesktopSettingsService({
+    ...sharedSettingDependencies(options => coordinator.save(options), async () => ({ settings: preferences.snapshot() })),
+    preferences,
+  });
+  const setting = { name: "textPreviewWordWrap", streamId: "previous-stream" };
+  await service.update({ ...setting, value: true });
+  assert.equal(preferences.textPreviewWordWrap, true);
+  unavailable = true;
+  await assert.rejects(() => service.update({ ...setting, value: false }), /SQLITE_BUSY/u);
+  assert.equal(preferences.textPreviewWordWrap, true);
+
+  const restored = new AgentPreferencesStore({ normalizeCodexModel: value => value });
+  restored.restore(JSON.parse(persisted));
+  assert.equal(restored.textPreviewWordWrap, true);
+  assert.equal(restored.voiceInputLanguage, "ru-RU");
+  unavailable = false;
+  assert.equal((await service.update({ ...setting, value: false })).settings.textPreviewWordWrap, false);
+  restored.restore(JSON.parse(persisted));
+  assert.equal(restored.textPreviewWordWrap, false);
 });
 
 test("Desktop settings service rejects a stale task-scoped mutation", async () => {

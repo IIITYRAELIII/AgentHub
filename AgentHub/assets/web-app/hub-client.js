@@ -7144,7 +7144,7 @@ agentHub.on("comparison:open", ({ range, seriesId, accountKey, turnTimeMode, cli
     usage,
   });
 }, null, clientTraceId));
-agentHub.on("selection:set", async ({ key, value, mutationId = "" }) => {
+agentHub.on("selection:set", async ({ key, value, mutationId = "", settled }) => {
   const names = {
     model: "model",
     reasoning: "reasoning",
@@ -7160,6 +7160,7 @@ agentHub.on("selection:set", async ({ key, value, mutationId = "" }) => {
     pinnedWorkspaceStreams: "pinnedWorkspaceStreams",
     quickMessages: "quickMessages",
     quickMessageActionMode: "quickMessageActionMode",
+    textPreviewWordWrap: "textPreviewWordWrap",
   };
   const name = names[key];
   if (!name) return;
@@ -7189,6 +7190,7 @@ agentHub.on("selection:set", async ({ key, value, mutationId = "" }) => {
     }, () => agentHub.rejectSelection?.(key, mutationId));
   } finally {
     if (tracksPending) agentHub.setSelectionPending(key, false, mutationId);
+    settled?.();
   }
 });
 agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async () => {

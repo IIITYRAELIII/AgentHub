@@ -204,6 +204,7 @@ export class AgentPreferencesStore {
   get quickMessages() { return structuredClone(this.values.quickMessages); }
   get quickMessageActionMode() { return this.values.quickMessageActionMode; }
   get voiceInputLanguage() { return this.values.voiceInputLanguage; }
+  get textPreviewWordWrap() { return this.values.textPreviewWordWrap; }
   get defaultCodexModel() { return this.defaults.codexModel; }
   get defaultCodexReasoningEffort() { return this.defaults.codexReasoningEffort; }
   get defaultCodexCollaborationMode() { return this.defaults.codexCollaborationMode; }
@@ -302,6 +303,13 @@ export class AgentPreferencesStore {
     return {
       write: snapshot => { snapshot.voiceInputLanguage = value; },
       publish: () => this.#set("voiceInputLanguage", value),
+    };
+  }
+
+  stageTextPreviewWordWrap(enabled) {
+    return {
+      write: snapshot => { snapshot.textPreviewWordWrap = enabled; },
+      publish: () => this.#set("textPreviewWordWrap", enabled),
     };
   }
 
@@ -420,6 +428,7 @@ export class AgentPreferencesStore {
       quickMessages: quickMessages(snapshot.quickMessages),
       quickMessageActionMode: quickMessageActionMode(snapshot.quickMessageActionMode),
       voiceInputLanguage: VOICE_INPUT_LANGUAGES.includes(snapshot.voiceInputLanguage) ? snapshot.voiceInputLanguage : null,
+      textPreviewWordWrap: snapshot.textPreviewWordWrap === true,
       codexCatalogInitialized: snapshot.codexCatalogInitialized === true,
       codexCatalogSeen: modelIds(snapshot.codexCatalogSeen),
       codexCatalogNovel: modelIds(snapshot.codexCatalogNovel),

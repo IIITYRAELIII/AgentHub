@@ -1113,6 +1113,7 @@ export function createDesktopSnapshotFactory({
         quickMessageActionMode: current.quickMessageActionMode === "send" ? "send" : "insert",
         voiceInputLanguage: current.voiceInputLanguage ?? null,
         voiceInputLanguages: VOICE_INPUT_LANGUAGES,
+        textPreviewWordWrap: current.textPreviewWordWrap === true,
         models: activeProvider === "opencode" ? []
           : activeProvider === "codex" ? codexModelOptions : claudeOptions,
         modelOptionsByProvider: {
