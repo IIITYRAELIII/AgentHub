@@ -630,6 +630,8 @@ test("text preview changes wrap immediately and restores the shared choice in a 
   const source = sourceLines.join("\r\n");
   await Promise.all([
     writeFile(path.join(root, "REVIEW.log"), log),
+    writeFile(path.join(root, "CHECKS.log"), "✓ Local files: 9 passed\n✓ Settings: 22 passed\n✓ Contracts: 13 passed"),
+    writeFile(path.join(root, "medium.log"), `Reader check: ${"long line ".repeat(11)}${" ".repeat(12)}\nDone`),
     writeFile(path.join(root, "source.log"), source),
     writeFile(path.join(root, "notes.md"), "# Обычный Markdown"),
   ]);
@@ -637,7 +639,7 @@ test("text preview changes wrap immediately and restores the shared choice in a 
   Object.assign(initial.tasks[0], { projectRoot: root, sessionCwd: root });
   const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
     items: [{ id: "file-wrap-turn", completed: true, status: "completed", terminalRevision: 1,
-      answer: "[Лог](REVIEW.log) · [Диапазон](source.log:57-58) · [Пустая строка](source.log:58) · [Диапазон с пустой первой строкой](source.log:58-59) · [Markdown](notes.md)" }],
+      answer: "[Лог](REVIEW.log) · [CHECKS.log](CHECKS.log) · [Средняя строка](medium.log) · [Диапазон](source.log:57-58) · [Пустая строка](source.log:58) · [Диапазон с пустой первой строкой](source.log:58-59) · [Markdown](notes.md)" }],
     start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "file-wrap" };
   const firstWrite = Promise.withResolvers();
   const releaseWrite = Promise.withResolvers();
@@ -678,7 +680,7 @@ test("text preview changes wrap immediately and restores the shared choice in a 
       await page.goto(`${url}#/chat/codex/thread-a`);
       return { page, context };
     }
-    let client = await openChat(820);
+    let client = await openChat(1680);
     const dialog = () => client.page.locator("[data-attachment-viewer]");
     const panel = () => dialog().locator("[data-attachment-viewer-document]");
     const wrap = () => dialog().getByRole("button", { name: "Переносить по словам" });
@@ -688,6 +690,28 @@ test("text preview changes wrap immediately and restores the shared choice in a 
     };
     const close = () => dialog().getByRole("button", { name: "Вернуться в чат" }).click();
     const horizontalOverflow = () => panel().evaluate(node => node.scrollWidth > node.clientWidth);
+    const bounds = () => panel().evaluate(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height };
+    });
+    async function toggleWrap() {
+      const saved = client.page.waitForResponse(response =>
+        response.url().endsWith("/api/control") && response.request().postDataJSON()?.action === "update-setting");
+      await wrap().click();
+      assert.equal((await saved).ok(), true);
+    }
+    const readingLineTop = focus => panel().evaluate((view, focusLine) => {
+      const source = view.querySelector("pre");
+      const marker = "Следующее событие 5\n";
+      const text = [...source.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.data.includes(marker));
+      const offset = text.data.indexOf(marker);
+      const glyph = document.createRange();
+      glyph.setStart(text, offset);
+      glyph.setEnd(text, offset + 1);
+      const viewTop = view.getBoundingClientRect().top;
+      if (focusLine) view.scrollTop += glyph.getBoundingClientRect().top - viewTop - 5;
+      return glyph.getBoundingClientRect().top - viewTop;
+    }, focus);
     async function checkCopy(expected) {
       await panel().locator("pre").evaluate(node => {
         const range = document.createRange();
@@ -781,6 +805,53 @@ test("text preview changes wrap immediately and restores the shared choice in a 
     if (process.env.AGENT_HUB_WRAP_LEADING_BLANK_SCREENSHOT) {
       await client.page.screenshot({ path: process.env.AGENT_HUB_WRAP_LEADING_BLANK_SCREENSHOT });
     }
+    await close();
+    await open("CHECKS.log");
+    const shortWrapped = await bounds();
+    await toggleWrap();
+    const shortUnwrapped = await bounds();
+    await toggleWrap();
+    const shortWrappedAgain = await bounds();
+    if (process.env.AGENT_HUB_WRAP_COMPACT_SCREENSHOT) {
+      await client.page.screenshot({ path: process.env.AGENT_HUB_WRAP_COMPACT_SCREENSHOT });
+    }
+    await close();
+    await open("Средняя строка");
+    const mediumWrapped = await bounds();
+    await client.page.setViewportSize({ width: 1180, height: 760 });
+    const mediumResized = await bounds();
+    await client.page.setViewportSize({ width: 1680, height: 760 });
+    const mediumRestored = await bounds();
+    await toggleWrap();
+    const mediumUnwrapped = await bounds();
+    await close();
+    await open("Диапазон");
+    const longUnwrapped = await bounds();
+    const readingBefore = await readingLineTop(true);
+    await toggleWrap();
+    const longWrapped = await bounds();
+    const readingWrapped = await readingLineTop(false);
+    await toggleWrap();
+    const longUnwrappedAgain = await bounds();
+    const readingUnwrapped = await readingLineTop(false);
+    await toggleWrap();
+    const geometry = { shortWrapped, shortUnwrapped, shortWrappedAgain, mediumWrapped, mediumResized, mediumRestored, mediumUnwrapped,
+      longUnwrapped, longWrapped, longUnwrappedAgain, readingBefore, readingWrapped, readingUnwrapped };
+    t.diagnostic(JSON.stringify(geometry));
+    assert.ok(shortWrapped.width < 1680 * 0.8, "short wrapped logs stay compact");
+    assert.deepEqual(shortUnwrapped, shortWrapped, "the panel does not move when wrapping a short log");
+    assert.deepEqual(shortWrappedAgain, shortWrapped);
+    assert.ok(mediumWrapped.width > shortWrapped.width && longWrapped.width > mediumWrapped.width,
+      "the panel grows only as needed, up to the available width");
+    assert.ok(longWrapped.x >= 0 && longWrapped.x + longWrapped.width <= 1680);
+    assert.ok(mediumResized.width < mediumWrapped.width && mediumResized.x >= 0
+      && mediumResized.x + mediumResized.width <= 1180);
+    assert.deepEqual(mediumWrapped, mediumRestored);
+    assert.deepEqual(mediumWrapped, mediumUnwrapped);
+    assert.deepEqual(longWrapped, longUnwrapped);
+    assert.deepEqual(longUnwrappedAgain, longUnwrapped);
+    assert.ok(Math.abs(readingBefore - 5) < 2 && Math.abs(readingWrapped - readingBefore) < 2
+      && Math.abs(readingUnwrapped - readingBefore) < 2, "the same original line stays at the same place");
     await client.context.close();
 
     client = await openChat(460);
@@ -788,10 +859,7 @@ test("text preview changes wrap immediately and restores the shared choice in a 
     assert.equal(await wrap().getAttribute("aria-pressed"), "true");
     assert.equal(await horizontalOverflow(), false);
     await checkRange(true);
-    const savedOff = client.page.waitForResponse(response =>
-      response.url().endsWith("/api/control") && response.request().postDataJSON()?.action === "update-setting");
-    await wrap().click();
-    assert.equal((await savedOff).ok(), true);
+    await toggleWrap();
     assert.equal(await wrap().textContent(), "≡↵");
     assert.equal(await horizontalOverflow(), true);
     await checkRange(false);
@@ -799,7 +867,7 @@ test("text preview changes wrap immediately and restores the shared choice in a 
     await open("Markdown");
     await panel().getByRole("heading", { name: "Обычный Markdown" }).waitFor();
     assert.equal(await wrap().count(), 0);
-    assert.deepEqual(writes, [true, false]);
+    assert.deepEqual(writes, [true, false, true, false, true, false, true, false]);
     assert.deepEqual(errors, []);
   } finally {
     releaseWrite.resolve();
