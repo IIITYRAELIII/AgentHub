@@ -19,23 +19,30 @@ import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-re
 import { PersistentDeliveryOutbox } from "../../src/infrastructure/persistence/delivery-outbox.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 
-test("credential-bearing provider diagnostics are reduced to a typed reason before SQLite commit and reopen", async t => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-failure-credentials-"));
+test("provider diagnostics lose credentials and identifiers before SQLite commit and reopen", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-failure-diagnostics-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
   const reopened = new ProviderTurnTerminalStore({ dataDir, readOnly: true });
   const basic = Buffer.from("fixture-user:fixture-password").toString("base64");
   const opaque = "demo-opaque-service-value-not-a-real-key";
   const vendor = "AIza" + "Ab7Km9Yt0pQ2rV5WxC8DEfgH1jL6NsU3z";
-  for (const [turnId, message, publicDetail] of [
+  const projectId = "3407b5bf-ec15-4f4c-9a7e-ccb13bdc9013";
+  const organizationId = "9DF79958-612E-4E31-B22F-4A2B00EDC6A9";
+  const privateValues = [basic, opaque, vendor, projectId, organizationId];
+  for (const [turnId, message, publicDetail, code = "invalid_credentials"] of [
     ["basic", `Access denied. Author\u001b[31mization: Basic ${basic}`, "invalid_credentials"],
     ["opaque", `Invalid API key "${opaque}" was supplied.`, "invalid_credentials"],
     ["vendor", `Provider refused ${vendor}`, "invalid_credentials: Provider refused [данные скрыты]"],
     ["dump", JSON.stringify([{ echoed: opaque }]), "invalid_credentials"],
+    ["project", `Project "${projectId}" was not found.`, 'resource_not_found: Project "[данные скрыты]" was not found.',
+      "resource_not_found"],
+    ["organization", `Organization ${organizationId} has been disabled.`,
+      "resource_not_found: Organization [данные скрыты] has been disabled.", "resource_not_found"],
   ]) {
     const identity = { provider: "opencode", threadId: "ses_fixture", turnId };
     const fields = openCodeTerminalFailureFields({
-      response: { body: JSON.stringify({ error: { code: "invalid_credentials", message } }) },
+      response: { body: JSON.stringify({ error: { code, message } }) },
     }, "failed");
     assert.equal(fields.terminalFailureDetail, publicDetail);
     const { terminal: committed, outbox } = await terminal.commit({ ...identity, ...fields,
@@ -43,9 +50,10 @@ test("credential-bearing provider diagnostics are reduced to a typed reason befo
     const durable = await reopened.get(identity);
     for (const value of [fields, committed, outbox, durable]) {
       const text = JSON.stringify(value);
-      for (const secret of [basic, opaque, vendor]) assert.ok(!text.includes(secret), turnId);
+      for (const privateValue of privateValues) assert.ok(!text.includes(privateValue), turnId);
     }
     assert.equal(durable.payload.completion.terminalFailureDetail, publicDetail);
+    assert.equal(durable.lastMessage.terminalFailureDetail, publicDetail);
     assert.equal(durable.lastMessage.text, "");
   }
 });

@@ -25,6 +25,7 @@ export function normalizeTerminalFailureDetail(detail, status) {
       "[данные скрыты]")
     .replace(/\b(?:project|organization)[ _-]id\s+(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
       "[данные скрыты]")
+    .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/giu, "[данные скрыты]")
     .replace(/\b(?:AIza[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/gu,
       "[данные скрыты]")
     .replace(/\b(?:sk|rk|org|proj|project|organization|acct|req|resp)[-_][A-Za-z0-9_-]+\b/giu, "[данные скрыты]")

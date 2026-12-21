@@ -1088,8 +1088,11 @@ async function openCodeBrowserFixture(executable, v2, t, {
   const terminalAnswer = "Canonical final from OpenCode.\nSecond complete paragraph.";
   const spendLimitCode = "api_key_spend_limit_exceeded";
   const otherFailureCode = "fixture_unknown_failure";
-  const rawErrorMarkers = ["fixture-project-id", "fixture-organization-id", "https://example.invalid/fixture-billing",
-    "sk-fixture-unpublished-key"];
+  const projectId = "a3e17b86-b510-4d97-8c6b-d3f484c6d2e0";
+  const organizationId = "8FBFE9C7-4765-4DD5-8A8D-2C22C650D131";
+  const errorUrl = "https://example.invalid/fixture-billing";
+  const errorKey = "sk-fixture-unpublished-key";
+  const rawErrorMarkers = [projectId, organizationId, errorUrl, errorKey];
   const modelRequestedAt = new Map();
   const managedToolOutputs = new Map();
   const upstream = createServer((req, res) => {
@@ -1164,7 +1167,8 @@ async function openCodeBrowserFixture(executable, v2, t, {
         const code = current.includes("fixture-spend-limit") ? spendLimitCode : otherFailureCode;
         const { event } = startResponse(res, ++requests);
         event("error", { error: { code, type: "invalid_request_error",
-          message: `Synthetic upstream request refused: ${rawErrorMarkers.join(" ")}`, param: null },
+          message: `Synthetic upstream request refused: Project "${projectId}" cannot use organization ${organizationId}. ${errorUrl} ${errorKey}`,
+          param: null },
         response_id: `resp_${requests}`, sequence_number: 2 });
         res.end();
         return;
@@ -1677,7 +1681,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
         if (neighborTurn) {
           const second = reason(neighborTurn.id);
           await second.waitFor({ state: "visible" });
-          assert.match(await second.innerText(), /^fixture_unknown_failure: Synthetic upstream request refused:/u);
+          assert.match(await second.innerText(), /^fixture_unknown_failure: Synthetic upstream request refused: Project "\[данные скрыты\]" cannot use organization \[данные скрыты\]\./u);
           assert.doesNotMatch(await second.innerText(), /\bapi_key_spend_limit_exceeded\b/u);
         }
         const projected = JSON.stringify(await history()) + await page.locator("[data-chat-pane]").innerText();
