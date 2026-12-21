@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { normalizeTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
 import { setImmediate } from "node:timers/promises";
 import {
   mergeTerminalResponseAttachments, normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence,
@@ -185,7 +186,7 @@ function historySnapshot(run, completion) {
 
 export class TerminalTurnCommitService {
   constructor({ store, messageCommands = null, commandTrace = null, readTerminalTelemetry = null,
-    isBackgroundThread = () => false, logger = console }) {
+    isBackgroundThread = () => false, onTerminalCommitted = () => {}, logger = console }) {
     if (!store?.commit || !store?.get) throw new TypeError("terminal turn store is required");
     if (messageCommands && typeof messageCommands.transitionMessageCommand !== "function") {
       throw new TypeError("message command transition port is invalid");
@@ -195,8 +196,15 @@ export class TerminalTurnCommitService {
     this.commandTrace = commandTrace;
     this.readTerminalTelemetry = readTerminalTelemetry;
     this.isBackgroundThread = isBackgroundThread;
+    this.onTerminalCommitted = onTerminalCommitted;
     this.logger = logger;
     this.terminals = new Map();
+  }
+
+  async #commitTerminal(value) {
+    const result = await this.store.commit(value);
+    if (result.terminal && !result.conflict) this.onTerminalCommitted(result.terminal);
+    return result;
   }
 
   async commit(completion, {
@@ -219,6 +227,9 @@ export class TerminalTurnCommitService {
       durableCompletion.providerAcceptedAt = exactRun ? providerTurnAcceptance(run).acceptedAt : null;
     }
     durableCompletion.status = normalizeProviderRunTerminalStatus(completion.status) ?? completion.status;
+    const terminalFailureCode = normalizeTerminalFailureCode(completion.terminalFailureCode, durableCompletion.status);
+    if (terminalFailureCode) durableCompletion.terminalFailureCode = terminalFailureCode;
+    else delete durableCompletion.terminalFailureCode;
     const completionRootMessage = (Array.isArray(durableCompletion.userMessages)
       ? durableCompletion.userMessages
       : []).find((message) => message?.role === "user") ?? null;
@@ -243,12 +254,14 @@ export class TerminalTurnCommitService {
     } else if (completionIdentity.clientUserMessageId) {
       durableCompletion.clientUserMessageId = completionIdentity.clientUserMessageId;
     }
-    const body = finalAnswer || String(completion.message?.text ?? "").trim();
+    const body = finalAnswer || String(completion.message?.text ?? "").trim()
+      || (durableCompletion.status === "failed" ? "Ход завершился с ошибкой." : "");
     const lastMessage = completion.aggregateOnly ? null : {
       text: body,
       updatedAt: completion.completedAt,
       startedAt: completion.startedAt || null,
       status: durableCompletion.status,
+      ...(terminalFailureCode ? { terminalFailureCode } : {}),
     };
     const terminalHistory = historySnapshot(run, durableCompletion);
     const commandId = terminalMessageCommandEvidence({
@@ -262,7 +275,7 @@ export class TerminalTurnCommitService {
     });
     let result;
     try {
-      result = await this.store.commit({
+      result = await this.#commitTerminal({
         provider: completion.provider,
         threadId: completion.threadId,
         turnId: completion.turnId,
@@ -305,6 +318,7 @@ export class TerminalTurnCommitService {
     status,
     completedAt,
     finalAnswer = "",
+    terminalFailureCode = null,
   } = {}) {
     if (identity?.provider !== "codex" || !identity.threadId || !identity.turnId) {
       throw new Error("exact Codex terminal identity is required for correction");
@@ -331,17 +345,20 @@ export class TerminalTurnCommitService {
       finalAnswer: answer,
       message: answer ? { text: answer } : null,
     };
+    const failureCode = normalizeTerminalFailureCode(terminalFailureCode, status);
+    if (failureCode) completion.terminalFailureCode = failureCode;
+    else delete completion.terminalFailureCode;
     const history = {
       ...structuredClone(current.payload?.history ?? {}),
       responseText: answer,
     };
-    const result = await this.store.commit({
+    const result = await this.#commitTerminal({
       ...identity,
       status,
       finalAnswer: answer,
       usageIdentity: current.usageIdentity,
-      lastMessage: answer ? { text: answer, updatedAt: completedAt, status,
-        startedAt: completion.startedAt ?? null } : null,
+      lastMessage: answer || status === "failed" ? { text: answer || "Ход завершился с ошибкой.", updatedAt: completedAt, status,
+        startedAt: completion.startedAt ?? null, ...(failureCode ? { terminalFailureCode: failureCode } : {}) } : null,
       payload: { ...structuredClone(current.payload), completion, history },
       expectedTerminalRevision: current.terminalRevision,
       terminalStatusCorrection: true,
@@ -415,7 +432,7 @@ export class TerminalTurnCommitService {
         && sameAttachments(currentHistoryAttachments, desired)) {
         return { enriched: false, terminal, outbox: null };
       }
-      const result = await this.store.commit({
+      const result = await this.#commitTerminal({
         provider: terminal.provider,
         threadId: terminal.threadId,
         turnId: terminal.turnId,

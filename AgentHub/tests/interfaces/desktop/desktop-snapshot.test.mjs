@@ -9,6 +9,10 @@ import { createRecentRestartFailure } from "../../../src/application/restart-fai
 import { RESTART_FAILURE_NOTICE_WINDOW_MS } from "../../../src/domain/maintenance-operation.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { createDesktopReadComposition } from "../../../src/composition/desktop-read-composition.mjs";
+import { RunJournalService } from "../../../src/application/run-journal-service.mjs";
+import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
+import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
@@ -737,6 +741,93 @@ test("selected transient exact Stream from canonical snapshot advances the durab
     workspace.streams.pop();
     assert.equal((await setup.markDesktopTaskRead({ final: current, streamId: "stream-1" })).marked, true);
   } finally { await store.close(); await rm(dataDir, { recursive: true, force: true }); }
+});
+
+test("full snapshot keeps the journal body revision while a newer terminal outbox is pending", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-snapshot-terminal-revision-"));
+  const reader = new TaskReadStateStore({ dataDir });
+  t.after(async () => {
+    await reader.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await reader.initialize();
+
+  const journal = new RunJournalService({});
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const identity = { provider: "codex", projectRoot: "D:/work", threadId: "thread-1",
+    streamId: "stream-1", turnId: "turn-previous" };
+  const completedAt = "2026-07-30T10:00:00.000Z";
+  const common = { ...identity, completedAt, status: "failed" };
+  await terminal.commit({ ...common, finalAnswer: "Earlier summary" });
+  journal.rememberLastMessage({ ...identity, status: "failed" }, "Earlier summary", {
+    updatedAt: completedAt, terminalRevision: 1,
+  });
+  const setup = fixture({
+    run: null,
+    createFactory: (snapshot) => createDesktopReadComposition({
+      snapshot: { ...snapshot, tasks: { ...snapshot.tasks,
+        savedLastMessage: (task) => journal.lastMessageRecord(task) } },
+      history: {},
+      readModel: { readStateStore: reader, lastTaskMessage: (task) => journal.lastMessageRecord(task),
+        trustedDeviceUserId: () => "owner", hasAllowedUsers: () => true },
+    }),
+  });
+  setup.entry.running = false;
+  const rawLifecycle = await readFile(new URL("../../../assets/web-app/messages/lifecycle.js", import.meta.url), "utf8");
+  const client = {};
+  runInNewContext(rawLifecycle, client);
+
+  const [earlier] = (await setup.desktopSnapshot()).tasks;
+  assert.equal(earlier.latestFinal?.revision, 1);
+  const newer = await terminal.commit({ ...common, finalAnswer: "Current body", terminalFailureCode: "cyber_policy" });
+  assert.equal(newer.terminal.terminalRevision, 2);
+  assert.equal(newer.outbox.state, "pending");
+  setup.state.revision = "indexed-newer-terminal";
+  const [full] = (await setup.desktopSnapshot()).tasks;
+  assert.equal(full.latestFinal?.revision, 2);
+  assert.equal(full.latestFinal?.terminalFailureCode, "cyber_policy");
+  assert.equal(full.lastAnswer, "Earlier summary");
+  assert.equal(full.lastAnswerRevision, 1);
+  assert.equal(client.AgentHubMessageLifecycle.snapshotCompletionCandidate(full).answer, "");
+  assert.equal(client.AgentHubMessageLifecycle.latestAnswerTransition(earlier, full), true);
+  assert.equal(client.AgentHubMessageLifecycle.latestAnswerTransition(full, full), false);
+
+  const compact = await setup.desktopSnapshot({ snapshotProtocol: 4, compactSnapshot: true });
+  const [summary] = compact.collectionDeltas.conversations.reset;
+  assert.equal(summary.lastAnswer, "");
+  assert.equal(summary.lastAnswerRevision, 1);
+  assert.equal(summary.latestFinal?.revision, 2);
+
+  journal.rememberLastMessage({ ...identity, status: "failed" }, "Current body", {
+    updatedAt: completedAt, terminalRevision: 2, terminalFailureCode: "cyber_policy",
+  });
+  setup.state.revision = "journal-caught-up";
+  const [caughtUp] = (await setup.desktopSnapshot()).tasks;
+  assert.equal(caughtUp.lastAnswerRevision, 2);
+  assert.equal(client.AgentHubMessageLifecycle.snapshotCompletionCandidate(caughtUp).answer, "Current body");
+});
+
+test("protocol 4 full and compact rebuilds reuse their unchanged cards", async () => {
+  const { desktopSnapshot, state, entry } = fixture({ run: null });
+  state.entries = [entry, ...Array.from({ length: 299 }, (_, index) => ({
+    ...entry, threadId: `mixed-thread-${index}`, streamId: `mixed-stream-${index}`,
+  }))];
+  state.lastMessage = { ...state.lastMessage, text: "retained answer ".repeat(512) };
+  const full = { snapshotProtocol: 4, compactSnapshot: false };
+  const compact = { snapshotProtocol: 4, compactSnapshot: true };
+  const firstFull = await desktopSnapshot(full);
+  const firstCompact = await desktopSnapshot(compact);
+  const fullVersion = firstFull.collectionDeltas.conversations.version;
+  const compactVersion = firstCompact.collectionDeltas.conversations.version;
+  assert.notEqual(fullVersion, compactVersion);
+
+  const rebuiltFull = await desktopSnapshot({ ...full, conversationsVersion: fullVersion });
+  const rebuiltCompact = await desktopSnapshot({ ...compact, conversationsVersion: compactVersion });
+  for (const [snapshot, version] of [[rebuiltFull, fullVersion], [rebuiltCompact, compactVersion]]) {
+    assert.deepEqual(snapshot.collectionDeltas.conversations, { baseVersion: version, version });
+    assert.equal(snapshot.snapshotTiming.conversationItems, 300);
+    assert.equal(snapshot.snapshotTiming.conversationSerializations, 0);
+  }
 });
 
 test("composed protocol 4 snapshots carry exact read identity before delta versioning", async () => {
@@ -1612,7 +1703,9 @@ test("desktopTaskSnapshot does not resurrect a catalog run after its final answe
   assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
 });
 
-test("cached catalog activity cannot outlive its exact SQLite terminal after a later answer", async (t) => {
+test("published catalog activity retires on an exact SQLite terminal without polling terminal rows", async (t) => {
+  const { TaskCatalogService } = await import("../../../src/application/task-catalog-service.mjs");
+  const { TerminalTurnCommitService } = await import("../../../src/application/terminal-turn-commit-service.mjs");
   const { ProviderTurnTerminalStore } = await import("../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs");
   const { TaskReadStateStore } = await import("../../../src/infrastructure/persistence/task-read-state-store.mjs");
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-catalog-old-turn-"));
@@ -1620,23 +1713,41 @@ test("cached catalog activity cannot outlive its exact SQLite terminal after a l
   const store = new TaskReadStateStore({ dataDir });
   t.after(async () => { await store.close(); await rm(dataDir, { recursive: true, force: true }); });
   const identity = { provider: "codex", threadId: "thread-1", turnId: "old-turn" };
-  await terminals.commit({ ...identity, status: "completed" });
+  let reads = 0;
+  let catalogInput = null;
+  const catalog = new TaskCatalogService({
+    build: () => [{ ...catalogInput }],
+    readTerminalRevisions: identities => {
+      reads += identities.length;
+      return terminals.catalogTerminalRevisions(identities);
+    },
+  });
+  const commit = new TerminalTurnCommitService({ store: terminals,
+    onTerminalCommitted: terminal => catalog.applyCommittedTerminal(terminal) });
+  await terminals.commit({ ...identity, status: "completed" }); // Legacy durable fact without a live publication or answer.
   await store.initialize();
   const { entry, state, run, desktopSnapshot, desktopTaskSnapshot } = fixture({
     run: null,
     createFactory: (snapshot, state) => createDesktopReadComposition({
-      snapshot, history: {}, readModel: {
-        readStateStore: store, trustedDeviceUserId: () => "owner", lastTaskMessage: () => state.lastMessage,
-      },
+      snapshot: { ...snapshot, catalog: { ...snapshot.catalog, entries: () => catalog.entries },
+        revision: () => catalog.snapshotRevision },
+      history: {},
+      readModel: { readStateStore: store, trustedDeviceUserId: () => "owner", lastTaskMessage: () => state.lastMessage },
     }),
   });
   state.lastMessage.turnId = "later-answer";
-  Object.assign(entry, { ...identity, running: true, activityUnknown: true });
+  catalogInput = { ...entry, ...identity, running: true, activityUnknown: true };
+  await catalog.refresh();
+  assert.equal(catalog.entries[0].catalogTerminal.revision, 1);
   const projected = (await desktopSnapshot()).tasks[0];
   assert.equal(projected.run, null);
   assert.equal(projected.activityUnknown, false);
   assert.equal(projected.latestFinal.turnId, "later-answer");
-  entry.turnId = "pending-terminal";
+
+  catalogInput = { ...catalogInput, turnId: "pending-terminal", running: false, activityUnknown: true };
+  await catalog.refresh({ force: true });
+  assert.equal(reads, 2);
+  assert.equal(catalog.entries[0].catalogTerminal, null);
   const polls = [];
   for (const snapshotProtocol of [3, 4]) {
     const options = { snapshotProtocol, compactSnapshot: true };
@@ -1647,10 +1758,13 @@ test("cached catalog activity cannot outlive its exact SQLite terminal after a l
     for (const [name, delta] of Object.entries(initial.collectionDeltas ?? {})) {
       request[name + "Version"] = delta.version;
     }
-    assert.equal((await desktopSnapshot(request)).snapshotTiming.cacheHit, true);
+    const poll = await desktopSnapshot(request);
+    assert.equal(poll.snapshotTiming.cacheHit, true);
+    assert.equal(poll.snapshotTiming.catalogTerminalReads, 0);
     polls.push({ request, task });
   }
-  await terminals.commit({ ...identity, turnId: entry.turnId, status: "aborted" });
+
+  await commit.commit({ ...identity, turnId: catalogInput.turnId, status: "aborted", aggregateOnly: true });
   for (const { request, task } of polls) {
     const next = await desktopSnapshot(request);
     const updated = next.tasks?.[0] ?? next.collectionDeltas.conversations.upserts[0];
@@ -1658,25 +1772,19 @@ test("cached catalog activity cannot outlive its exact SQLite terminal after a l
     assert.equal(updated.run, null);
     assert.equal(updated.unread, task.unread);
     assert.deepEqual(updated.readyAnswers, task.readyAnswers);
+    assert.equal(next.snapshotTiming.catalogTerminalReads, 0);
   }
-  entry.turnId = identity.turnId;
-  for (const running of [true, false]) {
-    entry.running = running;
-    const task = desktopTaskSnapshot(entry);
-    assert.deepEqual([task.run, task.running, task.activityUnknown], [null, false, false]);
-    assert.equal(task.lastAnswerTurnId, "later-answer");
-  }
-  entry.turnId = "new-turn";
-  entry.running = true;
-  entry.activityUnknown = false;
-  assert.equal(desktopTaskSnapshot(entry).run.turnId, "new-turn");
-  entry.turnId = identity.turnId;
-  entry.threadId = "other-thread";
-  entry.activityUnknown = true;
-  assert.equal(desktopTaskSnapshot(entry).activityUnknown, true);
-  entry.threadId = identity.threadId;
+  await catalog.refresh({ force: true });
+  assert.equal(reads, 2, "repeated publication reuses proved terminal membership");
+
+  catalogInput = { ...catalogInput, turnId: "new-turn", running: true, activityUnknown: false };
+  await catalog.refresh({ force: true });
+  const beforeReplay = catalog.snapshotRevision;
+  await commit.commit({ ...identity, status: "completed" });
+  assert.equal(catalog.snapshotRevision, beforeReplay);
+  assert.equal(desktopTaskSnapshot(catalog.entries[0]).run.turnId, "new-turn");
   state.run = run;
-  assert.equal(desktopTaskSnapshot(entry).run.turnId, run.turnId);
+  assert.equal(desktopTaskSnapshot(catalog.entries[0]).run.turnId, run.turnId);
 });
 
 test("selected snapshot reports its bounded run source and visibility gate", async () => {

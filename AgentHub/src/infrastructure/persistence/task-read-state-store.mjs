@@ -1,6 +1,8 @@
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
-import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
-import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
+import { normalizeTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
+import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes,
+  legacyReadyFailureCodeSql, readyAnswerFields } from "./ready-answer-index.mjs";
+import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
@@ -67,6 +69,29 @@ function rowValue(row) {
   };
 }
 
+const compactAnswerProjection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
+    h.status_revision, h.terminal_status, h.failure_code
+  FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+  WHERE i.provider=$provider AND i.thread_id=$threadId`;
+
+function compactAnswer(identity, row) {
+  if (!row || row.status_revision !== row.revision || row.terminal_status == null) return null;
+  const prefix = row.prefix instanceof Uint8Array ? Buffer.from(row.prefix).toString("utf16le") : row.prefix;
+  const title = row.interstream ? "" : readyAnswerTitle(prefix);
+  return { ...identity, turnId: row.turn_id, revision: row.revision,
+    completedAt: new Date(row.completed_ms).toISOString(),
+    ...(row.interstream ? { interstreamOnly: true } : {}),
+    ...(title ? { title } : {}),
+    ...(row.terminal_status === "failed" ? { status: "failed",
+      ...(row.failure_code ? { terminalFailureCode: row.failure_code } : {}) } : {}),
+  };
+}
+
+function compactAnswers(identity, rows) {
+  const answers = rows.map(row => compactAnswer(identity, row));
+  return answers.includes(null) ? null : answers;
+}
+
 export function taskHasUnreadAnswer(task, cursor) {
   const current = marker(task);
   if (!current) return false;
@@ -94,22 +119,48 @@ export class TaskReadStateStore {
   #dataVersion;
   #readyStatement;
   #readyWithPending;
+  #legacyReadyFailure;
   #answerRecord;
   #citedAnswerRecord;
   #citationPresence;
   #terminalRevision;
-  #terminalStatus;
+  #compactReader;
+  #compactGuard;
+  #compactPending;
+  #compactWindow;
+  #compactExact;
+  #compactLatest;
   #dataDir;
+  #snapshotCatalogDatabaseFile;
   #now;
   #revision = 0;
   #mutations;
 
-  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin } = {}) {
+  constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin, snapshotCatalogDatabaseFile } = {}) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("TaskReadStateStore dataDir is required");
     this.#dataDir = dataDir;
     this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#now = now;
+    this.#snapshotCatalogDatabaseFile = snapshotCatalogDatabaseFile;
+  }
+
+  static openSnapshotReadOnly(options, readTimeoutMs = 5_000) {
+    const store = new TaskReadStateStore(options);
+    store.#database = openRuntimeDatabase(options.dataDir, { readOnly: true, readTimeoutMs });
+    return store;
+  }
+
+  withReadSnapshot(read) {
+    this.#database.exec("BEGIN");
+    try {
+      const result = read();
+      this.#database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   initialize() {
@@ -147,6 +198,11 @@ export class TaskReadStateStore {
         database.exec("COMMIT");
         transaction = false;
         this.#database = database;
+        if (this.#snapshotCatalogDatabaseFile) {
+          const options = { dataDir: this.#dataDir, catalogDatabaseFile: this.#snapshotCatalogDatabaseFile };
+          this.snapshotAnswerReader = createReadyAnswerSnapshotReader({ ...options, kind: "snapshot" });
+          this.addressedAnswerReader = createReadyAnswerSnapshotReader({ ...options, kind: "addressed" });
+        }
         return this;
       } catch (error) {
         if (transaction) database.exec("ROLLBACK");
@@ -175,13 +231,6 @@ export class TaskReadStateStore {
     this.#terminalRevision ??= this.#database.prepare(`SELECT terminal_revision FROM provider_turn_terminals INDEXED BY terminal_current_revision
       WHERE provider=? AND thread_id=? AND turn_id=?`);
     return this.#terminalRevision.get(provider, threadId, turnId)?.terminal_revision > revision;
-  }
-
-  hasTerminalTurn({ provider, threadId, turnId }) {
-    if (!this.#terminalStatus && !this.#hasTerminalStore()) return false;
-    this.#terminalStatus ??= this.#database.prepare(`SELECT status FROM provider_turn_terminals
-      WHERE provider=? AND thread_id=? AND turn_id=?`);
-    return providerRunTerminalStatusSupported(this.#terminalStatus.get(provider, threadId, turnId)?.status);
   }
 
   citationPresence({ provider, threadId, turnId, revision }) {
@@ -235,34 +284,43 @@ export class TaskReadStateStore {
 
   readyAnswers(provider, threadId, cursor) {
     const projection = `SELECT i.turn_id, i.revision, i.completed_ms, i.interstream, h.prefix,
-        NULL AS last_message_json, NULL AS payload_json
+        NULL AS last_message_json, NULL AS payload_json,
+        CASE WHEN h.status_revision=i.revision THEN h.terminal_status END AS status,
+        CASE WHEN h.status_revision=i.revision THEN h.failure_code END AS failure_code
       FROM ready_answer_index i LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
       WHERE i.provider=$provider AND i.thread_id=$threadId`;
     const indexed = select => `${select} AND i.completed_ms >= $at
       UNION ALL ${select} AND i.turn_id=$turnId AND i.completed_ms < $at AND i.revision > $revision`;
     // Upgrades can leave an exact terminal in the old outbox without an index entry.
-    // Both sources use one SQLite snapshot. Only unresolved, unindexed payloads are decoded.
+    // Both sources use one SQLite snapshot. Only unresolved, unindexed answer bodies are decoded.
     let statement = this.#readyWithPending;
     if (!statement && this.#hasTerminalStore()) {
       const current = `${projection} AND NOT EXISTS (SELECT 1 FROM stale_ready_answer s
         WHERE s.provider=i.provider AND s.thread_id=i.thread_id AND s.turn_id=i.turn_id)`;
       // Older writers could deliver a newer terminal without updating its ready entry.
       // Serve its canonical projection until the post-Ready migration repairs the index.
+      // Start pending reads from the compact keys or the pending outbox, then seek the exact terminal.
+      // Letting SQLite start at the terminal table can read the entire Thread to find those keys.
       statement = this.#readyWithPending = this.#database.prepare(`${indexed(current)}
-        UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json
+        UNION ALL SELECT t.turn_id,t.terminal_revision,NULL,NULL,NULL,t.last_message_json,t.payload_json,t.status,NULL
         FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
         WHERE s.provider=$provider AND s.thread_id=$threadId AND t.provider=s.provider
           AND t.thread_id=s.thread_id AND t.turn_id=s.turn_id
-        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL
-        FROM pending_ready_answer p JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+        UNION ALL SELECT p.turn_id,p.revision,p.completed_ms,p.interstream,p.prefix,NULL,NULL,h.terminal_status,h.failure_code
+        FROM pending_ready_answer p CROSS JOIN provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
           ON o.provider=p.provider AND o.thread_id=p.thread_id AND o.turn_id=p.turn_id AND o.terminal_revision=p.revision
-        JOIN provider_turn_terminals t INDEXED BY terminal_current_revision USING(provider,thread_id,turn_id,terminal_revision)
+        LEFT JOIN ready_answer_title h
+          ON (h.provider,h.thread_id,h.turn_id,h.revision,h.status_revision)=(p.provider,p.thread_id,p.turn_id,p.revision,p.revision)
         WHERE p.provider=$provider AND p.thread_id=$threadId AND p.completed_ms IS NOT NULL
           AND o.state IN ('pending','projecting')
+          AND (COALESCE(h.terminal_status,'')<>'' OR EXISTS (
+            SELECT 1 FROM provider_turn_terminals t INDEXED BY terminal_current_revision
+            WHERE (t.provider,t.thread_id,t.turn_id,t.terminal_revision)=(p.provider,p.thread_id,p.turn_id,p.revision)))
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=p.provider
             AND i.thread_id=p.thread_id AND i.turn_id=p.turn_id)
-        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json
-        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn JOIN provider_turn_terminals AS t
+        UNION ALL SELECT t.turn_id, t.terminal_revision, NULL, NULL, NULL, t.last_message_json, t.payload_json, t.status, NULL
+        FROM provider_turn_terminal_outbox AS o INDEXED BY terminal_pending_read_keys_by_turn
+        CROSS JOIN provider_turn_terminals AS t INDEXED BY terminal_current_revision
           USING(provider, thread_id, turn_id, terminal_revision)
         WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
           AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
@@ -282,11 +340,122 @@ export class TaskReadStateStore {
       if (!fields) continue;
       const prefix = row.prefix instanceof Uint8Array ? Buffer.from(row.prefix).toString("utf16le") : row.prefix;
       const title = fields.interstream ? "" : readyAnswerTitle(prefix ?? message?.text);
+      let status = row.status;
+      let failureCode = message?.terminalFailureCode ?? row.failure_code;
+      if (status == null && statement === this.#readyWithPending) {
+        // Historical compact rows are repaired after Ready. This exact failed
+        // lookup is entered only until the durable metadata has been written.
+        this.#legacyReadyFailure ??= this.#database.prepare(`SELECT t.status,
+          ${legacyReadyFailureCodeSql("t")} AS failure_code
+          FROM provider_turn_terminals t INDEXED BY terminal_failed_ready_keys
+          WHERE (t.provider,t.thread_id,t.turn_id,t.terminal_revision)=(?,?,?,?) AND t.status='failed'`);
+        const legacy = this.#legacyReadyFailure.get(provider, threadId, row.turn_id, row.revision);
+        status = legacy?.status;
+        failureCode = legacy?.failure_code;
+      }
+      failureCode = normalizeTerminalFailureCode(failureCode, status);
       answers.push({ provider, threadId, turnId: row.turn_id, revision: row.revision,
         completedAt: new Date(fields.completed_ms).toISOString(), ...(title ? { title } : {}),
+        ...(status === "failed" ? { status: "failed", ...(failureCode ? { terminalFailureCode: failureCode } : {}) } : {}),
         ...(fields.interstream ? { interstreamOnly: true } : {}) });
     }
     return answers;
+  }
+
+  tryCompactRead(read) {
+    try {
+      this.#compactReader ??= TaskReadStateStore.openSnapshotReadOnly({ dataDir: this.#dataDir }, 0);
+      return this.#compactReader.withReadSnapshot(() => read(this.#compactReader));
+    } catch (error) {
+      if (sqliteContention(error)) return null;
+      throw error;
+    }
+  }
+
+  #canReadCompactAnswers(provider, threadId) {
+    if (this.#hasTerminalStore()) {
+      this.#compactGuard ??= this.#database.prepare(`
+        SELECT 1 FROM stale_ready_answer WHERE provider=$provider AND thread_id=$threadId
+        LIMIT 1`);
+      if (this.#compactGuard.get({ provider, threadId })) return false;
+      this.#compactPending ??= this.#database.prepare(`
+        SELECT o.terminal_revision AS committed_revision,i.revision AS indexed_revision
+        FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+        LEFT JOIN ready_answer_index i USING(provider,thread_id,turn_id)
+        WHERE o.provider=$provider AND o.thread_id=$threadId AND o.state IN ('pending','projecting')
+        LIMIT 5`);
+      // Current commits are already indexed while delivery is pending. A
+      // missing or mismatched revision needs the compatible projection.
+      const pending = this.#compactPending.all({ provider, threadId });
+      if (pending.length === 5 || pending.some(row => row.indexed_revision !== row.committed_revision)) return false;
+    }
+    return true;
+  }
+
+  #compactAnswerRow(identity, turnId) {
+    this.#compactExact ??= this.#database.prepare(`${compactAnswerProjection} AND i.turn_id=$turnId`);
+    return this.#compactExact.get({ ...identity, turnId });
+  }
+
+  #compactAnswerRows(identity, at, turnId, limit) {
+    this.#compactWindow ??= this.#database.prepare(`${compactAnswerProjection}
+      AND (i.completed_ms,i.turn_id)>=($at,$turnId) ORDER BY i.completed_ms,i.turn_id LIMIT $limit`);
+    return this.#compactWindow.all({ ...identity, at, turnId, limit });
+  }
+
+  #compactCorrection(identity, cursor, at) {
+    if (!cursor?.answerTurnId) return null;
+    const row = this.#compactAnswerRow(identity, cursor.answerTurnId);
+    return row && row.revision > cursor.answerRevision && row.completed_ms < at ? row : null;
+  }
+
+  compactReadyAnswer(provider, threadId, cursor, turnId) {
+    if (!this.#canReadCompactAnswers(provider, threadId)) return null;
+    const identity = { provider, threadId };
+    const row = this.#compactAnswerRow(identity, turnId);
+    // The full index projection includes older timestamps only for corrections
+    // of the exact turn saved in the cursor.
+    if (row && cursor && row.completed_ms < cursor.answerAtMs
+      && (row.turn_id !== cursor.answerTurnId || row.revision <= cursor.answerRevision)) return null;
+    return compactAnswer(identity, row);
+  }
+
+  compactMarkerAnswers(provider, threadId, cursor, limit) {
+    if (!this.#canReadCompactAnswers(provider, threadId)) return null;
+    const identity = { provider, threadId };
+    const at = cursor?.answerAtMs ?? 0;
+    // Match the addressed worker's window, including answers tied with the
+    // cursor timestamp and excluding already-read history before it.
+    const rows = this.#compactAnswerRows(identity, at, "", limit + 1);
+    if (rows.length > limit) return null;
+    const corrected = this.#compactCorrection(identity, cursor, at);
+    if (corrected) rows.push(corrected);
+    return compactAnswers(identity, rows);
+  }
+
+  compactReadyAnswers(provider, threadId, cursor, limit, page = null) {
+    if (!this.#canReadCompactAnswers(provider, threadId)) return null;
+    this.#compactLatest ??= this.#database.prepare(`${compactAnswerProjection} ORDER BY i.completed_ms DESC,i.turn_id DESC LIMIT 1`);
+    const identity = { provider, threadId };
+    const after = page?.after;
+    const afterAt = after ? Date.parse(after.completedAt) : 0;
+    const at = Math.max(cursor?.answerAtMs ?? 0, afterAt, page?.since ?? 0);
+    // At an equal timestamp every exact answer follows a legacy cursor with
+    // revision zero, regardless of the ID saved with that cursor.
+    const cursorTurnId = at === cursor?.answerAtMs && cursor.answerRevision > 0 ? cursor.answerTurnId : "";
+    const afterTurnId = at === afterAt ? after?.turnId ?? "" : "";
+    const turnId = cursorTurnId > afterTurnId ? cursorTurnId : afterTurnId;
+    // Include the boundary and space for the seen cursor while selecting one extra
+    // item for the next-page signal. The correction may precede the range.
+    const rows = this.#compactAnswerRows(identity, at, turnId, limit + (page ? 3 : 1));
+    if (!page && rows.length > limit) return null;
+    const corrected = this.#compactCorrection(identity, cursor, at);
+    if (corrected && (!page || corrected.completed_ms >= Math.max(afterAt, page.since))) rows.push(corrected);
+    const anchor = after ? this.#compactAnswerRow(identity, after.turnId) : null;
+    if (after && (!anchor || anchor.revision !== after.revision || anchor.completed_ms !== afterAt)) return null;
+    const latest = page ? anchor : this.#compactLatest.get(identity);
+    if (latest && !rows.some(row => row.turn_id === latest.turn_id)) rows.push(latest);
+    return compactAnswers(identity, rows);
   }
 
   get revision() { return this.#revision; }
@@ -305,7 +474,7 @@ export class TaskReadStateStore {
     return this.#indexRevision.get().revision;
   }
 
-  async markRead(value, { commandId = "", commandTrace = null } = {}) {
+  async markRead(value, { commandId = "", commandTrace = null, assertReader } = {}) {
     const retained = { ...value };
     const entered = performance.now();
     let queueWait = null;
@@ -328,7 +497,10 @@ export class TaskReadStateStore {
         const started = performance.now();
         let outcome = "succeeded";
         let contention = false;
-        try { return this.#markRead(retained); }
+        try {
+          assertReader?.();
+          return this.#markRead(retained);
+        }
         catch (error) { outcome = "failed"; contention = sqliteContention(error); throw error; }
         finally {
           const duration = performance.now() - started;
@@ -415,6 +587,9 @@ export class TaskReadStateStore {
   }
 
   async close() {
+    await Promise.all([this.snapshotAnswerReader?.close(), this.addressedAnswerReader?.close()]);
+    this.#compactReader?.#database.close();
+    this.#compactReader = null;
     await this.#mutations.idle();
     this.#database?.close();
     this.#database = null;
@@ -423,10 +598,10 @@ export class TaskReadStateStore {
     this.#revision += 1;
     this.#readyStatement = null;
     this.#readyWithPending = null;
+    this.#legacyReadyFailure = null;
     this.#answerRecord = null;
     this.#citedAnswerRecord = null;
     this.#citationPresence = null;
     this.#terminalRevision = null;
-    this.#terminalStatus = null;
   }
 }

@@ -72,17 +72,16 @@
   stroke-dasharray: .1 5;
 }
 
-[data-open-question] .stream-tab-title::before,
-[data-open-question] > .task-workspace-name::before {
-  content: "?";
+.stream-attention-icon {
   display: inline-block;
   margin-inline-end: .3em;
-  padding-inline: .28em;
-  border-radius: 50%;
-  color: var(--bg);
-  background: var(--text);
-  font-weight: bold;
+  width: 14px;
+  height: 14px;
+  vertical-align: -.18em;
 }
+
+.stream-attention-question { color: var(--accent); }
+.stream-attention-failure { color: var(--danger, oklch(from var(--text) clamp(0.45, l, 0.76) 0.15 22)); }
 
 @keyframes stream-answer-arrival {
   from { transform: scaleX(.45); }

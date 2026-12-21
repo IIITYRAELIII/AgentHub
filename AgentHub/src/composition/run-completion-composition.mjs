@@ -18,6 +18,8 @@ export function createRunCompletionComposition({
   config,
   isBackgroundThread,
   lookupInterstreamOrigin,
+  onTerminalCommitted,
+  journalDatabaseFile,
   taskRuns,
   currentTarget,
   findProject,
@@ -109,10 +111,12 @@ export function createRunCompletionComposition({
     afterLocalRetirement: () => wakeDeferredInputs(),
   });
 
-  const terminalStore = new ProviderTurnTerminalStore({ dataDir: config.dataDir, lookupInterstreamOrigin });
+  const terminalStore = new ProviderTurnTerminalStore({ dataDir: config.dataDir, lookupInterstreamOrigin,
+    catalogDatabaseFile: journalDatabaseFile });
   const terminalCommits = new TerminalTurnCommitService({
     store: terminalStore,
     messageCommands: runtimeStateStore,
+    onTerminalCommitted,
     readTerminalTelemetry: (identity) => providerTurnTelemetryStore?.terminalEvidence(identity),
     commandTrace,
     isBackgroundThread,

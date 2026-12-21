@@ -331,7 +331,7 @@ test('an empty exact correction cannot consume earlier unread answers while proj
     const write = state.markRead.bind(state);
     state.markRead = async (...args) => {
       const correction = await terminal.correctFromExactProviderTerminal(main,
-        { status: 'failed', completedAt: '2026-11-27T10:02:00.000Z' });
+        { status: 'aborted', completedAt: '2026-11-27T10:02:00.000Z' });
       assert.equal(correction.outbox.state, 'pending');
       return write(...args);
     };

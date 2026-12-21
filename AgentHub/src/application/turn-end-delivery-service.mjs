@@ -263,6 +263,7 @@ export class TurnEndDeliveryService {
     }, notificationBody, {
       ...(responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       updatedAt: completion.completedAt,
+      terminalFailureCode: completion.terminalFailureCode,
       ...(Number.isSafeInteger(completion.terminalRevision) && completion.terminalRevision > 0
         ? { terminalRevision: completion.terminalRevision }
         : {}),
@@ -375,6 +376,7 @@ export class TurnEndDeliveryService {
   async #persistTerminalHistory(history, completion, body, { historyOnly = false, onHistoryWriteTiming } = {}) {
     const result = await this.persistHistory(history, {
       answer: body, status: completion.status, active: false,
+      ...(completion.terminalFailureCode ? { terminalFailureCode: completion.terminalFailureCode } : {}),
       turnId: completion.turnId, terminalRevision: completion.terminalRevision, completedAt: completion.completedAt,
       ...(historyOnly ? { historyOnly: true } : {}),
       ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
@@ -925,6 +927,7 @@ export class TurnEndDeliveryService {
       ...await this.#measure("terminal-outbox-list", null,
         () => this.terminalCommits.pendingProjections({
           limit: 100,
+          signal,
           ...this.#projectionRetryCutoffs(),
         }), trace),
     ].map((item) => [`${turnEndKey(item)}\0${item.terminalRevision}`, item])).values()];
@@ -951,7 +954,7 @@ export class TurnEndDeliveryService {
     if (!this.terminalCommits) return { processed: 0 };
     const trace = startupTraceId ? { startupTraceId } : {};
     const pending = await this.#measure("terminal-outbox-list", null,
-      () => this.terminalCommits.pending({ channel: "telegram" }), trace);
+      () => this.terminalCommits.pending({ channel: "telegram", signal }), trace);
     let processed = 0;
     for (const item of pending) {
       signal?.throwIfAborted();

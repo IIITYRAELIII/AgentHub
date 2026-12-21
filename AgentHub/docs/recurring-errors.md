@@ -356,6 +356,30 @@ worker delivery and the parallel OpenCode lookup under the original request.
 Hold a queued operation and fail a reader or provider branch independently.
 Paint the first committed history page without waiting for provider refresh.
 Seek a single turn for trace details; replaying the complete log blocks opening.
+A synchronous SQLite projection read can stall every local HTTP action even
+with a bounded query plan. In the ordinary E2E suite, hold the cold and repeated
+snapshot reads, an addressed cursor read, and a post-Ready terminal recovery
+read. On a dense retained Thread, verify a separate send or ready clarification
+has its original durable receipt and reaches the exact provider Thread/turn
+before release. Open another retained chat while the repeat read is held.
+Check the failed answer revision and reason, then its committed cursor in the
+next snapshot. Keep the candidate reads and body decoding outside the SQLite
+writer; apply repaired revisions through that owner with its current-row check.
+Withhold the terminal body projection from a settled ready answer and check
+that a cold snapshot still carries the exact compact status and safe reason.
+After a correction without a reason, check that the new badge loses the old
+code and that its exact revision is acknowledged by the existing cursor.
+Hold stale-index preparation and outbox selection concurrently. Verify that a
+stale title repair never invokes JSON extraction inside the writer and that a
+busy terminal revision read yields to an independent write. Stop a read marker
+during resolution, close and reopen its reader, then release the old request.
+Only the new reader's request can change the cursor.
+For catalog activity, rehydrate exact terminal revisions only when the catalog
+publishes unknown bindings, then apply each committed terminal by its immutable
+provider/Thread/turn identity. Exercise bodyless terminals, legacy rehydration,
+a catalog read racing a terminal write, and a delayed old turn alongside a newer
+run. Measure conditional polls and unchanged versus one-card conversation
+rebuilds on the same workload; check the independent message ACK and provider RPC.
 Fast terminal projection wakes can repeatedly reclaim old completions whose
 journal project is unavailable. Apply the longer project lookup interval to
 that durable error before the batch limit. Across startup pages, recheck

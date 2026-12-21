@@ -146,15 +146,25 @@ function syncReadyEnds() {
       for (const pane of streamChatColumns.querySelectorAll("[data-stream-chat-task-id]")) {
         const id = pane.dataset.streamChatTaskId;
         const task = state.tasks.find(item => item.id === id);
-        if (!task?.readyAnswers?.length) continue;
-        let finals = readyEndsByQueue.get(task.readyAnswers);
+        if (!task?.readyAnswers?.length && !task?.readyAnswerTail) continue;
+        const queue = task.readyAnswers ?? [];
+        let finals = readyEndsByQueue.get(queue);
         if (!finals) {
-          finals = new Map(task.readyAnswers.map((final, index) => [final.turnId, { id, final, index }]));
-          readyEndsByQueue.set(task.readyAnswers, finals);
+          finals = new Map(queue.map((final, index) => [final.turnId, { id, final, index }]));
+          readyEndsByQueue.set(queue, finals);
         }
-        for (const end of pane.querySelectorAll("[data-answer-end]")) {
+        for (const [index, end] of [...pane.querySelectorAll("[data-answer-end]")].entries()) {
           const card = end.parentElement.dataset;
-          const record = finals.get(card.turnId);
+          const tail = task.readyAnswerTail;
+          const queueRecord = finals.get(card.turnId);
+          const completedAt = end.dataset.completedAt;
+          const record = tail
+            ? queueRecord ? { ...queueRecord, index }
+              : card.provider === task.provider && card.threadId === task.threadId && completedAt
+                ? { id, index, final: { provider: card.provider, threadId: card.threadId, turnId: card.turnId,
+                  revision: Number(card.terminalRevision), completedAt } }
+                : null
+            : queueRecord;
           const final = record?.final;
           if (!final || card.provider !== final.provider || card.threadId !== final.threadId
             || Number(card.terminalRevision) !== final.revision) continue;
@@ -4534,7 +4544,10 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId,
     title: "ПКМ — редактировать Workspace",
   }, [
     ...streamEffectLayers(reusableWorkspaceCards.get(id)),
-    el("span", { class: "task-workspace-name", text: name }),
+    el("span", { class: "task-workspace-name" }, [
+      tasks.some(task => task.openQuestion) ? openQuestionIcon() : null,
+      document.createTextNode(name),
+    ]),
     el("span", {
       class: "task-workspace-time",
       text: formatRelativeTime(lastActivity),
@@ -4615,13 +4628,45 @@ function streamPresentation(task) {
   return { provider, agentLabel, running, answerReady, time, statusLabel };
 }
 
+function streamAttentionIcon(kind, label, geometry) {
+  return svgEl("svg", {
+    class: `stream-attention-icon stream-attention-${kind}`,
+    role: "img", "aria-label": label, viewBox: "0 0 24 24",
+    fill: "none", stroke: "currentColor", "stroke-width": 2,
+    "stroke-linecap": "round", "stroke-linejoin": "round",
+  }, geometry);
+}
+
+// Lucide circle-x and message-circle-question-mark. See THIRD_PARTY_NOTICES.md.
+function openQuestionIcon() {
+  return streamAttentionIcon("question", "Открытый вопрос", [
+    svgEl("path", { d: "M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" }),
+    svgEl("path", { d: "M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5" }),
+    svgEl("path", { d: "M12 17h.01" }),
+  ]);
+}
+
+function streamAttentionTitle(title, task) {
+  const error = window.AgentHubStreamTabs.streamHasFailedTurn(task)
+    ? streamAttentionIcon("failure", "Ошибка хода", [
+      svgEl("circle", { cx: 12, cy: 12, r: 10 }),
+      svgEl("path", { d: "m15 9-6 6" }),
+      svgEl("path", { d: "m9 9 6 6" }),
+    ])
+    : null;
+  return el("span", { class: "stream-tab-title" }, [
+    task?.openQuestion ? openQuestionIcon() : null,
+    error,
+    document.createTextNode(title),
+  ]);
+}
+
 function streamEffectAttributes(tasks) {
   const active = tasks.filter(task => task?.running);
   const ready = tasks.filter(task => task?.unread);
   return {
     "data-interstream-run": active.length && active.every(task => task.interstreamRun) ? "" : null,
     "data-interstream-ready": ready.length && ready.every(task => (task.readyFinal ?? task.latestFinal)?.interstreamOnly) ? "" : null,
-    "data-open-question": tasks.some(task => task?.openQuestion) ? "" : null,
   };
 }
 
@@ -4682,7 +4727,7 @@ function renderStreamStatusCard(task, title, presentation) {
     }),
     el("span", { class: "stream-tab-body" }, [
       el("span", { class: "stream-tab-title-row" }, [
-        el("span", { class: "stream-tab-title", text: title }),
+        streamAttentionTitle(title, task),
         el("span", {
           class: "task-time",
           text: presentation.time,
@@ -5043,7 +5088,7 @@ function renderStreamTabs() {
     };
     const lastActivity = task?.lastActivity;
     const answerIdentity = cardAnswerIdentity(task ? [task] : []);
-    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity]);
+    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity, Boolean(task?.openQuestion)]);
     const oldGroup = retainLayout ? existingTrack.children[index] : null;
     const oldButton = oldGroup?.querySelector(".stream-tab");
     if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
@@ -5066,7 +5111,7 @@ function renderStreamTabs() {
         "push-pin-simple",
         "stream-tab-pin-icon",
       ) : null,
-      el("span", { class: "stream-tab-title", text: streamName }),
+      streamAttentionTitle(streamName, task),
       el("span", {
         class: `task-time${statusState === "failed" ? " is-failed" : ""}`,
         text: time,
@@ -5181,28 +5226,40 @@ const answerQueueLists = new WeakMap();
 function renderAnswerQueue(list, task) {
   if (!list) return;
   const answers = task?.readyAnswers ?? [];
+  const nextVersion = task?.readyAnswerPage;
   const previous = answerQueueLists.get(list);
   const same = (answer, other) => answer.turnId === other?.turnId && answer.threadId === other.threadId
     && answer.provider === other.provider && answer.revision === other.revision
     && answer.interstreamOnly === other.interstreamOnly && answer.completedAt === other.completedAt && answer.title === other.title;
-  if (previous && previous.id === task?.id && previous.answers.length === answers.length
+  if (previous && previous.id === task?.id && previous.nextVersion === nextVersion
+    && previous.answers.length === answers.length
     && answers.every((answer, i) => same(answer, previous.answers[i]))) return;
-  answerQueueLists.set(list, { id: task?.id, answers });
+  answerQueueLists.set(list, { id: task?.id, answers, nextVersion });
   syncReadyEnds();
   list.replaceChildren();
   list.scrollTop = 0;
   let count = 0;
+  const more = nextVersion ? el("button", {
+    type: "button", class: "chat-scroll-down", text: "Ещё ответы",
+  }) : null;
+  more?.addEventListener("click", () => {
+    more.disabled = true;
+    emit("answer:page", { id: task.id, version: nextVersion, settle: () => { more.disabled = false; } });
+  });
   const appendPage = () => {
+    more?.remove();
     const batch = answers.slice(count, count + 32);
     count += batch.length;
     list.append(...batch.map(final => {
-      const label = final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
+      const label = final.status === "failed" ? "Ошибка хода"
+        : final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
       const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
         title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
         "data-ready-turn": final.turnId });
       button.addEventListener("click", () => emit("answer:open", { id: task.id, final }));
       return button;
     }));
+    if (more && count >= answers.length) list.append(more);
   };
   appendPage();
   list.onscroll = () => {
@@ -9821,10 +9878,14 @@ function syncMessagePinActions() {
 
 function syncAnswerEnd(article, message) {
   const isFinal = message.role === "agent" && message.kind !== "subagent" && message.terminalRevision > 0
-    && (message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
+    && (message.projectionState === "failed" || message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
       || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
   const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
-  if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
+  if (isFinal) {
+    const target = end ?? el("span", { "data-answer-end": "", "aria-hidden": "true" });
+    target.dataset.completedAt = message.turnCompletedAt ?? message.time ?? "";
+    if (!end) article.append(target);
+  }
   else if (!isFinal) end?.remove();
 }
 
@@ -15671,7 +15732,7 @@ const AgentHub = {
   settleChatReadingPosition(id, { sourceFresh }) {
     const controller = chatScrollControllers.get(chatScroll);
     if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
-    const queued = currentTask()?.readyAnswers?.at(-1);
+    const queued = currentTask()?.readyAnswerTail ?? currentTask()?.readyAnswers?.at(-1);
     // A cached page (including notModified) and the pre-navigation snapshot
     // can both describe the old tail while completed answers are catching up.
     if (sourceFresh !== true && (!queued || controller.isNearBottom())) return;

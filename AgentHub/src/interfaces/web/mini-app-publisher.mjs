@@ -762,6 +762,7 @@ export class MiniAppPublisher {
           if (liveSnapshotSignal) {
             return this.#deliverLiveSnapshot(value, command, secret, liveSnapshotSignal);
           }
+          if (command.action === "snapshot" && command.params.view === "ready-answers-page") return value;
           if (!VOICE_RECORDING_ACTIONS.has(command.action) && command.action !== "voice-dictation-package") {
             await this.#afterControlEffect?.(value, command);
             this.#scheduleSnapshotChange();

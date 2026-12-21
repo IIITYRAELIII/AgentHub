@@ -202,6 +202,7 @@ export function createDesktopSnapshotFactory({
   const versionCache = new Map();
   const conversationDelta = createSnapshotCollectionDelta({
     keyOf: (item) => [item?.streamId, item?.provider, item?.threadId].join("\u0000"),
+    reuseItems: true,
   });
   const workspaceDelta = createSnapshotCollectionDelta({ keyOf: (item) => item?.id });
   const boardTaskDelta = createSnapshotCollectionDelta({ keyOf: (item) => item?.id });
@@ -319,11 +320,12 @@ export function createDesktopSnapshotFactory({
       });
   }
 
-  function versionCacheKey({ accountId, compactSnapshot, snapshotProtocol }) {
+  function versionCacheKey({ accountId, compactSnapshot, snapshotProtocol, readyAnswerSummary }) {
     return [
       String(accountId ?? ""),
       compactSnapshot === true ? "compact" : "full",
       Number(snapshotProtocol) >= 4 ? "v4" : "v3",
+      readyAnswerSummary ? "summary" : "queue",
     ].join("\u0000");
   }
 
@@ -672,7 +674,7 @@ export function createDesktopSnapshotFactory({
 
   function desktopTaskSnapshot(entry, {
     accountId = "", compactSnapshot = false, computeUnread = true, onProjection = null,
-    catalogTerminalReads = null, backgroundThread = false,
+    backgroundThread = false,
   } = {}) {
     const displayTitle = taskDisplayTitle(entry);
     const task = {
@@ -695,13 +697,10 @@ export function createDesktopSnapshotFactory({
     const lastMessage = backgroundThread ? null : tasks.savedLastMessage(task);
     const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
     const catalogTurnId = String(entry.turnId ?? "").trim();
-    let catalogTurnFinished = Boolean(catalogTurnId && catalogTurnId === savedAnswerTurnId);
-    if (!backgroundThread && !catalogTurnFinished && catalogTurnId && !boundRun
-      && (entry.running || entry.activityUnknown) && readState?.hasTerminalTurn) {
-      const identity = { provider: task.provider, threadId: task.threadId, turnId: catalogTurnId };
-      catalogTurnFinished = Boolean(readState.hasTerminalTurn(identity));
-      catalogTerminalReads?.push({ identity, finished: catalogTurnFinished });
-    }
+    const terminal = entry.catalogTerminal;
+    const catalogTerminal = terminal?.provider === entry.provider && terminal?.threadId === entry.threadId
+      && terminal?.turnId === catalogTurnId;
+    const catalogTurnFinished = Boolean(catalogTurnId && (catalogTerminal || catalogTurnId === savedAnswerTurnId));
     const run = boundRun ?? (backgroundThread || catalogTurnFinished ? null : catalogActiveRun(entry, lastMessage));
     const context = backgroundThread ? null : desktopContextSnapshot(entry.threadId, run?.turnId, entry.contextUsage);
     const internalMaintenanceObserver = isInternalMaintenanceObserver(run, context);
@@ -710,7 +709,7 @@ export function createDesktopSnapshotFactory({
     const savedCompletionMatchesRun = Boolean(
       runActive
       && runTurnId
-      && savedAnswerTurnId === runTurnId
+      && (savedAnswerTurnId === runTurnId || (catalogTerminal && catalogTurnId === runTurnId))
     );
     const visibleRun = internalMaintenanceObserver || !runActive || savedCompletionMatchesRun
       ? null
@@ -743,6 +742,7 @@ export function createDesktopSnapshotFactory({
       }),
     );
     const lastAnswer = compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "";
+    const answerRevision = Number(lastMessage?.terminalRevision);
     const chatResultRevision = tasks.chatResultRevision?.(entry);
     return {
       workspaceId: entry.workspaceId ?? null,
@@ -785,6 +785,7 @@ export function createDesktopSnapshotFactory({
         : {}),
       lastAnswerAt: lastMessage?.updatedAt ?? null,
       lastAnswerTurnId: lastMessage?.turnId ?? null,
+      ...(Number.isSafeInteger(answerRevision) && answerRevision > 0 ? { lastAnswerRevision: answerRevision } : {}),
       ...(chatResultRevision ? { chatResultRevision } : {}),
       unread,
       maintenance: backgroundThread ? null : maintenance.entryFor?.(task) ?? null,
@@ -830,7 +831,9 @@ export function createDesktopSnapshotFactory({
     knownVersion = "",
     compactSnapshot = false,
     snapshotProtocol = 3,
+    readyAnswerSummary = false,
     projectTask = null,
+    projectTasks = null,
     conversationsVersion = "",
     workspacesVersion = "",
     boardTasksVersion = "",
@@ -845,7 +848,7 @@ export function createDesktopSnapshotFactory({
     const requestedReceiptIds = [...new Set(messageReceiptIds)].sort();
     const receiptRequestKey = JSON.stringify(requestedReceiptIds);
     const snapshotStartedAt = monotonicNow();
-    const snapshotTiming = {};
+    const snapshotTiming = { catalogTerminalReads: 0, conversationItems: 0, conversationSerializations: 0 };
     const finishTiming = (result, cacheHit = false) => ({
       ...result,
       snapshotTiming: {
@@ -869,7 +872,7 @@ export function createDesktopSnapshotFactory({
         metadata: { component, ...loop },
       });
     } : null);
-    const cacheKey = versionCacheKey({ accountId, compactSnapshot, snapshotProtocol: protocol });
+    const cacheKey = versionCacheKey({ accountId, compactSnapshot, snapshotProtocol: protocol, readyAnswerSummary });
     const revisionParams = { accountId, compactSnapshot, snapshotProtocol: protocol };
     const requestedCollectionVersions = {
       conversations: String(conversationsVersion),
@@ -895,9 +898,6 @@ export function createDesktopSnapshotFactory({
       && cached.revision === beforeRevision
       && cached.receiptRequestKey === receiptRequestKey
       && collectionVersionsMatch(cached.collectionVersions)
-      // A terminal without an answer can change the catalog fallback alone.
-      && cached.catalogTerminalReads.every(({ identity, finished }) =>
-        Boolean(readState.hasTerminalTurn(identity)) === finished)
     ) {
       return finishTiming({ notModified: true, version: knownVersion }, true);
     }
@@ -959,15 +959,21 @@ export function createDesktopSnapshotFactory({
         running: false,
       }]);
     }
-    const catalogTerminalReads = [];
-    const taskSnapshots = entries.map((entry) => {
+    const rawTasks = entries.map((entry) => {
       const task = desktopTaskSnapshot(entry, {
-        accountId, compactSnapshot, computeUnread: !projectTask, catalogTerminalReads,
+        accountId, compactSnapshot, computeUnread: !(projectTask || projectTasks),
         backgroundThread: background?.(entry),
         onProjection: (diagnostic) => { snapshotTiming.selectedProjection = diagnostic; },
       });
-      return projectTask ? projectTask(task) : task;
+      return !projectTasks && projectTask ? projectTask(task) : task;
     });
+    const projected = projectTasks ? await projectTasks(rawTasks) : null;
+    if (projected) snapshotTiming.answerWorkerMs = Math.round(projected.workMs * 10) / 10;
+    if (readyAnswerSummary && projected) {
+      snapshotTiming.readyAnswerCompactCards = projected.compactCount;
+      snapshotTiming.readyAnswerWorkerCards = projected.workerCount;
+    }
+    const taskSnapshots = projected?.tasks ?? rawTasks;
     snapshotTiming.taskProjectionMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     const selectedTaskSnapshot = taskSnapshots.find((task) => task.selected) ?? null;
     phaseStartedAt = monotonicNow();
@@ -1194,7 +1200,7 @@ export function createDesktopSnapshotFactory({
     snapshotTiming.stateAssemblyMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     phaseStartedAt = monotonicNow();
     const collectionDeltas = protocol >= 4 ? {
-      conversations: conversationDelta(taskSnapshots, conversationsVersion),
+      conversations: conversationDelta(taskSnapshots, conversationsVersion, { contextKey: cacheKey, timing: snapshotTiming }),
       workspaces: workspaceDelta(workspaces, workspacesVersion, {
         sourceVersion: boardState.sourceVersion,
       }),
@@ -1227,7 +1233,7 @@ export function createDesktopSnapshotFactory({
     snapshotTiming.revisionAfterMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     if (beforeRevision !== null && beforeRevision === afterRevision
       && boardState.sourceVersion && boardState.sourceVersion === boardRevision()) {
-      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey, catalogTerminalReads });
+      versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey });
     } else {
       versionCache.delete(cacheKey);
     }

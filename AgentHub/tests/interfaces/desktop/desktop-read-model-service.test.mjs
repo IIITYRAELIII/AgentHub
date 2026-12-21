@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
+import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 
 function serviceFixture({ allowed = false, android = false, snapshot = null, cursor = null } = {}) {
   const snapshots = [];
@@ -267,3 +269,238 @@ test("snapshot reuses unchanged answer projections while retaining exact account
   assert.equal(remote.latestFinal.turnId, identity.turnId);
   assert.equal(answerReads, 4);
 });
+
+async function sqliteSnapshotFixture(t, { beforeProject, afterProject, beforeResolve } = {}) {
+  const dataDir = await mkdtemp(join(tmpdir(), "hub-ready-answer-worker-"));
+  const catalogDatabaseFile = join(dataDir, "journal.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile: catalogDatabaseFile });
+  const store = new TaskReadStateStore({ dataDir, snapshotCatalogDatabaseFile: catalogDatabaseFile });
+  t.after(async () => {
+    await store.close();
+    catalog.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await catalog.load();
+  await store.initialize();
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const tasks = ["a", "b"].map(threadId => ({ provider: "codex", threadId }));
+  const completedAt = "2026-08-05T10:00:00.000Z";
+  for (const task of tasks) {
+    await terminal.commit({ ...task, turnId: "turn-" + task.threadId, completedAt,
+      status: "completed", finalAnswer: "Answer " + task.threadId });
+  }
+  const service = new DesktopReadModelService({
+    resolveReadTask: async ({ threadId }) => {
+      await beforeResolve?.();
+      return tasks.find(task => task.threadId === threadId);
+    },
+    snapshot: async ({ projectTasks, tasks, pause, pauseAfter }) => {
+      if (pause) await beforeProject();
+      const result = await projectTasks(tasks);
+      if (pauseAfter) await afterProject();
+      return result.tasks;
+    },
+    readStateStore: store, trustedDeviceUserId: () => "owner",
+    lastTaskMessage: () => null, hasUnread: taskHasUnreadAnswer,
+  });
+  return { store, service, tasks, terminal };
+}
+
+test("compact snapshot reads the exact committed answer without opening the snapshot worker", async t => {
+  const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
+  await store.markRead({ ...task, accountId: "owner", answerTurnId: "turn-a", answerRevision: 1,
+    answerAt: "2026-08-05T10:05:00.000Z" });
+  const completed = await terminal.commit({ ...task, turnId: "turn-a", completedAt: "2026-08-05T10:00:00.000Z",
+    status: "failed", terminalFailureCode: "cyber_policy", finalAnswer: "Exact revision" });
+  assert.equal((await terminal.acknowledge(await terminal.claim(completed.outbox))).state, "delivered");
+  const worker = store.snapshotAnswerReader;
+  const read = worker.read.bind(worker);
+  const calls = t.mock.method(worker, "read", read);
+  const params = { snapshotProtocol: 4, readyAnswerSummary: true, tasks: [task] };
+  const [compact] = await service.snapshot(params, { userId: "owner" });
+  assert.equal(calls.mock.callCount(), 0);
+  assert.equal(compact.readyAnswers, undefined);
+  assert.equal(compact.readyAnswerQueue.count, 1);
+  assert.equal(compact.readyAnswerQueue.first.revision, 2);
+  assert.equal(compact.readyAnswerQueue.failed.terminalFailureCode, "cyber_policy");
+  const page = await service.readyAnswersPage(task, { userId: "owner" });
+  assert.deepEqual(page, { answers: [compact.readyAnswerQueue.first], next: null });
+  const [legacy] = await service.snapshot({ tasks: [task] }, { userId: "owner" });
+  assert.deepEqual(legacy.readyAnswers, page.answers);
+  assert.equal(await service.markTaskRead({ final: page.answers[0], scope: "queue" }, { userId: "owner" })
+    .then(result => result.marked), true);
+  const [after] = await service.snapshot(params, { userId: "owner" });
+  assert.equal(after.readyAnswerQueue.count, 0);
+  assert.equal(after.latestFinal.revision, 2);
+  assert.notEqual(after.readyAnswerQueue.version, compact.readyAnswerQueue.version);
+});
+
+test("ready answer pages preserve a chronological cursor across dense current entries", async t => {
+  const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
+  for (const [index, turnId] of Array.from({ length: 37 }, (_, i) => [i, `queued-${i}`])) {
+    const done = await terminal.commit({ ...task, turnId, status: "completed", finalAnswer: turnId,
+      completedAt: new Date(Date.parse("2026-08-05T10:01:00Z") + index * 1000).toISOString() });
+    await terminal.acknowledge(await terminal.claim(done.outbox));
+  }
+  const [summary] = await service.snapshot({ snapshotProtocol: 4, readyAnswerSummary: true, tasks: [task] });
+  const [legacy] = await service.snapshot({ tasks: [task] });
+  assert.equal(summary.readyAnswers, undefined);
+  assert.equal(summary.readyAnswerQueue.count, 38);
+  assert.deepEqual(summary.readyAnswerQueue.tail, legacy.readyAnswers.at(-1));
+  const first = await service.readyAnswersPage(task);
+  assert.equal(first.answers.length, 32);
+  assert.deepEqual(first.next, first.answers.at(-1));
+  const second = await service.readyAnswersPage({ ...task, after: first.next });
+  assert.deepEqual([...first.answers, ...second.answers], legacy.readyAnswers);
+  assert.equal(second.next, null);
+  assert.deepEqual(await service.readyAnswersPage({ ...task, after: { ...first.next, revision: first.next.revision + 1 } }),
+    { answers: [], next: null, reset: true });
+  const since = Date.parse(second.answers[0].completedAt);
+  assert.deepEqual((await service.readyAnswersPage({ ...task, since })).answers, second.answers);
+  const final = first.answers[1];
+  const reader = store.addressedAnswerReader;
+  const calls = t.mock.method(reader, "read", reader.read.bind(reader));
+  const params = { final, scope: "queue" };
+  const marked = await service.markTaskRead(params);
+  assert.equal(marked.marked, true);
+  assert.deepEqual(marked.final, final);
+  assert.equal(marked.cursor.answerTurnId, final.turnId);
+  const retry = await service.markTaskRead(params);
+  assert.equal(retry.marked, true);
+  assert.deepEqual(retry.cursor, marked.cursor);
+  assert.equal(calls.mock.callCount(), 0, "an older queued answer and its retry need only their exact index entry");
+  assert.equal((await service.markTaskRead({ ...params, final: { ...final, revision: 2 } })).reason, "stale-final");
+  assert.deepEqual(store.get({ ...task, accountId: "local" }), marked.cursor);
+});
+
+test("ready summary and pages keep exact answers tied with a legacy cursor", async t => {
+  const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
+  const completedAt = "2026-08-05T10:01:00.000Z";
+  for (const [turnId, failed] of [["a-new", true], ["z-old", false]]) {
+    const result = await terminal.commit({ ...task, turnId, completedAt, finalAnswer: turnId,
+      status: failed ? "failed" : "completed", ...(failed ? { terminalFailureCode: "cyber_policy" } : {}) });
+    await terminal.acknowledge(await terminal.claim(result.outbox));
+  }
+  // The actual cursor dates from before the exact terminal revision was stored.
+  await store.markRead({ ...task, accountId: "local", answerTurnId: "z-old", answerRevision: 0, answerAt: completedAt });
+  const [legacy] = await service.snapshot({ tasks: [task] });
+  assert.deepEqual(legacy.readyAnswers.map(answer => answer.turnId), ["a-new", "z-old"]);
+  const [summary] = await service.snapshot({ snapshotProtocol: 4, readyAnswerSummary: true, tasks: [task] });
+  assert.equal(summary.readyAnswerQueue.count, 2);
+  assert.equal(summary.readyAnswerQueue.first.turnId, "a-new");
+  assert.equal(summary.readyAnswerQueue.failed.terminalFailureCode, "cyber_policy");
+  assert.deepEqual((await service.readyAnswersPage(task)).answers, legacy.readyAnswers);
+  const reader = store.addressedAnswerReader;
+  const calls = t.mock.method(reader, "read", reader.read.bind(reader));
+  assert.equal((await service.markTaskRead({ final: legacy.readyAnswers[0], scope: "queue" })).marked, true);
+  assert.equal((await service.markTaskRead({ final: legacy.readyAnswers[1], scope: "all" })).marked, true);
+  assert.equal(calls.mock.callCount(), 0);
+});
+
+test("an addressed read waiting for its task cannot write a cursor after the reader reopens", async t => {
+  const resolved = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { store, service, tasks: [task] } = await sqliteSnapshotFixture(t, { beforeResolve: async () => {
+    resolved.resolve();
+    await release.promise;
+  } });
+  const final = { ...task, turnId: "turn-" + task.threadId, revision: 1 };
+  const old = service.markTaskRead({ final });
+  const rejected = assert.rejects(old, /Ready answer reader is closed/u);
+  await resolved.promise;
+  try {
+    await store.close();
+    await store.initialize();
+  } finally { release.resolve(); }
+  await rejected;
+  const identity = { accountId: "local", ...task };
+  assert.equal(store.get(identity), null);
+  const fresh = await service.markTaskRead({ final });
+  assert.equal(fresh.marked, true);
+  assert.equal(store.get(identity).answerRevision, 1);
+});
+
+test("a partially cached snapshot stays coherent across writes before the worker read", async t => {
+  const { store, service, tasks } = await sqliteSnapshotFixture(t);
+  const [a, b] = tasks;
+  assert.equal((await service.snapshot({ tasks: [a] }))[0].unread, true);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const reader = store.snapshotAnswerReader;
+  const read = reader.read.bind(reader);
+  const batches = [];
+  t.mock.method(reader, "read", async options => {
+    batches.push(options.sources.map(source => source.threadId));
+    if (batches.length === 1) {
+      entered.resolve();
+      await release.promise;
+    }
+    return read(options);
+  });
+  const pending = service.snapshot({ tasks: [a, b] });
+  try {
+    await entered.promise;
+    for (const task of tasks) {
+      assert.ok(await store.markRead({ ...task, accountId: "local", answerAt: "2026-08-05T10:00:00.000Z",
+        answerTurnId: "turn-" + task.threadId, answerRevision: 1 }));
+    }
+  } finally { release.resolve(); }
+  const snapshot = await pending;
+  assert.deepEqual(snapshot.map(task => [task.threadId, task.unread]), [["a", false], ["b", false]]);
+  assert.deepEqual(batches, [["b"], ["a", "b"]]);
+});
+
+test("closing the snapshot reader retires an in-flight batch and refuses late snapshot work", async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { store, service, tasks } = await sqliteSnapshotFixture(t, { beforeProject: () => {
+    entered.resolve();
+    return release.promise;
+  } });
+  const reader = store.snapshotAnswerReader;
+  const input = {
+    key: "snapshot-before-close", accountId: "local",
+    sources: tasks.map(task => ({ ...task, savedFinal: null, directFinal: null })),
+  };
+  const late = service.snapshot({ tasks, pause: true });
+  const lateRejected = assert.rejects(late, /Ready answer reader is closed/u);
+  try {
+    await entered.promise;
+    const pending = reader.read(input);
+    const retired = assert.rejects(pending, /Ready answer reader (?:is closed|exited before replying)/u);
+    await store.close();
+    await retired;
+  } finally { release.resolve(); }
+  await lateRejected;
+  await assert.rejects(reader.read(input), /Ready answer reader is closed/u);
+});
+
+for (const state of ["closing", "reopened", "after projection"]) {
+  test(`a fully cached snapshot rejects its old reader (${state})`, async t => {
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const hold = () => {
+      entered.resolve();
+      return release.promise;
+    };
+    const { store, service, tasks } = await sqliteSnapshotFixture(t, { beforeProject: hold, afterProject: hold });
+    assert.deepEqual((await service.snapshot({ tasks })).map(task => task.unread), [true, true]);
+    const oldTask = { ...tasks[0], running: true, run: { turnId: "old-live-turn", operationKind: "user-turn" } };
+    const late = service.snapshot({ tasks: [oldTask, tasks[1]],
+      pause: state !== "after projection", pauseAfter: state === "after projection" });
+    const refused = assert.rejects(late, /Ready answer reader is closed/u);
+    let closing;
+    try {
+      await entered.promise;
+      closing = store.close();
+      if (state !== "closing") await closing;
+      if (state === "reopened") {
+        await store.initialize();
+        const fresh = await service.snapshot({ tasks });
+        assert.deepEqual(fresh.map(task => [task.latestFinal.turnId, task.running]), [["turn-a", false], ["turn-b", false]]);
+      }
+    } finally { release.resolve(); }
+    await refused;
+    await closing;
+  });
+}

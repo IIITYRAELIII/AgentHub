@@ -2,6 +2,43 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("ready-answer summaries catch up unseen revisions from addressed pages", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await openFixture(page);
+  const result = await page.evaluate(async () => {
+    const calls = [];
+    const notices = [];
+    const startedAt = "2026-12-01T10:00:00.000Z";
+    const identity = { provider: "codex", threadId: "thread", streamId: "stream" };
+    const final = turnId => ({ ...identity, turnId, revision: 1, completedAt: startedAt });
+    const queue = [final("first"), final("middle"), final("last")];
+    const observe = window.AgentHubAnswerNotifications.create({
+      notify: (_kind, _task, key) => notices.push(key),
+      finalIdentity: value => value?.turnId,
+      questionsForTask: () => [],
+      async loadPage(task, after, since) {
+        calls.push([task.threadId, after?.turnId ?? null, since]);
+        return after ? { answers: queue.slice(2), next: null } : { answers: queue.slice(0, 2), next: queue[1] };
+      },
+    });
+    observe({ generatedAt: startedAt, tasks: [{ ...identity }] });
+    const update = { tasks: [{ ...identity, latestFinal: queue[2],
+      readyAnswerQueue: { version: "answers.1", count: 3, first: queue[0], tail: queue[2] } }] };
+    observe(update);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    observe(update);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return { calls, notices };
+  });
+  assert.deepEqual(result.calls, [
+    ["thread", null, Date.parse("2026-12-01T10:00:00.000Z")],
+    ["thread", "middle", Date.parse("2026-12-01T10:00:00.000Z")],
+  ]);
+  assert.deepEqual(result.notices.sort(), ["first", "last", "middle"]);
+});
+
 test("browser denial explains how to restore permission without requesting again", async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
@@ -77,7 +114,7 @@ test("ready answers notify and play once in the current chat and in the backgrou
       document.dispatchEvent(new Event("visibilitychange"));
     });
     const task = initial.tasks[index];
-    task.latestFinal = final(turnId, task);
+    task.latestFinal = { ...final(turnId, task), ...(index ? { status: "failed" } : {}) };
     task.readyAnswers = [task.latestFinal];
     initial.version = turnId;
     await publish();
@@ -87,7 +124,7 @@ test("ready answers notify and play once in the current chat and in the backgrou
   initial.version = "duplicate";
   await publish();
   const result = await page.evaluate(() => ({ notices: window.replyNotices, sounds: window.replySounds }));
-  assert.deepEqual(result.notices.map(n => n.title), ["Ответ готов · Workspace - Stream A", "Ответ готов · Workspace - Stream B"]);
+  assert.deepEqual(result.notices.map(n => n.title), ["Ответ готов · Workspace - Stream A", "Ошибка хода · Workspace - Stream B"]);
   assert.equal(result.sounds.length, 2);
   assert.ok(result.notices.every(notice => notice.silent));
   assert.ok(result.sounds.every(url => url.endsWith("/sounds/ocean-reply.wav")));

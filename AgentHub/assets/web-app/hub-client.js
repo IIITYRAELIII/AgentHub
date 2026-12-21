@@ -353,15 +353,16 @@ async function playAnswerSound(kind, settings) {
 const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
   finalIdentity: readMarker.finalIdentity,
   questionsForTask: projectedTaskApprovals,
-  async notify(kind, task, key) {
+  loadPage: (task, after, since) => loadReadyAnswersPage(task, after, since),
+  async notify(kind, task, key, { failed = false } = {}) {
     const settings = noticePreferences.get();
     if (!settings.enabled || !settings[kind]) return;
     const stream = [task.workspaceName, task.streamName].filter(Boolean).join(" - ") || taskDisplayTitle(task);
     const titles = { reply: "Ответ готов", question: "Вопрос агента", interstream: "Межпоточный ответ" };
-    const label = `${titles[kind]} · ${stream}`;
+    const label = `${failed ? "Ошибка хода" : titles[kind]} · ${stream}`;
     const playing = playAnswerSound(kind, settings);
     if (!settings.system) return;
-    if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind });
+    if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind, ...(failed ? { failed: true } : {}) });
     else if (notifications?.permission === "granted") {
       const started = await playing;
       const current = noticePreferences.get();
@@ -1363,6 +1364,7 @@ function reconciledMessages(taskIdValue) {
       turnId,
       answer: overlay.answer,
       requireAgent: Boolean(overlay.answer),
+      failedTerminal: final?.projectionState === "failed" ? final : null,
     });
     const slot = final?.responseAnnotationReferences?.length
       ? canonicalTerminalCitationSlot(durableMessages, final, overlay.answer, Number(final.terminalRevision)) : -1;
@@ -1804,7 +1806,8 @@ function exactSnapshotFinal(selected, incomingTurnId) {
   const turnId = String(final.turnId).trim();
   const answerTurnId = String(selected.lastAnswerTurnId ?? "").trim();
   if (String(final.provider).trim().toLowerCase() !== provider || String(final.threadId).trim() !== threadId
-    || turnId === String(incomingTurnId ?? "").trim() || (answerTurnId && answerTurnId !== turnId)) return null;
+    || turnId === String(incomingTurnId ?? "").trim()
+    || (final.status !== "failed" && answerTurnId && answerTurnId !== turnId)) return null;
   return { provider, threadId, turnId, time: final.completedAt };
 }
 
@@ -1826,16 +1829,24 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
     turnId: completion.turnId,
     answer: completion.answer,
     requireAgent: true,
+    failedTerminal: completion.status === "failed" ? { ...completion, terminalRevision: completion.revision } : null,
   })) return boundaryChanged;
   const overlays = completionOverlaysByTask.get(taskIdValue) ?? new Map();
   const existing = overlays.get(completion.turnId);
-  const replacement = snapshotCompletionReplacement(existing, completion, {
+  const existingAgent = existing?.messages.findLast(message => message.role === "agent" && message.kind !== "subagent");
+  const retainedHistory = completion.status === "failed" && !completion.answer
+    ? durableMessages.findLast(message => message.role === "agent" && message.kind !== "subagent"
+      && message.projectionState === "failed" && String(message.text ?? "").trim()
+      && message.provider === completion.provider && message.threadId === completion.threadId
+      && message.turnId === completion.turnId && Number(message.terminalRevision) <= completion.revision
+      && Number(message.terminalRevision) >= (Number(existingAgent?.terminalRevision) || 0))
+    : null;
+  const replacement = snapshotCompletionReplacement(existing, retainedHistory
+    ? { ...completion, answer: retainedHistory.text } : completion, {
     bindInitialRevision: Boolean(terminal && selected.latestFinal?.revision === 1
       && !selected.latestFinal.migrationGuard),
   });
   if (!replacement) return boundaryChanged;
-  const existingAgent = (Array.isArray(existing?.messages) ? existing.messages : [])
-    .findLast((message) => message?.role === "agent" && message?.kind !== "subagent");
   overlays.set(replacement.turnId, {
     answer: replacement.answer,
     citationCommandId: !completion.references && replacement.references?.length
@@ -1849,14 +1860,16 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       role: "agent",
       operationKind: "user-turn",
       projectionAuthority: "terminal",
-      projectionState: "completed",
+      projectionState: replacement.status ?? "completed",
+      ...(replacement.status === "failed" ? { terminalFailureCode: replacement.terminalFailureCode } : {}),
       terminalRevision: replacement.revision || 1,
       ...(selected?.latestFinal?.migrationGuard
         ? { terminalRevisionMigrationGuard: String(selected.latestFinal.migrationGuard) }
         : {}),
       author: providerLabels[replacement.provider] ?? "Codex",
-      phase: "final",
+      phase: replacement.status === "failed" ? (retainedHistory?.phase || existingAgent?.phase || "commentary") : "final",
       text: replacement.answer,
+      traceOnly: !replacement.answer,
       ...(replacement.references ? { responseAnnotationReferences: replacement.references } : {}),
       time: replacement.time,
       activities: Array.isArray(existingAgent?.activities) ? existingAgent.activities : [],
@@ -2041,7 +2054,7 @@ function answerTarget(messages, final) {
   return messages.findLast(message => message.provider === final.provider
   && message.threadId === final.threadId && message.turnId === final.turnId
   && message.role === "agent" && message.kind !== "subagent" && (!final.revision || Number(message.terminalRevision) === final.revision)
-  && (message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
+  && (message.projectionState === "failed" || message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
     || (!message.phase && (!final.revision || ["completed", "failed", "cancelled"].includes(message.projectionState)))))
   ?? (!final.revision && messages.find(message => message.turnId === final.turnId
     && message.threadId === final.threadId && message.role === "user"));
@@ -2552,6 +2565,7 @@ function snapshotQuery(params = {}) {
     knownVersion: String(params?.knownVersion ?? ""),
     compactSnapshot: params?.compactSnapshot === true ? "1" : "0",
     snapshotProtocol: String(params?.snapshotProtocol ?? 3),
+    readyAnswerSummary: params?.readyAnswerSummary === true ? "1" : "0",
     conversationsVersion: String(params?.conversationsVersion ?? ""),
     workspacesVersion: String(params?.workspacesVersion ?? ""),
     boardTasksVersion: String(params?.boardTasksVersion ?? ""),
@@ -2736,7 +2750,9 @@ function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, t
 }
 
 async function httpControl(action, params = {}, signal, { previewAccess } = {}) {
-  if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
+  if (action === "snapshot" && params.view !== "ready-answers-page" && !params.messageReceiptIds?.length) {
+    return readSnapshot(params, signal);
+  }
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
   const boardMove = action === "board-task-move";
@@ -2939,7 +2955,7 @@ async function waitTaskOperationResult(admission, params) {
 }
 
 async function control(action, params = {}, { signal } = {}) {
-  if (action === "snapshot") {
+  if (action === "snapshot" && params.view !== "ready-answers-page") {
     // Resolve the exact unresolved projections even after their receipt ages
     // out of the recent window. The canonical ledger owns their outcome.
     // A one-off action readback needs a self-contained snapshot. It can use
@@ -3065,14 +3081,38 @@ window.AgentHubVoiceControl = Object.freeze({
 
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
 
+const readyAnswerPages = new Map();
+
+function loadReadyAnswersPage({ provider, threadId, streamId }, after, since) {
+  return control("snapshot", { view: "ready-answers-page", provider, threadId, streamId, after, since });
+}
+
+function readyQueueEntry(final) {
+  return readMarker.finalIdentity(final) && !readMarker.cursorCovers(final,
+    confirmedReadCursorByThread.get(readMarker.threadIdentity(final))) ? final : null;
+}
+
+function readyQueuePage(task) {
+  if (!task?.readyAnswerQueue) return null;
+  const id = taskId(task.provider, task.threadId, task.streamId);
+  const { version, first, count } = task.readyAnswerQueue;
+  const page = readyAnswerPages.get(id);
+  if (page?.version === version) return page;
+  return { version, answers: first ? [first] : [], next: count > 1 ? first : null };
+}
+
 function unreadAnswerQueue(task) {
-  if (!Array.isArray(task?.readyAnswers)) return null;
+  const answers = readyQueuePage(task)?.answers ?? task?.readyAnswers;
+  if (!Array.isArray(answers)) return null;
   const receipt = confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal));
-  return task.readyAnswers.filter(answer => readMarker.finalIdentity(answer)
+  return answers.filter(answer => readMarker.finalIdentity(answer)
     && answer.threadId === task.threadId && answer.provider === task.provider && !readMarker.cursorCovers(answer, receipt));
 }
 
 function readyFinal(task, queue = unreadAnswerQueue(task)) {
+  if (task?.readyAnswerQueue) {
+    return readyQueueEntry(task.readyAnswerQueue.direct) ?? readyQueueEntry(task.readyAnswerQueue.tail) ?? task.latestFinal;
+  }
   if (queue) return queue.findLast(answer => !answer.interstreamOnly) ?? queue.at(-1) ?? task.latestFinal;
   const priority = task?.priorityFinal;
   return priority && !readMarker.cursorCovers(priority,
@@ -3129,7 +3169,8 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId, result
   const localView = acknowledgedFinalByTask.get(id);
   const locallyViewed = localView?.locallyViewed === true
     && localView.identity === readMarker.finalIdentity(task.latestFinal);
-  const unread = queue ? queue.length > 0 : task.unread === true && !locallyViewed && !readMarker.cursorCovers(
+  const unread = task.readyAnswerQueue ? Boolean(readyQueueEntry(task.readyAnswerQueue.tail))
+    : queue ? queue.length > 0 : task.unread === true && !locallyViewed && !readMarker.cursorCovers(
     task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal)),
   );
   const serverSelected = id === serverSelectedId;
@@ -3196,6 +3237,9 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId, result
     ]),
     readyFinal: readyFinal(task, queue) ?? null,
     readyAnswers: queue,
+    readyAnswerPage: unread && readyQueuePage(task)?.next ? task.readyAnswerQueue.version : null,
+    readyAnswerTail: readyQueueEntry(task.readyAnswerQueue?.tail),
+    readyAnswerFailure: task.readyAnswerQueue ? Boolean(readyQueueEntry(task.readyAnswerQueue.failed)) : undefined,
     streamSettings: { ...(catalogStream?.settings ?? {}) },
     workspaceSettings: { ...(workspace?.settings ?? {}) },
     streamDeveloperRules: catalogStream?.developerRules ?? null,
@@ -3801,6 +3845,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     const currentReadTasks = new Map(representativeTasks.map((task) => [
       taskId(task.provider, task.threadId, task.streamId), task,
     ]));
+    for (const [id, page] of readyAnswerPages) {
+      if (currentReadTasks.get(id)?.readyAnswerQueue?.version !== page.version) readyAnswerPages.delete(id);
+    }
     for (const [id, entry] of acknowledgedFinalByTask) {
       const current = currentReadTasks.get(id);
       const currentFinal = readMarker.finalIdentity(readyFinal(current));
@@ -3831,7 +3878,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       const owner = currentReadTasks.get(request.id);
       if (!owner || owner.provider !== request.final.provider || owner.threadId !== request.final.threadId
         || readMarker.cursorCovers(request.final, confirmedReadCursorByThread.get(readMarker.threadIdentity(request.final)))
-        || !owner.readyAnswers?.some(answer => readMarker.finalIdentity(answer) === key)) explicitReadRequests.delete(key);
+        || (!owner.readyAnswerQueue && !owner.readyAnswers?.some(answer => readMarker.finalIdentity(answer) === key))) explicitReadRequests.delete(key);
     }
     for (const session of attachmentSendSessions.values()) {
       try { assertCurrentSendTaskOperation(session.operation); }
@@ -4743,7 +4790,9 @@ function projectReadReceipt(id, entry, tracePaint = true) {
   const current = snapshotTask(lastSnapshot, id);
   if (!current) return;
   const model = modelTask(current, lastSnapshot, selectedTaskId, selectedTaskId);
-  agentHub.patchTask(id, { unread: model.unread, readyAnswers: model.readyAnswers, readyFinal: model.readyFinal, status: model.status, statusLabel: model.statusLabel });
+  agentHub.patchTask(id, { unread: model.unread, readyAnswers: model.readyAnswers, readyFinal: model.readyFinal,
+    readyAnswerTail: model.readyAnswerTail, readyAnswerFailure: model.readyAnswerFailure,
+    readyAnswerPage: model.readyAnswerPage, status: model.status, statusLabel: model.statusLabel });
   if (!tracePaint) return;
   commandTrace.afterPaint("ui-render", "read-marker-clear", entry.viewedAt, entry.commandId,
     readMarkerMetadata(id, entry.final), () => {
@@ -4781,10 +4830,11 @@ async function acknowledgeTaskFinal(id, entry) {
 agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () => {
   const targets = (lastSnapshot?.tasks ?? []).filter(task => task.unread && task.latestFinal
     && (!interstreamOnly || readyFinal(task)?.interstreamOnly)
-    && (Array.isArray(task.readyAnswers) ? unreadAnswerQueue(task).length > 0
+    && (task.readyAnswerQueue ? Boolean(readyQueueEntry(task.readyAnswerQueue.tail))
+      : Array.isArray(task.readyAnswers) ? unreadAnswerQueue(task).length > 0
       : !readMarker.cursorCovers(task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal)))));
   const results = await Promise.allSettled(targets.map(task => {
-    const final = unreadAnswerQueue(task)?.at(-1) ?? task.latestFinal;
+    const final = readyQueueEntry(task.readyAnswerQueue?.tail) ?? unreadAnswerQueue(task)?.at(-1) ?? task.latestFinal;
     return acknowledgeTaskFinal(taskId(task.provider, task.threadId, task.streamId), {
       final, scope: interstreamOnly ? "interstream" : "all", identity: readMarker.finalIdentity(final),
       commandId: commandTrace.newId(), viewedAt: commandTrace.now(),
@@ -4796,7 +4846,7 @@ agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () 
 
 function considerDisplayedFinal(id) {
   const task = snapshotTask(lastSnapshot, id);
-  if (Array.isArray(task?.readyAnswers)) return; // Queue entries use their exact read action.
+  if (task?.readyAnswerQueue || Array.isArray(task?.readyAnswers)) return; // Queue entries use their exact read action.
   const final = readyFinal(task);
   const identity = readMarker.finalIdentity(final);
   if (!identity || task.unread !== true || !displayedReadCard(id, final)
@@ -6269,9 +6319,33 @@ agentHub.on("answer:seen", ({ id, final }) => {
   if (id !== selectedTaskId && !(visibleStreamTaskIds.size > 1
     && visibleStreamTaskIds.has(id) && visibleStreamTaskIds.has(selectedTaskId))) return;
   const current = snapshotTask(lastSnapshot, id);
-  if (!unreadAnswerQueue(current)?.some(answer => readMarker.finalIdentity(answer) === readMarker.finalIdentity(final))) return;
+  if (!current || final.provider !== current.provider || final.threadId !== current.threadId
+    || !readyQueueEntry(final)) return;
+  if (!current.readyAnswerQueue
+    && !unreadAnswerQueue(current)?.some(answer => readMarker.finalIdentity(answer) === readMarker.finalIdentity(final))) return;
   void acknowledgeQueueThrough(id, final, "visible-end").catch(() => {});
 });
+
+agentHub.on("answer:page", ({ id, version, settle }) => runAction(async () => {
+  try {
+    const task = snapshotTask(lastSnapshot, id);
+    const page = readyQueuePage(task);
+    if (page?.version !== version || !page.next) return;
+    const after = readyQueueEntry(page.next);
+    const result = await loadReadyAnswersPage(task, after);
+    const current = snapshotTask(lastSnapshot, id);
+    const next = readyQueuePage(current);
+    if (next?.version !== version || readMarker.finalIdentity(next.next) !== readMarker.finalIdentity(page.next)) return;
+    if (result?.reset) {
+      readyAnswerPages.delete(id);
+      void refresh();
+      return;
+    }
+    if (!Array.isArray(result?.answers)) return;
+    readyAnswerPages.set(id, { version, answers: after ? [...page.answers, ...result.answers] : result.answers, next: result.next });
+    projectReadReceipt(id, null, false);
+  } finally { settle(); }
+}));
 
 agentHub.on("answer:open", ({ id, final }) => runAction(async () => {
   const task = snapshotTask(lastSnapshot, id);
@@ -6292,7 +6366,8 @@ agentHub.on("answer:open", ({ id, final }) => runAction(async () => {
 }));
 
 agentHub.on("history:return-bottom", ({ taskId: id }) => runAction(async () => {
-  const final = unreadAnswerQueue(snapshotTask(lastSnapshot, id))?.at(-1);
+  const task = snapshotTask(lastSnapshot, id);
+  const final = readyQueueEntry(task?.readyAnswerQueue?.tail) ?? unreadAnswerQueue(task)?.at(-1);
   if (id === selectedTaskId) beginNavigation(taskIdentity(id));
   if (clearFocusedHistoryWindow(id)) renderTaskMessages(id);
   if (final) await acknowledgeQueueThrough(id, final);

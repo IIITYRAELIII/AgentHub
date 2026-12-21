@@ -1267,9 +1267,17 @@ provider, Thread or request identity.
 
 ## Read protocol
 
-The snapshot exposes the latest final and chronological ready answers by
-`provider + threadId + turnId + revision`. Choosing a queued answer opens its exact
-card and sends `mark-task-read` for that entry. A direct answer button shows the first line of its answer as plain text, falling back to `Ответ готов` when no title is available. Inter-Stream entries retain `Межпоточный ответ`. The ready index carries a bounded title prefix for each direct answer revision. Existing index entries acquire their titles in background recovery after Ready. An explicit click on the tail button («Вниз» or «Ход идёт») opens
+The snapshot exposes the latest final by `provider + threadId + turnId + revision`.
+Clients that request a ready-answer summary receive the chronological head and
+tail, latest unread direct and failed answers, a count and a version. They
+request the chronological queue in separate addressed pages. Older clients
+receive the chronological queue in the snapshot. See
+[ADR-HUB-765](../decisions/ADR-HUB-765-ready-answer-summary.md).
+Choosing a queued answer opens its exact
+card. Failure status and its allowlisted reason come from the compact metadata
+for that same revision. A newer revision without a public reason carries no
+reason from its predecessor. The exact selection then
+sends `mark-task-read` for that entry. A direct answer button shows the first line of its answer as plain text, falling back to `Ответ готов` when no title is available. Inter-Stream entries retain `Межпоточный ответ`. The ready index carries a bounded title prefix for each direct answer revision. Existing index entries acquire their titles in background recovery after Ready. An explicit click on the tail button («Вниз» or «Ход идёт») opens
 the tail and acknowledges the last queued answer observed at that click, including in an idle Thread. In manual mode scrolling preserves the cursor. In automatic mode (the default) the visible end of a rendered exact queued answer acknowledges through that revision only in the focused, visible document. The single-chat view acknowledges only the locally selected Stream. An explicitly opened multi-column view can acknowledge an answer in a visible column. When focus returns, the client checks the current viewport again. Returning with queued answers restores the saved message and offset even when the reader left near the old tail. The server compares
 the requested revision with the exact queue entry before advancing the account cursor;
 stale requests are rejected with the newer identity and retries are idempotent.
@@ -1499,8 +1507,15 @@ ready identities on explicit user action. One selects finals of purely
 inter-Stream turns and the other selects all ready finals. Both use the existing
 account-scoped read cursor and exact-revision receipt. Opening the current queue leaves it intact. A newer revision retains its own marker.
 
-Stream cards show running, compaction, unread final and outstanding question
-independently. The static and dynamic modes share their geometry. Explicitly
+A confirmed failed turn shows "Ошибка" and a short reason in live chat and
+retained history. Unknown or absent reasons show the generic failure detail.
+The existing chat projection keeps commentary with its source phase.
+Stream cards show running, compaction, unread final, unread failed turn and
+outstanding question independently. The question marker is a speech bubble
+with a question mark, and the failure marker is a circle with a cross.
+Both have accessible names. See [ADR-HUB-760](../decisions/ADR-HUB-760-stream-attention-icons.md).
+Failure notifications honor the corresponding
+reply preferences. The static and dynamic modes share their geometry. Explicitly
 selecting Dynamic animates the running frame of Stream and Workspace cards even
 when the system requests reduced motion. Static leaves the frame still, and the
 default follows the system preference until the user makes a choice. Maintenance,

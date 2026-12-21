@@ -10,6 +10,7 @@ import { StreamMaintenanceRegistry } from "../../../src/application/stream-maint
 import { DeferredInputStore } from "../../../src/application/deferred-input-store.mjs";
 import { TaskRunRegistry } from "../../../src/domain/task-runs.mjs";
 import { CodexCompletionService } from "../../../src/providers/provider-completion-services.mjs";
+import { createRuntimeFacadesComposition } from "../../../src/composition/runtime-facades-composition.mjs";
 
 function fixture({
   existingCompletion = null,
@@ -533,4 +534,39 @@ test("CodexRunFinalizer keeps exact live citation refs when terminal tracking is
   const [, committed] = state.events.find(([name]) => name === "commit");
   assert.deepEqual(committed.responseAnnotationReferences, [{ index: 1 }]);
   assert.deepEqual(value.responseAnnotationReferences, [{ index: 1 }]);
+});
+
+test("Codex completion sends the recognized failure code through the runtime facade to the terminal commit", async () => {
+  const answer = "Commentary retained";
+  for (const source of ["event", "managed snapshot", "observed snapshot"]) {
+    for (const [providerCode, expected] of [["cyberPolicy", "cyber_policy"], ["other", null]]) {
+      const state = fixture();
+      const value = { ...run(), status: "running", executionOwner: "hub", responseText: answer };
+      const facades = createRuntimeFacadesComposition({ codexRunFinalizer: state.finalizer });
+      const completion = new CodexCompletionService({
+        runForTask: () => value,
+        consumeTracker: () => ({ usage: {}, reported: false }),
+        waitForCompletion: async () => null,
+        finalizeDelivery: facades.finalizeCodexRunDelivery,
+        finishProgress: async () => {},
+        rememberSeenTurn: async () => {},
+        rememberLastMessage: () => {},
+        completedAnswer: async () => answer,
+        temporaryFiles: new Map(),
+        speechButtons: new Map(),
+      });
+      const terminal = { id: value.turnId, finalAnswer: answer, status: "failed",
+        error: { codexErrorInfo: providerCode, message: "Raw provider diagnostic" } };
+      if (source === "observed snapshot") {
+        await completion.completeObserved(value, { snapshot: terminal, answer, completedTurnId: value.turnId });
+      } else {
+        await completion.completeManaged(value, source === "event" ? { eventTurn: terminal } : { snapshot: terminal });
+      }
+      const [, committed] = state.events.find(([name]) => name === "commit");
+      assert.equal(committed.status, "failed", source);
+      assert.equal(committed.terminalFailureCode ?? null, expected, source);
+      assert.equal(committed.finalAnswer, answer, source);
+      assert.doesNotMatch(JSON.stringify(committed), /Raw provider diagnostic/u, source);
+    }
+  }
 });

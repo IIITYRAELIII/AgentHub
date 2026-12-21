@@ -1,3 +1,5 @@
+import { setImmediate } from "node:timers/promises";
+import { pageReadyAnswers, projectReadyAnswers, summarizeReadyAnswers } from "../../application/ready-answer-projection.mjs";
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
 
 function sameFinal(requested, final) {
@@ -56,19 +58,32 @@ export class DesktopReadModelService {
   }
 
   async snapshot(params = {}, context = null) {
+    if (params?.view === "ready-answers-page") return this.readyAnswersPage(params, context);
     const accountId = this.accountId(context);
     let revision;
-    return this.snapshotImpl({
-      ...(params ?? {}),
+    const answerReader = this.readStateStore.snapshotAnswerReader;
+    const { readyAnswerSummary, ...snapshotParams } = params ?? {};
+    const summary = readyAnswerSummary === true && Number(snapshotParams.snapshotProtocol) >= 4
+      && Boolean(answerReader);
+    answerReader?.assertOpen();
+    const result = await this.snapshotImpl({
+      ...snapshotParams,
       // Read state belongs to the authenticated/local Hub account. Request
       // parameters cannot switch the account whose unread markers are read.
       accountId,
+      ...(summary ? { readyAnswerSummary: true } : {}),
       // Apply canonical read/run state before collection hashes are calculated.
-      projectTask: (task) => {
-        revision ??= this.readStateStore.projectionRevision;
-        return this.projectTask(task, accountId, revision);
-      },
+      ...(answerReader ? {
+        projectTasks: tasks => this.#projectSnapshotTasks(tasks, accountId, answerReader, summary),
+      } : {
+        projectTask: task => {
+          revision ??= this.readStateStore.projectionRevision;
+          return this.projectTask(task, accountId, revision);
+        },
+      }),
     }, context);
+    answerReader?.assertOpen();
+    return result;
   }
 
   latestFinal(entry, lastMessage = this.lastTaskMessage(entry)) {
@@ -88,82 +103,148 @@ export class DesktopReadModelService {
       turnId,
       revision,
       completedAt,
+      ...(lastMessage?.status === "failed" ? { status: "failed",
+        ...(lastMessage.terminalFailureCode ? { terminalFailureCode: lastMessage.terminalFailureCode } : {}) } : {}),
       ...(title ? { title } : {}),
       ...(lastMessage?.interstreamOnly ? { interstreamOnly: true } : {}),
       ...(terminalRevision > 0 ? {} : { migrationGuard: "legacy-terminal-revision" }),
     };
   }
 
-  #projectAnswers(task, accountId, revision) {
+  #answerSource(task) {
     const record = this.lastTaskMessage(task);
     const savedFinal = this.latestFinal(task, record);
     const directFinal = record?.lastDirectFinal ? this.latestFinal(task, record.lastDirectFinal) : null;
+    return { provider: task?.provider, threadId: task?.threadId, savedFinal, directFinal };
+  }
+
+  #resetAnswerCache(revision) {
     if (revision != null && revision !== this.#answerProjectionRevision) {
       this.#answerProjectionRevision = revision;
       this.#answerProjectionCache.clear();
     }
-    const key = revision == null ? null : JSON.stringify([
-      accountId, task?.provider, task?.threadId, savedFinal, directFinal,
+  }
+
+  #answerKey(accountId, source, revision) {
+    return revision == null ? null : JSON.stringify([
+      accountId, source.provider, source.threadId, source.savedFinal, source.directFinal,
     ]);
-    const cached = key && this.#answerProjectionCache.get(key);
-    if (cached) return cached;
-    const retained = (final) => final && !this.readStateStore.supersedes?.(final) ? final : null;
-    const saved = retained(savedFinal);
-    const provider = saved?.provider ?? task?.provider;
-    const threadId = saved?.threadId ?? task?.threadId;
-    const identified = ["codex", "claude", "opencode"].includes(provider) && Boolean(threadId);
-    const cursor = identified && typeof this.readStateStore.get === "function"
-      ? this.readStateStore.get({ accountId, provider, threadId }) : null;
-    const indexed = identified ? this.readStateStore.readyAnswers?.(provider, threadId, cursor) ?? [] : [];
-    const direct = retained(directFinal);
-    const byTurn = new Map();
-    for (const final of [direct, saved, ...indexed]) {
-      if (!final) continue;
-      const previous = byTurn.get(final.turnId);
-      if (previous && previous.revision > final.revision) continue;
-      if (previous?.revision === final.revision) {
-        // Keep the legacy cursor guard and a saved direct title while the
-        // background fills the index. The exact index owns classification.
-        byTurn.set(final.turnId, { ...final,
-          ...(previous.migrationGuard ? { migrationGuard: previous.migrationGuard } : {}),
-          ...(!final.interstreamOnly && !final.title && previous.title ? { title: previous.title } : {}),
-        });
-      } else {
-        byTurn.set(final.turnId, final);
-      }
-    }
-    const ordered = [...byTurn.values()].sort((a, b) => Date.parse(a.completedAt) - Date.parse(b.completedAt)
-      || (a.turnId < b.turnId ? -1 : a.turnId > b.turnId ? 1 : 0));
-    const latestFinal = ordered.at(-1) ?? null;
-    const isUnread = final => final && this.hasUnread({
-      accountId,
-      provider: final.provider, threadId: final.threadId, answerAt: final.completedAt,
-      answerTurnId: final.turnId, answerRevision: final.revision, migrationGuard: final.migrationGuard,
-    }, cursor);
-    const readyAnswers = ordered.filter(isUnread);
-    const unread = readyAnswers.length > 0;
-    const priority = latestFinal?.interstreamOnly && readyAnswers.findLast(answer => !answer.interstreamOnly);
-    const result = {
-      readyAnswers, latestFinal,
-      ...(priority ? { priorityFinal: priority } : {}),
-      readCursor: cursor ? { answerAtMs: cursor.answerAtMs, answerTurnId: cursor.answerTurnId,
-        answerRevision: cursor.answerRevision } : null,
-      unread,
-    };
-    if (key) {
-      this.#answerProjectionCache.set(key, result);
+  }
+
+  #cacheAnswers(key, answers, revision) {
+    if (key && revision === this.#answerProjectionRevision) {
+      this.#answerProjectionCache.set(key, answers);
       if (this.#answerProjectionCache.size > 2_000) {
         this.#answerProjectionCache.delete(this.#answerProjectionCache.keys().next().value);
       }
     }
-    return result;
+  }
+
+  async #readSnapshotBatch(entries, accountId, reader, revision, summary) {
+    const requests = new Map(entries.map(entry => [entry.key ?? entry, entry]));
+    const work = [...requests.values()];
+    const part = await reader.read({
+      accountId,
+      sources: work.map(entry => entry.source),
+      key: JSON.stringify([accountId, revision, summary, work.map(entry => entry.key ?? entry.source)]),
+      ...(summary ? { answerView: "summary" } : {}),
+    });
+    reader.assertOpen();
+    const currentRevision = this.readStateStore.projectionRevision;
+    this.#resetAnswerCache(currentRevision);
+    const answers = new Map();
+    for (const [index, entry] of work.entries()) {
+      const answer = part.answers[index];
+      answers.set(entry.key ?? entry, answer);
+      if (revision === currentRevision) this.#cacheAnswers(entry.key, answer, currentRevision);
+    }
+    return { answers, currentRevision, workMs: part.workMs };
+  }
+
+  async #readCompactBatch(entries, accountId, reader, revision) {
+    const results = [];
+    for (let offset = 0; offset < entries.length; offset += 16) {
+      if (offset > 0) await setImmediate();
+      reader.assertOpen();
+      if (this.readStateStore.projectionRevision !== revision) return null;
+      const batch = entries.slice(offset, offset + 16);
+      const result = this.readStateStore.tryCompactRead(store => batch.map(({ source }) => {
+        const projection = projectReadyAnswers(store, accountId, source, this.hasUnread,
+          (provider, threadId, cursor) => store.compactReadyAnswers(provider, threadId, cursor, 32));
+        return projection && summarizeReadyAnswers(projection);
+      }));
+      if (this.readStateStore.projectionRevision !== revision) return null;
+      results.push(...(result ?? batch.map(() => null)));
+    }
+    return results;
+  }
+
+  async #projectSnapshotTasks(tasks, accountId, reader, summary) {
+    reader.assertOpen();
+    const revision = this.readStateStore.projectionRevision;
+    this.#resetAnswerCache(revision);
+    const entries = tasks.map(task => {
+      if (task.backgroundThread) return { task };
+      const source = this.#answerSource(task);
+      const base = this.#answerKey(accountId, source, revision);
+      const key = base && summary ? `summary:${base}` : base;
+      return { task, source, key, cached: key && this.#answerProjectionCache.get(key) };
+    });
+    let missing = entries.filter(entry => entry.source && !entry.cached);
+    let compactCount = 0;
+    if (summary && missing.length > 0 && this.readStateStore.tryCompactRead) {
+      const compact = await this.#readCompactBatch(missing, accountId, reader, revision);
+      if (compact) {
+        missing.forEach((entry, index) => {
+          if (!compact[index]) return;
+          entry.cached = compact[index];
+          this.#cacheAnswers(entry.key, entry.cached, revision);
+          compactCount += 1;
+        });
+        missing = missing.filter(entry => !entry.cached);
+      }
+    }
+    let answers;
+    let workMs = 0;
+    let workerCount = missing.length;
+    if (missing.length) {
+      const first = await this.#readSnapshotBatch(missing, accountId, reader, revision, summary);
+      answers = first.answers;
+      workMs = first.workMs;
+      if (first.currentRevision !== revision && entries.some(entry => entry.cached)) {
+        // A cursor or terminal write can land between the caller's cache read
+        // and the worker's SQLite snapshot. Publish one coherent batch.
+        const allSources = entries.filter(entry => entry.source);
+        const coherent = await this.#readSnapshotBatch(allSources,
+          accountId, reader, first.currentRevision, summary);
+        answers = coherent.answers;
+        workMs += coherent.workMs;
+        workerCount += allSources.length;
+      }
+    }
+    return {
+      tasks: entries.map(entry => this.#applyAnswers(entry.task, answers?.get(entry.key ?? entry) ?? entry.cached)),
+      workMs,
+      ...(summary ? { compactCount, workerCount } : {}),
+    };
   }
 
   projectTask(task, accountId = this.accountId(), projectionRevision = null) {
+    if (task?.backgroundThread) return this.#applyAnswers(task);
+    const source = this.#answerSource(task);
+    this.#resetAnswerCache(projectionRevision);
+    const key = this.#answerKey(accountId, source, projectionRevision);
+    const cached = key && this.#answerProjectionCache.get(key);
+    if (cached) return this.#applyAnswers(task, cached);
+    const answers = projectReadyAnswers(this.readStateStore, accountId, source, this.hasUnread);
+    this.#cacheAnswers(key, answers, projectionRevision);
+    return this.#applyAnswers(task, answers);
+  }
+
+  #applyAnswers(task, answers) {
     if (task?.backgroundThread) {
       return { ...task, readyAnswers: [], latestFinal: null, lastAnswerRevision: null, readCursor: null, unread: false };
     }
-    const answers = this.#projectAnswers(task, accountId, projectionRevision);
     const { latestFinal } = answers;
     const run = task?.run;
     const operation = this.projectedOperation(run, task?.context);
@@ -180,7 +261,6 @@ export class DesktopReadModelService {
       running: userRunning,
       activityUnknown: !terminalAbsorbsRun
         && (task?.activityUnknown === true || (task?.running === true && operation.kind === "unknown")),
-      lastAnswerRevision: latestFinal?.revision ?? null,
       run: userRunning ? {
         ...run,
         operationKind: operation.kind,
@@ -213,7 +293,63 @@ export class DesktopReadModelService {
     return { kind: "unknown" };
   }
 
+  #compactReadProjection(accountId, source, requested) {
+    return this.readStateStore.tryCompactRead?.(store => {
+      if (typeof requested?.turnId === "string" && requested.turnId) {
+        const addressed = projectReadyAnswers(store, accountId, source, this.hasUnread,
+          (provider, threadId, cursor) => {
+            const answer = store.compactReadyAnswer(provider, threadId, cursor, requested.turnId);
+            return sameFinal(requested, answer) ? [answer] : null;
+          });
+        const cursor = addressed?.readCursor;
+        const matchingCursor = cursor?.answerTurnId === requested.turnId && cursor.answerRevision === requested.revision;
+        if (addressed && (addressed.readyAnswers.some(answer => sameFinal(requested, answer))
+          || (matchingCursor && !addressed.readyAnswers.some(answer => answer.turnId === requested.turnId)))) {
+          return { answers: addressed, mode: "indexed-exact" };
+        }
+      }
+      const answers = projectReadyAnswers(store, accountId, source, this.hasUnread,
+        (provider, threadId, cursor) => store.compactMarkerAnswers(provider, threadId, cursor, 32));
+      return answers && { answers, mode: "indexed-window" };
+    });
+  }
+
+  async #projectReadTask(task, accountId, commandId, reader, { requested, compactOnly = false } = {}) {
+    if (!reader || task.backgroundThread) return { projection: this.projectTask(task, accountId) };
+    const source = this.#answerSource(task);
+    const startedAt = performance.now();
+    const span = this.commandTrace?.startBestEffortSpan?.({
+      commandId, stage: "read-final-project", transport: "server",
+    });
+    try {
+      const compact = this.#compactReadProjection(accountId, source, requested);
+      if (compact) {
+        span?.finish({ outcome: "succeeded", metadata: { readMode: compact.mode, readMs: performance.now() - startedAt } });
+        return { projection: this.#applyAnswers(task, compact.answers), compact: true };
+      }
+      if (compactOnly) {
+        span?.finish({ outcome: "skipped", metadata: { reason: "compact-read-unavailable" } });
+        return { projection: null };
+      }
+      const key = this.#answerKey(accountId, source, this.readStateStore.projectionRevision);
+      const { answers, workMs } = await reader.read({ accountId, sources: [source], key });
+      span?.finish({ outcome: "succeeded", metadata: {
+        readMode: "worker", workerMs: workMs, waitAndTransferMs: Math.max(0, performance.now() - startedAt - workMs),
+      } });
+      return { projection: this.#applyAnswers(task, answers[0]) };
+    } catch (error) {
+      span?.finish({ outcome: "failed" });
+      throw error;
+    }
+  }
+
   async markTaskRead(params, context = null) {
+    const reader = this.readStateStore.addressedAnswerReader;
+    const assertReader = () => {
+      if (reader !== this.readStateStore.addressedAnswerReader) throw new Error("Ready answer reader is closed");
+      reader?.assertOpen();
+    };
+    assertReader();
     const requested = params?.final ?? params;
     const accountId = this.accountId(context);
     const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params?.clientTraceId ?? "")
@@ -229,15 +365,21 @@ export class DesktopReadModelService {
     const task = this.commandTrace?.measureBestEffort
       ? await this.commandTrace.measureBestEffort({ commandId, stage: "read-final-resolve", transport: "server" }, resolve)
       : await resolve();
-    const projection = task ? this.projectTask(task, accountId) : null;
+    assertReader();
+    const { projection, compact } = task ? await this.#projectReadTask(task, accountId, commandId, reader,
+      { requested: params?.scope === "queue" ? requested : null }) : { projection: null };
+    assertReader();
     const cursorBefore = projection?.readCursor;
     if (cursorBefore && requested && cursorBefore.answerTurnId === requested.turnId && cursorBefore.answerRevision === requested.revision
       && requested.provider === projection.latestFinal?.provider && requested.threadId === projection.latestFinal.threadId
       && !this.readStateStore.supersedes?.(requested)
       && !projection.readyAnswers.some(answer => answer.turnId === requested.turnId && answer.revision !== requested.revision)) {
-      return { marked: true, final: { provider: requested.provider, threadId: requested.threadId,
-        turnId: cursorBefore.answerTurnId, revision: cursorBefore.answerRevision,
-        completedAt: new Date(cursorBefore.answerAtMs).toISOString() }, cursor: cursorBefore };
+      const cursor = this.readStateStore.get?.({ accountId, provider: requested.provider, threadId: requested.threadId });
+      if (cursor?.answerTurnId === cursorBefore.answerTurnId && cursor.answerRevision === cursorBefore.answerRevision) {
+        return { marked: true, final: { provider: requested.provider, threadId: requested.threadId,
+          turnId: cursor.answerTurnId, revision: cursor.answerRevision,
+          completedAt: new Date(cursor.answerAtMs).toISOString() }, cursor };
+      }
     }
     const newest = projection?.readyAnswers.at(-1) ?? projection?.latestFinal;
     const current = params?.scope === "queue" ? projection?.readyAnswers.find(answer => sameFinal(requested, answer))
@@ -262,19 +404,56 @@ export class DesktopReadModelService {
       answerAt: current.completedAt,
       answerTurnId: current.turnId,
       answerRevision: current.revision,
-    }, { commandId, commandTrace: this.commandTrace });
+    }, { commandId, commandTrace: this.commandTrace, assertReader });
     if (cursor === null) {
-      const latest = this.projectTask(task, accountId).latestFinal;
+      assertReader();
+      const { projection: currentProjection } = await this.#projectReadTask(task, accountId, commandId, reader);
+      assertReader();
+      const latest = currentProjection.latestFinal;
       return { marked: false, reason: "stale-final", ...(latest ? { latestFinal: latest } : {}) };
     }
     this.commandTrace?.recordBestEffort?.({ commandId, stage: "read-cursor-confirmed", transport: "server",
       outcome: "succeeded", metadata: { provider: current.provider, threadId: current.threadId,
         turnId: current.turnId, terminalRevision: current.revision, streamId: task?.streamId ?? null } });
-    const projected = this.projectTask(task, accountId);
-    this.commandTrace?.recordBestEffort?.({ commandId, stage: "read-cursor-projected", transport: "server",
-      outcome: "succeeded", metadata: { provider: projected.latestFinal?.provider,
-        threadId: projected.latestFinal?.threadId, turnId: projected.latestFinal?.turnId,
-        terminalRevision: projected.latestFinal?.revision, unread: projected.unread } });
+    if (commandId && this.commandTrace?.recordBestEffort) {
+      // The confirmed cursor is already durable. A diagnostic read cannot
+      // extend the acknowledgement or turn a committed marker into an error.
+      const record = (projected) => this.commandTrace.recordBestEffort({
+        commandId, stage: "read-cursor-projected", transport: "server",
+        outcome: "succeeded", metadata: { provider: projected.latestFinal?.provider,
+          threadId: projected.latestFinal?.threadId, turnId: projected.latestFinal?.turnId,
+          terminalRevision: projected.latestFinal?.revision, unread: projected.unread },
+      });
+      if (reader) {
+        void Promise.resolve().then(() => {
+          assertReader();
+          return this.#projectReadTask(task, accountId, commandId, reader, { compactOnly: compact });
+        })
+          .then(({ projection: projected }) => { if (projected) record(projected); }).catch(() => {});
+      } else record(this.projectTask(task, accountId));
+    }
     return { marked: true, final: current, cursor };
+  }
+
+  async readyAnswersPage(params, context = null) {
+    const reader = this.readStateStore.snapshotAnswerReader;
+    const accountId = this.accountId(context);
+    const { provider, threadId, streamId, after: requested, since: requestedSince } = params ?? {};
+    if (!provider || !threadId) return { answers: [], next: null };
+    if (requested && (typeof requested.turnId !== "string" || !requested.turnId
+      || requested.turnId.length > 200 || !Number.isSafeInteger(requested.revision) || requested.revision < 1
+      || !Number.isFinite(Date.parse(requested.completedAt)))) throw new TypeError("Invalid ready answer continuation");
+    const since = Number.isSafeInteger(requestedSince) && requestedSince > 0 ? requestedSince : 0;
+    const after = requested ? { turnId: requested.turnId, revision: requested.revision, completedAt: requested.completedAt } : null;
+    const task = await this.resolveReadTask({ provider, threadId, streamId });
+    reader?.assertOpen();
+    if (!task || task.backgroundThread) return { answers: [], next: null };
+    const source = this.#answerSource(task);
+    const page = { after, since, limit: 32 };
+    if (!reader) return pageReadyAnswers(projectReadyAnswers(this.readStateStore, accountId, source, this.hasUnread), page);
+    const result = await reader.read({ accountId, sources: [source], answerPage: page,
+      key: JSON.stringify(["queue-page", accountId, source, page, this.readStateStore.projectionRevision]) });
+    reader.assertOpen();
+    return result.answers[0];
   }
 }

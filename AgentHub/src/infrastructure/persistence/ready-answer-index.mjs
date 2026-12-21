@@ -1,5 +1,19 @@
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { isInterstreamOnlyTurn, sameInterstreamOrigin, trustedAuditedInterstreamBodyDetails, trustedInterstreamMessageDetails } from "../../domain/interstream-message.mjs";
+import { normalizeTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
+import { normalizeProviderRunTerminalStatus } from "../../domain/provider-run-terminal.mjs";
+
+export const READY_ANSWER_STATUS_MIGRATION_KEY = "ready-answer-terminal-status-v1";
+
+// Released writers already persist these terminal statuses. Older interrupted
+// records use the predecessor spelling.
+const legacyReadyStatusSql = alias => `CASE ${alias}.status
+  WHEN 'completed' THEN 'completed' WHEN 'failed' THEN 'failed'
+  WHEN 'aborted' THEN 'aborted' WHEN 'interrupted' THEN 'aborted' ELSE '' END`;
+
+// Only legacy rows need this expression. Guard malformed historical JSON.
+export const legacyReadyFailureCodeSql = alias => `CASE WHEN ${alias}.status='failed' AND json_valid(${alias}.last_message_json)
+  THEN CASE WHEN json_extract(${alias}.last_message_json,'$.terminalFailureCode')='cyber_policy' THEN 'cyber_policy' END END`;
 
 // WITHOUT ROWID primary keys here contain the message and terminal payload.
 // Snapshot queries only need pending membership and the current revision.
@@ -7,6 +21,8 @@ export function configureTerminalReadIndexes(database) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS terminal_current_revision
       ON provider_turn_terminals(provider,thread_id,turn_id,terminal_revision);
+    CREATE INDEX IF NOT EXISTS terminal_failed_ready_keys
+      ON provider_turn_terminals(provider,thread_id,turn_id,terminal_revision) WHERE status='failed';
     CREATE INDEX IF NOT EXISTS terminal_pending_read_keys_by_turn
       ON provider_turn_terminal_outbox(provider,thread_id,turn_id,terminal_revision,state)
       WHERE state IN ('pending','projecting');
@@ -14,6 +30,7 @@ export function configureTerminalReadIndexes(database) {
       DELETE FROM ready_answer_citation WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
     END;
   `);
+  configureLegacyReadyStatusTriggers(database);
   if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='stale_ready_answer'").get()) return;
   database.exec("SAVEPOINT stale_ready_schema");
   try {
@@ -78,7 +95,76 @@ export function configureReadyAnswers(database) {
     CREATE INDEX IF NOT EXISTS ready_answer_order
       ON ready_answer_index(provider, thread_id, completed_ms, turn_id);
   `);
-  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_pending_origin'").get()) return;
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_pending_origin'").get()) {
+    configureReadyAnswerTitles(database);
+  }
+  const columns = new Set(database.prepare("PRAGMA table_info(ready_answer_title)").all().map(column => column.name));
+  if (!columns.has("terminal_status")) {
+    // Both rollback writers use positional inserts into the ready and pending
+    // tables. The exact-revision companion already owns their compact metadata.
+    database.exec(`
+      ALTER TABLE ready_answer_title ADD COLUMN terminal_status TEXT;
+      ALTER TABLE ready_answer_title ADD COLUMN failure_code TEXT;
+    `);
+  }
+  if (!columns.has("status_revision")) {
+    // The rollback writer can advance revision while updating only the prefix.
+    database.exec("ALTER TABLE ready_answer_title ADD COLUMN status_revision INTEGER");
+  }
+  configurePreparedTitleTriggers(database);
+}
+
+function configureLegacyReadyStatusTriggers(database) {
+  for (const [table, name, event] of [
+    ["ready_answer_index", "indexed", "INSERT"],
+    ["ready_answer_index", "corrected", "UPDATE OF revision"],
+    ["pending_ready_answer", "pending", "INSERT"],
+  ]) {
+    database.exec(`
+      CREATE TRIGGER IF NOT EXISTS ready_status_legacy_${name} AFTER ${event} ON ${table}
+      WHEN NOT EXISTS (SELECT 1 FROM ready_answer_title h WHERE h.provider=NEW.provider
+        AND h.thread_id=NEW.thread_id AND h.turn_id=NEW.turn_id AND h.revision=NEW.revision
+        AND h.status_revision=NEW.revision AND h.terminal_status IS NOT NULL)
+      BEGIN
+        INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,status_revision,terminal_status,failure_code)
+        SELECT NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision,NEW.revision,
+          ${legacyReadyStatusSql("t")},${legacyReadyFailureCodeSql("t")}
+        FROM (SELECT 1) LEFT JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+          ON (t.provider,t.thread_id,t.turn_id,t.terminal_revision)=(NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision)
+        WHERE true
+        ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET
+          prefix=CASE WHEN ready_answer_title.revision=excluded.revision THEN ready_answer_title.prefix END,
+          revision=excluded.revision, status_revision=excluded.status_revision,
+          terminal_status=excluded.terminal_status, failure_code=excluded.failure_code
+        WHERE ready_answer_title.revision<=excluded.revision;
+      END;
+    `);
+  }
+  database.exec(`
+    CREATE TRIGGER IF NOT EXISTS ready_status_pending_retired AFTER DELETE ON pending_ready_answer
+    WHEN NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=OLD.provider
+      AND i.thread_id=OLD.thread_id AND i.turn_id=OLD.turn_id AND i.revision=OLD.revision)
+    BEGIN
+      DELETE FROM ready_answer_title WHERE provider=OLD.provider AND thread_id=OLD.thread_id
+        AND turn_id=OLD.turn_id AND revision=OLD.revision;
+    END;
+  `);
+}
+
+export function saveReadyAnswerStatus(database, key, status, code, prefix = null) {
+  const normalized = normalizeProviderRunTerminalStatus(status) ?? "";
+  database.prepare(`INSERT INTO ready_answer_title
+    (provider,thread_id,turn_id,revision,prefix,status_revision,terminal_status,failure_code) VALUES (?,?,?,?,?,?,?,?)
+    ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET
+      prefix=COALESCE(excluded.prefix,CASE WHEN ready_answer_title.revision=excluded.revision THEN ready_answer_title.prefix END),
+      revision=excluded.revision, status_revision=excluded.status_revision,
+      terminal_status=excluded.terminal_status, failure_code=excluded.failure_code
+    WHERE ready_answer_title.revision<=excluded.revision`)
+    .run(key.provider, key.threadId, key.turnId, key.terminalRevision, prefix, key.terminalRevision,
+      normalized, normalizeTerminalFailureCode(code, normalized));
+}
+
+function configureReadyAnswerTitles(database) {
   // Keep the original ready index writable by releases that insert all six columns.
   database.exec("SAVEPOINT ready_title_schema");
   try {
@@ -101,19 +187,37 @@ export function configureReadyAnswers(database) {
         DELETE FROM ready_answer_title WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
       END;
     `);
-    for (const event of ["INSERT", "UPDATE"]) {
-      database.exec(`CREATE TRIGGER IF NOT EXISTS ready_answer_title_${event} AFTER ${event} ON ready_answer_index BEGIN
-        INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,prefix)
-          VALUES (NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision,CASE WHEN NEW.interstream=0 THEN
-            COALESCE((SELECT substr(json_extract(last_message_json,'$.text'),1,512) FROM provider_turn_terminals
-              WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id
-                AND terminal_revision=NEW.revision),'') ELSE '' END)
-          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix;
-      END;`);
-    }
     database.exec("RELEASE ready_title_schema");
   } catch (error) {
     database.exec("ROLLBACK TO ready_title_schema; RELEASE ready_title_schema");
+    throw error;
+  }
+}
+
+// Older producers still write the six-column index. For a revised answer the
+// current owner can stage its exact title, otherwise preserve the legacy lookup.
+function configurePreparedTitleTriggers(database) {
+  if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='ready_answer_title_prepared_update'").get()) return;
+  database.exec("SAVEPOINT ready_title_triggers");
+  try {
+    database.exec("DROP TRIGGER IF EXISTS ready_answer_title_INSERT; DROP TRIGGER IF EXISTS ready_answer_title_UPDATE");
+    for (const event of ["INSERT", "UPDATE"]) {
+      const prepared = event === "UPDATE" ? "AND OLD.revision <> NEW.revision" : "";
+      database.exec(`CREATE TRIGGER IF NOT EXISTS ready_answer_title_prepared_${event.toLowerCase()}
+        AFTER ${event} ON ready_answer_index BEGIN
+        INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,prefix)
+          VALUES (NEW.provider,NEW.thread_id,NEW.turn_id,NEW.revision,CASE WHEN NEW.interstream=0 THEN
+            COALESCE((SELECT prefix FROM ready_answer_title WHERE provider=NEW.provider
+              AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id AND revision=NEW.revision ${prepared}),
+              (SELECT substr(json_extract(last_message_json,'$.text'),1,512) FROM provider_turn_terminals
+                WHERE provider=NEW.provider AND thread_id=NEW.thread_id AND turn_id=NEW.turn_id
+                  AND terminal_revision=NEW.revision),'') ELSE '' END)
+          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix;
+      END;`);
+    }
+    database.exec("RELEASE ready_title_triggers");
+  } catch (error) {
+    database.exec("ROLLBACK TO ready_title_triggers; RELEASE ready_title_triggers");
     throw error;
   }
 }
@@ -202,9 +306,16 @@ function retainedInterstreamOrigin(database, key, payload, lookupOrigin) {
   return false;
 }
 
-export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false, lookupOrigin } = {}) {
+export function indexReadyAnswer(database, key, lastMessage, payload, { newRevision = false, lookupOrigin, status } = {}) {
   const fields = readyAnswerFields(database, key, lastMessage, payload, lookupOrigin);
+  return indexReadyAnswerFields(database, key, fields, {
+    newRevision, status, failureCode: lastMessage?.terminalFailureCode,
+  });
+}
+
+export function indexReadyAnswerFields(database, key, fields, { newRevision = false, preparedPrefix, status, failureCode } = {}) {
   const args = [key.provider, key.threadId, key.turnId];
+  if (fields) saveReadyAnswerStatus(database, key, status, failureCode, preparedPrefix);
   const result = fields
     ? database.prepare(`INSERT INTO ready_answer_index VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, thread_id, turn_id) DO UPDATE SET revision=excluded.revision,
@@ -213,6 +324,7 @@ export function indexReadyAnswer(database, key, lastMessage, payload, { newRevis
           OR interstream != excluded.interstream`).run(...args, key.terminalRevision, fields.completed_ms, fields.interstream)
     : database.prepare("DELETE FROM ready_answer_index WHERE provider=? AND thread_id=? AND turn_id=?").run(...args);
   if (newRevision && !fields) {
+    saveReadyAnswerStatus(database, key, status, failureCode);
     database.prepare(`INSERT OR REPLACE INTO pending_ready_answer
       (provider,thread_id,turn_id,revision,completed_ms,interstream,prefix)
       VALUES (?,?,?,?,NULL,NULL,NULL)`).run(...args, key.terminalRevision);

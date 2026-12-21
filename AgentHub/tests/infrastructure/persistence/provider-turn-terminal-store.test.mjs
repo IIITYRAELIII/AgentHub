@@ -321,6 +321,34 @@ test("terminal owner waits asynchronously for a transient runtime database write
   assert.equal(result.outbox.state, "pending");
 });
 
+test("a busy terminal revision read yields to an independent runtime write", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-read-contention-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new ProviderTurnTerminalStore({ dataDir, mutationTimeoutMs: 1_000 });
+  const terminal = new TerminalTurnCommitService({ store });
+  const target = completion();
+  await terminal.commit(target);
+
+  const firstBusy = Promise.withResolvers();
+  let hold = true;
+  const prepare = DatabaseSync.prototype.prepare;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    if (hold && sql.includes("SELECT terminal.terminal_revision AS revision")) {
+      firstBusy.resolve();
+      throw Object.assign(new Error("database is locked"), { errcode: 5 });
+    }
+    return prepare.call(this, sql);
+  });
+  const read = store.readRevision(target);
+  read.catch(() => {});
+  await firstBusy.promise;
+  try {
+    const independent = await terminal.commit({ ...target, turnId: "independent" });
+    assert.equal(independent.terminal.terminalRevision, 1);
+  } finally { hold = false; }
+  assert.equal((await read).terminalRevision, 1);
+});
+
 test("terminal outbox mutations survive contention without duplicating effects", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-outbox-contention-"));
   const store = new ProviderTurnTerminalStore({ dataDir, mutationTimeoutMs: 1_000 });
@@ -1555,7 +1583,7 @@ test("pre-title ready entries retain their addresses until background recovery f
     for (let i = 0; i < 10; i++) await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: "Title " + i }));
     const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
     try {
-      db.exec("DROP TRIGGER ready_answer_title_insert; DROP TRIGGER ready_answer_title_update; DROP TRIGGER ready_answer_title_delete; DROP TABLE ready_answer_title");
+      db.exec("DROP TRIGGER ready_answer_title_prepared_insert; DROP TRIGGER ready_answer_title_prepared_update; DROP TRIGGER ready_answer_title_delete; DROP TABLE ready_answer_title");
     } finally { db.close(); }
     await reader.initialize();
     const queue = () => reader.readyAnswers("codex", "thread-1", null);
@@ -1593,7 +1621,7 @@ test("a delivered replacement opens and acknowledges the same revision even when
   await terminal.acknowledge(await terminal.claim(replacement.outbox));
   const withdrawn = { ...original, turnId: "withdrawn" };
   await terminal.commit(withdrawn);
-  const empty = await terminal.commit({ ...withdrawn, finalAnswer: "", status: "failed" });
+  const empty = await terminal.commit({ ...withdrawn, finalAnswer: "" });
   await terminal.acknowledge(await terminal.claim(empty.outbox));
   db.prepare("INSERT INTO ready_answer_index VALUES (?, ?, ?, 1, ?, 0)")
     .run(original.provider, original.threadId, withdrawn.turnId, Date.parse(original.completedAt));
@@ -1612,7 +1640,18 @@ test("a delivered replacement opens and acknowledges the same revision even when
   const otherCursor = { ...previous, answerTurnId: "earlier", answerAtMs: previous.answerAtMs - 1 };
   assert.deepEqual(reader.readyAnswers(account.provider, account.threadId, otherCursor).map(item => item.turnId), [original.turnId]);
   assert.equal(await reader.markRead({ ...marker, answerRevision: 1 }), null);
-  await terminal.backfillReadyAnswerTitles();
+  const exec = DatabaseSync.prototype.exec;
+  const trap = t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    if (sql === "BEGIN IMMEDIATE") {
+      this.function("json_extract", { varargs: true }, () => { throw new Error("Ready-answer repair decoded JSON under the writer"); });
+    }
+    return exec.call(this, sql);
+  });
+  try {
+    await terminal.backfillReadyAnswerTitles();
+  } finally { trap.mock.restore(); }
+  assert.equal(db.prepare("SELECT prefix FROM ready_answer_title WHERE turn_id=? AND revision=2")
+    .get(original.turnId)?.prefix, "Replacement");
   assert.deepEqual(db.prepare("SELECT turn_id,revision FROM ready_answer_index").all().map(row => [row.turn_id, row.revision]),
     [[original.turnId, current.terminalRevision]]);
   assert.deepEqual(reader.get(account), previous);
@@ -1672,6 +1711,73 @@ test("legacy sparse revision opens at its proven time before recovery and surviv
   }
 });
 
+test("ready status survives old schema, old writer, exact corrections and reopen", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-ready-status-upgrade-"));
+  const owner = new ProviderTurnTerminalStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store: owner });
+  const reader = new TaskReadStateStore({ dataDir });
+  t.after(async () => { await reader.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const before = completion({ turnId: "status-revision", finalAnswer: "First answer" });
+  await terminal.commit(before);
+  const failed = await terminal.commit({ ...before, status: "failed", terminalFailureCode: "cyber_policy", finalAnswer: "Failed revision" });
+  const legacy = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    // Predecessor schema has seven positional pending columns and six indexed
+    // columns. Reinstall the compact title shape it can write.
+    legacy.exec(`
+      DROP TRIGGER ready_status_legacy_indexed; DROP TRIGGER ready_status_legacy_corrected;
+      DROP TRIGGER ready_status_legacy_pending; DROP TRIGGER ready_status_pending_retired;
+      DROP TRIGGER ready_answer_title_prepared_insert; DROP TRIGGER ready_answer_title_prepared_update;
+      ALTER TABLE ready_answer_title DROP COLUMN terminal_status;
+      ALTER TABLE ready_answer_title DROP COLUMN failure_code;
+      ALTER TABLE ready_answer_title DROP COLUMN status_revision;
+      WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<65)
+      INSERT INTO ready_answer_index
+      SELECT 'codex','historical',printf('filler-%02d',n),1,1700000000000,1 FROM seq;
+    `);
+    await reader.initialize();
+    const identity = { accountId: "owner", provider: before.provider, threadId: before.threadId };
+    const cursor = { answerAtMs: Date.parse(before.completedAt) + 1, answerTurnId: before.turnId, answerRevision: 1 };
+    const visible = () => reader.readyAnswers(before.provider, before.threadId, cursor);
+    const expected = [{ provider: before.provider, threadId: before.threadId, turnId: before.turnId,
+      revision: 2, completedAt: before.completedAt, title: "Failed revision", status: "failed", terminalFailureCode: "cyber_policy" }];
+    assert.deepEqual(visible(), expected);
+    // Reopen from the durable state left by an interrupted page sequence.
+    legacy.prepare("INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,status_revision,terminal_status) VALUES (?,?,?,?,?,?)")
+      .run("codex", "historical", "filler-01", 1, 1, "");
+    legacy.prepare("INSERT INTO runtime_store_meta(key,value) VALUES (?,?)")
+      .run("ready-answer-terminal-status-v1:ready_answer_index", JSON.stringify(["codex", "historical", "filler-01", 1]));
+    await terminal.backfillReadyAnswerTitles();
+    assert.deepEqual(legacy.prepare("SELECT value FROM runtime_store_meta WHERE key LIKE 'ready-answer-terminal-status-v1:%'").all()
+      .map(row => row.value), ["done", "done"]);
+    assert.equal(legacy.prepare("SELECT count(*) AS n FROM ready_answer_title WHERE terminal_status IS NOT NULL").get().n, 66);
+
+    // An actual predecessor can still insert all six ready-index values.
+    // If its transaction publishes a later terminal and index, the compatibility
+    // trigger captures the same revision and never carries an older reason.
+    legacy.exec(`BEGIN IMMEDIATE;
+      UPDATE provider_turn_terminals SET terminal_revision=3,
+        last_message_json=json_set(last_message_json,'$.terminalFailureCode','private-provider-detail')
+        WHERE turn_id='status-revision';
+      INSERT INTO ready_answer_title(provider,thread_id,turn_id,revision,prefix)
+        VALUES ('codex','thread-1','status-revision',3,'Legacy repaired prefix')
+        ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,prefix=excluded.prefix;
+      INSERT INTO ready_answer_index
+        SELECT provider,thread_id,turn_id,3,completed_ms,interstream FROM ready_answer_index WHERE turn_id='status-revision'
+        ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision;
+      COMMIT;`);
+    await reader.close();
+    await reader.initialize();
+    const [{ terminalFailureCode: reason, ...replacement }] = visible();
+    assert.equal(replacement.revision, 3);
+    assert.equal(replacement.status, "failed");
+    assert.equal(reason, undefined);
+    assert.equal(await terminal.acknowledge(failed.outbox), null);
+    assert.equal(await reader.markRead({ ...identity, ...cursor, answerRevision: 2 }), null);
+    assert.equal((await reader.markRead({ ...identity, ...cursor, answerRevision: 3 })).answerRevision, 3);
+  } finally { legacy.close(); }
+});
+
 test("pending legacy answers keep exact labels and cursors without decoding terminal bodies on each read", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-pending-summary-"));
   const store = new ProviderTurnTerminalStore({ dataDir });
@@ -1682,22 +1788,32 @@ test("pending legacy answers keep exact labels and cursors without decoding term
   const body = "pending-body-sentinel".repeat(4000);
   for (let i = 0; i < 10; i++) {
     const heading = i === 0 ? "a".repeat(511) + String.fromCodePoint(0x1f600) : "Title " + i;
-    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body }));
+    await terminal.commit(completion({ turnId: "old-" + i, finalAnswer: heading + "\n" + body,
+      ...(i === 2 || i === 3 ? { status: "failed", terminalFailureCode: "cyber_policy" } : {}) }));
   }
-  const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "", status: "failed" }));
+  const empty = await terminal.commit(completion({ turnId: "empty", finalAnswer: "" }));
   const db = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
   try {
-    db.exec("DELETE FROM ready_answer_index; UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2'");
+    db.exec(`DELETE FROM ready_answer_index;
+      UPDATE provider_turn_terminal_outbox SET state='projecting' WHERE turn_id='old-2';
+      DELETE FROM pending_ready_answer WHERE turn_id='old-3';
+      UPDATE provider_turn_terminals SET payload_json='unavailable legacy body' WHERE turn_id='old-2'`);
+    db.prepare(`INSERT INTO pending_ready_answer VALUES (?,?,?,?,?,?,?)`)
+      .run("codex", "thread-1", "old-2", 1, Date.parse(completion().completedAt), 0, "Title 2");
     const id = { accountId: "owner", provider: "codex", threadId: "thread-1" };
     const cursor = await reader.markRead({ ...id, answerAtMs: Date.parse(completion().completedAt),
       answerTurnId: "old-4", answerRevision: 1 });
     const visible = () => reader.readyAnswers(id.provider, id.threadId, cursor).sort((a,b) => a.turnId.localeCompare(b.turnId));
     const before = visible();
     assert.equal(before.length, 10);
+    assert.deepEqual(before.filter(answer => answer.status === "failed")
+      .map(answer => [answer.turnId, answer.revision, answer.terminalFailureCode]),
+      [["old-2", 1, "cyber_policy"], ["old-3", 1, "cyber_policy"]]);
     const states = () => db.prepare("SELECT turn_id,state FROM provider_turn_terminal_outbox ORDER BY turn_id").all();
     const pending = states();
     await terminal.backfillReadyAnswerTitles();
     assert.deepEqual(states(), pending);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM runtime_store_meta WHERE key LIKE 'ready-answer-terminal-status-v1:%' AND value='done'").get().n, 2);
     await reader.close();
     await reader.initialize();
     const parse = JSON.parse;
@@ -1709,7 +1825,7 @@ test("pending legacy answers keep exact labels and cursors without decoding term
     assert.deepEqual(visible(), before);
     assert.deepEqual(reader.get(id), cursor);
     spy.mock.restore();
-    const corrected = await terminal.commit(completion({ turnId: "old-3", status: "failed", finalAnswer: "" }));
+    const corrected = await terminal.commit(completion({ turnId: "old-3", finalAnswer: "" }));
     assert.equal(corrected.terminal.terminalRevision, 2);
     assert.equal(visible().some(a => a.turnId === "old-3"), false);
     assert.equal(await reader.markRead({ ...id, answerAtMs: cursor.answerAtMs, answerTurnId: "old-3", answerRevision: 1 }), null);

@@ -507,6 +507,57 @@ canonical recovery read. This eliminates unnecessary enumeration, not mandatory
 run persistence or its error/recovery fence. Original-command measurements must
 still distinguish snapshot encoding, worker/queue waits and durable writes; a
 file size or inclusive wall duration alone does not identify CPU or fsync cost.
+Desktop clients opting into ready-answer summaries use bounded indexed reads
+with zero SQLite busy wait. Short read transactions end between card batches.
+A revision change between batches or unresolved compact evidence uses the
+existing read-only worker. Large unread queues and legacy snapshots also run on
+that worker. The addressed queue has its own continuation and does not expand
+conversation deltas. An answer batch reads the account cursor and exact
+terminal revisions in one SQLite snapshot. The task catalog rehydrates terminal
+evidence for new exact provider/Thread/turn bindings on its read-only worker. A committed terminal
+updates the matching published entry and its revision even when it has no
+answer body. The catalog fences a refresh against commits made during its read.
+Conditional and rebuilt Desktop snapshots consume the catalog revision and
+published activity; neither dispatches terminal reads for catalog entries. In
+protocol 4 the existing conversation delta history retains an exact projected
+value and fingerprint for each card. A rebuild serializes a card only when its
+published value changes; an unchanged conditional response never walks cards
+to validate the collection. Card ordering and removals are still versioned.
+The snapshot trace records the examined and serialized card counts and the
+catalog publication trace records the terminal reads.
+An exact queued read marker can verify its entry and the account cursor in one
+zero-wait indexed read, regardless of the queue length. Other marker decisions
+can read a bounded indexed window. If that read is busy or lacks enough evidence,
+addressed read-state uses its separate execution slot with the canonical
+projection. A read marker returns its durable cursor before any diagnostic
+projection. Cursor writes and terminal claims use the existing runtime SQLite
+mutation owner. An addressed read retains its original reader through catalog
+resolution, the read projection and the queued cursor mutation. Closing that
+reader retires the operation before a reopened store can receive the cursor.
+
+Terminal recovery lists outbox candidates and prepares bounded ready-answer
+repair pages through read-only workers. It releases each read snapshot before
+requesting the writer. The writer rechecks the exact revision and eligibility
+of each candidate before applying compact repair data, including the prepared
+title prefix. Ready and compact pending badges use the materialized revision
+status and public failure category without fetching or decoding a terminal body.
+Historical compact rows acquire these fields in the same post-Ready recovery
+owner. Each committed page advances its keyset bookmark. Reopen resumes from the
+last committed page. The exact legacy lookup runs only for a compact row with
+missing status metadata. Remove that lookup when every supported upgrade source
+has completed both status backfills. Remove the compatibility triggers when the
+minimum supported rollback writer itself supplies exact ready and pending metadata.
+Title recovery addresses only rows whose revision is still in the ready index.
+A legacy prefix write can advance the title revision by itself. The status has
+its own revision stamp and remains eligible only for that exact revision.
+A contended point read of the current terminal revision retries
+asynchronously outside the writer. Navigation to retained
+chat history and ready send/steer ACKs and dispatch remain available while
+snapshot, addressed, or recovery reads are held. The ordinary E2E suite holds
+the production reads on a dense SQLite fixture and checks durable receipts and
+provider delivery by original command ID before release. Snapshot timing reports
+worker time beside the inclusive task projection. Read-state and recovery spans
+keep the original command and startup IDs. Shutdown retires outstanding readers.
 
 Local submission, durable Hub acceptance, preparation/queueing and exact provider
 acceptance are distinct visible boundaries. Rendering a durable ACK does not

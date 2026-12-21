@@ -1,13 +1,18 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
+import { setTimeout as wait } from "node:timers/promises";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
-import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
+import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer,
+  indexReadyAnswerFields, saveReadyAnswerStatus } from "./ready-answer-index.mjs";
+import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
+import { readReadyAnswerRecoveryPage } from "./ready-answer-recovery-page.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
-import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
+import { mergeTerminalResponseAttachments, providerRunTerminalStatusSupported, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
+import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
 
@@ -377,13 +382,17 @@ export class ProviderTurnTerminalStore {
   #mutations;
   #mutationTimeoutMs;
   #configured = false;
+  #readOnly;
+  #catalogDatabaseFile;
   #legacyCitationReads = new Map();
 
-  constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin }) {
+  constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin, catalogDatabaseFile, readOnly = false }) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("ProviderTurnTerminalStore dataDir is required");
     this.#dataDir = dataDir;
-    this.#mutations = runtimeDatabaseMutations(this.#dataDir);
+    this.#readOnly = readOnly;
+    this.#catalogDatabaseFile = catalogDatabaseFile;
+    if (!readOnly) this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#mutationTimeoutMs = Math.max(1, Number(mutationTimeoutMs) || 5_000);
   }
 
@@ -410,52 +419,152 @@ export class ProviderTurnTerminalStore {
 
   async #read(operation) {
     // At cold start this instance may still own a legacy schema migration.
+    if (!this.#configured && !this.#readOnly) await this.#enqueue(() => this.#database().close());
+    const read = () => {
+      const database = openRuntimeDatabase(this.#dataDir, { readOnly: true,
+        ...(this.#readOnly ? { readTimeoutMs: Math.ceil(this.#mutationTimeoutMs) } : {}) });
+      try { return operation(database); } finally { database.close(); }
+    };
+    if (this.#readOnly) return read();
+    // Opening or closing a reader can briefly contend on the WAL. Keep the
+    // main-thread connection nonblocking and wait outside the mutation owner.
+    const deadline = performance.now() + this.#mutationTimeoutMs;
+    for (let delay = 10; ; delay = Math.min(100, delay * 2)) {
+      try { return read(); }
+      catch (error) {
+        const remaining = deadline - performance.now();
+        if (!sqliteContention(error) || remaining <= 0) throw error;
+        await wait(Math.min(delay, remaining));
+      }
+    }
+  }
+
+  static readRecoveryPage({ dataDir, operation, options }) {
+    const store = new ProviderTurnTerminalStore({ dataDir, readOnly: true });
+    switch (operation) {
+      case "startup-commands": return store.startupPendingCommands(options);
+      case "outbox": return store.pending(options);
+      case "projections": return store.pendingProjections(options);
+      case "catalog-terminals": return store.catalogTerminalRevisions(options);
+      default: throw new Error("Unknown terminal recovery read");
+    }
+  }
+
+  async #readRecoveryPage(operation, options, read, signal) {
+    if (this.#readOnly) return this.#read(read);
+    signal?.throwIfAborted();
     if (!this.#configured) await this.#enqueue(() => this.#database().close());
-    const database = openRuntimeDatabase(this.#dataDir, { readOnly: true });
-    try { return operation(database); } finally { database.close(); }
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("./terminal-recovery-reader-worker.mjs", import.meta.url), {
+        workerData: { dataDir: this.#dataDir, operation, options },
+      });
+      const abort = () => { void worker.terminate(); };
+      let reply, failure;
+      signal?.addEventListener("abort", abort, { once: true });
+      worker.once("message", value => { reply = value; });
+      worker.once("error", error => { failure = error; });
+      worker.once("exit", code => {
+        signal?.removeEventListener("abort", abort);
+        if (signal?.aborted) reject(signal.reason);
+        else if (failure || code !== 0 || !reply) reject(failure ?? new Error(`Terminal recovery reader exited (${code})`));
+        else if (reply.error) reject(Object.assign(new Error(reply.error.message), { code: reply.error.code }));
+        else resolve(reply.page);
+      });
+      if (signal?.aborted) abort();
+    });
   }
 
   async backfillReadyAnswerTitles({ signal } = {}) {
-    await this.#repairStaleReadyAnswers(signal);
-    let changed;
-    do {
+    signal?.throwIfAborted();
+    if (!this.#configured) await this.#enqueue(() => this.#database().close());
+    // An injected origin reader is also supported by the standalone owner.
+    // The runtime uses the read-only catalog in the worker.
+    const reader = this.lookupInterstreamOrigin && !this.#catalogDatabaseFile ? null
+      : createReadyAnswerSnapshotReader({ dataDir: this.#dataDir,
+        catalogDatabaseFile: this.#catalogDatabaseFile, kind: "recovery" });
+    const abort = () => { void reader?.close(); };
+    signal?.addEventListener("abort", abort, { once: true });
+    const readPage = async (step, after) => {
       signal?.throwIfAborted();
-      changed = await this.#enqueue(() => {
+      const request = { step, after };
+      if (!reader) return this.#read(db => readReadyAnswerRecoveryPage(db, request, this.lookupInterstreamOrigin));
+      try {
+        return (await reader.read({ key: JSON.stringify(request), recoveryPage: request })).page;
+      } catch (error) {
         signal?.throwIfAborted();
-        const db = this.#database();
-        try {
-          db.exec("BEGIN IMMEDIATE");
-          // Old index entries predate both the title and recovery of audited root messages.
-          // Only inspect terminal payloads off the Ready path, in the same bounded page.
-          const candidates = this.lookupInterstreamOrigin ? db.prepare(`WITH pending AS (
-              SELECT provider,thread_id,turn_id,revision FROM ready_answer_title WHERE prefix IS NULL LIMIT 8
-            ) SELECT p.provider,p.thread_id AS threadId,p.turn_id AS turnId,t.payload_json FROM pending p
-              JOIN provider_turn_terminals t USING(provider,thread_id,turn_id)
-              WHERE p.revision=t.terminal_revision AND json_extract(t.payload_json,'$.history.providerStart.clientUserMessageId') LIKE 'mcp:%'`).all() : [];
-          const result = db.prepare(`UPDATE ready_answer_title AS h SET prefix=COALESCE((
-              SELECT substr(json_extract(t.last_message_json,'$.text'),1,512) FROM provider_turn_terminals t
-              WHERE t.provider=h.provider AND t.thread_id=h.thread_id AND t.turn_id=h.turn_id
-                AND t.terminal_revision=h.revision),'')
-            WHERE (provider,thread_id,turn_id) IN (
-              SELECT provider,thread_id,turn_id FROM ready_answer_title WHERE prefix IS NULL LIMIT 8
-            )`).run();
-          for (const candidate of candidates) {
-            if (readyAnswerIsInterstream(candidate, JSON.parse(candidate.payload_json), this.lookupInterstreamOrigin)) {
-              db.prepare(`UPDATE ready_answer_index SET interstream=1 WHERE provider=? AND thread_id=? AND turn_id=? AND interstream=0`)
-                .run(candidate.provider, candidate.threadId, candidate.turnId);
-            }
+        throw error;
+      }
+    };
+    try {
+      await this.#repairStaleReadyAnswers(readPage, signal);
+      let more;
+      do {
+        const { rows, next } = await readPage("titles");
+        if (rows.length) await this.#saveReadyAnswerRecoveryPage(signal, db => {
+          const title = db.prepare(`UPDATE ready_answer_title AS h SET prefix=?
+            WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND prefix IS NULL
+              AND EXISTS (SELECT 1 FROM ready_answer_index i
+                WHERE (i.provider,i.thread_id,i.turn_id,i.revision)=(h.provider,h.thread_id,h.turn_id,h.revision))`);
+          const classify = db.prepare(`UPDATE ready_answer_index SET interstream=1
+            WHERE provider=? AND thread_id=? AND turn_id=? AND revision=? AND interstream=0`);
+          let changed = 0;
+          for (const { key, prefix, interstream } of rows) {
+            const identity = [key.provider, key.threadId, key.turnId, key.terminalRevision];
+            const updated = title.run(prefix, ...identity).changes;
+            if (updated && interstream) classify.run(...identity);
+            changed += Number(updated);
           }
-          if (result.changes) db.exec("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1");
-          db.exec("COMMIT");
-          return result.changes;
-        } finally {
-          db.close();
-        }
-      });
-      if (changed === 8) await new Promise(resolve => setImmediate(resolve));
-    } while (changed === 8);
-    await this.#backfillPendingAnswers(signal);
+          if (changed) db.exec("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1");
+        });
+        more = next;
+      } while (more);
+      await this.#backfillPendingAnswers(readPage, signal);
+      await this.#backfillReadyAnswerStatus(readPage, signal, "indexed-status", "ready_answer_index");
+      await this.#backfillReadyAnswerStatus(readPage, signal, "pending-status", "pending_ready_answer");
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      await reader?.close();
+    }
     await this.#backfillCitationPresence(signal);
+  }
+
+  #saveReadyAnswerRecoveryPage(signal, save) {
+    return this.#enqueue(() => {
+      signal?.throwIfAborted();
+      const db = this.#database();
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        save(db);
+        db.exec("COMMIT");
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  async #backfillReadyAnswerStatus(readPage, signal, step, table) {
+    let page;
+    while ((page = await readPage(step))) {
+      await this.#saveReadyAnswerRecoveryPage(signal, db => {
+        const { marker, previous, next, rows } = page;
+        const readMarker = db.prepare("SELECT value FROM runtime_store_meta WHERE key=?");
+        if ((readMarker.get(marker)?.value ?? null) !== previous) return;
+        const unresolved = db.prepare(`SELECT 1 FROM ${table} p
+          LEFT JOIN ready_answer_title h USING(provider,thread_id,turn_id,revision)
+          WHERE (p.provider,p.thread_id,p.turn_id,p.revision)=(?,?,?,?)
+            AND (h.status_revision IS NOT p.revision OR h.terminal_status IS NULL)`);
+        let changed = false;
+        for (const { key, status, failureCode } of rows) {
+          if (!unresolved.get(key.provider, key.threadId, key.turnId, key.terminalRevision)) continue;
+          saveReadyAnswerStatus(db, key, status, failureCode);
+          changed = true;
+        }
+        db.prepare(`INSERT INTO runtime_store_meta(key,value) VALUES (?,?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(marker, next);
+        if (changed) db.exec("UPDATE ready_answer_revision SET revision=revision+1 WHERE singleton=1");
+      });
+    }
   }
 
   recoverLegacyCitation(value) {
@@ -529,113 +638,46 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  async #repairStaleReadyAnswers(signal) {
+  async #repairStaleReadyAnswers(readPage, signal) {
     let after = ["", "", ""];
-    while (true) {
-      const rows = await this.#enqueue(() => {
-        signal?.throwIfAborted();
-        const db = this.#database();
-        try {
-          // Walk compact keys without reserving the writer. Recheck under the write lock.
-          const candidates = db.prepare(`SELECT provider,thread_id,turn_id FROM stale_ready_answer
-            WHERE (provider,thread_id,turn_id) > (?,?,?) ORDER BY provider,thread_id,turn_id LIMIT 8`).all(...after);
-          if (!candidates.length) return candidates;
-          db.exec("BEGIN IMMEDIATE");
-          const stale = db.prepare(`SELECT t.terminal_revision,t.last_message_json,t.payload_json
-            FROM provider_turn_terminals t JOIN ready_answer_index i USING(provider,thread_id,turn_id)
-            WHERE t.provider=? AND t.thread_id=? AND t.turn_id=? AND i.revision<t.terminal_revision`);
-          for (const { provider, thread_id: threadId, turn_id: turnId } of candidates) {
-            const row = stale.get(provider, threadId, turnId);
-            if (row) indexReadyAnswer(db, { provider, threadId, turnId, terminalRevision: row.terminal_revision },
-              JSON.parse(row.last_message_json), JSON.parse(row.payload_json), { lookupOrigin: this.lookupInterstreamOrigin });
+    while (after) {
+      const { rows, next } = await readPage("stale", after);
+      if (rows.length) await this.#saveReadyAnswerRecoveryPage(signal, db => {
+        const current = db.prepare(`SELECT 1 FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t
+          WHERE (s.provider,s.thread_id,s.turn_id) = (?,?,?)
+            AND (t.provider,t.thread_id,t.turn_id) = (s.provider,s.thread_id,s.turn_id) AND t.terminal_revision=?`);
+        for (const { key, fields, prefix, status, failureCode } of rows) {
+          if (current.get(key.provider, key.threadId, key.turnId, key.terminalRevision)) {
+            indexReadyAnswerFields(db, key, fields, { preparedPrefix: prefix, status, failureCode });
           }
-          db.exec("COMMIT");
-          return candidates;
-        } finally { db.close(); }
+        }
       });
-      if (rows.length < 8) return;
-      const last = rows.at(-1);
-      after = [last.provider, last.thread_id, last.turn_id];
-      await new Promise(resolve => setImmediate(resolve));
+      after = next;
     }
   }
 
-  async #backfillPendingAnswers(signal) {
-    // Pre-index terminals remain readable before this post-Ready pass. Never
-    // acknowledge their outbox or move a reader's cursor during migration.
+  async #backfillPendingAnswers(readPage, signal) {
     let after = ["", "", "", 0];
-    while (true) {
-      const rows = await this.#enqueue(() => {
-        signal?.throwIfAborted();
-        const db = this.#database();
-        try {
-          db.exec("BEGIN");
-          const candidates = db.prepare(`WITH page AS MATERIALIZED (
-              SELECT o.provider,o.thread_id,o.turn_id,o.terminal_revision
-              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
-              JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
-                USING(provider,thread_id,turn_id,terminal_revision)
-              WHERE o.state IN ('pending','projecting')
-                AND (o.provider,o.thread_id,o.turn_id,o.terminal_revision) > (?,?,?,?)
-                AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
-                  AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)
-                AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
-                  AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)
-              ORDER BY o.provider,o.thread_id,o.turn_id,o.terminal_revision LIMIT 8
-            ) SELECT page.*,t.last_message_json,t.payload_json FROM page
-              JOIN provider_turn_terminals t USING(provider,thread_id,turn_id,terminal_revision)
-              ORDER BY page.provider,page.thread_id,page.turn_id,page.terminal_revision`).all(...after);
-          const summaries = [];
-          for (const row of candidates) {
-            const key = { provider: row.provider, threadId: row.thread_id, turnId: row.turn_id,
-              terminalRevision: row.terminal_revision };
-            let message, payload;
-            try {
-              message = JSON.parse(row.last_message_json);
-              payload = JSON.parse(row.payload_json);
-            } catch (error) {
-              if (error instanceof SyntaxError) continue;
-              throw error;
-            }
-            let missingOrigin = false;
-            const fields = readyAnswerFields(db, key, message, payload, id => {
-              const evidence = this.lookupInterstreamOrigin?.(id);
-              missingOrigin = !evidence;
-              return evidence;
-            });
-            // An absent external receipt may still arrive. Keep that exact
-            // row on the compatibility reader until its origin is decidable.
-            if (!missingOrigin) summaries.push({ ...key, completed: fields?.completed_ms ?? null,
-              interstream: fields?.interstream ?? null,
-              // Preserve the exact 512 UTF-16 units used by readyAnswerTitle,
-              // including a surrogate pair cut at the boundary.
-              prefix: fields && !fields.interstream ? Buffer.from(String(message.text).slice(0, 512), "utf16le") : null });
-          }
-          db.exec("COMMIT");
-          if (summaries.length) {
-            signal?.throwIfAborted();
-            db.exec("BEGIN IMMEDIATE");
-            const insert = db.prepare(`INSERT OR IGNORE INTO pending_ready_answer
-              SELECT $provider,$threadId,$turnId,$terminalRevision,$completed,$interstream,$prefix
-              FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
-              JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
-                USING(provider,thread_id,turn_id,terminal_revision)
-              WHERE o.provider=$provider AND o.thread_id=$threadId AND o.turn_id=$turnId
-                AND o.terminal_revision=$terminalRevision AND o.state IN ('pending','projecting')
-                AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
-                  AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)`);
-            for (const summary of summaries) insert.run(summary);
-            db.exec("COMMIT");
-          }
-          const last = candidates.at(-1);
-          if (last) after = [last.provider, last.thread_id, last.turn_id, last.terminal_revision];
-          return candidates.length;
-        } finally {
-          db.close();
+    while (after) {
+      const { rows, next } = await readPage("pending", after);
+      if (rows.length) await this.#saveReadyAnswerRecoveryPage(signal, db => {
+        const eligible = db.prepare(`SELECT 1 FROM provider_turn_terminal_outbox o INDEXED BY terminal_pending_read_keys_by_turn
+          JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+            USING(provider,thread_id,turn_id,terminal_revision)
+          WHERE o.provider=$provider AND o.thread_id=$threadId AND o.turn_id=$turnId
+            AND o.terminal_revision=$terminalRevision AND o.state IN ('pending','projecting')
+            AND NOT EXISTS (SELECT 1 FROM ready_answer_index i WHERE i.provider=o.provider
+              AND i.thread_id=o.thread_id AND i.turn_id=o.turn_id)
+            AND NOT EXISTS (SELECT 1 FROM pending_ready_answer p WHERE p.provider=o.provider
+              AND p.thread_id=o.thread_id AND p.turn_id=o.turn_id AND p.revision=o.terminal_revision)`);
+        const insert = db.prepare("INSERT INTO pending_ready_answer VALUES (?,?,?,?,?,?,?)");
+        for (const { key, completed, interstream, prefix, status, failureCode } of rows) {
+          if (!eligible.get(key)) continue;
+          saveReadyAnswerStatus(db, key, status, failureCode);
+          insert.run(key.provider, key.threadId, key.turnId, key.terminalRevision, completed, interstream, prefix);
         }
       });
-      if (rows < 8) return;
-      await new Promise(resolve => setImmediate(resolve));
+      after = next;
     }
   }
 
@@ -769,12 +811,13 @@ export class ProviderTurnTerminalStore {
             ON CONFLICT(provider, thread_id, turn_id) DO NOTHING
           `).run(key.provider, key.threadId, key.turnId, JSON.stringify(value.attachmentRecovery));
         }
-        const hash = contentHash({
+        const terminalContentHash = (failureCode) => contentHash({
           status,
           finalAnswer,
           usageIdentity,
           lastMessageText: String(lastMessage?.text ?? "").trim(),
           responseAttachments: basePayload?.completion?.responseAttachments ?? [],
+          ...(failureCode ? { terminalFailureCode: failureCode } : {}),
           telegramIntent,
           ...([basePayload?.completion, basePayload?.history].some((part) => (
             text(part?.operationKind) && text(part.operationKind) !== "user-turn"
@@ -784,7 +827,15 @@ export class ProviderTurnTerminalStore {
               })),
             } : {}),
         });
-        if (current?.contentHash === hash) {
+        const failureCode = basePayload?.completion?.terminalFailureCode;
+        const hash = terminalContentHash(failureCode);
+        // Omitted reason is compatible with an otherwise identical retry.
+        // A new revision gets its reason exclusively from the new terminal.
+        const retainedFailureCode = status === "failed" && !failureCode
+          ? current?.payload?.completion?.terminalFailureCode : null;
+        const sparseDuplicate = retainedFailureCode
+          && current.contentHash === terminalContentHash(retainedFailureCode);
+        if (current?.contentHash === hash || sparseDuplicate) {
           database.exec("COMMIT");
           return { terminal: current, outbox: currentOutbox, created: false };
         }
@@ -869,7 +920,9 @@ export class ProviderTurnTerminalStore {
             ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited`)
             .run(key.provider, key.threadId, key.turnId, terminalRevision, cited);
         }
-        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
+        indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, {
+          newRevision: true, lookupOrigin: this.lookupInterstreamOrigin, status,
+        });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
           SET state = CASE
@@ -926,6 +979,22 @@ export class ProviderTurnTerminalStore {
     }, `${key.provider}\0${key.threadId}\0${key.turnId}`);
     return commit().then((result) => result === COMPLETION_WRITER_REQUIRES_LOCK
       ? this.#withCompletionLock(key, () => commit(true)) : result);
+  }
+
+  catalogTerminalRevisions(identities) {
+    return this.#readRecoveryPage("catalog-terminals", identities, database => {
+      database.exec("BEGIN");
+      try {
+        const statement = database.prepare(`SELECT terminal_revision, status FROM provider_turn_terminals
+          WHERE provider=? AND thread_id=? AND turn_id=?`);
+        return identities.map(({ provider, threadId, turnId }) => {
+          const row = statement.get(provider, threadId, turnId);
+          return providerRunTerminalStatusSupported(row?.status) ? row.terminal_revision : null;
+        });
+      } finally {
+        database.exec("ROLLBACK");
+      }
+    });
   }
 
   readStatuses({ provider, threadId, turnIds }) {
@@ -1099,8 +1168,8 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  startupPendingCommands({ after = null } = {}) {
-    return this.#read(database => {
+  startupPendingCommands({ after = null, signal } = {}) {
+    return this.#readRecoveryPage("startup-commands", { after }, database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS} FROM provider_turn_terminal_outbox AS outbox
         JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
@@ -1109,7 +1178,7 @@ export class ProviderTurnTerminalStore {
         ORDER BY provider, thread_id, turn_id, terminal_revision
         LIMIT 100
       `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
-    });
+    }, signal);
   }
 
   nextAttachmentRecoveries() {
@@ -1139,10 +1208,10 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  pending({ limit = 100, channel = null } = {}) {
+  pending({ limit = 100, channel = null, signal } = {}) {
     const filter = channel === "telegram" ? "telegram_state IN ('intent', 'uncertain')"
         : "state = 'pending' OR command_state = 'intent' OR telegram_state IN ('intent', 'uncertain')";
-    return this.#read(database => {
+    return this.#readRecoveryPage("outbox", { limit, channel }, database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS}
         FROM provider_turn_terminal_outbox AS outbox
@@ -1151,11 +1220,11 @@ export class ProviderTurnTerminalStore {
         ORDER BY created_at, provider, thread_id, turn_id, terminal_revision
         LIMIT ?
       `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
-    });
+    }, signal);
   }
 
-  pendingProjections({ limit = 100, ...retry } = {}) {
-    return this.#read(database => {
+  pendingProjections({ limit = 100, signal, ...retry } = {}) {
+    return this.#readRecoveryPage("projections", { limit, ...retry }, database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS}
         FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
@@ -1165,7 +1234,7 @@ export class ProviderTurnTerminalStore {
         LIMIT ?
       `).all(projectionRetryParameters(retry),
         Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
-    });
+    }, signal);
   }
 
   recoverProjecting() {
@@ -1323,11 +1392,18 @@ export class ProviderTurnTerminalStore {
               UPDATE provider_turn_terminals SET last_message_json = ?
               WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
             `).run(JSON.stringify(lastMessage), key.provider, key.threadId, key.turnId, key.terminalRevision);
-            indexReadyAnswer(database, key, lastMessage, terminal.payload, { lookupOrigin: this.lookupInterstreamOrigin });
+            indexReadyAnswer(database, key, lastMessage, terminal.payload, {
+              lookupOrigin: this.lookupInterstreamOrigin, status: terminal.status,
+            });
           } else if (outbox && !database.prepare(`SELECT 1 FROM ready_answer_index
             WHERE provider=? AND thread_id=? AND turn_id=? AND revision=?`)
             .get(key.provider, key.threadId, key.turnId, key.terminalRevision)) {
-            indexReadyAnswer(database, key, outbox.payload.lastMessage, outbox.payload, { lookupOrigin: this.lookupInterstreamOrigin });
+            const current = database.prepare(`SELECT status FROM provider_turn_terminals
+              WHERE (provider,thread_id,turn_id,terminal_revision)=(?,?,?,?)`)
+              .get(key.provider, key.threadId, key.turnId, key.terminalRevision);
+            if (current) indexReadyAnswer(database, key, outbox.payload.lastMessage, outbox.payload, {
+              lookupOrigin: this.lookupInterstreamOrigin, status: current.status,
+            });
           }
           database.exec("COMMIT");
         }
