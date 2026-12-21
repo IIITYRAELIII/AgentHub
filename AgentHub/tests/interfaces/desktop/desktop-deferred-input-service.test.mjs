@@ -725,6 +725,7 @@ test("a busy inbox evidence write cannot authorize a native DELETE before SQLite
     const controller = new DeferredInputController({
       pendingInputs, queuedInputs,
       setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+      updateMessage: async () => {}, pendingKeyboard: () => ({}), notifyReturned: async () => {},
       persist: async () => {
         try {
           await store.save({ pendingInputs: [...pendingInputs.values()], queuedInputs: [...queuedInputs.values()] });
