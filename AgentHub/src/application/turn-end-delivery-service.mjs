@@ -264,8 +264,8 @@ export class TurnEndDeliveryService {
     }, answer, {
       ...(responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       updatedAt: completion.completedAt,
-      terminalFailureCode: completion.terminalFailureCode,
-      terminalFailureDetail: completion.terminalFailureDetail,
+      ...(completion.terminalFailureCode ? { terminalFailureCode: completion.terminalFailureCode } : {}),
+      ...(completion.terminalFailureDetail ? { terminalFailureDetail: completion.terminalFailureDetail } : {}),
       ...(Number.isSafeInteger(completion.terminalRevision) && completion.terminalRevision > 0
         ? { terminalRevision: completion.terminalRevision }
         : {}),

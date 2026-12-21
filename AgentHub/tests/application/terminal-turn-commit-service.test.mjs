@@ -31,6 +31,7 @@ test("credential-bearing provider diagnostics are reduced to a typed reason befo
     ["basic", `Access denied. Author\u001b[31mization: Basic ${basic}`, "invalid_credentials"],
     ["opaque", `Invalid API key "${opaque}" was supplied.`, "invalid_credentials"],
     ["vendor", `Provider refused ${vendor}`, "invalid_credentials: Provider refused [данные скрыты]"],
+    ["dump", JSON.stringify([{ echoed: opaque }]), "invalid_credentials"],
   ]) {
     const identity = { provider: "opencode", threadId: "ses_fixture", turnId };
     const fields = openCodeTerminalFailureFields({

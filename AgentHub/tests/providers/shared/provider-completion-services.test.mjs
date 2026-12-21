@@ -5,7 +5,7 @@ import {
   CodexCompletionService,
 } from "../../../src/providers/provider-completion-services.mjs";
 
-function claudeCompletionFixture(events) {
+function claudeCompletionFixture(events, overrides = {}) {
   return new ClaudeCompletionService({
     runForTask: () => null,
     isSelectedRun: () => false,
@@ -18,8 +18,30 @@ function claudeCompletionFixture(events) {
     finalizeDelivery: async () => events.push("delivery"),
     settleCompaction: () => events.push("settle"),
     completeMaintenanceRun: async () => events.push("complete-maintenance"),
+    ...overrides,
   });
 }
+
+test("Claude persists and delivers only a safe failed answer", async () => {
+  for (const [result, expected] of [
+    ["Unsupported model", "Ошибка Claude Code: Unsupported model"],
+    ["Authorization: Basic synthetic-fixture", ""],
+  ]) {
+    const history = [];
+    const delivered = [];
+    const service = claudeCompletionFixture([], {
+      temporaryFiles: new Map(),
+      persistHistory: async (_, value) => history.push(value),
+      finalizeDelivery: async (_, value) => delivered.push(value),
+    });
+    await service.completeManaged({ provider: "claude", threadId: "claude-thread", turnId: "claude-turn" },
+      { result: { is_error: true, result } });
+    assert.equal(history[0].status, "failed");
+    assert.equal(history[0].answer, expected);
+    assert.equal(delivered[0].answer, expected);
+    assert.doesNotMatch(delivered[0].message, /synthetic-fixture/u);
+  }
+});
 
 test("Codex completion commits without waiting for rollout metadata", async () => {
   const delivered = [];

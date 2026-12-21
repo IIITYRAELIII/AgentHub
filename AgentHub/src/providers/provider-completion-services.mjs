@@ -199,9 +199,8 @@ export class ClaudeCompletionService {
     try {
       if (spawnError) throw spawnError;
       if (!result) {
-        throw new Error(run.claudeFailureText || errorText || (exitCode === null
-          ? "Claude Code завершился, не вернув результат"
-          : `Claude Code завершился с кодом ${exitCode}`));
+        throw new Error(claudeFailureMessage(null, { streamFailureText: run.claudeFailureText, errorText, exitCode })
+          || "Claude Code завершился, не вернув результат");
       }
       if (result.session_id) {
         const previousThreadId = run.threadId;
@@ -220,25 +219,28 @@ export class ClaudeCompletionService {
       const answer = failed
         ? claudeFailureMessage(result, { streamFailureText: run.claudeFailureText, errorText, exitCode })
         : String(result.result ?? "").trim() || "Поток завершён.";
-      if (failed) this.#d.logError?.(`Claude turn ${run.turnId ?? "unknown"} failed: ${answer}`);
-      await this.#d.finishProgress(run, failed ? `Claude остановлен: ${answer}` : "Поток завершён.");
-      const response = failed ? `Ошибка Claude Code: ${answer}` : answer;
+      const response = failed && answer ? `Ошибка Claude Code: ${answer}` : answer;
+      if (failed) this.#d.logError?.(`Claude turn ${run.turnId ?? "unknown"} failed${answer ? `: ${answer}` : ""}`);
+      await this.#d.finishProgress(run, failed ? response || "Ошибка Claude Code" : "Поток завершён.");
       await this.#persistAndDeliver(run, {
         response,
         status: failed ? "failed" : "completed",
         result,
-        message: `${response}\n\n${formatClaudeUsage(result)}`,
+        message: `${response || "Ошибка Claude Code"}\n\n${formatClaudeUsage(result)}`,
         speechText: answer,
         forceSpeechButton,
         description: "финальный ответ Claude",
       });
     } catch (error) {
       rememberProviderRunTerminalStatus(run, "failed");
-      await this.#d.finishProgress(run, `Claude остановлен: ${error.message}`);
-      const answer = `Ошибка Claude Code: ${error.message}`;
+      const detail = claudeFailureMessage(null, { errorText: error.message, exitCode });
+      const answer = detail ? `Ошибка Claude Code: ${detail}` : "";
+      const message = answer || "Ошибка Claude Code";
+      await this.#d.finishProgress(run, message);
       await this.#persistAndDeliver(run, {
         response: answer,
         status: "failed",
+        message,
         description: "ошибка Claude",
       });
     }

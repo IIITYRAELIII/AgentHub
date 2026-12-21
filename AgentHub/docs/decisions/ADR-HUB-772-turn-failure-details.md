@@ -4,7 +4,7 @@ A confirmed failed turn can carry a useful provider diagnostic outside the
 recognized localized categories. Continue using the original terminal and its
 history projection. Preserve the localized categories and add the sanitized
 diagnostic of the same native terminal when the provider supplies it. For
-Claude's managed turns the existing error answer already carries its
+Claude's managed turns the existing error answer carries its sanitized
 diagnostic. A failure without available detail shows the status alone.
 
 Normalize the diagnostic before it enters Hub storage. Keep one bounded line,

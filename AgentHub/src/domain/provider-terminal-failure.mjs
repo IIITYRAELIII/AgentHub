@@ -13,13 +13,17 @@ export function normalizeTerminalFailureDetail(detail, status) {
     .replace(/[\p{Cc}\p{Cf}]/gu, " ");
   // These fields can contain arbitrary opaque credentials, with or without
   // quotes or a recognizable prefix. Keep only the independently typed error.
-  if (/\b(?:authorization|bearer|api[ _-]*keys?|passwords?|secrets?|credentials?|access[ _-]*tokens?|refresh[ _-]*tokens?)\b/iu.test(line)) {
+  const rawJson = /^\s*(?:\{|\[\s*(?:["{[\]\d-]|true\b|false\b|null\b|$))/u;
+  const credentials = /\b(?:authorization|bearer|api[ _-]*keys?|passwords?|secrets?|credentials?|access[ _-]*tokens?|refresh[ _-]*tokens?)\b|\btoken\s*[:=]/iu;
+  if (rawJson.test(line) || credentials.test(line)) {
     return null;
   }
   const text = line
     .replace(/\s*(?:\{|\b(?:request|response)[ _-]?(?:body|headers)\s*[:=]).*$/iu, "")
-    .replace(/\b(?:https?|wss?|file):\/\/[^\s"'<>]+/giu, "[ссылка скрыта]")
-    .replace(/\b(?:token|project(?:[ _-]?id)?|organization(?:[ _-]?id)?)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
+    .replace(/\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s"'<>]+/giu, "[ссылка скрыта]")
+    .replace(/\b(?:project|organization)(?:[ _-]?id)?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
+      "[данные скрыты]")
+    .replace(/\b(?:project|organization)[ _-]id\s+(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu,
       "[данные скрыты]")
     .replace(/\b(?:AIza[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/gu,
       "[данные скрыты]")
