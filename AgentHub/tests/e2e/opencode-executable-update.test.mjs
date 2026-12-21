@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OpenCodeServer, openCodeSettings } from "../../src/providers/opencode/opencode-server.mjs";
+import { createProviderExecutableUpdateComposition } from "../../src/composition/provider-executable-update-composition.mjs";
 
 const previous = process.env.AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE;
 const candidate = process.env.AGENT_HUB_TEST_OPENCODE_UPDATE_EXECUTABLE;
@@ -22,6 +23,50 @@ async function install(source, target) {
   for await (const chunk of createReadStream(target)) hash.update(chunk);
   return hash.digest("hex");
 }
+
+test("OpenCode first use restores a missing executable for a saved account only", { skip: !canRun, timeout: 45_000 }, async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-oc-recover-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const profileDirectory = path.join(directory, "profile");
+  const config = openCodeSettings({ enabled: true, executable: baselinePath }, directory);
+  const version = "2.5.1";
+  let stages = 0;
+  const server = new OpenCodeServer({
+    config, profileDirectory,
+    recoverMissing: () => updater.updateRecommended("opencode", version, { missingOnly: true }),
+    async stageUpdate(_directory, _minimumVersion, { release }) {
+      assert.equal(release.version, version);
+      stages++;
+      return { version, executableSha256: await install(candidate, path.join(directory, candidatePath)) };
+    },
+  });
+  server.listHubTools = () => [];
+  server.callHubTool = async () => assert.fail("Compatibility check invoked a tool");
+  const updater = createProviderExecutableUpdateComposition({
+    isReady: () => true, isStopping: () => false, activeRuns: () => [],
+    owners: { opencode: {
+      recommendedStatus: () => server.recommendedStatus(),
+      hasSavedLogin: async () => (await server.readSavedAccounts()).size > 0,
+      exactRelease: async v => ({ version: v }),
+      recoverMissing: (release, options) => server.applyMissingUpdate(release, options),
+    } },
+  });
+  try {
+    await assert.rejects(server.connect(), { code: "OPENCODE_EXECUTABLE_MISSING" });
+    assert.equal(stages, 0);
+    await server.vault.update("openai", "synthetic-provider-key");
+    const [first, second] = await Promise.all([server.connect(), server.connect()]);
+    assert.equal(first, second);
+    assert.equal((await first.request("/api/info")).version, version);
+    assert.equal(stages, 1);
+    const saved = JSON.parse(await readFile(path.join(profileDirectory, "managed-release.json"), "utf8"));
+    assert.equal(saved.version, version);
+    assert.equal(config.executable, path.join(directory, baselinePath));
+  } finally {
+    updater.pause();
+    await server.close();
+  }
+});
 
 for (const rollback of [false, true]) {
   test(rollback ? "OpenCode failed readiness restores the old executable and its exact session"

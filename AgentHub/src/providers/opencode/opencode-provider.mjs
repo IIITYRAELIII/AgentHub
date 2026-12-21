@@ -1123,8 +1123,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun, currentOpenCodeLimit, supportsActiveClaim,
-    ...(server.supportsManualUpdates && { executableUpdates: {
-      status: () => server.manualUpdateStatus(),
+    ...((server.supportsManualUpdates || server.supportsRecommendedRecovery) && { executableUpdates: {
+      supported: () => server.supportsManualUpdates,
+      status: () => server.supportsManualUpdates ? server.manualUpdateStatus() : {},
+      recommendedStatus: () => server.recommendedStatus(),
+      hasSavedLogin: async () => (await server.readSavedAccounts()).size > 0,
+      exactRelease: (version, options) => server.exactRelease(version, options),
+      restoreLocal: (options) => server.restoreLocal(options),
+      recoverMissing: (release, options) => server.applyMissingUpdate(release, options),
       check: ({ signal }) => server.checkManualUpdate(signal),
       prepare: (release, options) => server.prepareManualUpdate(release, options),
       apply: (release, { isIdle, signal }) => server.applyManualUpdate(release, {

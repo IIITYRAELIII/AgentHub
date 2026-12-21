@@ -64,6 +64,7 @@ export function openCodeSettings(value, configDirectory) {
   const managed = usesManagedOpenCode(value);
   return {
     ...(managed && { managedDirectory: configDirectory }),
+    ...(!managed && { recoveryDirectory: configDirectory }),
     executable: path.resolve(configDirectory, value.executable),
     allowTools: value.allowTools === true,
   };
@@ -244,7 +245,7 @@ export class OpenCodeServer {
 
   constructor({ config, profileDirectory, credential = () => null, baseURL = OPENAI_ENDPOINT, providerEndpoints = {},
     modelsURL, hostIntegrations = async () => ({}), stageUpdate = stageManagedOpenCodeUpdate,
-    verifyUpdate = verifyManagedOpenCodeUpdate, spawnServer = spawn }) {
+    verifyUpdate = verifyManagedOpenCodeUpdate, spawnServer = spawn, recoverMissing = null }) {
     this.config = config;
     this.profileDirectory = profileDirectory;
     this.credential = credential;
@@ -255,6 +256,7 @@ export class OpenCodeServer {
     this.stageUpdate = stageUpdate;
     this.verifyUpdate = verifyUpdate;
     this.spawnServer = spawnServer;
+    this.recoverMissing = recoverMissing;
     // The vendor uses SHA-1 only to name the cache for a nondefault source.
     const cacheName = modelsURL ? `models-${createHash("sha1").update(modelsURL).digest("hex")}.json` : "models.json";
     this.catalogFile = path.join(profileDirectory, "cache", "opencode", cacheName);
@@ -278,7 +280,14 @@ export class OpenCodeServer {
     if (this.#connection && this.#connection === this.#unpublishedConnection) {
       return this.reconnect(this.#connection);
     }
-    return this.#connect();
+    const starting = this.#connect();
+    if (!this.recoverMissing || !this.supportsRecommendedRecovery) return starting;
+    return Promise.resolve(starting).catch(async error => {
+      if (error.code !== "OPENCODE_EXECUTABLE_MISSING" || this.#closing) throw error;
+      await this.recoverMissing();
+      if (this.#connection && !this.#unpublishedConnection) return this.#connection;
+      throw error;
+    });
   }
 
   get shuttingDown() { return this.#closing; }
@@ -351,8 +360,12 @@ export class OpenCodeServer {
     return path.join(this.profileDirectory, "managed-release.json");
   }
 
+  get #updateDirectory() {
+    return this.config.managedDirectory ?? this.config.recoveryDirectory;
+  }
+
   async #readManagedSelection() {
-    if (!this.config.managedDirectory) return null;
+    if (!this.#updateDirectory) return null;
     const record = await readFile(this.#updateStateFile, "utf8").then(JSON.parse, error => {
       if (error.code !== "ENOENT") throw error;
       return null;
@@ -371,6 +384,10 @@ export class OpenCodeServer {
     return Boolean(this.config.managedDirectory);
   }
 
+  get supportsRecommendedRecovery() {
+    return process.platform === "win32" && process.arch === "x64" && Boolean(this.#updateDirectory);
+  }
+
   async manualUpdateStatus() {
     const selection = this.#managedSelection ?? await this.#readManagedSelection();
     const activeVersion = selection?.version ?? OPEN_CODE_MANAGED_RELEASE.version;
@@ -387,6 +404,42 @@ export class OpenCodeServer {
     return readManagedOpenCodeRelease(selection?.version ?? OPEN_CODE_MANAGED_RELEASE.version, { signal });
   }
 
+  exactRelease(version, { signal }) {
+    return readManagedOpenCodeRelease(undefined, { version, signal });
+  }
+
+  async recommendedStatus() {
+    if (!this.supportsManualUpdates && !await this.#executableMissing(this.config.executable)) {
+      return { supported: false };
+    }
+    const selection = this.#managedSelection ?? await this.#readManagedSelection();
+    const file = selection
+      ? path.resolve(this.#updateDirectory, managedOpenCodeExecutable(selection))
+      : this.config.executable;
+    if (await this.#executableMissing(file)) return { missing: true };
+    if (selection) {
+      if (!await this.verifyUpdate(this.#updateDirectory, selection)) throw new Error("Recorded OpenCode cannot be verified");
+      return { activeVersion: selection.version };
+    }
+    const digest = await this.#executableDigest(file);
+    return { activeVersion: openCodeV2ReleaseForDigest(digest)?.version
+      ?? (digest === WINDOWS_X64_SHA256 ? OPEN_CODE_VERSION : undefined) };
+  }
+
+  async #executableMissing(file) {
+    try { await lstat(file); return false; }
+    catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return true;
+      throw error;
+    }
+  }
+
+  async #executableDigest(file) {
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    return hash.digest("hex");
+  }
+
   async prepareManualUpdate(release, { previous, signal }) {
     if (!this.supportsManualUpdates) throw new Error("Нужна установка OpenCode, управляемая Hub");
     if (previous) {
@@ -401,7 +454,7 @@ export class OpenCodeServer {
 
   async applyManualUpdate(release, { canSwitch, signal }) {
     if (!canSwitch() || this.#closing || signal.aborted) return false;
-    if (!this.#connection) await this.connect();
+    if (!this.#connection) await this.#connect();
     if (!this.#connection?.v2) throw new Error("Для переключения нужна совместимая установка OpenCode v2");
     try {
       const switched = await this.#applyUpdate(release, canSwitch, signal);
@@ -413,12 +466,40 @@ export class OpenCodeServer {
     }
   }
 
-  async #applyUpdate(release, canSwitch, signal) {
+  async restoreLocal({ signal }) {
+    const previous = this.#managedSelection ?? await this.#readManagedSelection();
+    for (const backup of [...(previous?.backups ?? []), OPEN_CODE_MANAGED_RELEASE]) {
+      if (await this.verifyUpdate(this.#updateDirectory, backup)) {
+        return this.#publishMissing(backup, signal);
+      }
+    }
+    return false;
+  }
+
+  async applyMissingUpdate(release, { signal }) {
+    const prepared = await this.stageUpdate(this.#updateDirectory, null, { release, signal });
+    if (!await this.#publishMissing(prepared, signal)) throw new Error("OpenCode recovery was deferred");
+  }
+
+  async #publishMissing(prepared, signal) {
+    if (this.#reconnecting) await this.#reconnecting;
+    if (this.#closing || signal.aborted) return false;
+    // No current child or usable executable to replace. The same profile
+    // validation and atomic publication still own the recovered selection.
+    if (this.#connection || !(await this.recommendedStatus()).missing) return true;
+    if (this.#managedSelection === undefined) this.#managedSelection = await this.#readManagedSelection();
+    return this.#applyUpdate(prepared, () => !this.#closing && !signal.aborted, signal, { missing: true });
+  }
+
+  async #applyUpdate(release, canSwitch, signal, { missing = false } = {}) {
     const previous = this.#connection;
-    if (!previous?.v2 || !this.ownsConnection(previous) || this.#starting || !canSwitch()) return false;
-    const executable = await this.verifyUpdate(this.config.managedDirectory, release);
+    const allowed = () => !this.#starting && canSwitch() && (missing
+      ? !this.#connection && !this.#reconnecting
+      : previous?.v2 && this.ownsConnection(previous));
+    if (!allowed()) return false;
+    const executable = await this.verifyUpdate(this.#updateDirectory, release);
     if (!executable) throw new Error("Prepared OpenCode executable changed");
-    if (signal.aborted || this.#starting || !this.ownsConnection(previous) || !canSwitch()) return false;
+    if (signal.aborted || !allowed()) return false;
 
     const oldSelection = this.#managedSelection;
     let updateError;
@@ -430,8 +511,9 @@ export class OpenCodeServer {
         await this.#stop();
         signal.throwIfAborted();
         const baseline = path.join(this.profileDirectory, oldSelection?.profile ?? "v2");
+        await mkdir(this.profileDirectory, { recursive: true, mode: 0o700 });
         directory = await mkdtemp(path.join(this.profileDirectory, "v2-update-"));
-        await cp(baseline, directory, {
+        if (!missing || !await this.#executableMissing(baseline)) await cp(baseline, directory, {
           recursive: true,
           filter: async source => {
             signal.throwIfAborted();
@@ -440,7 +522,7 @@ export class OpenCodeServer {
           },
         });
         const current = oldSelection ?? OPEN_CODE_MANAGED_RELEASE;
-        const backups = [current, ...(oldSelection?.backups ?? [])]
+        const backups = [...(missing ? [] : [current]), ...(oldSelection?.backups ?? [])]
           .filter((entry, index, values) => entry.version !== release.version
             && values.findIndex(item => item.version === entry.version) === index)
           .slice(0, 2)
@@ -465,8 +547,8 @@ export class OpenCodeServer {
         this.#unpublishedConnection = null;
         for (const entry of oldSelection?.backups ?? []) {
           if (entry.version === release.version || backups.some(backup => backup.version === entry.version)) continue;
-          const file = await this.verifyUpdate(this.config.managedDirectory, entry).catch(() => null);
-          const expected = path.resolve(this.config.managedDirectory, managedOpenCodeExecutable(entry));
+          const file = await this.verifyUpdate(this.#updateDirectory, entry).catch(() => null);
+          const expected = path.resolve(this.#updateDirectory, managedOpenCodeExecutable(entry));
           if (file === expected && path.relative(this.config.executable, file) !== "") {
             await unlink(file).catch(() => {});
           }
@@ -477,7 +559,7 @@ export class OpenCodeServer {
           await this.#stop();
           if (!published) await rm(directory, { recursive: true, force: true });
         }
-        if (this.#closing || signal.aborted) throw error;
+        if (missing || this.#closing || signal.aborted) throw error;
         updateError = error;
         return this.#connect();
       }
@@ -495,14 +577,17 @@ export class OpenCodeServer {
     await protectRuntimeDirectory(this.profileDirectory);
     const legacy = await this.#keepLegacyOpenAI(records);
     if (legacy) credentials.set("openai", legacy);
-    if (this.#managedSelection === undefined) this.#managedSelection = await this.#readManagedSelection();
-    const selection = selectionOverride ?? this.#managedSelection;
+    const managed = this.supportsManualUpdates || await this.#executableMissing(this.config.executable);
+    if (managed && this.#managedSelection === undefined) this.#managedSelection = await this.#readManagedSelection();
+    const selection = selectionOverride ?? (managed ? this.#managedSelection : null);
+    const file = selection ? path.resolve(this.#updateDirectory, managedOpenCodeExecutable(selection)) : this.config.executable;
+    if (!executableOverride && await this.#executableMissing(file)) {
+      throw Object.assign(new Error("OpenCode executable is unavailable"), { code: "OPENCODE_EXECUTABLE_MISSING" });
+    }
     const executable = executableOverride ?? (selection
-      ? await this.verifyUpdate(this.config.managedDirectory, selection) : this.config.executable);
+      ? await this.verifyUpdate(this.#updateDirectory, selection) : this.config.executable);
     if (!executable) throw new Error("Recorded managed OpenCode executable is unavailable");
-    const hash = createHash("sha256");
-    for await (const chunk of createReadStream(executable)) hash.update(chunk);
-    const digest = hash.digest("hex");
+    const digest = await this.#executableDigest(executable);
     const v2Release = selection && digest === selection.executableSha256 ? selection : openCodeV2ReleaseForDigest(digest);
     if (!v2Release && digest !== WINDOWS_X64_SHA256) {
       throw new Error(`Expected official OpenCode ${OPEN_CODE_V2_VERSION} or ${OPEN_CODE_VERSION} for Windows x64`);

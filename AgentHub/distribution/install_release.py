@@ -2691,7 +2691,19 @@ if(action==='codex-preflight') {
       requestedExecutable:config.codexExecutable, manualUpdates:true,
       versionPin:config.codexExecutableVersionPin, executableArgs:config.codexExecutableArgs,
       runCanary:()=>{throw Error('Pre-stop inspection cannot launch a compatibility canary');}});
-    console.log(JSON.stringify(await selector.inspectUpgradeReadiness()));
+    const preflight=await selector.inspectUpgradeReadiness();
+    if (preflight.status==='blocked' && !config.codexExecutableVersionPin) {
+      try {
+        const {recommendedProviderCli}=await load('src/runtime/recommended-provider-cli-versions.mjs');
+        const {hasSavedCodexLogin}=await load('src/infrastructure/process/provider-saved-login.mjs');
+        const {codexStandaloneRoot}=await load('src/infrastructure/process/codex-executable.mjs');
+        if (process.arch==='x64' && codexStandaloneRoot(process.env) && recommendedProviderCli.codex && await hasSavedCodexLogin()) {
+          preflight.status='unchecked';
+          preflight.reason='recommended-codex-recovery-on-start';
+        }
+      } catch { /* An older package or unknown login keeps the previous refusal. */ }
+    }
+    console.log(JSON.stringify(preflight));
   } catch {
     // An inconclusive observation cannot replace the installed runtime's checks.
     console.log(JSON.stringify({status:'unchecked',reason:'inspection-inconclusive'}));

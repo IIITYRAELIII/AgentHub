@@ -155,17 +155,14 @@ Historical records remain unchanged. RuntimeHost/process/pointer, UNKNOWN,
 backup/restore and Ready invariants below remain mandatory. `publication-lock`
 and its Windows native publisher remain installation mutual exclusion.
 
-On Windows x64, a Hub-managed OpenCode installation follows the version and
-SHA-256 checksums in the selected Hub runtime. The installation owner prepares
-the verified binary side by side before publishing the new Hub pointer.
-Failure preserves the previous pointer and executable. Rollback selects the
-previous release's OpenCode pin through the same configuration. An absent,
-disabled or independently configured OpenCode requires no download.
-The first release carrying the incoming-manager handoff retains the existing
-OpenCode 2.4.5 pin. A Hub-hosted stopped handoff can change that pin once this
-handoff is installed. The public recipient installer uses the incoming runtime
-directly and can prepare a different pin when updating from a predecessor
-without the handoff.
+The original OpenCode managed path and historical 2.4.5 manifest remain
+readable. Required application dependencies still use the existing pre-stop
+preflight. Provider CLIs use the incoming runtime's recommendation list and
+provider-local activation after startup under UPD-001. This allows an old
+management window to apply the package without having to understand the new
+reconciliation. A provider failure does not reverse the Hub update or block
+the recommendations for other providers. It does not change exact Ready or
+installer checkpoint rules. See [ADR-HUB-770](../decisions/ADR-HUB-770-recommended-provider-cli.md).
 
 Terminal outbox cleanup and its reverse pass operate on a staged SQLite copy.
 Rollback to a runtime that predates payload references refuses before changing

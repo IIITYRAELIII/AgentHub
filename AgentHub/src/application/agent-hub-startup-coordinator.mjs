@@ -73,6 +73,7 @@ export class AgentHubStartupCoordinator {
     initializeProvider,
     providerIsRunning,
     warmOpenCodeCatalog,
+    reconcileProviderExecutables,
     backfillProviderMetadata,
     prepareStartupCommandAdmission = async () => {},
     retryTerminalProjections,
@@ -107,6 +108,7 @@ export class AgentHubStartupCoordinator {
       initializeProvider,
       providerIsRunning,
       warmOpenCodeCatalog,
+      reconcileProviderExecutables,
       backfillProviderMetadata,
       prepareStartupCommandAdmission,
       retryTerminalProjections,
@@ -344,6 +346,10 @@ export class AgentHubStartupCoordinator {
 
     this.health.complete();
     this.#initialStartupFinished = true;
+    if (this.reconcileProviderExecutables) {
+      void setImmediate().then(() => this.reconcileProviderExecutables())
+        .catch(error => this.logError("Cannot reconcile recommended provider CLIs:", error.message));
+    }
     if (this.warmOpenCodeCatalog) {
       void setImmediate().then(() => this.warmOpenCodeCatalog(`startup:${this.startupTraceId}`))
         .catch(() => this.logError("Cannot warm the OpenCode model catalog"));

@@ -1,11 +1,35 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { compareCodexVersions } from "../infrastructure/process/codex-executable.mjs";
 
 export function createProviderExecutableUpdateComposition({
-  isReady, isStopping, activeRuns, owners, now = Date.now, wait = delay,
+  isReady, isStopping, activeRuns, owners, canApplyRecommendations = () => true, now = Date.now, wait = delay,
 }) {
   const providers = new Map(Object.entries(owners).filter(([, owner]) => owner)
     .map(([provider, owner]) => [provider, { owner, phase: "idle" }]));
   let lifetime = new AbortController();
+
+  const canWork = signal => !signal.aborted && !isStopping();
+  const canSwitch = (provider, signal) =>
+    canWork(signal) && !activeRuns().some(run => run.provider === provider);
+
+  async function install(state, release, { previous, isIdle, signal }) {
+    async function waitUntilIdle() {
+      while (!isIdle()) {
+        signal.throwIfAborted();
+        state.phase = "waiting";
+        await wait(500, undefined, { signal, ref: false });
+      }
+      state.phase = "installing";
+    }
+    await waitUntilIdle();
+    const prepared = await state.owner.prepare(release, { previous, signal });
+    signal.throwIfAborted();
+    for (;;) {
+      if (isIdle() && await state.owner.apply(prepared, { isIdle, signal })) return;
+      state.phase = "waiting";
+      await wait(500, undefined, { signal, ref: false });
+    }
+  }
 
   async function status(provider) {
     const state = providers.get(provider);
@@ -35,7 +59,7 @@ export function createProviderExecutableUpdateComposition({
     }
 
     const { signal } = lifetime;
-    const isIdle = () => !signal.aborted && !isStopping() && !activeRuns().some(run => run.provider === provider);
+    const isIdle = () => canSwitch(provider, signal);
     const release = state.release;
     state.error = undefined;
     state.phase = operation === "check" ? "checking" : "installing";
@@ -48,20 +72,7 @@ export function createProviderExecutableUpdateComposition({
         state.until = now() + 15_000;
         return;
       }
-      while (!isIdle()) {
-        signal.throwIfAborted();
-        state.phase = "waiting";
-        await wait(500, undefined, { signal, ref: false });
-      }
-      state.phase = "installing";
-      const prepared = await owner.prepare(release, { previous: operation === "previous", signal });
-      signal.throwIfAborted();
-      for (;;) {
-        if (isIdle() && await owner.apply(prepared, { isIdle, signal })) break;
-        signal.throwIfAborted();
-        state.phase = "waiting";
-        await wait(500, undefined, { signal, ref: false });
-      }
+      await install(state, release, { previous: operation === "previous", isIdle, signal });
       state.release = null;
       state.phase = "idle";
     }).catch(error => {
@@ -76,8 +87,61 @@ export function createProviderExecutableUpdateComposition({
     return status(provider);
   }
 
+  async function updateRecommended(provider, version, { missingOnly = false } = {}) {
+    const state = providers.get(provider);
+    if (!state?.owner.recommendedStatus) return "unsupported";
+    const { owner } = state;
+    const { signal } = lifetime;
+    if (!canWork(signal)) return "retry";
+    if (state.job) {
+      // An admitted turn must never wait on an upgrade that is waiting for it
+      // to leave provider admission. Only join another missing-copy repair.
+      return missingOnly && state.missingJob ? state.job : "retry";
+    }
+    const was = state.phase;
+    const job = Promise.resolve().then(async () => {
+      if (!version) return "unconfigured";
+      const current = await owner.recommendedStatus({ signal, missingOnly });
+      if (current?.supported === false) return "unsupported";
+      if (missingOnly && !current?.missing) return "current";
+      if (current?.activeVersion && compareCodexVersions(current.activeVersion, version) >= 0) return "current";
+      if (!current?.missing && !current?.activeVersion) return "retry";
+      if (!await owner.hasSavedLogin({ missing: current.missing, signal })) return "signed-out";
+      if (!canWork(signal)) return "retry";
+      state.phase = "installing";
+      if (missingOnly && await owner.restoreLocal?.({ signal })) {
+        state.phase = was;
+        return "current";
+      }
+      const release = await owner.exactRelease(version, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
+      signal.throwIfAborted();
+      if (release?.version !== version) throw new Error("Exact recommended release unavailable");
+      if (current.missing && owner.recoverMissing) {
+        await owner.recoverMissing(release, { signal, missingOnly, isIdle: () => canSwitch(provider, signal) });
+      } else {
+        await install(state, release, {
+          previous: false, isIdle: () => canApplyRecommendations() && canSwitch(provider, signal), signal,
+        });
+      }
+      state.release = null;
+      state.error = undefined;
+      state.phase = "idle";
+      return "installed";
+    }).catch(error => {
+      if (!signal.aborted) state.error = String(error.message ?? error).slice(0, 300);
+      return "retry";
+    }).finally(() => {
+      if (["installing", "waiting"].includes(state.phase)) state.phase = was;
+      state.job = null;
+      state.missingJob = false;
+    });
+    state.missingJob = missingOnly;
+    state.job = job;
+    return job;
+  }
+
   return {
-    status, start,
+    status, start, updateRecommended,
     pause() { lifetime.abort(); },
     resume() {
       if (lifetime.signal.aborted) lifetime = new AbortController();

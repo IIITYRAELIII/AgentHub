@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+The rules for manual Accounts actions remain in effect. The two explicit
+automatic triggers added later are described in [ADR-HUB-770](ADR-HUB-770-recommended-provider-cli.md).
+
 The owner starts the metadata check and the installation separately in Accounts.
 Checks use the existing official release sources and pin the exact asset metadata
 until an installation is requested. A current result expires after 15 seconds.

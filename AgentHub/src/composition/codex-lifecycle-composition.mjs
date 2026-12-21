@@ -3,8 +3,12 @@ import path from "node:path";
 import {
   CodexExecutableUpdateService, sameCodexExecutableIdentity,
 } from "../infrastructure/process/codex-executable-update-service.mjs";
-import { provisionDirectCodexPackage, readDirectCodexRelease } from "../infrastructure/process/codex-executable-download.mjs";
+import { provisionDirectCodexPackage, readDirectCodexRelease,
+  readExactCodexRelease } from "../infrastructure/process/codex-executable-download.mjs";
 import { codexStandaloneRoot } from "../infrastructure/process/codex-executable.mjs";
+import { hasSavedCodexLogin } from "../infrastructure/process/provider-saved-login.mjs";
+import { recommendedProviderCli } from "../runtime/recommended-provider-cli-versions.mjs";
+import { providerAccountDisplay } from "../domain/provider-account-display.mjs";
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
@@ -26,6 +30,22 @@ export function createCodexLifecycleComposition({
   runtimeDependencies,
   controllerDependencies,
 }) {
+  const root = codexStandaloneRoot(process.env);
+  const managedSupported = Boolean(root && process.platform === "win32" && process.arch === "x64");
+  const recoveryLifetime = new AbortController();
+  let missingInstall;
+  const provision = (release, signal) => provisionDirectCodexPackage({ root, release, signal });
+  async function installMissing() {
+    const version = recommendedProviderCli.codex;
+    if (!version || runtimeDependencies.isStopping() || !await hasSavedCodexLogin()) return null;
+    missingInstall ??= (async () => {
+      const { signal } = recoveryLifetime;
+      const release = await readExactCodexRelease(version, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
+      await provisionDirectCodexPackage({ root, release, signal, repair: true });
+      return version;
+    })().finally(() => { missingInstall = null; });
+    return missingInstall;
+  }
   const executableUpdates = new CodexExecutableUpdateService({
     stateFile: path.join(config.dataDir, "codex-executable-state.json"),
     requestedExecutable: config.codexExecutable,
@@ -35,6 +55,7 @@ export function createCodexLifecycleComposition({
     getLaunchDirectory: runtimeDependencies.getActiveProjectRoot,
     executableArgs: config.codexExecutableArgs,
     rpcTimeoutMs,
+    installMissing: managedSupported ? installMissing : null,
     canRecoverUnavailableSelection: () => !runtime.running,
     runCanary: (candidate) => runCodexAppServerCompatibilityCanary(candidate, {
       dataDir: config.dataDir,
@@ -93,17 +114,26 @@ export function createCodexLifecycleComposition({
   agentHubRuntimeHealth.setDiagnosticSource("codexExactTurnCallers", codexExactTurnCallerDiagnostics);
   agentHubRuntimeHealth.setDiagnosticSource("codexRolloutActivityScans", codexRolloutActivityScanDiagnostics);
 
-  const root = codexStandaloneRoot(process.env);
-  const supportsManualUpdates = () => Boolean(root && process.arch === "x64" && executableUpdates.supportsManualUpdates);
+  const supportsManualUpdates = () => managedSupported && executableUpdates.supportsManualUpdates;
   const executableUpdate = {
     supported: supportsManualUpdates,
     status: () => executableUpdates.manualStatus(),
+    recommendedStatus: () => supportsManualUpdates() ? executableUpdates.recommendedStatus() : { supported: false },
+    async hasSavedLogin({ missing }) {
+      if (!missing && runtime.running) {
+        const status = await runtime.request("account/read", { refreshToken: false }, { timeoutMs: 5_000 })
+          .then(value => providerAccountDisplay("codex", value).state, () => "unknown");
+        if (status !== "unknown") return status === "signed-in";
+      }
+      return hasSavedCodexLogin();
+    },
+    exactRelease: readExactCodexRelease,
     async check({ signal }) {
       const { activeVersion, needsReplacement } = await executableUpdates.manualStatus();
       return readDirectCodexRelease({ minimumVersion: needsReplacement ? undefined : activeVersion, signal });
     },
     prepare: (release, { previous, signal }) => executableUpdates.prepareManualCandidate({
-      release, previous, signal, provision: exact => provisionDirectCodexPackage({ root, release: exact, signal }),
+      release, previous, signal, provision: exact => provision(exact, signal),
     }),
     async apply(selection, { isIdle, signal }) {
       if (!isIdle()) return false;
@@ -132,7 +162,9 @@ export function createCodexLifecycleComposition({
   }
 
   async function stop() {
+    if (runtimeDependencies.isStopping()) recoveryLifetime.abort();
     await runtime.stop();
+    await missingInstall?.catch(() => {});
     await executableUpdates.releaseUnboundSelection();
     await executableUpdates.waitForCustodyRelease();
   }

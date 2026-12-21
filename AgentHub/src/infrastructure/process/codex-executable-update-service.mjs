@@ -130,6 +130,7 @@ export class CodexExecutableUpdateService {
     versionPin = "",
     discover = discoverOfficialCodexExecutables,
     checkDirectPackage = null,
+    installMissing = null,
     verifyRecorded = verifyRecordedCodexExecutable,
     runCanary,
     activeRuns = () => [],
@@ -157,7 +158,7 @@ export class CodexExecutableUpdateService {
       backupDirectory: path.join(path.dirname(stateFile), "codex-executable-backups"),
       versionPin: String(versionPin ?? "").trim(),
       discover,
-      checkDirectPackage,
+      checkDirectPackage, installMissing,
       verifyRecorded: (candidate, options) => verifyRecorded(candidate, { ...options,
         backupDirectory: path.join(path.dirname(stateFile), "codex-executable-backups") }),
       runCanary,
@@ -529,7 +530,11 @@ export class CodexExecutableUpdateService {
       const command = await this.#selectRecorded(lastKnownGood, { measure, status: () => !this.autoUpdateEnabled ? "disabled"
         : this.#hasActiveCodexRuns() && prepared ? "deferred-active-runs"
           : this.versionPin ? "pinned" : "current",
-        onUnavailable: this.#missingManualPath ? () => this.#bootstrapSelection(measure) : undefined,
+        onUnavailable: this.#missingManualPath || this.installMissing && !this.versionPin
+          && this.canRecoverUnavailableSelection() ? () => {
+            this.#recoverUnavailable = this.canRecoverUnavailableSelection() === true;
+            return this.#bootstrapSelection(measure);
+          } : undefined,
       });
       if (command) return command;
       if (this.manualUpdates) {
@@ -550,10 +555,22 @@ export class CodexExecutableUpdateService {
   async #bootstrapSelection(measure) {
     const discover = () => measure("discoveryMs", () => this.discover({ ...this.#discoveryOptions(), measure }));
     const select = (candidate, status, reason) => this.#select(candidate, status, reason, { measure });
-    const discovery = await discover();
+    let discovery = await discover();
+    let exact;
+    if (!this.#discoverySelection(discovery.candidates ?? []).candidate &&
+        discovery.inspectionComplete === true && !this.versionPin && this.autoUpdateEnabled
+        && this.canRecoverUnavailableSelection() && this.installMissing) {
+      exact = await measure("missingInstallMs", () => this.installMissing());
+      if (exact) {
+        this.#recoverUnavailable = true;
+        discovery = await discover();
+      }
+    }
     this.#verifiedCandidates = discovery.candidates ?? [];
     this.#state.trustedCandidates = this.#verifiedCandidates.map(identity);
-    const { candidate, verifiedLkg, legacy } = this.#discoverySelection(this.#verifiedCandidates);
+    const { candidate, verifiedLkg, legacy } = this.#discoverySelection(exact
+      ? this.#verifiedCandidates.filter(entry => entry.source === "standalone" && entry.version === exact)
+      : this.#verifiedCandidates);
     this.#state.candidate = identity(candidate ?? this.#verifiedCandidates[0] ?? null);
     this.#state.rejected = (discovery.rejected ?? []).map((entry) => ({
       path: entry.path,
@@ -795,6 +812,18 @@ export class CodexExecutableUpdateService {
 
   get supportsManualUpdates() {
     return this.platform === "win32" && !this.requestedExecutable && !this.versionPin;
+  }
+
+  async recommendedStatus() {
+    if (!this.supportsManualUpdates) return { supported: false };
+    await this.#load();
+    if (this.#state.active?.version && (!this.canRecoverUnavailableSelection()
+      || this.#state.status !== "recorded-unavailable" && this.#selection)) {
+      return { activeVersion: this.#state.active.version };
+    }
+    const discovery = await this.discover(this.#discoveryOptions());
+    const { candidate } = this.#discoverySelection(discovery.candidates ?? []);
+    return candidate ? { activeVersion: candidate.version } : { missing: discovery.inspectionComplete === true };
   }
 
   async manualStatus() {

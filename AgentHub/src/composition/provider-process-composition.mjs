@@ -1,5 +1,16 @@
+import { lstatSync } from "node:fs";
+import path from "node:path";
 import { captureProcess } from "../infrastructure/process/process-capture.mjs";
 import { resolveClaudeInvocation as resolveInstalledClaudeInvocation } from "../providers/claude/claude-invocation.mjs";
+
+function executableMissing(file) {
+  if (!path.isAbsolute(file)) return false;
+  const spellings = path.extname(file) ? [file] : [file, `${file}.com`, `${file}.exe`];
+  return spellings.every(spelling => {
+    try { lstatSync(spelling); return false; }
+    catch (error) { return error.code === "ENOENT" || error.code === "ENOTDIR"; }
+  });
+}
 
 export function createProviderProcessComposition({
   config,
@@ -15,13 +26,17 @@ export function createProviderProcessComposition({
   }
 
   function resolveClaudeInvocation() {
-    return claudeUpdates?.invocation() ?? resolveInstalledClaude();
+    const installed = resolveInstalledClaude();
+    const managed = claudeUpdates?.invocation();
+    if (!managed || executableMissing(managed.command)) return installed;
+    if (installed.source === "configured" && !executableMissing(installed.command)) return installed;
+    return managed;
   }
 
   function resolveClaudeOwnerInvocation() {
     const installed = resolveInstalledClaude();
-    const managed = claudeUpdates?.invocation();
-    return managed ? { ...managed, alternatives: [installed] } : installed;
+    const active = resolveClaudeInvocation();
+    return active.source === "managed" ? { ...active, alternatives: [installed] } : active;
   }
 
   function spawnCapture(command, args, options = {}) {
