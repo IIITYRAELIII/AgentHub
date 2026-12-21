@@ -1114,21 +1114,29 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       return { turnId: state.turnId, nativeMessageId: id };
     };
     const work = async () => {
-      if (!await isActive() || !current()) throw ended();
+      let running;
+      try { running = await isActive(); }
+      catch (error) { throw unsentTurn(error); }
+      if (!running || !current()) throw ended();
       traceSteer(evidence, "started");
       let admitted = false;
+      let nativeReply = "unexpected-receipt";
       try {
         const { data } = await request(`${route}/prompt`, { directory, method: "POST", body: openCodeV2Input(id, parts, {
           delivery: "steer", resume: false, metadata: { agentHubTurnId: state.turnId },
         }) });
         admitted = data?.id === id && data.sessionID === target.threadId;
+        if (admitted) nativeReply = "inbox";
       } catch (error) {
         if (error.status >= 400 && error.status < 500 && ![408, 409].includes(error.status)) throw unsentTurn(error);
+        nativeReply = error.name === "TimeoutError" || error.status === 408
+          || ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"].includes(error.code ?? error.cause?.code)
+          ? "timeout" : "missing-receipt";
       }
       if (target.manualOpenCodeSteer) {
         // A prompt receipt owns the inbox input, not its application to the
         // running model. Release this RPC lane; the exact reader settles it.
-        return { steerPending: true, providerInboxAccepted: admitted, nativeMessageId: id };
+        return { steerPending: true, providerInboxAccepted: admitted, nativeMessageId: id, nativeReply };
       }
       const deadline = performance.now() + 10_000;
       try {
@@ -1159,7 +1167,8 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     state.steering = turn;
     try {
       const result = await turn;
-      traceSteer(evidence, !result.steerPending ? "succeeded" : result.providerInboxAccepted ? "queued" : "unknown");
+      traceSteer(result.nativeReply ? { ...evidence, nativeReply: result.nativeReply } : evidence,
+        !result.steerPending ? "succeeded" : result.providerInboxAccepted ? "queued" : "unknown");
       return result;
     }
     catch (error) {

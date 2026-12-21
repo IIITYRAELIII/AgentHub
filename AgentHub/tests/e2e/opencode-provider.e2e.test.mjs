@@ -1090,6 +1090,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
   const shellStarted = path.join(projectRoot, "shell-started");
   const shellReleased = path.join(projectRoot, "shell-release");
   const shellFinished = path.join(projectRoot, "shell-finished");
+  const releaseManualAnswer = Promise.withResolvers();
   let manualModelAt;
   const upstream = createServer((req, res) => {
     void (async () => {
@@ -1187,6 +1188,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         assert.ok(user.includes(manualText), "the next native step received the clarification");
         assert.ok(user.includes("fixture attachment body"));
         assert.ok(user.includes("fixture quoted excerpt"));
+        await releaseManualAnswer.promise;
         return textResponse(res, id, manualAnswer);
       }
       const id = ++requests;
@@ -1693,6 +1695,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const acknowledged = await wire.response();
       const ackAt = Date.now();
       const payload = await acknowledged.json();
+      if (!acknowledged.ok()) t.diagnostic(JSON.stringify({ clickedAt, ackAt, status: acknowledged.status() }));
       assert.equal(acknowledged.ok(), true, payload.error);
       assert.equal(payload.result?.steerPending, true, "HTTP acknowledges storage without claiming native delivery");
       const native = await waitFor(async () => {
@@ -1717,18 +1720,19 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.equal(await readFile(shellFinished, "utf8").catch(() => null), null);
       const releaseAt = Date.now();
       await writeFile(shellReleased, "");
-      const terminal = await waitFor(async () => {
-        const history = await control("task-history", { ...ref, limit: 8 });
-        return history.items.find(turn => turn.id === active.turnId && turn.answer === manualAnswer);
-      }, "held original turn completed with its clarification", 20_000);
-      const historyAt = Date.now();
       await row.waitFor({ state: "detached" });
-      const message = page.locator('[data-role="user"]').filter({ hasText: manualText });
+      const message = page.locator('[data-chat-log] [data-role="user"]:visible').filter({ hasText: manualText });
       await message.waitFor();
       const paintAt = Date.now();
       assert.equal(await message.count(), 1);
       await message.getByText("fixture quoted excerpt", { exact: true }).waitFor();
       await message.getByText("steer-fixture.txt", { exact: true }).waitFor();
+      releaseManualAnswer.resolve();
+      const terminal = await waitFor(async () => {
+        const history = await control("task-history", { ...ref, limit: 8 });
+        return history.items.find(turn => turn.id === active.turnId && turn.answer === manualAnswer);
+      }, "held original turn completed with its clarification", 20_000);
+      const historyAt = Date.now();
       const users = terminal.messages.filter(message => message.role === "user");
       assert.deepEqual(users.map(message => message.clientUserMessageId), ["manual-steer-original", manualClient]);
       assert.equal(users.at(-1).itemId, native.id);
@@ -1745,7 +1749,8 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         nativeAt = stored.time_created;
       } finally { database.close(); }
       assert.ok(ackAt < releaseAt && native.receiptAt < releaseAt && independentPaintAt < releaseAt);
-      assert.ok(finishAt >= releaseAt && nativeAt >= finishAt && manualModelAt >= nativeAt && historyAt >= manualModelAt);
+      assert.ok(finishAt >= releaseAt && nativeAt >= finishAt && manualModelAt >= nativeAt && paintAt >= nativeAt
+        && historyAt >= paintAt);
       assert.deepEqual(errors, []);
       t.diagnostic(JSON.stringify({ wireTraceId: wire.postDataJSON().params.clientTraceId,
         clientId: manualClient, turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt,
@@ -2677,6 +2682,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     throw owner.failure(error);
   } finally {
     firstDelta.resolve();
+    releaseManualAnswer.resolve();
     if (manualSteer) await writeFile(shellReleased, "").catch(() => {});
     await browser?.close();
     if (owner.child?.connected) {
