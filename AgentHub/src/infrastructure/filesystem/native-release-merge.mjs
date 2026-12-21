@@ -13,6 +13,7 @@ import { normalizedTaskId, taskGitIdentityHash, taskRepositoryKey } from "../../
 import { nativeReuseContext, nativeReuseCandidates, verifiedNativePrefix, retainedNativeConflict } from "./native-merge-reuse.mjs";
 import { measureTaskOperation } from "../process/task-operation-timing.mjs";
 import { normalizedNativeResolutionReview, nativeResolutionReviewDeclaration } from "../../domain/native-resolution-input.mjs";
+import { retainedLineRanges } from "./git-line-ranges.mjs";
 
 // Internal Git sequencing of TaskIntegrationGitService. This has no Task,
 // publication or ref-promotion authority. The application retains those leases.
@@ -1193,21 +1194,6 @@ async function retainedReplayDifferences(git, tree, replays, paths) {
   }
   if (offset !== output.length) throw failure("Selected Task content difference is unavailable");
   return changes;
-}
-
-// Keep line positions anchored to one old Git blob, even when the same
-// text occurs more than once. Zero-length ranges mark insertions only.
-async function retainedLineRanges(git, before, after) {
-  if (before === after) return [];
-  const patch = await git(["-c", "diff.algorithm=myers", "diff", "--no-ext-diff", "--no-textconv",
-    "--no-renames", "--no-color", "--no-indent-heuristic", "--unified=0", "--inter-hunk-context=0",
-    before, after], { rawOutput: true });
-  const ranges = [...String(patch).matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gmu)]
-    .map(([, oldStart, oldCount = "1", newStart, newCount = "1"]) => ({
-      oldStart: Number(oldStart) - Number(oldCount !== "0"), oldCount: Number(oldCount),
-      newStart: Number(newStart) - Number(newCount !== "0"), newCount: Number(newCount),
-    }));
-  return ranges.length && Buffer.from(String(patch)).equals(Buffer.from(patch)) ? ranges : null;
 }
 
 function unchangedLineAt(line, ranges) {
