@@ -9540,15 +9540,11 @@ button.attachment-preparing-label {
   width: max-content;
 }
 
-.attachment-viewer-document.is-wrapped-source {
-  width: 100%;
-}
-
 .attachment-viewer-document.is-wrapped-source > .attachment-viewer-source {
-  min-width: 0;
+  /* The panel keeps the source's intrinsic width; only the laid-out text is capped. */
+  max-width: 100%;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  width: 100%;
 }
 
 .attachment-viewer-source:has(> mark) {

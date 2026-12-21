@@ -308,6 +308,30 @@
     return source.clientTop + padding + offset * lineHeight;
   }
 
+  function sourceReadingAnchor(source, viewportTop) {
+    const textNodes = document.createTreeWalker(source, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    function characterBounds(text, offset) {
+      range.setStart(text, offset);
+      range.setEnd(text, offset + 1);
+      return range.getBoundingClientRect();
+    }
+    for (let text = textNodes.nextNode(); text; text = textNodes.nextNode()) {
+      if (!text.length || characterBounds(text, text.length - 1).bottom <= viewportTop) continue;
+      // Find the first visible visual row without changing the DOM or selection.
+      let first = 0;
+      let last = text.length - 1;
+      while (first < last) {
+        const middle = Math.floor((first + last) / 2);
+        if (characterBounds(text, middle).bottom <= viewportTop) first = middle + 1;
+        else last = middle;
+      }
+      const { top } = characterBounds(text, first);
+      return { range, top };
+    }
+    return null;
+  }
+
   async function content(blob, format, location) {
     if (blob.size > maxBytes(format)) throw tooLarge();
     if (format === "pdf") {
@@ -334,5 +358,5 @@
     return sourceContent(text);
   }
 
-  window.AgentHubDocumentPreview = Object.freeze({ kind, canPreview, maxBytes, boundedBlob, content, sourceHighlightOffset });
+  window.AgentHubDocumentPreview = Object.freeze({ kind, canPreview, maxBytes, boundedBlob, content, sourceHighlightOffset, sourceReadingAnchor });
 })();

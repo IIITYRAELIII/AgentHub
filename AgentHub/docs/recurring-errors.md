@@ -168,6 +168,13 @@ and unscoped accounting views.
 Keep initial defaults, explicit client choices and incoming snapshots distinct.
 Test collapse, selection and scroll through a late snapshot, new messages,
 reload and Task changes on desktop and mobile.
+
+A poll can invalidate the full snapshot returned with a successful shared
+setting update. Apply the exact saved-setting acknowledgement independently
+and fence reads issued before it. Check the visible choice during the write,
+after a late old response and after a fresh external change. A real save
+failure restores the last confirmed setting.
+
 A live timeline replacement and a keyed retained-card replacement can collapse
 the native Range. Insertion before its empty endpoint in the next row can
 instead extend the Range through the new cards without changing either DOM

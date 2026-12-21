@@ -7382,6 +7382,29 @@ agentHub.on("comparison:open", ({ range, seriesId, accountKey, turnTimeMode, cli
     usage,
   });
 }, null, clientTraceId));
+function applyTextPreviewWordWrapSave(result, value) {
+  if (result?.setting?.name !== "textPreviewWordWrap" || result.setting.value !== String(value)) {
+    throw new Error("Hub не подтвердил сохранение режима переноса");
+  }
+  const responseOwner = snapshotServerKey(serverIdentity(result));
+  const currentOwner = snapshotServerKey(observedServerIdentity);
+  if (responseOwner && currentOwner && responseOwner !== currentOwner) {
+    applySnapshot(result);
+    return;
+  }
+  const acceptSnapshot = !snapshotResponseIsStale(result);
+  if (acceptSnapshot) applySnapshot(result);
+  // A poll can overtake the full reply without invalidating the saved setting.
+  // Fence reads started before the acknowledgement, even if the version stayed the same.
+  appliedSnapshotGeneration += 1;
+  if (acceptSnapshot && result.settings?.textPreviewWordWrap === value) return;
+  agentHub.setSelection({ textPreviewWordWrap: value });
+  // The current snapshot still describes the old settings. Force a full
+  // readback so an intervening save from another window is visible as well.
+  if (lastSnapshot) lastSnapshot = { ...lastSnapshot, version: "" };
+  void refresh();
+}
+
 agentHub.on("selection:set", async ({ key, value, mutationId = "", settled }) => {
   const names = {
     model: "model",
@@ -7411,7 +7434,7 @@ agentHub.on("selection:set", async ({ key, value, mutationId = "", settled }) =>
     : {};
   try {
     await runAction(async () => {
-      applySnapshot(await control("update-setting", {
+      const result = await control("update-setting", {
         ...taskIdentity,
         name,
         value: key === "autoApprove"
@@ -7419,7 +7442,9 @@ agentHub.on("selection:set", async ({ key, value, mutationId = "", settled }) =>
           : ["pinnedWorkspaceStreams", "quickMessages"].includes(key)
             ? JSON.stringify(value ?? {})
             : value,
-      }));
+      });
+      if (key === "textPreviewWordWrap") applyTextPreviewWordWrapSave(result, value);
+      else applySnapshot(result);
       if (tracksProjection) {
         requestUsageHistory(usageState.range, { force: true });
         await loadJournal({ force: true });
