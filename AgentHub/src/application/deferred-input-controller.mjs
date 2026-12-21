@@ -879,6 +879,7 @@ export class DeferredInputController {
   }
 
   async reconcileSteer(item, evidence) {
+    const previous = Object.getOwnPropertyDescriptors(item);
     const detail = safeDeferredError(evidence, "ERR_PROVIDER_STEER_UNCONFIRMED");
     item.waitReason = evidence.providerInboxAccepted || item.waitReason === "provider-steer-inbox"
       ? "provider-steer-inbox" : "provider-steer-unconfirmed";
@@ -889,8 +890,14 @@ export class DeferredInputController {
     if (evidence.nativeMessageId) item.nativeSteerMessageId = evidence.nativeMessageId;
     item.providerReconciliationStartedAt ||= item.dispatchingAt;
     item.providerReconciliationChecks ??= 0;
+    try {
+      await this.persist();
+    } catch (error) {
+      // A failed projection must not become the next native cancellation's proof.
+      restoreWaitState(item, previous);
+      throw error;
+    }
     this.onStateChange(item, "reconciling", detail);
-    await this.persist();
     this.schedule(item, this.retryDelayMs);
   }
 
