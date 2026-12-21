@@ -1,6 +1,7 @@
 import { taskSourceProjection } from "./task-source-projection.mjs";
 
 const oid = /^[a-f0-9]{40}$/u;
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 export async function devTree(git, commit) {
   const tree = await git(["rev-parse", "--verify", `${commit}^{tree}`]);
@@ -62,27 +63,27 @@ export async function removeDevResult(git, { head, effects, resolveConflict }) {
 
 async function devTreeDiff(git, before, after, format) {
   const output = await git(["diff-tree", "--no-commit-id", "-r", "-t",
-    format, "-z", "--no-renames", "--no-relative", "--ignore-submodules=none",
+    format, "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none",
     "--no-ext-diff", "--no-textconv", "--no-color", before, after, "--"], { rawOutput: true });
   // Keep the Git path bytes distinct even for names that are invalid UTF-8.
   return output.toString("latin1").split("\0").slice(0, -1);
 }
 
+function isEffectEntry(mode, object) {
+  // A nonempty directory is represented by its entries. An empty tree has
+  // its own identity, including when its last entry was added or removed.
+  return mode !== "000000" && (mode !== "040000" || object === emptyTree);
+}
+
 function integratedPaths(entries) {
-  const files = new Set();
-  const trees = new Set();
-  const parents = new Set();
+  const paths = [];
   for (let index = 0; index < entries.length; index += 2) {
-    const modes = entries[index].slice(1, 14).split(" ");
-    const path = entries[index + 1];
-    if (modes.every(mode => mode === "040000" || mode === "000000")) trees.add(path);
-    else files.add(path);
-    const slash = path.lastIndexOf("/");
-    if (slash !== -1) parents.add(path.slice(0, slash));
+    const [beforeMode, afterMode, beforeObject, afterObject] = entries[index].slice(1).split(" ");
+    if (isEffectEntry(beforeMode, beforeObject) || isEffectEntry(afterMode, afterObject)) {
+      paths.push(entries[index + 1]);
+    }
   }
-  // Recursive diffs with -t list every changed ancestor. Keep terminal tree
-  // entries (such as an empty subtree) without claiming siblings of changed files.
-  return [...files, ...[...trees].filter(tree => !parents.has(tree))];
+  return paths;
 }
 
 async function retainsIntegratedPaths(git, tree, effects) {
