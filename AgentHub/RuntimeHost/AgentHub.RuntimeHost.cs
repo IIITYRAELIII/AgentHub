@@ -154,6 +154,8 @@ namespace AgentHub.RuntimeHost
         private static extern void WTSFreeMemory(IntPtr value);
         [DllImport("user32.dll")]
         private static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int MessageBox(IntPtr window, string text, string caption, uint type);
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -271,9 +273,6 @@ namespace AgentHub.RuntimeHost
                     StringComparison.OrdinalIgnoreCase)
                 || ProcessLogonIdentity(parent) != ProcessLogonIdentity(GetCurrentProcess()))
                 throw new InvalidOperationException("Desktop shell belongs to a foreign image or logon");
-            bool inJob;
-            if (!IsProcessInJob(parent, IntPtr.Zero, out inJob) || inJob)
-                throw new InvalidOperationException("Desktop shell is not outside all process jobs");
         }
 
         // Used only by the existing Host launch owner. No arbitrary parent PID,
@@ -291,8 +290,10 @@ namespace AgentHub.RuntimeHost
 
         private sealed class IndependentProcessCreationRefusedException : Win32Exception
         {
-            public IndependentProcessCreationRefusedException(int error)
-                : base(error, "Independent RuntimeHost creation failed") { }
+            public IndependentProcessCreationRefusedException(int error, bool shellInJob)
+                : base(error, "Cannot create independent RuntimeHost (Windows error "
+                    + error.ToString(CultureInfo.InvariantCulture) + ")."
+                    + (shellInJob ? " The desktop shell is in a Windows Job." : "")) { }
         }
 
         private static ProcessInformation CreateIndependentProcessCore(string executable, string arguments,
@@ -324,14 +325,22 @@ namespace AgentHub.RuntimeHost
                 startup.Startup.Size = (uint)Marshal.SizeOf(typeof(StartupInfoEx));
                 startup.Startup.Flags = 1; startup.Startup.ShowWindow = 0; startup.Attributes = list;
                 VerifyShellParent(parent, parentPid);
+                bool shellInJob;
+                if (!IsProcessInJob(parent, IntPtr.Zero, out shellInJob))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot read desktop shell Job membership");
+                const uint createBreakawayFromJob = 0x01000000;
+                uint flags = 0x00080000 | 0x08000000 | 0x00000200 | 4;
+                // Let Windows apply the Job's breakaway policy. Independence is a
+                // property of the suspended child, not of its desktop parent.
+                if (shellInJob) flags |= createBreakawayFromJob;
                 // The explicit desktop parent owns the process ancestry. Supply the
                 // requester's primary token so the shell's token cannot become the child's.
                 if (!OpenProcessToken(GetCurrentProcess(), 0x000B, out ownerToken)) // QUERY | DUPLICATE | ASSIGN_PRIMARY
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot pin RuntimeHost owner token");
                 if (!CreateProcessWithOwner(ownerToken, executable, new StringBuilder(QuoteArgument(executable) + arguments),
-                    IntPtr.Zero, IntPtr.Zero, false, 0x00080000 | 0x08000000 | 0x00000200 | 4,
+                    IntPtr.Zero, IntPtr.Zero, false, flags,
                     IntPtr.Zero, directory, ref startup, out child))
-                    throw new IndependentProcessCreationRefusedException(Marshal.GetLastWin32Error());
+                    throw new IndependentProcessCreationRefusedException(Marshal.GetLastWin32Error(), shellInJob);
                 bool childInJob;
                 if (!IsProcessInJob(child.Process, IntPtr.Zero, out childInJob) || childInJob)
                     throw new InvalidOperationException("New RuntimeHost inherited a process job before execution");
@@ -641,7 +650,11 @@ namespace AgentHub.RuntimeHost
                 if (args.Length == 1 && args[0] == "--open-local")
                     return OpenLocalBrowser(runtimeRoot);
                 if (args.Length == 1 && args[0] == "--open-chromium-app")
-                    return TryOpenChromiumApp(runtimeRoot) ? 0 : 2;
+                {
+                    if (TryOpenChromiumApp(runtimeRoot, reportCreationFailure: true)) return 0;
+                    ShowChromiumShortcutFailure(runtimeRoot, "The window worker did not confirm an open window.");
+                    return 2;
+                }
                 if (args.Length == 1 && args[0] == "--open-owned-chromium-app")
                     return TryOpenChromiumApp(runtimeRoot, true) ? 0 : 2;
                 if (args.Length == 2 && args[0] == "--chromium-window-release-status")
@@ -760,8 +773,30 @@ namespace AgentHub.RuntimeHost
                 IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inJob);
                 WriteLifetime(runtimeRoot, "host-failed", 0, 1, inJob);
                 WriteFailure(runtimeRoot, error);
+                if (args.Length == 1 && args[0] == "--open-chromium-app")
+                    ShowChromiumShortcutFailure(runtimeRoot, error.Message);
+                else if (args.Length == 1 && args[0] == "--spawn-independent")
+                    WriteLaunchError(error.Message);
                 return 1;
             }
+        }
+
+        private static void ShowChromiumShortcutFailure(string root, string reason)
+        {
+            string message = "Could not open the Agent Hub window.\n\n" + reason
+                + "\n\nLauncher log: " + Path.Combine(root, "launcher-error.log");
+            WriteLaunchError(message);
+            if (HasBrowserDesktop()) MessageBox(IntPtr.Zero, message, "Agent Hub Window", 0x00010010);
+        }
+
+        private static void WriteLaunchError(string message)
+        {
+            try
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(message + Environment.NewLine);
+                using (Stream error = Console.OpenStandardError()) error.Write(bytes, 0, bytes.Length);
+            }
+            catch (IOException) { /* The launcher can also be started without a console. */ }
         }
 
         private static int Run(string runtimeRoot, bool checkOnly, string[] ownedEntry = null,
@@ -1485,22 +1520,23 @@ namespace AgentHub.RuntimeHost
             return directory;
         }
 
-        internal static bool TryOpenChromiumApp(string root, bool requireIndependentOwner = false)
+        internal static bool TryOpenChromiumApp(string root, bool requireIndependentOwner = false,
+            bool reportCreationFailure = false)
         {
             string directory = VerifyChromiumEntry(root, ReadCurrentRelease(root));
             if (CanStartChromiumPanel(directory) && ManifestDeclares(directory, ChromiumWindowEntry))
-                return StartChromiumPanel(root, directory);
+                return StartChromiumPanel(root, directory, reportCreationFailure);
 
             var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
             if (pointer.ContainsKey("localWindowRelease"))
             {
                 string retained = VerifyChromiumEntry(root, RequiredString(pointer, "localWindowRelease"));
                 if (CanStartChromiumPanel(retained) && ManifestDeclares(retained, ChromiumWindowEntry))
-                    return StartChromiumPanel(root, retained);
+                    return StartChromiumPanel(root, retained, reportCreationFailure);
                 if (!CanStartChromiumPanel(directory)) directory = retained;
             }
             if (requireIndependentOwner || !CanStartChromiumPanel(directory)) return false;
-            return StartChromiumPanel(root, directory);
+            return StartChromiumPanel(root, directory, reportCreationFailure);
         }
 
         private static string VerifyChromiumEntry(string root, string release)
@@ -1540,7 +1576,7 @@ namespace AgentHub.RuntimeHost
                 && ManifestDeclares(directory, "AgentHub.RuntimeHost.exe");
         }
 
-        private static bool StartChromiumPanel(string root, string directory)
+        private static bool StartChromiumPanel(string root, string directory, bool reportCreationFailure)
         {
             Guid attempt = Guid.NewGuid();
             using (var opened = new EventWaitHandle(false, EventResetMode.ManualReset, ChromiumPanelOpenEvent(root, attempt)))
@@ -1558,6 +1594,7 @@ namespace AgentHub.RuntimeHost
                     try { worker = CreateIndependentProcess(executable, arguments, directory, out parent); }
                     catch (IndependentProcessCreationRefusedException error)
                     {
+                        if (reportCreationFailure) throw;
                         WriteFailure(root, error);
                         return false;
                     }
@@ -1569,7 +1606,9 @@ namespace AgentHub.RuntimeHost
                     if (!CreateProcess(executable, new StringBuilder(QuoteArgument(executable) + arguments),
                         IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, directory, ref startup, out worker))
                     {
-                        WriteFailure(root, new Win32Exception(Marshal.GetLastWin32Error(), "Chromium panel worker creation failed"));
+                        var error = new Win32Exception(Marshal.GetLastWin32Error(), "Chromium panel worker creation failed");
+                        if (reportCreationFailure) throw error;
+                        WriteFailure(root, error);
                         return false;
                     }
                 }
