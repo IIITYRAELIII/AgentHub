@@ -26,7 +26,7 @@ import { claudeModelOptions } from "../../domain/agent-runtime-settings.mjs";
 import { presentContextUsageBreakdown } from "../../domain/context-usage-breakdown.mjs";
 import { restartUiProjection } from "../../domain/maintenance-operation.mjs";
 import { deferredLaunchWaitReason } from "../../application/deferred-input-controller.mjs";
-import { PROVIDER_STEER_UNSUPPORTED_ERROR_CODE } from "../../domain/deferred-input.mjs";
+import { deferredInputText, PROVIDER_STEER_UNSUPPORTED_ERROR_CODE } from "../../domain/deferred-input.mjs";
 import { createSnapshotCollectionDelta } from "./snapshot-collection-delta.mjs";
 import { deferredInputAttachments } from "./deferred-input-presentation-service.mjs";
 
@@ -106,6 +106,17 @@ function isBoundOpenCodeHead(thread) {
 
 function deferredMessageProjection(item, deferred, receipts) {
   const receipt = receipts.forMessage?.(item);
+  // An accepted inbox can outlive the recent-receipt window. Carry the
+  // same annotation fields as native history on the exact inbox itself.
+  const inbox = item.clientUserMessageId && deferred.hasDurableSteerInbox?.(item) ? {
+    steerInbox: {
+      runId: item.steerTargetRunId,
+      turnId: item.steerTargetTurnId,
+      nativeMessageId: item.nativeSteerMessageId,
+      dispatchedAt: item.dispatchingAt,
+      ...responseAnnotationFields(item, deferredInputText(item.input), receipt?.result),
+    },
+  } : {};
   const display = receiptUserDisplay(receipt, item);
   const rawText = display?.text ?? deferred.editableText?.(item.input) ?? deferred.inputPreview(item.input);
   const rawPreview = display?.text ?? deferred.inputPreview(item.input);
@@ -116,6 +127,7 @@ function deferredMessageProjection(item, deferred, receipts) {
   if (display && receipt.result.displayTextKind === "interstream-body") {
     const origin = confirmedInterstreamOrigin("", identity);
     return {
+      ...inbox,
       text: rawText,
       preview: rawPreview,
       ...(sameInterstreamOrigin(origin, receiptUserOrigin(receipt, item))
@@ -128,6 +140,7 @@ function deferredMessageProjection(item, deferred, receipts) {
   const origin = confirmedInterstreamOrigin(rawText, identity)
     && confirmedInterstreamOrigin(rawPreview, identity);
   return {
+    ...inbox,
     text: displayUserPrompt(textInterstream?.text ?? rawText),
     preview: displayUserPrompt(previewInterstream?.text ?? rawPreview),
     ...(origin ? { author: interstreamOriginAuthor(origin), origin } : {}),

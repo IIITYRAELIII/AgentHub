@@ -15,6 +15,9 @@ The trace carries identifiers and timestamps without message or tool content.
 The next exact clarification waits for inbox ownership, not application of
 the prior clarification to the model. Trace that FIFO wait, durable inbox
 evidence, observation in the live turn, snapshot read and paint separately.
+The original command also records the first visible inbox-state paint,
+before exact native application. The applied-state paint cannot match a row
+that still displays the inbox status.
 While the selected chat has a pending exact inbox input, the existing
 observer and snapshot schedulers may shorten that readback interval; no
 second polling owner or provider send is created.

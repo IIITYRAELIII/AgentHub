@@ -1149,7 +1149,7 @@ function mergeLiveUserMessages(messages, {
   startedAt = null,
   time = null,
   attachments = [],
-} = {}) {
+} = {}, { inboxSteers = [] } = {}) {
   const values = Array.isArray(messages) ? messages.slice() : [];
   const hasLiveItems = Array.isArray(userMessages) && userMessages.length > 0;
   const live = hasLiveItems
@@ -1162,7 +1162,8 @@ function mergeLiveUserMessages(messages, {
           ...(promptOrigin ? { kind: "interstream", origin: promptOrigin } : {}),
         }]
       : [];
-  for (const [index, message] of live.entries()) {
+  for (const [index, message] of [...live, ...inboxSteers].entries()) {
+    const awaitingApplication = index >= live.length;
     const text = String(message?.text ?? "").trim();
     if (!provider || !threadId || !turnId) continue;
     const role = message?.role === "agent" && message?.kind === "subagent" ? "agent" : "user";
@@ -1212,6 +1213,10 @@ function mergeLiveUserMessages(messages, {
         ? message.submittedAt ?? submittedAt ?? message.time ?? time ?? null
         : role === "user" ? message.submittedAt ?? message.time ?? null : message.time ?? time ?? null,
       attachments: visibleAttachments.map((attachment) => ({ ...attachment })),
+      ...(awaitingApplication ? {
+        deliveryState: "awaiting-application",
+        delivery: "Ждёт применения",
+      } : {}),
     };
     const clientKey = clientIdentityKey(candidate);
     const itemKey = identityKey(candidate);
@@ -1225,6 +1230,7 @@ function mergeLiveUserMessages(messages, {
       (clientKey && clientIdentityKey(existing) === clientKey)
       || (itemKey && identityKey(existing) === itemKey)
     ));
+    if (awaitingApplication && duplicateIndex >= 0) continue;
     const sourceAlias = exactLiveUserOccurrenceAlias(candidate, sameTurnUsers);
     if (sourceAlias && !clientKey) {
       // The provider item ID can also belong to a different occurrence.

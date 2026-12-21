@@ -77,7 +77,8 @@
     || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
     || (event?.stage === "ui-control" && event.metadata?.action === "terminal-live-final-received")
     || (event?.stage === "ui-render" && event.metadata?.action === "terminal-live-final-paint")
-    || (event?.stage === "ui-render" && event.metadata?.action === "opencode-steer-message-paint")
+    || (event?.stage === "ui-render"
+      && ["opencode-steer-message-paint", "opencode-steer-inbox-paint"].includes(event.metadata?.action))
     || (event?.stage === "ui-render" && event.metadata?.action === "attachment-viewer-load"
       && event.outcome === "failed")
     || (event?.stage === "ui-control" && event.outcome === "failed"

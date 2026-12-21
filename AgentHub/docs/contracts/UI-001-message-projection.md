@@ -973,15 +973,19 @@ action is absent from both definite and unknown exact-steer decisions, and the
 server rejects a forged generic retarget action. An unknown provider effect
 remains fail-closed and does not expose the after-turn conversion.
 For a manual OpenCode steer, Hub acknowledgement confirms the durable
-reservation for the original run. The queue row keeps the input visible while
-it waits for OpenCode or is in its inbox, without an acknowledgement toast or
-an additional status caption in either ordinary waiting state. Unconfirmed
-delivery and actual errors retain their feedback. Only the exact native user
-occurrence in the original turn retires the queue row and projects the
-clarification into that turn. An authoritative live occurrence can do this
-in the same snapshot that first carries it, while durable reconciliation of
-the queue receipt is still completing. The later receipt merges by the same
-client and native IDs.
+reservation for the original run. The queue row owns the input until OpenCode's
+exact inbox receipt is durable. That receipt moves the visible input to the
+original live turn with the message status "Ждёт применения", without an
+acknowledgement toast or queue caption. The existing server queue row still
+owns reconciliation. Native application clears the waiting status on the
+same message, retaining its client and native IDs, text, annotations,
+attachments and submission order. The inbox contains its own exact quote
+and source projection, even outside the client's recent-receipt window.
+Native proof can update the live message
+before durable queue settlement. An unconfirmed dispatch stays in the queue;
+when Stop or a proven refusal leaves the input for an explicit decision,
+the unapplied live projection disappears and the queue owns it again.
+See [ADR-HUB-774](../decisions/ADR-HUB-774-opencode-inbox-projection.md).
 The request does not wait for an executing tool or model step. A restart
 after the dispatch checkpoint resumes exact readback without sending again.
 Ordinary Stream input instead follows MSG-001's current-or-queue transition;

@@ -234,6 +234,7 @@ export function createInteractionShellPhase({
       scheduleNextDeferredInput: api.scheduleNextDeferredInput,
       wakeDeferredInputs: api.wakeDeferredInputs,
       queuedBehindPending: api.queuedBehindPending,
+      hasDurableSteerInbox: api.hasDurableSteerInbox,
       startTurn: api.startTurn,
       launchTurn: api.launchTurn,
       runTaskTitle: api.runTaskTitle,

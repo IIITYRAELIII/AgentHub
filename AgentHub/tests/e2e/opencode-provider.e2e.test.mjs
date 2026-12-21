@@ -1878,8 +1878,21 @@ async function openCodeBrowserFixture(executable, v2, t, {
       }, "OpenCode inbox receipt while shell is held");
       assert.equal(native.inInbox, true);
       assert.equal(native.inHistory, false);
-      await expectQuietQueue("provider-steer-inbox");
+      const steerCard = (id, state) => page.locator(
+        `:is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id="${id}"]${state}:visible`,
+      );
+      const waiting = id => steerCard(id, '[data-delivery-state="awaiting-application"]');
+      const applied = id => steerCard(id, ':not([data-delivery-state="awaiting-application"])');
+      const firstWaiting = waiting(native.id);
+      await firstWaiting.waitFor({ timeout: 5000 });
       const inboxPaintAt = Date.now();
+      await row.waitFor({ state: "detached" });
+      await firstWaiting.getByText("Ждёт применения", { exact: true }).waitFor();
+      await firstWaiting.getByText("fixture quoted excerpt", { exact: true }).waitFor();
+      await firstWaiting.getByText("steer-fixture.txt", { exact: true }).waitFor();
+      assert.equal(await applied(native.id).count(), 0);
+      const firstMessageKey = await firstWaiting.getAttribute("data-message-key");
+      assert.ok(firstMessageKey);
       const eligibilityReleaseAt = Date.now();
       await writeFile(manualEligibilityRelease, "");
       const repeat = await control("deferred-input", { id: queued.id, action: "steer", clientUserMessageId: manualClient });
@@ -1891,6 +1904,8 @@ async function openCodeBrowserFixture(executable, v2, t, {
         await waitFor(async () => (await history()).items.find(turn => turn.id === active.turnId && turn.status === "aborted"),
           "native terminal for the original turn");
         await row.getByRole("button", { name: "После хода" }).waitFor();
+        assert.equal(await firstWaiting.count(), 0);
+        assert.equal(await applied(native.id).count(), 0);
         assert.equal(await row.getByRole("button", { name: "В текущий ход" }).count(), 0);
         await sendAndProve(ref, independentPrompt, independentAnswer);
         assert.equal(requests, 2, "the original and the separately requested new turn reached the model");
@@ -1910,8 +1925,39 @@ async function openCodeBrowserFixture(executable, v2, t, {
           waitSaveReleaseAt: eligibilityReleaseAt, originalStatus: "aborted", inboxRemoved: true, nextTurnAnswered: true }));
         return;
       }
+      const sourceAddress = { provider, threadId, turnId: active.turnId, itemId: active.turnId, role: "user" };
+      const sourceHash = `sha256:${createHash("sha256").update(manualRoot).digest("hex")}`;
+      const secondAnnotations = [{ text: manualRoot, annotation: "Keep the link to the original input",
+        source: { ...sourceAddress, version: 1, messageKey: responseAnnotationSourceMessageKey(sourceAddress),
+          surfaceKind: "message-body", surfaceIndex: 0, start: 0, end: manualRoot.length,
+          contentHash: sourceHash, surfaceHash: sourceHash, selectionHash: sourceHash } }];
+      const secondText = `# Response annotations:\n<response-annotations>\n${JSON.stringify(secondAnnotations)}`
+        + `\n</response-annotations>\n\n## My request:\n${secondManualText}`;
+      let omittedSecondReceipt = false;
+      await page.route("**/api/control", async route => {
+        if (route.request().method() !== "POST"
+          || !["snapshot", "open-task"].includes(route.request().postDataJSON()?.action)) return route.continue();
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const json = await response.json();
+        const withoutSecond = rows => rows.filter(row => {
+          if (row.clientUserMessageId !== secondManualClient) return true;
+          omittedSecondReceipt = true;
+          return false;
+        });
+        for (const snapshot of [json.result, json.result?.snapshot]) {
+          if (Array.isArray(snapshot?.messageReceipts)) snapshot.messageReceipts = withoutSecond(snapshot.messageReceipts);
+          const delta = snapshot?.collectionDeltas?.messageReceipts;
+          if (Array.isArray(delta?.reset)) delta.reset = withoutSecond(delta.reset);
+          if (Array.isArray(delta?.upserts)) delta.upserts = withoutSecond(delta.upserts);
+          if (Array.isArray(delta?.order)) delta.order = delta.order.filter(key =>
+            key !== [provider, threadId, secondManualClient].join("\0"));
+        }
+        return route.fulfill({ response, json });
+      });
       const second = await control("send-message", { ...ref, clientUserMessageId: secondManualClient,
-        text: secondManualText, followUpMode: "queue" });
+        text: secondText, displayText: secondManualText, responseAnnotations: secondAnnotations,
+        responseAnnotationRequest: secondManualText, followUpMode: "queue" });
       assert.equal(second.queued, true);
       const secondRow = page.locator(`.queue-item[data-queue-id="${second.id}"]`);
       const secondAction = secondRow.getByRole("button", { name: "В текущий ход" });
@@ -1933,14 +1979,36 @@ async function openCodeBrowserFixture(executable, v2, t, {
       assert.notEqual(secondNative.id, native.id);
       assert.equal(secondNative.inInbox, true);
       assert.equal(secondNative.inHistory, false);
-      assert.equal(await secondRow.locator(".queue-status").count(), 0);
+      const secondWaiting = waiting(secondNative.id);
+      await secondWaiting.waitFor({ timeout: 5000 });
+      const secondInboxPaintAt = Date.now();
+      assert.equal(omittedSecondReceipt, true, "the browser must render outside its recent receipt window");
+      const secondQuote = secondWaiting.locator("[data-response-annotation-source]");
+      assert.equal(await secondQuote.count(), 1, "the first waiting frame must contain the original quote link");
+      assert.equal(await secondQuote.locator(".msg-annotation-quote").textContent(), manualRoot);
+      assert.match(await secondWaiting.innerText(), /Also apply the second queued clarification/u);
+      const secondInbox = (await control("snapshot")).deferredInputs.find(item => item.id === second.id);
+      assert.deepEqual(secondInbox.steerInbox.responseAnnotations, secondAnnotations);
+      assert.equal(secondInbox.steerInbox.responseAnnotationRequest, secondManualText);
+      assert.deepEqual(secondInbox.attachments, []);
+      await secondRow.waitFor({ state: "detached" });
+      assert.equal(await firstWaiting.count(), 1);
+      assert.equal(await secondWaiting.count(), 1);
+      const secondMessageKey = await secondWaiting.getAttribute("data-message-key");
+      assert.ok(secondMessageKey && secondMessageKey !== firstMessageKey);
+      const waitingOrder = await page.locator('[data-delivery-state="awaiting-application"]:visible')
+        .evaluateAll(rows => rows.map(row => row.dataset.itemId));
+      assert.deepEqual(waitingOrder, [native.id, secondNative.id]);
+      assert.equal(await page.getByText("Hub сохранил уточнение для текущего хода.", { exact: true }).count(), 0);
+      assert.equal(await page.getByText("OpenCode принял уточнение в очередь текущего хода.", { exact: true }).count(), 0);
       const independentAt = Date.now();
       await sendAndProve(otherRef, independentPrompt, independentAnswer);
       await tab(other.streamId).click();
       await page.getByText(independentAnswer, { exact: true }).first().waitFor();
       const independentPaintAt = Date.now();
       await tab(streamId).click();
-      await row.waitFor();
+      await firstWaiting.waitFor();
+      await secondWaiting.waitFor();
       const remaining = native.receiptAt + 10_500 - Date.now();
       if (remaining > 0) await delay(remaining);
       assert.equal(await readFile(shellFinished, "utf8").catch(() => null), null);
@@ -1954,17 +2022,18 @@ async function openCodeBrowserFixture(executable, v2, t, {
           user.itemId === native.id && user.clientUserMessageId === manualClient);
       }, "exact clarification in the live Hub snapshot");
       assert.deepEqual(liveUser.responseAnnotations, responseAnnotations);
-      const message = page.locator(
-        `:is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id="${native.id}"]:visible`,
-      );
-      const secondMessage = page.locator(
-        `:is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id="${secondNative.id}"]:visible`,
-      );
+      const message = applied(native.id);
+      const secondMessage = applied(secondNative.id);
       const [paintAt, secondPaintAt] = await Promise.all([
         message.waitFor().then(() => Date.now()), secondMessage.waitFor().then(() => Date.now()),
       ]);
       assert.equal(await message.count(), 1);
       assert.equal(await secondMessage.count(), 1);
+      assert.equal(await firstWaiting.count(), 0);
+      assert.equal(await secondWaiting.count(), 0);
+      assert.equal(await message.getAttribute("data-message-key"), firstMessageKey);
+      assert.equal(await secondMessage.getAttribute("data-message-key"), secondMessageKey);
+      assert.equal(await secondMessage.locator("[data-response-annotation-source]").count(), 1);
       await secondRow.waitFor({ state: "detached" });
       assert.match(await message.innerText(), /Apply the queued clarification/u);
       assert.match(await secondMessage.innerText(), /Also apply the second queued clarification/u);
@@ -2008,8 +2077,8 @@ async function openCodeBrowserFixture(executable, v2, t, {
           FROM session_message WHERE session_id=? AND seq<? AND type='assistant' ORDER BY seq DESC LIMIT 1`)
           .get(threadId, stored.seq)?.at;
       } finally { database.close(); }
-      assert.ok(ackAt < releaseAt && native.receiptAt < releaseAt && independentPaintAt < releaseAt);
-      assert.ok(secondAckAt < releaseAt && secondNative.receiptAt < releaseAt);
+      assert.ok(ackAt < releaseAt && native.receiptAt <= inboxPaintAt && inboxPaintAt < releaseAt && independentPaintAt < releaseAt);
+      assert.ok(secondAckAt < releaseAt && secondNative.receiptAt <= secondInboxPaintAt && secondInboxPaintAt < releaseAt);
       assert.ok(finishAt >= releaseAt && previousStepAt >= finishAt && nativeAt >= previousStepAt
         && manualModelAt >= secondNativeAt && secondNativeAt >= nativeAt
         && paintAt >= nativeAt && secondPaintAt >= secondNativeAt && historyAt >= Math.max(paintAt, secondPaintAt));
@@ -2033,9 +2102,11 @@ async function openCodeBrowserFixture(executable, v2, t, {
           const retired = delivery.find(row => row.stage === "deferred-steer-retired" && row.outcome === "succeeded");
           const painted = delivery.find(row => row.stage === "ui-render" && row.outcome === "succeeded"
             && JSON.parse(row.metadata_json).action === "opencode-steer-message-paint");
-          if (!saved || !sent || !queued || !applied || !inboxSaved || !projected || !retired || !painted) return null;
+          const inboxPainted = delivery.find(row => row.stage === "ui-render" && row.outcome === "succeeded"
+            && JSON.parse(row.metadata_json).action === "opencode-steer-inbox-paint");
+          if (!saved || !sent || !queued || !applied || !inboxSaved || !projected || !retired || !painted || !inboxPainted) return null;
           assert.equal(JSON.parse(saved.metadata_json).targetClientUserMessageId, clientId);
-          for (const row of [sent, queued, applied, projected, retired]) {
+          for (const row of [sent, queued, applied, projected, retired, inboxPainted]) {
             const { runId, turnId, nativeMessageId } = JSON.parse(row.metadata_json);
             assert.deepEqual({ runId, turnId, nativeMessageId }, {
               runId: active.id, turnId: active.turnId, nativeMessageId: nativeId,
@@ -2047,9 +2118,17 @@ async function openCodeBrowserFixture(executable, v2, t, {
           const paint = JSON.parse(painted.metadata_json);
           assert.equal(paint.turnId, active.turnId);
           assert.equal(paint.nativeMessageId, nativeId);
+          const firstSnapshot = JSON.parse(inboxPainted.metadata_json).requestTraceId;
+          const appliedSnapshot = paint.requestTraceId;
+          const snapshotStages = id => id ? readTrace.all(id).filter(row =>
+            row.outcome === "succeeded" && ["snapshot-build", "http-control", "ui-snapshot"].includes(row.stage))
+            .map(row => ({ stage: row.stage, at: row.at })) : [];
           assert.ok(projected.at <= painted.at && painted.at < retired.at);
+          assert.ok(inboxSaved.at <= inboxPainted.at && inboxPainted.at < releaseAt);
           return { savedAt: saved.at, sendAt: sent.at, inboxTraceAt: queued.at, inboxSavedAt: inboxSaved.at,
-            projectedAt: projected.at, retiredAt: retired.at, paintTraceAt: painted.at };
+            inboxPaintTraceAt: inboxPainted.at, projectedAt: projected.at, retiredAt: retired.at, paintTraceAt: painted.at,
+            firstSnapshot, firstSnapshotStages: snapshotStages(firstSnapshot),
+            appliedSnapshot, appliedSnapshotStages: snapshotStages(appliedSnapshot) };
         };
         timing = await waitFor(() => {
           const first = exactTiming(wireTraceId, manualClient, native.id, nativeAt);
@@ -2075,7 +2154,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
         previousStepAt, nativeAt, nextModelAt: manualModelAt, historyAt, paintAt,
         second: { wireTraceId: secondWireTraceId, clientId: secondManualClient, nativeId: secondNative.id,
           clickedAt: secondClickedAt, ackAt: secondAckAt, inboxAt: secondNative.receiptAt, nativeAt: secondNativeAt,
-          paintAt: secondPaintAt, ...timing.following } }));
+          inboxPaintAt: secondInboxPaintAt, paintAt: secondPaintAt, ...timing.following } }));
     }
     const ref = { provider, streamId, threadId };
     if (terminalFailure) {
