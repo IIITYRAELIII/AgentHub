@@ -188,6 +188,11 @@ export class ServerControlController {
     return { accepted: true, githubAccount };
   }
 
+  async githubBrowserSession(params) {
+    if (!this.githubAccount) throw new Error("Подключение GitHub недоступно");
+    return this.githubAccount.browserSession({ open: params?.open === true });
+  }
+
   /** Starts the official provider sign-in; the page opens the returned link. */
   async startProviderLogin(params, { remote = false } = {}) {
     const login = await this.#requireProviderLogin().start(params?.provider, { deviceCode: remote });

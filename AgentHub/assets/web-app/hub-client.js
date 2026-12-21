@@ -185,6 +185,7 @@ const BOARD_MOVE_401_TRACE_MAX_BYTES = 16 * 1024;
 const LONG_CONTROL_ACTIONS = new Set([
   "rotate-stream", "submit-bug-report", "browse-directory", "refresh-model-catalog",
   "voice-dictation-finish", "voice-dictation-window", "voice-dictation-package",
+  "connect-github-account", "github-browser-session",
 ]);
 const VSCODE_MESSAGE_CONTROL_TIMEOUT_MS = LONG_CONTROL_TIMEOUT_MS;
 const VSCODE_MESSAGE_RETRY_DELAYS_MS = Object.freeze([150, 600]);
@@ -8844,15 +8845,32 @@ function clearGitHubLogin() {
   githubLogin = null;
   agentHub.setGitHubLogin(null);
 }
+function showGitHubLogin(login, epoch) {
+  const firstUrl = !githubLogin?.authorizationUrl && login.authorizationUrl;
+  if (login.status !== "preparing") {
+    const url = new URL(login.authorizationUrl);
+    if (url.origin !== "https://github.com" || url.pathname !== "/login/oauth/authorize" || url.username || url.password) {
+      throw new Error("Сервис вернул неверный адрес входа GitHub");
+    }
+    if (firstUrl && vscode && !login.managed) void openExternalHttpsPage(url.href).catch(() => {
+      if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
+    });
+  }
+  githubLogin = login;
+  agentHub.setGitHubLogin(login);
+}
 function pollGitHubLogin(epoch, waitMs) {
   githubLoginTimer = setTimeout(async () => {
     if (epoch !== githubLoginEpoch || !githubLogin) return;
     try {
       const result = await control("poll-github-account-login", { attemptId: githubLogin.attemptId });
       if (epoch !== githubLoginEpoch) return;
-      if (result.login?.status === "pending") return pollGitHubLogin(epoch, result.login.waitMs);
+      if (["preparing", "pending"].includes(result.login?.status)) {
+        if (result.login.authorizationUrl) showGitHubLogin(result.login, epoch);
+        return pollGitHubLogin(epoch, result.login.waitMs);
+      }
       clearGitHubLogin();
-      agentHub.setGitHubAccount(result.githubAccount, result.login?.message ?? "");
+      agentHub.setGitHubAccount(result.githubAccount, result.login?.message ?? "", result.browserSession);
     } catch (error) {
       if (epoch !== githubLoginEpoch) return;
       clearGitHubLogin();
@@ -8863,28 +8881,24 @@ function pollGitHubLogin(epoch, waitMs) {
 agentHub.on("server:github-connect", () => runAction(async () => {
   clearGitHubLogin();
   const epoch = githubLoginEpoch;
-  // Reserve a tab during the click so delayed start cannot trip popup blocking.
-  const tab = !vscode ? window.open("about:blank", "_blank") : null;
-  if (tab) tab.opener = null;
-  let opened = false;
   try {
     const result = await control("connect-github-account", {});
     if (epoch !== githubLoginEpoch) return;
-    const url = new URL(result.login.authorizationUrl);
-    if (url.origin !== "https://github.com" || url.pathname !== "/login/oauth/authorize" || url.username || url.password) {
-      throw new Error("Сервис вернул неверный адрес входа GitHub");
-    }
     agentHub.setGitHubAccount(result?.githubAccount);
-    githubLogin = result.login;
-    agentHub.setGitHubLogin(githubLogin);
+    showGitHubLogin(result.login, epoch);
     pollGitHubLogin(epoch, result.login.waitMs);
-    if (tab && !tab.closed) { tab.location.replace(url.href); opened = true; }
-    if (vscode) await openExternalHttpsPage(url.href).catch(() => {
-      if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
-    });
   } catch (error) {
     if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message);
-  } finally { if (tab && !opened) tab.close(); }
+  }
+}));
+agentHub.on("server:github-browser-session", ({ open }) => runAction(async () => {
+  const epoch = githubLoginEpoch;
+  try {
+    const result = await control("github-browser-session", { open });
+    if (epoch === githubLoginEpoch) agentHub.setGitHubBrowserSession(result);
+  } catch (error) {
+    if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message);
+  }
 }));
 agentHub.on("server:github-cancel", () => runAction(async () => {
   const previous = githubLogin;

@@ -22,10 +22,12 @@ export class GitHubBrowserAuthorization {
     } catch { throw new Error("Не удалось связаться с сервисом входа GitHub. Повтори вход."); }
   }
 
-  async start() {
+  async start({ signal } = {}) {
     const verifier = githubOAuthRandom();
     const challenge = await githubOAuthChallenge(verifier);
-    const result = await this.#post("/github/start", { challenge });
+    const deadline = AbortSignal.timeout(20_000);
+    const result = await this.#post("/github/start", { challenge },
+      signal ? AbortSignal.any([signal, deadline]) : deadline);
     if (!githubOAuthOpaque(result.state)) throw new Error("Сервис вернул неподдерживаемый ответ входа GitHub.");
     const authorization = new URL("https://github.com/login/oauth/authorize");
     authorization.search = new URLSearchParams({

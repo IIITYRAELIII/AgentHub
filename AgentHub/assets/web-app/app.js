@@ -3986,6 +3986,7 @@ function activateView(view) {
   }
   if (view === "server") {
     if (lastServerPayload) renderServerStatus(lastServerPayload);
+    window.AgentHubGitHubAccountPanel?.check(githubAccountPanel);
     requestOpenCodeAccounts();
     emit("devices:refresh");
   }
@@ -16362,11 +16363,18 @@ const AgentHub = {
         `${openCodeUsageCoverage(usage)} Токены известны для ${usage.metered} из ${usage.observed} запросов.` }),
     );
   },
-  setGitHubAccount(payload, error = "") {
+  setGitHubAccount(payload, error = "", browserSession) {
     if (payload) lastServerPayload = { ...(lastServerPayload ?? {}), githubAccount: payload };
     renderBugReportAccount();
     window.AgentHubGitHubAccountPanel?.finish(githubAccountPanel, error);
-    window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit);
+    window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit, browserSession);
+  },
+  setGitHubBrowserSession(result) {
+    const selected = lastServerPayload?.githubAccount;
+    const checked = result.githubAccount;
+    const matchesSelection = checked?.account && selected?.account?.id === checked.account.id
+      && selected.account.login === checked.account.login && selected.connectionId === checked.connectionId;
+    this.setGitHubAccount(null, "", matchesSelection ? result.browserSession : undefined);
   },
   setGitHubLogin(login) {
     window.AgentHubGitHubAccountPanel?.setLogin(githubAccountPanel, login);

@@ -6,12 +6,13 @@ import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
 
 for (const localWeb of [true, false]) test(
-  `authenticated ${localWeb ? "loopback" : "remote"} browser opens GitHub from the sign-in click`, { timeout: 30_000 }, async () => {
+  `authenticated ${localWeb ? "loopback" : "remote"} client uses the Hub-owned GitHub window`, { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
     const url = "https://github.com/login/oauth/authorize?state=local-fixture";
-    await page.context().route(url, route => route.fulfill({ status: 200, body: "GitHub OAuth test fixture" }));
+    let popups = 0;
+    page.on("popup", () => { ++popups; });
     const fixtureSnapshot = snapshot();
     const githubAccount = { status: "disconnected", account: null };
     fixtureSnapshot.server.githubAccount = githubAccount;
@@ -19,17 +20,23 @@ for (const localWeb of [true, false]) test(
       fixtureSnapshot, surface: "web", localWeb, localSessionAuthorized: false,
     });
     await page.evaluate(authorizationUrl => {
+      let prepared = false;
       const bridge = window.__fixtureBridge;
       const send = bridge.postMessage.bind(bridge);
       bridge.postMessage = message => {
         let result;
         if (message.action === "connect-github-account") {
           result = { githubAccount: window.__agentHubFixture.snapshot.server.githubAccount,
-            login: { attemptId: "local-attempt", authorizationUrl, waitMs: 100 } };
+            login: { attemptId: "local-attempt", status: "preparing", waitMs: 350 } };
         } else if (message.action === "poll-github-account-login") {
-          const githubAccount = { status: "connected", account: { id: 22, login: "local-user", name: "Local User", email: "local@example.invalid" } };
-          window.__agentHubFixture.snapshot.server.githubAccount = githubAccount;
-          result = { githubAccount, login: { status: "connected" } };
+          if (!prepared) {
+            prepared = true;
+            result = { login: { attemptId: "local-attempt", status: "pending", authorizationUrl, waitMs: 100, managed: true } };
+          } else {
+            const githubAccount = { status: "connected", account: { id: 22, login: "local-user", name: "Local User", email: "local@example.invalid" } };
+            window.__agentHubFixture.snapshot.server.githubAccount = githubAccount;
+            result = { githubAccount, login: { status: "connected" }, browserSession: { status: "matched" } };
+          }
         } else return send(message);
         window.dispatchEvent(new MessageEvent("message", { data: {
           type: "agenthub:control-result", id: message.id, ok: true, result,
@@ -38,10 +45,12 @@ for (const localWeb of [true, false]) test(
     }, url);
     await page.locator('[data-view-button="server"]').click();
     const panel = page.locator("[data-github-account]");
-    const [popup] = await Promise.all([page.waitForEvent("popup"), panel.getByRole("button", { name: "Войти", exact: true }).click()]);
-    await popup.waitForURL(url);
+    await panel.getByRole("button", { name: "Войти", exact: true }).click();
+    await panel.getByText("Готовим Chromium на компьютере с Hub…").waitFor();
+    assert.equal(await panel.getByRole("button", { name: "Отменить вход" }).isVisible(), true);
     await panel.getByText("local-user · Local User <local@example.invalid>", { exact: true }).waitFor();
-    assert.equal(await popup.evaluate(() => window.opener), null);
+    await panel.getByText("Сессия Chromium подтверждена для local-user").waitFor();
+    assert.equal(popups, 0);
     assert.equal(await panel.getByLabel("Код входа GitHub").count(), 0);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
@@ -90,7 +99,7 @@ for (const width of [1366, 390]) test(`GitHub connection controls preserve secre
     assert.equal(await tooltip.isVisible(), false);
     await help.hover();
     await tooltip.waitFor({ state: "visible" });
-    assert.equal(await tooltip.textContent(), "Общий Git-профиль Hub и агентов. Подтверди вход в браузере.");
+    assert.match(await tooltip.textContent(), /Веб-сессия агентов хранится в Chromium/u);
     await page.mouse.move(1, 1);
     await help.focus();
     await help.press("Enter");
@@ -152,6 +161,63 @@ for (const width of [1366, 390]) test(`GitHub connection controls preserve secre
     assert.deepEqual(state.actions.filter(value => value.action !== "poll-github-account-login").map(value => value.action), ["connect-github-account", "connect-github-account", "cancel-github-account-login", "connect-github-account", "disconnect-github-account"]);
     assert.equal(state.actions.some(value => value.tokenPresent), false);
     assert.equal(state.overflow, false);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("the connected account card checks and repairs the Chromium session without OAuth", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const fixtureSnapshot = snapshot();
+    fixtureSnapshot.server.githubAccount = { status: "connected",
+      connectionId: "before",
+      account: { id: 22, login: "hub-user", name: "Hub User", email: "hub-user@example.invalid" } };
+    const errors = await openClientEventFixture(page, { fixtureSnapshot });
+    await page.evaluate(() => {
+      const bridge = window.__fixtureBridge;
+      const send = bridge.postMessage.bind(bridge);
+      window.__browserSession = { status: "signed-out" };
+      window.__browserRequests = [];
+      bridge.postMessage = message => {
+        if (message.action === "connect-github-account") window.__browserRequests.push("OAuth");
+        if (message.action !== "github-browser-session") return send(message);
+        window.__browserRequests.push(message.params.open ? "open" : "check");
+        const browserSession = { ...window.__browserSession, open: message.params.open };
+        const githubAccount = window.__agentHubFixture.snapshot.server.githubAccount;
+        const reply = () => window.dispatchEvent(new MessageEvent("message", { data: {
+          type: "agenthub:control-result", id: message.id, ok: true, result: { browserSession, githubAccount },
+        } }));
+        if (window.__holdBrowserResult) window.__releaseBrowserResult = reply;
+        else reply();
+      };
+    });
+    await page.locator('[data-view-button="server"]').click();
+    const panel = page.locator("[data-github-account]");
+    await panel.getByText("В Chromium требуется вход в GitHub").waitFor();
+    const check = panel.getByRole("button", { name: "Проверить сессию Chromium" });
+    await panel.getByRole("button", { name: "Войти в Chromium" }).click();
+    await panel.getByText("В окне Chromium на компьютере с Hub выбери hub-user. Затем проверь сессию.").waitFor();
+    await page.evaluate(() => { window.__browserSession = { status: "mismatch", login: "other-user" }; });
+    await check.click();
+    await panel.getByText("В Chromium открыт аккаунт other-user. Выбери hub-user.").waitFor();
+    await panel.getByRole("button", { name: "Сменить аккаунт в Chromium" }).click();
+    await page.evaluate(() => { window.__browserSession = { status: "matched" }; });
+    await check.click();
+    await panel.getByText("Сессия Chromium подтверждена для hub-user").waitFor();
+    assert.equal(await panel.getByRole("button", { name: "Войти в Chromium" }).count(), 0);
+    await page.evaluate(() => { window.__holdBrowserResult = true; });
+    await check.click();
+    await page.waitForFunction(() => Boolean(window.__releaseBrowserResult));
+    await page.evaluate(() => {
+      const githubAccount = { status: "connected",
+        connectionId: "after",
+        account: { id: 22, login: "hub-user", name: "Hub User", email: "hub-user@example.invalid" } };
+      window.AgentHub.setGitHubAccount(githubAccount);
+      window.__releaseBrowserResult();
+    });
+    await panel.getByText("Сессия Chromium ещё не проверена").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__browserRequests), ["check", "open", "check", "open", "check", "check"]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

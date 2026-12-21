@@ -185,6 +185,7 @@ export function createDesktopApplicationRouter({
       },
       "poll-github-account-login": (params) => handlers.pollGitHubLogin(params),
       "cancel-github-account-login": (params) => handlers.cancelGitHubLogin(params),
+      "github-browser-session": (params) => handlers.githubBrowserSession(params),
       "disconnect-github-account": () => {
         if (!handlers.disconnectGitHub) throw new Error("Подключение GitHub недоступно");
         return handlers.disconnectGitHub();

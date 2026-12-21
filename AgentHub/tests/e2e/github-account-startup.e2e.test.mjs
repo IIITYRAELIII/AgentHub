@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { callDesktopControl } from "../../desktop-control.mjs";
 import { cleanupE2eTemporaryRoot, E2eChildProcessOwner, waitFor } from "../../e2e/telegram-harness.mjs";
 
@@ -25,8 +26,11 @@ test("running Hub exposes GitHub account state and starts browser authorization 
       codexRolloutContext: { enabled: false }, codexRateLimitPolling: false, claudeRateLimitPolling: false,
       diagnostics: { sentry: { enabled: false, dsn: "" } },
     }));
-    // Keep actual application startup and local control. Replace only the OAuth broker response.
-    const network = `const original = globalThis.fetch;
+    // Keep real startup and local control. Isolate the broker and visible window.
+    const browserModule = pathToFileURL(path.join(source, "src/providers/codex/codex-embedded-browser.mjs"));
+    const network = `import { CodexEmbeddedBrowser } from ${JSON.stringify(browserModule.href)};
+      CodexEmbeddedBrowser.prototype.openGitHubSignIn = async () => { throw Error("Fixture desktop unavailable"); };
+      const original = globalThis.fetch;
       globalThis.fetch = (url, options) => {
         if (String(url) === "https://auth.darksanctuary.ru/github/start") {
           const body = JSON.parse(options.body);
@@ -54,12 +58,20 @@ test("running Hub exposes GitHub account state and starts browser authorization 
     }
     const snapshot = await callDesktopControl("snapshot", {}, { runtimeRoot: root });
     assert.equal(snapshot.server.githubAccount.status, "disconnected");
-    const result = await callDesktopControl("connect-github-account", {}, { runtimeRoot: root });
+    const started = await callDesktopControl("connect-github-account", {}, { runtimeRoot: root });
+    const params = { attemptId: started.login.attemptId };
+    let result = started;
+    await waitFor(async () => {
+      if (!result.login.authorizationUrl) result = await callDesktopControl("poll-github-account-login", params, { runtimeRoot: root });
+      return result.login.authorizationUrl;
+    }, "GitHub authorization URL", 5000);
     const authorization = new URL(result.login.authorizationUrl);
     assert.equal(authorization.origin + authorization.pathname, "https://github.com/login/oauth/authorize");
     assert.equal(authorization.searchParams.get("redirect_uri"), "https://auth.darksanctuary.ru/github/callback");
-    assert.deepEqual(Object.keys(result.login).sort(), ["attemptId", "authorizationUrl", "expiresAt", "waitMs"]);
-    await callDesktopControl("cancel-github-account-login", { attemptId: result.login.attemptId }, { runtimeRoot: root });
+    assert.equal(result.login.managed, undefined);
+    assert.equal(result.login.attemptId, started.login.attemptId);
+    assert.equal(result.login.openError, "Fixture desktop unavailable");
+    await callDesktopControl("cancel-github-account-login", params, { runtimeRoot: root });
   } finally {
     await owner.stop();
     await cleanupE2eTemporaryRoot(root);

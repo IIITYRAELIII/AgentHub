@@ -183,6 +183,7 @@ export function serverPageSnapshot({
       status: ["connected", "disconnected", "expired", "recovering"].includes(githubAccount.status) ? githubAccount.status : "unavailable",
       account: githubAccount.account ? { id: githubAccount.account.id, login: githubAccount.account.login,
         name: githubAccount.account.name, email: githubAccount.account.email } : null,
+      ...(githubAccount.connectionId && { connectionId: githubAccount.connectionId }),
     },
     autostart: {
       supported: autostart.supported === true,

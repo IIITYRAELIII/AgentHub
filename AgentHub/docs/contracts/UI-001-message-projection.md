@@ -65,7 +65,12 @@ submission. A confirmed need to sign in shows the sign-in action. Connect,
 reconnect and disconnect use the
 existing authenticated Hub control. A signed-in Hub client can start, poll or
 cancel GitHub OAuth from either a local or a remote session (ADR-HUB-610).
-Primary sign-in is GitHub OAuth in the browser, including from VS Code. The existing
+Primary sign-in is GitHub OAuth in the Chromium profile shared by agent Streams,
+including when started from VS Code. The existing authorization link remains
+available for ordinary browser OAuth. The card reports a confirmed matching
+Chromium session, a signed-out session, a different login or an unavailable
+check. The owner can refresh that status and open GitHub in the profile without
+reconnecting Git. The existing
 "?" disclosure next to the GitHub title contains the explanatory text and opens
 by hover, keyboard or touch. Actual state, action, errors and pending confirmation
 remain visible. The short-lived authorization URL comes only from the authenticated start

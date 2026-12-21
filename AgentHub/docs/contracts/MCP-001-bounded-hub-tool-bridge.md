@@ -58,7 +58,7 @@ An authenticated managed agent Stream starts the Hub-owned Chromium through
 current browser. An explicit headed request shows a window on the Hub machine's
 active Windows desktop. Both modes use the same persistent profile, with one
 Chromium owner at a time. A mode change requires no working tabs or admitted
-commands. The old process exits before the profile can be reopened. Status
+commands. The old process exits before the profile can be reopened. MCP status
 and schema discovery cannot start the browser.
 The Hub web interface carries no Browser view or frame polling.
 An idle grace permits the first tab to open after startup. With no working
@@ -76,6 +76,12 @@ stay in the Stream's output directory. Callers cannot choose a debugger
 endpoint, executable, profile path, or arbitrary host-side Playwright code.
 First use lazily installs the Chromium version pinned by the official MCP.
 See [ADR-HUB-670-agent-browser](../decisions/ADR-HUB-670-agent-browser.md).
+
+Authenticated Server GitHub actions use this same profile. A session check
+reads the numeric account identity from GitHub using the profile. A sign-in page and
+its popups belong to the owner and are outside the Stream tab list. They
+participate in the existing mode and idle lifecycle.
+See [ADR-HUB-768](../decisions/ADR-HUB-768-github-chromium-session.md).
 
 On Windows, the `hub` surface exposes the exact user-opened Chromium app
 window to every authenticated managed Stream. It uses the same Chromium

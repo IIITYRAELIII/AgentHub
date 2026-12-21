@@ -227,6 +227,7 @@ export async function createHubInfrastructure({
   const instanceGuard = new SingleInstanceGuard({ dataDir: config.dataDir, lockFile: instanceLockFile, runtimeWriterProtocol: 1 });
   await startupStep("instance-lock", () => instanceGuard.acquire());
   let githubAccount;
+  const browserSessions = new CodexEmbeddedBrowser({ dataDir: config.dataDir });
   const sqliteRecoveryCoordinator = new SharedSqliteRecoveryCoordinator({
     databaseFile: journalDatabaseFile,
     instanceId: instanceGuard.instanceToken,
@@ -242,7 +243,7 @@ export async function createHubInfrastructure({
     const environment = withoutGithubAccountEnvironment(process.env);
     for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
     Object.assign(process.env, environment);
-    githubAccount = new GitHubAccountService({ directory: path.join(config.dataDir, "github-account") });
+    githubAccount = new GitHubAccountService({ directory: path.join(config.dataDir, "github-account"), browser: browserSessions });
     // The same HTTP owner serves its startup shell/health while infrastructure
     // safety is pending. It opens no journal and accepts no business intake.
     agentHubRuntimeHealth.begin({
@@ -495,7 +496,7 @@ export async function createHubInfrastructure({
   });
   const safeStartupTiming = { failureCodeOnly: true };
   const hubMcpService = await startupStep("hub-mcp-compose", () => new HubMcpService({
-    browserSessions: new CodexEmbeddedBrowser({ dataDir: config.dataDir }),
+    browserSessions,
     chromiumApp: process.platform === "win32" && config.miniApp.enabled
       ? chromiumWindowClient(runtimeCommandRoot) : null,
     claimCustodyRuntime: createClaimCustodyRuntime({ dataDir: config.dataDir }),

@@ -754,6 +754,7 @@ export function createDesktopShellComposition({
       connectGitHub: (params) => serverControlController.connectGitHub(params),
       pollGitHubLogin: (params) => serverControlController.pollGitHubLogin(params),
       cancelGitHubLogin: (params) => serverControlController.cancelGitHubLogin(params),
+      githubBrowserSession: (params) => serverControlController.githubBrowserSession(params),
       disconnectGitHub: () => serverControlController.disconnectGitHub(),
       openCodeCredentials: serverControlController.openCodeCredentials,
       startOpenCodeInstallation: (restart) => serverControlController.startOpenCodeInstallation(restart),
