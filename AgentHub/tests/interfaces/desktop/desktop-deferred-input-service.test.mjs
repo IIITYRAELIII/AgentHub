@@ -569,9 +569,21 @@ test("an existing queued release event steers under its original IDs and an acce
   assert.equal(queuedInputs.get(original.id), item);
 });
 
-test("manual OpenCode steer responds before dispatch and reconciles late delivery after restart", async () => {
+test("manual OpenCode steer responds before dispatch and reconciles late delivery after restart", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "hub-open-code-steer-recovery-"));
+  const store = new RuntimeStateStore({ dataDir });
+  let reopened;
+  t.after(async () => {
+    await reopened?.close();
+    await store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
   const item = { id: "queued-steer", clientUserMessageId: "original-client-id", provider: "opencode",
-    threadId: "ses_original", conflictKind: "message-intake", input: "clarification" };
+    threadId: "ses_original", projectRoot: dataDir, conflictKind: "message-intake", input: "clarification",
+    createdAt: new Date().toISOString() };
+  const receipt = { provider: item.provider, threadId: item.threadId, clientUserMessageId: item.clientUserMessageId,
+    fingerprint: "fixed", result: { id: item.id, accepted: true, queued: true, deferred: true } };
+  await store.saveDeferredIntake({ item, destination: "queued", receipt });
   const pendingInputs = new Map();
   const queuedInputs = new Map([[item.id, item]]);
   const posts = [];
@@ -579,11 +591,10 @@ test("manual OpenCode steer responds before dispatch and reconciles late deliver
   const nativeMessageId = "msg_late_native";
   const failure = Object.assign(new Error("OpenCode timed out"), { deliveryOutcome: "unknown", nativeMessageId });
   let now = Date.parse("2026-12-21T09:42:21.862Z");
-  let reservation;
   const service = createService(item, {
     pendingInputs, queuedInputs, scheduleQueued: (entry, delay) => scheduled.push([entry.id, delay]),
     runForTask: () => ({ id: "original-run", turnId: "msg_original", threadId: item.threadId, provider: item.provider }),
-    reserveSteer: async item => { reservation = structuredClone(item); return true; },
+    reserveSteer: item => store.reserveDeferredSteer(item),
     steerActiveInput: async ({ target }) => {
       posts.push([target.steerTargetRunId, target.steerTargetTurnId]);
       throw failure;
@@ -593,15 +604,15 @@ test("manual OpenCode steer responds before dispatch and reconciles late deliver
   assert.equal((await service.handle(action)).steerPending, true);
   assert.equal((await service.handle(action)).steerPending, true);
   assert.deepEqual(posts, []);
+  const reservation = store.messageCommand(item.clientUserMessageId).item;
   assert.equal(reservation.steerTargetTurnId, "msg_original");
   assert.equal(restoreDeferredInput(reservation).destination, "queued");
   assert.equal(scheduled.length, 1);
-  let checkpoint;
   const wake = () => ({});
   const first = new DeferredInputController({
     pendingInputs, queuedInputs, now: () => now, setTimeoutImpl: wake, clearTimeoutImpl() {},
     persist: async () => {},
-    persistDispatch: async item => { checkpoint = structuredClone(item); },
+    persistDispatch: item => store.reserveDeferredDispatch(item, receipt),
     steer: async item => {
       posts.push([item.steerTargetRunId, item.steerTargetTurnId, item.clientUserMessageId]);
       now += 10_000;
@@ -615,7 +626,11 @@ test("manual OpenCode steer responds before dispatch and reconciles late deliver
   assert.equal(queuedInputs.get(item.id), item);
   assert.equal(item.waitReason, "provider-steer-unconfirmed");
   assert.equal(item.nativeSteerMessageId, nativeMessageId);
-  const restored = restoreDeferredInput(checkpoint);
+  await store.close();
+  reopened = new RuntimeStateStore({ dataDir });
+  const { value } = await reopened.load();
+  // Only the pre-POST checkpoint survived. It is enough to fence a replay.
+  const restored = restoreDeferredInput(value.queuedInputs[0]);
   assert.equal(restored.destination, "queued");
   const restoredQueue = new Map([[item.id, restored.item]]);
   const confirmations = [];
@@ -638,6 +653,28 @@ test("manual OpenCode steer responds before dispatch and reconciles late deliver
   await restarted.process(item.id);
   assert.equal(restoredQueue.size, 0);
   assert.deepEqual(confirmations.map(receipt => [receipt.turnId, receipt.nativeMessageId]), [["msg_original", nativeMessageId]]);
+});
+
+test("a definite refusal of a manual OpenCode steer waits for an explicit queue decision", async () => {
+  const item = { id: "refused-steer", clientUserMessageId: "refused-client", provider: "opencode", threadId: "ses_refused",
+    streamId: "stream", clientSource: "desktop", conflictKind: "message-steer", manualOpenCodeSteer: true,
+    steerTargetRunId: "run", steerTargetTurnId: "msg_target", waitReason: "provider-steer-scheduled" };
+  const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, persist: async () => {}, updateMessage: async () => {},
+    pendingKeyboard: () => ({}), notifyReturned: async () => {},
+    setTimeoutImpl: () => ({}), clearTimeoutImpl() {},
+    steer: async () => { throw Object.assign(new Error("Rejected"), { deliveryOutcome: "not-sent" }); },
+    start: async () => assert.fail("The refusal did not authorize a new turn"),
+  });
+  await controller.process(item.id);
+  await controller.process(item.id);
+  assert.equal(item.manualOpenCodeSteer, undefined);
+  assert.equal(pendingInputs.get(item.id), item);
+  const service = createService(item, { pendingInputs, queuedInputs });
+  await service.handle({ id: item.id, action: "queue" });
+  assert.equal(queuedInputs.get(item.id), item);
+  assert.equal(item.conflictKind, "message-intake");
 });
 
 test("manual steer checkpoints the exact ledger row before the provider and saves the outcome once", async (t) => {

@@ -268,7 +268,10 @@ export function createRunAdmissionComposition({
       ...(streamMessageDelivery(item) ? item.deliveryTarget : {}),
       steerTargetRunId: item.steerTargetRunId,
       steerTargetTurnId: item.steerTargetTurnId,
-      ...(item.manualOpenCodeSteer ? { manualOpenCodeSteer: true } : {}),
+      ...(item.manualOpenCodeSteer ? {
+        manualOpenCodeSteer: true,
+        nativeSteerMessageId: item.nativeSteerMessageId,
+      } : {}),
       ...(item.messageOrigin ? { messageOrigin: item.messageOrigin } : {}),
     };
     return openCodeWorktreeRecovery?.resolveTarget(target) ?? target;

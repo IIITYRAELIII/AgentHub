@@ -1573,6 +1573,15 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       answer, 20_000);
     };
     await openHubPage();
+    if (manualSteer) {
+      await control("opencode-credentials", { operation: "save", provider: "openai", key: initialOpenAIKey });
+      const { createdWorkspace } = await control("create-workspace", {
+        name: "OpenCode manual steer", settings: { workingDirectory: projectRoot },
+      });
+      const workspaceId = createdWorkspace.workspace.id;
+      const { createdTask } = await control("new-task", { provider: "opencode", workspaceId });
+      return await verifyManualSteer(createdTask, workspaceId);
+    }
     assert.match(await page.title(), /Agent Hub/u);
     const accountRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
       && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
@@ -1636,7 +1645,8 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     const { provider, streamId, threadId } = tasks.createdTask;
     assert.equal(provider, "opencode");
     assert.ok(streamId && threadId);
-    const verifyManualSteer = async (ref) => {
+    async function verifyManualSteer({ provider, streamId, threadId }, workspaceId) {
+      const ref = { provider, streamId, threadId };
       const other = (await control("new-task", { provider, workspaceId })).createdTask;
       const otherRef = { provider, streamId: other.streamId, threadId: other.threadId };
       await control("send-message", { ...ref, clientUserMessageId: "manual-steer-original", text: manualRoot });
@@ -1655,11 +1665,13 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         attachments: [file], followUpMode: "queue" });
       assert.equal(queued.queued, true);
       const tab = id => page.locator(`[data-stream-tab-id="${id}"]:visible`);
+      await page.locator('[data-view-button="chat"]').click();
+      await page.locator(`[data-workspace-select="${workspaceId}"]:visible`).click();
       await tab(streamId).click();
       const row = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
       const action = row.getByRole("button", { name: "В текущий ход" });
-      const request = page.waitForRequest(value => value.postDataJSON()?.params?.clientUserMessageId === manualClient
-        && value.postDataJSON()?.params?.action === "steer");
+      const request = page.waitForRequest(value => value.method() === "POST" && new URL(value.url()).pathname === "/api/control"
+        && value.postDataJSON()?.params?.clientUserMessageId === manualClient && value.postDataJSON()?.params?.action === "steer");
       const clickedAt = Date.now();
       await action.click();
       const wire = await request;
@@ -1713,7 +1725,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         clientId: manualClient, turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt,
         inboxAt: native.receiptAt, inboxPaintAt, independentAt, independentPaintAt, releaseAt, finishAt,
         nextModelAt: manualModelAt, historyAt, paintAt }));
-    };
+    }
     const ref = { provider, streamId, threadId };
     if (closeWorktree) {
       const settledOperation = async ({ taskOperation }) => waitFor(async () => {
@@ -2027,7 +2039,6 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const snapshot = await control("snapshot");
       return (snapshot.tasks ?? snapshot.conversations).find(task => task.threadId === threadId);
     };
-    if (manualSteer) return await verifyManualSteer(ref);
     if (v2) {
       const clientUserMessageId = "opencode-v2-full-first";
       const sent = await control("send-message", { ...ref, clientUserMessageId, text: "desktop first prompt" });

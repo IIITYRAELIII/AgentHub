@@ -1123,7 +1123,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         }) });
         admitted = data?.id === id && data.sessionID === target.threadId;
       } catch (error) {
-        if (error.status >= 400 && error.status < 500 && error.status !== 409) throw unsentTurn(error);
+        if (error.status >= 400 && error.status < 500 && ![408, 409].includes(error.status)) throw unsentTurn(error);
       }
       if (target.manualOpenCodeSteer) {
         // A prompt receipt owns the inbox input, not its application to the
@@ -1257,6 +1257,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       const route = openCodeV2Route(target.threadId);
       if (typeof expected === "string" && expected) {
         const id = v2MessageId("steer", expected, clientUserMessageId);
+        if (target.nativeSteerMessageId && target.nativeSteerMessageId !== id) return null;
         const message = await readOpenCodeV2Message(connection.request, route, directory, id);
         const view = message && await readOpenCodeV2Turn(connection.request, route, directory, expected);
         if (view?.steers.has(id) && server.ownsConnection(connection)) {
@@ -1264,8 +1265,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           if (run?.turnId === expected && (!target.steerTargetRunId || run.id === target.steerTargetRunId)) {
             v2Exchanges(run, view);
           }
-          if (target.manualOpenCodeSteer) traceSteer({ clientUserMessageId, threadId: target.threadId,
-            runId: target.steerTargetRunId, turnId: expected, nativeMessageId: id }, "succeeded");
+          if (target.manualOpenCodeSteer) {
+            const ordinal = [...view.steers.keys()].indexOf(id) + 1;
+            const priorStep = view.steps.findLast(step => view.stepSteerCounts.get(step.id) < ordinal);
+            traceSteer({ clientUserMessageId, threadId: target.threadId, runId: target.steerTargetRunId,
+              turnId: expected, nativeMessageId: id, nativeAcceptedAtMs: view.steers.get(id).time?.created,
+              previousStepCompletedAtMs: priorStep?.time?.completed }, "succeeded");
+          }
           return target.manualOpenCodeSteer ? { id: expected, nativeMessageId: id } : { id: expected };
         }
         return null;
