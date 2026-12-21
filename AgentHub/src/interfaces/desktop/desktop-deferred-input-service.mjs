@@ -146,13 +146,16 @@ export class DesktopDeferredInputService {
       const index = siblings.findIndex((candidate) => candidate.id === id);
       const nextIndex = direction === "up" ? index - 1 : index + 1;
       if (index >= 0 && nextIndex >= 0 && nextIndex < siblings.length) {
-        const previous = siblings.map((candidate) => [candidate, this.#itemState(candidate)]);
+        const previous = siblings.map((candidate) => [candidate, Object.getOwnPropertyDescriptor(candidate, "queueOrder")]);
         [siblings[index], siblings[nextIndex]] = [siblings[nextIndex], siblings[index]];
         siblings.forEach((candidate, order) => { candidate.queueOrder = order; });
         try {
           await save();
         } catch (error) {
-          for (const [candidate, descriptors] of previous) this.#restoreItemState(candidate, descriptors);
+          for (const [candidate, order] of previous) {
+            if (order) Object.defineProperty(candidate, "queueOrder", order);
+            else delete candidate.queueOrder;
+          }
           throw error;
         }
       }

@@ -222,6 +222,9 @@ An addressed manual queue action can take ownership while the dispatcher is
 only reading eligibility. A superseded read cannot apply its old wait reason,
 reserve dispatch or send the input. A dispatch reservation or a provider
 effect that may already have happened retains its existing protection.
+OpenCode worktree recovery takes effect ownership at its first durable move
+checkpoint, after read-only destination and native activity checks. A
+superseded read cannot reserve or confirm a move.
 
 One queue-to-run orchestrator derives occupancy from exact nonterminal managed
 runs and authoritative provider activity. Completed, failed or cancelled runs do
@@ -321,10 +324,10 @@ This proof is intentionally point-in-time: an uncooperative external process
 can still start after the scan, so provider-side single-writer rejection remains
 a required fail-closed guard.
 
-The controller synchronously claims the exact queue item before its first
-occupancy or provider `await`. Concurrent wake/backoff callbacks therefore
-share one dispatch owner, and cancellation cannot report success after dispatch
-eligibility has been claimed. A transient persistence failure rolls an
+The controller synchronously tracks the exact queue item's eligibility read
+before its first occupancy `await`. Concurrent wake/backoff callbacks share
+that read, and a manual action may supersede it until the effect boundary.
+A transient persistence failure rolls an
 attention-required transition back to the same pending object; timer-owned
 processing records a payload-free error and retries that exact owner with
 bounded backoff instead of leaking an unhandled rejection.
@@ -384,7 +387,8 @@ queue state.
 
 Manual up/down controls change FIFO order only among queued or paused items in
 the same exact Stream lane. Boundary controls are disabled, and the durable
-server order remains authoritative.
+server order remains authoritative. The dispatcher checks the current runnable
+head again before reservation and waits for an in-flight reorder to settle.
 
 For a nonterminal Hub-owned managed run, its exact registered `run.turnId` is
 the primary steer identity. A lagging or temporarily incomplete Thread

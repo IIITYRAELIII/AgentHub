@@ -332,22 +332,23 @@ export class DeferredInputController {
     const owner = this.processing.get(id);
     const superseded = owner?.editable === true;
     if (superseded) this.processing.delete(id);
-    const manual = { wake: superseded };
-    this.manualActions.set(id, manual);
     const item = this.queuedInputs.get(id) ?? this.pendingInputs.get(id);
+    const manual = { wake: superseded, moving: action === "move" ? item : null };
+    this.manualActions.set(id, manual);
     try {
       if (item?.clientUserMessageId && (owner || item.dispatchingAt)) this.commandTrace?.recordBestEffort?.({
         commandId: item.clientUserMessageId, stage: "deferred-manual-ownership", transport: "desktop-control",
         outcome: "started", metadata: { itemId: id, subaction: action, waitReason: item?.waitReason,
           ownership: superseded ? "read-superseded" : item?.dispatchingAt ? "dispatch-reserved"
-            : owner ? "queue-transition" : "available" },
+            : owner?.worktreeRecovery ? "worktree-recovery" : "queue-transition" },
       });
     } catch { /* Diagnostics cannot change queue ownership. */ }
     try {
       return await operation();
     } finally {
       this.manualActions.delete(id);
-      if (manual.wake && !this.timers.has(id)) this.schedule(this.queuedInputs.get(id) ?? this.pendingInputs.get(id), 0);
+      if (manual.wakeLane) this.wakeLane(manual.moving);
+      else if (manual.wake && !this.timers.has(id)) this.schedule(this.queuedInputs.get(id) ?? this.pendingInputs.get(id), 0);
     }
   }
 
@@ -358,20 +359,22 @@ export class DeferredInputController {
     // live entry until this processor still owns it after the read.
     const candidate = { ...item };
     owner.editable = true;
+    const stillOwned = () => this.processing.get(item.id) === owner;
     const claimRecovery = () => {
-      if (this.processing.get(item.id) !== owner) return false;
-      // Native worktree recovery crosses a separate effect boundary.
+      if (!stillOwned()) return false;
+      // The recovery owner calls this at its checkpoint or native move.
       owner.editable = false;
+      owner.worktreeRecovery = true;
       return true;
     };
     try {
       const result = await operation(candidate, claimRecovery);
-      if (!claimRecovery()) return SUPERSEDED_ELIGIBILITY;
+      if (!stillOwned()) return SUPERSEDED_ELIGIBILITY;
       if (candidate.waitReason == null) delete item.waitReason;
       else item.waitReason = candidate.waitReason;
       return result;
     } catch (error) {
-      if (this.processing.get(item.id) !== owner) return SUPERSEDED_ELIGIBILITY;
+      if (!stillOwned()) return SUPERSEDED_ELIGIBILITY;
       throw error;
     } finally {
       owner.editable = false;
@@ -622,6 +625,7 @@ export class DeferredInputController {
         this.schedule(item, this.retryDelay(item.blockedChecks));
         return;
       }
+      if (!this.canReserveFifoDispatch(item)) return;
       await this.reserveDispatch(item);
       // A manual pause may arrive while eligibility or its durable save waits.
       // No provider call has happened yet, so leave the same item cancellable.
@@ -747,6 +751,20 @@ export class DeferredInputController {
     return (stage, operation, metadata) => this.traceAdmissionStep(item, stage, operation, metadata);
   }
 
+  canReserveFifoDispatch(item, streamMessagesOnly = false) {
+    // A move updates order in memory before its save can succeed or roll back.
+    for (const manual of this.manualActions.values()) {
+      if (manual.moving && this.taskKey(manual.moving) === this.taskKey(item)) {
+        manual.wakeLane = true;
+        return false;
+      }
+    }
+    const oldest = this.oldestForTask(item, { includePending: true, runnableOnly: true, streamMessagesOnly });
+    if (oldest === item) return true;
+    this.schedule(oldest, 0);
+    return false;
+  }
+
   async reserveDispatch(item) {
     const beforeDispatch = Object.getOwnPropertyDescriptors(item);
     delete item.blockedChecks;
@@ -865,6 +883,7 @@ export class DeferredInputController {
       this.schedule(item, this.retryDelay(item.blockedChecks));
       return;
     }
+    if (streamMessage(item) && !this.canReserveFifoDispatch(item, true)) return;
     await this.reserveDispatch(item);
     if (intentionallyPaused(item)) {
       delete item.dispatchingAt;
