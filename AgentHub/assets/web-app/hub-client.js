@@ -4039,7 +4039,10 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     if (nativeMessageId) {
       commandTrace.afterPaint("ui-render", "opencode-steer-message-paint", started, clientId,
         { clientAssetRevision, documentInstanceId, turnId, nativeMessageId }, () => {
-          const rendered = Array.from(document.querySelectorAll('[data-chat-log] [data-role="user"][data-item-id]'))
+          const users = document.querySelectorAll(
+            ':is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id]',
+          );
+          const rendered = Array.from(users)
             .some(row => row.dataset.turnId === turnId && row.dataset.itemId === nativeMessageId && row.getClientRects().length);
           return { outcome: rendered ? "succeeded" : "deferred", metadata: { rendered } };
         }, showingQueue);

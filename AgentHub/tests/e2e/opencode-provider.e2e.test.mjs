@@ -1721,10 +1721,19 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const releaseAt = Date.now();
       await writeFile(shellReleased, "");
       await row.waitFor({ state: "detached" });
-      const message = page.locator('[data-chat-log] [data-role="user"]:visible').filter({ hasText: manualText });
+      await waitFor(async () => {
+        const { tasks } = await control("snapshot");
+        const run = tasks.find(task => task.threadId === threadId)?.run;
+        return run?.turnId === active.turnId && run.userMessages.some(user =>
+          user.itemId === native.id && user.clientUserMessageId === manualClient);
+      }, "exact clarification in the live Hub snapshot");
+      const message = page.locator(
+        `:is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id="${native.id}"]:visible`,
+      );
       await message.waitFor();
       const paintAt = Date.now();
       assert.equal(await message.count(), 1);
+      assert.match(await message.innerText(), /Apply the queued clarification/u);
       await message.getByText("fixture quoted excerpt", { exact: true }).waitFor();
       await message.getByText("steer-fixture.txt", { exact: true }).waitFor();
       releaseManualAnswer.resolve();
