@@ -22,7 +22,9 @@ import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { projectTaskSource, taskSourceProjection } from "./task-source-projection.mjs";
-import { devCommit, devResultEffects, devTree, removeDevResult, restoreDevResult, verifyDevResult } from "./task-dev-result.mjs";
+import {
+  devCommit, devResultEffects, devTree, removeDevResult, restoreDevResult, verifyDevIntegrationReceipt, verifyDevResult,
+} from "./task-dev-result.mjs";
 import { effectiveRebasedTaskBase, runManagedTaskRebase, taskRebaseRefPrefix } from "./managed-task-rebase.mjs";
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture, readRepeatedNativeTest } from "./native-release-merge.mjs";
 import { completedAgreedMainSyncTarget, readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
@@ -6145,17 +6147,26 @@ export class TaskGitWorkspaceService {
     return devTree(local, commit);
   }
 
-  async acceptDevResultOwned({ taskId, projectRoot, reference, results, lease }, commitWorkflow) {
+  acceptDevResultOwned(input, commitWorkflow) {
+    return this.#withCurrentDevResult(input, verifyDevIntegrationReceipt, commitWorkflow);
+  }
+
+  verifyCombinedDevResultOwned(input, commitClosure) {
+    return this.#withCurrentDevResult(input, verifyDevResult, commitClosure);
+  }
+
+  async #withCurrentDevResult({ taskId, projectRoot, reference, results, lease }, verify, commitWorkflow) {
     const root = await repositoryRoot(projectRoot);
     return this.#withClearDevLock(root, lease, async owner => {
       const git = (args, options) => this.#runOwned(args, { ...options, cwd: root, lease: owner });
       const head = await git(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`]);
-      const verified = await verifyDevResult(git, { head, tree: await devTree(git, head), resultCommit: reference.resultCommit, results });
+      const tree = await devTree(git, head);
+      const verified = await verify(git, { head, tree, resultCommit: reference.resultCommit, results });
       await owner.assertOwned();
       if (await git(["rev-parse", "--verify", `refs/heads/${this.devBranch}^{commit}`]) !== head) {
         throw new Error("dev changed before recording Accept");
       }
-      return commitWorkflow({ taskId, repositoryRoot: root, ...verified }, owner);
+      return commitWorkflow({ taskId, repositoryRoot: root, ...verified, devCommit: head, devTree: tree }, owner);
     });
   }
 

@@ -121,6 +121,9 @@ test("dev workflow accepts without editing Git and defers the effective result a
   await git(f.primary, "merge-base", "--is-ancestor", sourceCommit, "dev");
   assert.equal(f.store.lifecycleOutcome(`${a.id}-defer`).result.evidence.devWithdrawal.afterDevCommit,
     deferred.gitWithdrawal.afterDevCommit);
+  await assert.rejects(status(a, "awaiting_implementation", "accept-deferred"), /must enter Test/u);
+  assert.equal(f.store.task(a.id).workflowStatus, "blocked");
+  assert.equal(f.store.taskDevHistory(a.id, f.primary).results.length, 0);
 
   const restored = await status(a, "testing", "restore");
   assert.equal(restored.task.workflowStatus, "testing");
@@ -143,7 +146,7 @@ test("dev workflow accepts without editing Git and defers the effective result a
 
 
 for (const advanced of [false, true]) {
-  test(`Accept verifies overlapping Integrates ${advanced ? "after dev advances" : "at the exact dev head"}`, async t => {
+  test(`Accept records overlapping Integrates ${advanced ? "after later dev changes replace part of the effect" : "at the exact dev head"}`, async t => {
     const notes = Array.from({ length: 32 }, (_, index) => `Notes section ${index + 1}\n`).join("");
     const firstNotes = notes.replace("Notes section 8\n", "First integrated fragment\n");
     const finalNotes = firstNotes.replace("Notes section 17\n", "Second integrated fragment\n");
@@ -207,25 +210,9 @@ for (const advanced of [false, true]) {
 
     if (advanced) {
       await writeFile(path.join(dev, "unrelated.txt"), "later\n");
-      await writeFile(path.join(dev, "notes.txt"), laterNotes);
-      await commit(dev, "disjoint advance of dev");
-      for (const [operation, file, content] of [
-        ["restore-rename-source", "app.txt", "main\n"],
-        ["remove-rename-target", "renamed.txt", null],
-        ["remove-resolution", "foreign.txt", "first side\nforeign\n"],
-        ["delete-integrated-fragment", "notes.txt", laterNotes.replace("First integrated fragment\n", "")],
-        ["replace-integrated-fragment", "notes.txt", laterNotes.replace("Second integrated fragment", "Replaced fragment")],
-      ]) {
-        if (content === null) await rm(path.join(dev, file));
-        else await writeFile(path.join(dev, file), content);
-        await commit(dev, `lose earlier effect at ${file}`);
-        const driftedRefs = await git(f.primary, "show-ref");
-        await git(dev, "merge-base", "--is-ancestor", result, "HEAD");
-        await assert.rejects(status("awaiting_implementation", operation), /conflicting changes|no longer represented/u);
-        assert.equal(f.store.task(task.id).workflowStatus, "testing");
-        assert.equal(await git(f.primary, "show-ref"), driftedRefs);
-        await git(dev, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "revert", "--no-edit", "HEAD");
-      }
+      await writeFile(path.join(dev, "notes.txt"), laterNotes.replace("Second integrated fragment", "Replaced fragment"));
+      await rm(path.join(dev, "renamed.txt"));
+      await commit(dev, "replace part of the earlier Task effect");
     }
 
     const head = await git(dev, "rev-parse", "HEAD");
@@ -250,9 +237,6 @@ test("dev Defer conflict leaves dev and Test intact and retries a committed Git 
   await writeFile(path.join(dev.projectRoot, "app.txt"), "edited afterwards\n");
   await commit(dev.projectRoot, "later edit");
   const before = await git(f.primary, "rev-parse", "dev");
-  await assert.rejects(f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation",
-    operationId: "accept-overwritten-tree" }), /conflicting changes|no longer represented/u);
-  assert.equal(await git(f.primary, "rev-parse", "dev"), before);
   const defer = request => f.lifecycle.updateWorkflowStatus({
     taskId: task.id, status: "blocked", operationId: request,
   });
@@ -345,7 +329,7 @@ test("release pins Test and Await results and builds their exact dev tree after 
   assert.deepEqual(published.devReleaseSource.tasks, pinned.source.tasks);
 });
 
-test("release pin rejects a Test result reachable from dev whose effect was removed", async t => {
+test("release pin rejects an Accept result reachable from dev whose effect was removed", async t => {
   const f = await fixture(t, { maintenance: true });
   const task = await f.testedTask("Removed effect", "removed.txt", "tested bytes\n");
   const result = f.store.task(task.id).gitReferences[0].resultCommit;
@@ -353,12 +337,20 @@ test("release pin rejects a Test result reachable from dev whose effect was remo
   await git(dev.projectRoot, "rm", "removed.txt");
   await commit(dev.projectRoot, "Later dev removal");
   await git(f.primary, "merge-base", "--is-ancestor", result, "dev");
+  const { hub, token } = await connectedMcp(f);
+  const args = { context_token: token, task_id: task.id, status: "awaiting_implementation",
+    request_id: "accept-before-pin", expected_workflow_status: "testing", expected_task_revision: f.store.task(task.id).revision };
+  const refs = await git(f.primary, "show-ref");
+  const accepted = await hub.call("hub_task_status_update", args);
+  assert.equal(accepted.workflowStatus, "awaiting_implementation");
+  assert.deepEqual(await hub.call("hub_task_status_update", args), JSON.parse(JSON.stringify(accepted)));
+  assert.equal(await git(f.primary, "show-ref"), refs);
   const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
   await assert.rejects(runtimeMaintenance("dev-release-pin", {
     runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id,
   }), /Pinned dev does not verify the current result.*no longer represented/u);
   assert.equal(await git(f.primary, "for-each-ref", "refs/agent-hub/dev-releases"), "");
-  assert.equal(f.store.task(task.id).workflowStatus, "testing");
+  assert.equal(f.store.task(task.id).workflowStatus, "awaiting_implementation");
 });
 
 test("legacy ref retirement preserves Await, historical objects and unique legacy work", async t => {

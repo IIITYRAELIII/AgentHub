@@ -52,7 +52,7 @@ while the local main and recorded publication still match the approved input.
 Existing selected results keep their original history proof, and the approval
 does not update the published revision.
 
-For an activated repository, Accept appends the exact Test result to the
+Under the historical PreRelease workflow, Accept appends the exact Test result to the
 current PreRelease and verifies the whole accepted composition. Ordinary
 Git conflicts use a separate Hub-owned worktree in the same common directory.
 The Release Manager pins a clean, detached build worktree with its own
@@ -66,9 +66,12 @@ Legacy repositories continue using their existing ownership until migration.
 ## Dev-based releases (ADR-HUB-751)
 
 The current release source is the exact integrated dev tree. An ordinary
-Accept authenticates the Task's committed Integrate and verifies its effect in
-the current dev tree. The owner records the tested result and dev identity
-with the Await CAS. Accept leaves Git refs and worktrees unchanged.
+Accept matches the Task result to its latest successful Integrate receipt and
+verifies that the recorded integration of that result is in current dev
+history. The owner records the tested result and dev identity with the Await
+CAS. Accept leaves Git refs and worktrees unchanged. The recorded dev tree ID
+identifies that observation. Content verification belongs to release pinning
+and combined Task closure. See [ADR-HUB-767](../decisions/ADR-HUB-767-accept-integrate-receipt.md).
 
 An ordinary Defer reverses the Task's unpublished Integrate effects in reverse
 order. Each effect is the change between the actual dev parent and integrated
@@ -92,8 +95,8 @@ Task correction. Reachability of the original Task commit does not prove its
 effect is present after a Defer.
 
 The release Task pins the complete dev commit and tree. The result list includes
-Test and Await Tasks whose current Integrate effects pass the same tree proof
-as Accept. A reachable commit with a missing effect refuses the pin. The native
+Test and Await Tasks whose current Integrate effects pass the release tree
+proof. A reachable commit with a missing effect refuses the pin. The native
 linked checklist identifies
 the included Tasks. A release preparation checkout starts at the pinned
 commit. Each build owns a separate detached checkout and retained ref at
@@ -477,8 +480,8 @@ to native tools in the exact claiming turn. The original native session and
 its Location remain the owners of history and message routing. See ADR-HUB-676.
 An ordinary Claim owns its Task worktree and refs. Its first base ref is created
 in a Git transaction that compares the accepted main commit. Ordinary Accept
-reads committed dev history and builds in the standalone release repository
-under the Workspace Accept and accepting Task owners.
+records the committed Integrate in current dev history under the existing
+Workspace Accept, Task and repository owners.
 An ordinary Integrate for a Task outside Await admits under its Task owner. Its
 repository dev owner protects the Git effect through exact terminal readback and
 the durable Task result. An Integrate whose Task joined Await while it was queued
@@ -488,10 +491,9 @@ existing admission and authority fences.
 
 A fresh ordinary native Integrate records the original Task snapshot and committed dev
 input. It prepares an automatic merge in the existing Git object database under
-its Task owner without a separate repository, fetch, index or checkout. Accept
-uses the same automatic merge in its existing release repository when its
-inputs and the accepted prefix are available. A conflict or protected changelog
-difference uses the existing owned materialization. At Integrate cutover the dev
+its Task owner without a separate repository, fetch, index or checkout. An
+Integrate conflict or protected changelog difference uses the existing owned
+materialization. At Integrate cutover the dev
 owner compares current main and dev with the prepared inputs. It binds the
 prepared commit, tree and content proof to the original operation through its
 terminal result. A changed input restarts preparation. Recovery reads the

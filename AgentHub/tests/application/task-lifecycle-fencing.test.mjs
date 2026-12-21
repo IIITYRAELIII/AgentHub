@@ -300,7 +300,7 @@ test("absorption validates under Await then Task and dev ownership and binds con
   };
   let devCommit = "first-integration";
   service.taskBoard.taskDevHistory = () => ({ results: ["existing-proof"] });
-  service.taskGitWorkspaces.acceptDevResultOwned = async (options, operation) => {
+  service.taskGitWorkspaces.verifyCombinedDevResultOwned = async (options, operation) => {
     assert.deepEqual(held, ["Await", "Tasks", "dev"]);
     assert.equal(options.lease, devLease);
     assert.deepEqual(options.reference, reference);

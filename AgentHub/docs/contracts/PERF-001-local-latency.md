@@ -731,10 +731,11 @@ unbounded worker memory and event-loop GC pressure.
 
 Provider turn start and completion do not snapshot Git repositories. Integrate owns
 the Task Git snapshot and `dev` integration outside provider admission and
-terminal-delivery latency. Accept prepares PreRelease before committing acceptance
-under the existing Workspace Accept and Task ownership boundaries. A failed
-preparation leaves the Task in Test (ADR-0055). It does not run release tests,
-builds or deployment. There is no release worker/generation workload (ADR-HUB-463).
+terminal-delivery latency. Ordinary Accept checks the exact Integrate receipt
+against current dev history under the existing ownership boundaries and
+commits the Await transition. A failed history check leaves the Task in Test.
+Release composition, tests, builds and deployment are separate operations
+([ADR-HUB-767](../decisions/ADR-HUB-767-accept-integrate-receipt.md)).
 
 The standalone test runner admits independent files against a target of 40% of total
 machine CPU capacity and 40% of physical RAM for the whole test process tree,

@@ -1,5 +1,8 @@
 # ADR-HUB-751 — Build from pinned dev and defer Task effects
 
+The Accept portion of this decision was superseded by
+[ADR-HUB-767](ADR-HUB-767-accept-integrate-receipt.md).
+
 The tested integration can contain edits introduced by the actual dev
 conflict resolution. Preparing another branch by merging Task heads can lose
 those edits. Release preparation now starts from a pinned dev commit and exact

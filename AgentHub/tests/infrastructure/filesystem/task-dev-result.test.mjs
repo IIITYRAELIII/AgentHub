@@ -4,7 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { composeDevTrees, devCommit, devTree, verifyDevResult } from "../../../src/infrastructure/filesystem/task-dev-result.mjs";
+import {
+  composeDevTrees, devCommit, devTree, verifyDevIntegrationReceipt, verifyDevResult,
+} from "../../../src/infrastructure/filesystem/task-dev-result.mjs";
 
 async function bareRepository(t) {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "hub-dev-tree-"));
@@ -26,6 +28,31 @@ async function bareRepository(t) {
   };
   return { git, tree, file };
 }
+
+test("Accept binds the latest Integrate receipt to its result and current dev ancestry", async t => {
+  const { git, tree, file } = await bareRepository(t);
+  const baseTree = tree();
+  const taskTree = tree(file("result.txt", "tested bytes\n"));
+  const base = await devCommit(git, baseTree, [], "main");
+  const source = await devCommit(git, taskTree, [base], "Task result");
+  const first = await devCommit(git, taskTree, [base, source], "First Integrate");
+  const latest = await devCommit(git, taskTree, [first], "Later Integrate");
+  const advanced = await devCommit(git, baseTree, [latest], "Later content removal");
+  const otherDev = await devCommit(git, taskTree, [first], "Different integration history");
+  const receipts = [
+    { operationId: "first", resultCommit: source, devCommit: first },
+    { operationId: "latest", resultCommit: source, devCommit: latest, alreadyIntegrated: true },
+  ];
+  const verify = (head, results = receipts) => verifyDevIntegrationReceipt(git, {
+    head, results, resultCommit: source,
+  });
+  assert.deepEqual(await verify(advanced), { resultCommit: source, integrationOperationId: "latest" });
+  const missing = { code: "TASK_DEV_RESULT_MISSING" };
+  await assert.rejects(verify(advanced, []), missing);
+  await assert.rejects(verify(advanced, [...receipts, { ...receipts[1], resultCommit: base }]), missing);
+  await assert.rejects(verify(otherDev), missing);
+  await assert.rejects(verify(advanced, [...receipts, { ...receipts[1], devCommit: base }]), missing);
+});
 
 for (const emptied of [false, true]) {
   const change = emptied ? "emptied by the last Integrate" : "added empty by the first Integrate";
@@ -64,7 +91,7 @@ for (const emptied of [false, true]) {
 
 for (const multipleEdits of [false, true]) {
   const gap = multipleEdits ? "several intervening commits" : "one intervening commit";
-  test(`Accept follows the same text through ${gap}`, async t => {
+  test(`Release content verification follows the same text through ${gap}`, async t => {
     const { git, tree, file } = await bareRepository(t);
     const lines = (name, count) => Array.from({ length: count }, (_, index) => `${name} ${index + 1}`);
     const block = (name, middle) => [...lines(`${name} top`, 3), middle, ...lines(`${name} bottom`, 3)];
