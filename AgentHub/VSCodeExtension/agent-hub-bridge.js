@@ -138,9 +138,13 @@ function defaultStartRuntimeHost(runtimeRoot) {
       cwd: runtimeRoot,
       windowsHide: true,
       timeout: 10_000,
-    }, (error) => {
-      if (error) reject(error);
-      else resolve();
+    }, (error, _stdout, stderr) => {
+      if (!error) return resolve();
+      const reason = stderr.trim();
+      if (error.code === 1 && reason) {
+        return reject(Object.assign(new Error(reason, { cause: error }), { code: "AGENT_HUB_RUNTIME_START_REFUSED" }));
+      }
+      reject(error);
     });
   });
 }
@@ -179,6 +183,7 @@ class AgentHubBridge {
     this.instanceOwner = instanceOwner;
     this.waitImpl = waitImpl;
     this.runtimeStartPromise = null;
+    this.runtimeStartRefusal = null;
   }
 
   async backendRoot() {
@@ -349,11 +354,28 @@ class AgentHubBridge {
         path.join(this.runtimeRoot, "current.json"),
         "utf8",
       ).catch(() => "{}"));
-      if (await this.runningRelease(lock, String(manifest.current ?? "").trim())) return false;
+      const release = String(manifest.current ?? "").trim();
+      if (await this.runningRelease(lock, release)) {
+        this.runtimeStartRefusal = null;
+        return false;
+      }
       const launcher = path.join(this.runtimeRoot, "AgentHub.RuntimeHost.exe");
       const info = await stat(launcher);
       if (!info.isFile()) throw new Error("Agent Hub Runtime Host недоступен");
-      await this.startRuntimeHost(this.runtimeRoot);
+      const revision = `${release}:${info.ino}:${info.mtimeMs}:${info.size}`;
+      const refusal = this.runtimeStartRefusal;
+      if (refusal?.revision === revision && performance.now() < refusal.retryAt) throw refusal.error;
+      this.runtimeStartRefusal = null;
+      try {
+        await this.startRuntimeHost(this.runtimeRoot);
+      } catch (error) {
+        // Health polls must not launch a fresh process on every sample after a
+        // definite native refusal. A replaced launcher can be tried immediately.
+        if (error.code === "AGENT_HUB_RUNTIME_START_REFUSED") {
+          this.runtimeStartRefusal = { revision, error, retryAt: performance.now() + 30_000 };
+        }
+        throw error;
+      }
       return true;
     })().finally(() => {
       this.runtimeStartPromise = null;

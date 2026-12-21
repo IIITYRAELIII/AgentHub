@@ -715,6 +715,13 @@ worker identity and independence before Resume, and join only the verified
 worker on refusal. Test with a real Windows Job, an old installation and data
 preservation through recovery.
 
+An interactive desktop shell can itself be in a Job. Exercise the installed
+window shortcut and the VS Code cold launch with an owned shell in a Job
+that allows breakaway, and with one that forbids it. The suspended child's
+actual Job membership, parent and token decide admission. Confirm a refusal
+reaches the user at each entry and leaves the existing Hub and its window
+ownership intact.
+
 ## Verification and tooling
 
 ### R09. A passing test exercises the wrong signal

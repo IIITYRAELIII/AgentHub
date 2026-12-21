@@ -435,6 +435,7 @@ class WorkLogViewProvider {
       const result = await bridge.control(action, message.params ?? {}, {
         commandId: message.commandId,
       });
+      if (action === "runtime-health" && result?.ready) this.runtimeStartNotice = null;
       await this.decorateAttachmentUrls(result, bridge);
       await this.panel?.webview.postMessage({
         type: "agenthub:control-result",
@@ -443,6 +444,7 @@ class WorkLogViewProvider {
         result,
       });
     } catch (error) {
+      this.reportRuntimeStartRefusal(error);
       await (this.panel === panel ? panel : null)?.webview.postMessage({
         type: "agenthub:control-result",
         id,
@@ -450,6 +452,13 @@ class WorkLogViewProvider {
         error: String(error?.message ?? error),
       });
     }
+  }
+
+  reportRuntimeStartRefusal(error) {
+    if (this.disposed || error?.code !== "AGENT_HUB_RUNTIME_START_REFUSED"
+      || this.runtimeStartNotice === error.message) return;
+    this.runtimeStartNotice = error.message;
+    void vscode.window.showErrorMessage(`Agent Hub: ${error.message}`);
   }
 
   async decorateAttachmentUrls(value, bridge) {
@@ -620,7 +629,7 @@ function activate(context) {
   );
   void provider.currentBridge()
     .then((bridge) => bridge.ensureRuntimeStarted())
-    .catch(() => {});
+    .catch((error) => provider.reportRuntimeStartRefusal(error));
 }
 
 function deactivate() {}

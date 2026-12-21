@@ -48,9 +48,11 @@ After the existing five misses, confirmed channel absence or an explicit Web
 disable opens the panel.
 Channel presence preserves the display only. Ready proof and session
 promotion are still required for business routes and agent calls.
-The installed shortcut reports a failed open without launching the ordinary
-browser. An incomplete pinned Chromium cache with an installation marker and
-a missing executable is repaired before launch. The worker confirms the
+The installed shortcut shows the cause of a failed open and the launcher log
+location without launching the ordinary browser. If the worker exits before
+confirmation, the report gives its exit code and available stage and error
+from that same open attempt. An incomplete pinned Chromium cache with an
+installation marker and a missing executable is repaired before launch. The worker confirms the
 window after loading and branding it. Closing it leaves Hub and the panel
 running. Restart and package update preserve an existing independent window
 and leave a closed window closed. On the first upgrade, a legacy chat exits
@@ -727,10 +729,14 @@ measure local disposition and Ready/new input without message content.
   synchronous native process creation with the pinned actual desktop shell as
   explicit parent and the requester's primary token. A suspended child must be
   outside every Job, have that exact parent and the same effective security
-  context before Resume. Missing or
+  context before Resume. The shell may itself be in a Job: Windows applies its
+  documented breakaway policy at creation. The same check applies to the
+  independent Chromium worker. Missing or
   changed shell/token/job proof fails visibly, with no flags-only or WMI fallback
   or delayed launch. This observation does not prohibit later foreign Job
-  assignment. Cold start
+  assignment. VS Code reports a definite native refusal and briefly suppresses
+  health-driven reattempts for the same launcher; a replaced launcher or a
+  running Hub clears that refusal. See ADR-HUB-775. Cold start
   cannot carry a managed restart operation identity.
   The expected release is persisted before launch; exact operation/release/PID/
   instance evidence fences readiness. The old owner recovers only after confirmed
