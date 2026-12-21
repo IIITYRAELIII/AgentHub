@@ -1263,6 +1263,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     } else {
       assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
     }
+    if (manualSteer) executable = await installHeldShellOpenCode(root, executable);
     const dataDir = path.join(root, "data");
     const configFile = path.join(root, "config.json");
     const portProbe = createTcpServer();
@@ -1486,6 +1487,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       USERPROFILE: path.join(root, "profile"),
       APPDATA: path.join(root, "profile", "roaming"), LOCALAPPDATA: path.join(root, "profile", "local"),
     });
+    if (manualSteer) env.AGENT_HUB_OPENCODE_API_KEY = initialOpenAIKey;
     const cache = path.join(dataDir, "opencode", "cache");
     const catalogFile = path.join(cache, "opencode", `models-${createHash("sha1").update(modelsURL).digest("hex")}.json`);
     const refreshVendorCache = async () => {
@@ -1574,7 +1576,6 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     };
     await openHubPage();
     if (manualSteer) {
-      await control("opencode-credentials", { operation: "save", provider: "openai", key: initialOpenAIKey });
       const { createdWorkspace } = await control("create-workspace", {
         name: "OpenCode manual steer", settings: { workingDirectory: projectRoot },
       });
@@ -2666,9 +2667,28 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
 }
 
 const manualSteerTest = "OpenCode manual steer returns before a held native shell applies it";
+const heldShellExecutable = process.env.AGENT_HUB_TEST_OPENCODE_263_EXECUTABLE;
 test(manualSteerTest, {
-  skip: !v2Executable || process.platform !== "win32", timeout: 120_000,
-}, t => openCodeBrowserFixture(v2Executable, true, t));
+  skip: !heldShellExecutable || process.platform !== "win32", timeout: 120_000,
+}, t => openCodeBrowserFixture(heldShellExecutable, true, t));
+
+async function installHeldShellOpenCode(root, executable) {
+  const relative = "toolchains/opencode/2.6.3/opencode.exe";
+  const binary = path.join(root, relative);
+  const profile = "v2-update-held-shell";
+  const profileDirectory = path.join(root, "data", "opencode");
+  const { copyFile } = await import("node:fs/promises");
+  const { createReadStream } = await import("node:fs");
+  await mkdir(path.dirname(binary), { recursive: true });
+  await mkdir(path.join(profileDirectory, profile), { recursive: true });
+  await copyFile(executable, binary);
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(binary)) hash.update(chunk);
+  await writeFile(path.join(profileDirectory, "managed-release.json"), JSON.stringify({
+    profile, version: "2.6.3", executableSha256: hash.digest("hex"),
+  }));
+  return relative;
+}
 
 for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {
   test(`native Hub catalog and durable tools work from two managed OpenCode ${generation} Streams in the same directory`, {

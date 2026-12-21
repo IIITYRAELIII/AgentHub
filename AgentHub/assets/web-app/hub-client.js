@@ -1679,7 +1679,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       if (projection.providerAccepted && String(receipt.turnId ?? "").trim()
         && (optimisticDeferredClientUserMessageIds.has(clientUserMessageId)
           || deferredClientUserMessageIds.has(clientUserMessageId))) {
-        onAcceptedQueue?.(stableTaskId, clientUserMessageId, receipt.id);
+        onAcceptedQueue?.(stableTaskId, clientUserMessageId, receipt.id, receipt);
       }
       retireAcceptedOutgoingQueue({ clientUserMessageId, provider, threadId, streamId,
         providerAccepted: projection.providerAccepted, turnId: receipt.turnId });
@@ -1742,7 +1742,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       threadId,
       streamId,
       turnId: String(receipt.turnId ?? ""),
-      itemId: receipt.steered === true ? clientUserMessageId : receipt.id ?? clientUserMessageId,
+      itemId: receipt.steered === true ? receipt.nativeMessageId ?? clientUserMessageId : receipt.id ?? clientUserMessageId,
       submissionId: String(receipt.submissionId ?? clientUserMessageId),
       operationKind: "user-turn",
       projectionAuthority: "canonical",
@@ -3856,8 +3856,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts
       || snapshot.tasks !== previousSnapshot?.tasks
       || optimisticDeferredClientUserMessageIds.size) {
-      applyMessageReceipts(snapshot, (taskId, clientId, intakeId) => {
-        acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now() });
+      applyMessageReceipts(snapshot, (taskId, clientId, intakeId, receipt) => {
+        acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now(),
+          turnId: receipt.turnId, nativeMessageId: receipt.nativeMessageId });
       });
     }
     const acceptedRunReceipts = authoritativeRunMessageReceipts(snapshot.tasks);
@@ -4026,7 +4027,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       agentHub.setApprovals(stableTaskId, projectedTaskApprovals(snapshot, task, stableTaskId === serverSelectedId));
     }
   });
-  for (const { taskId, clientId, intakeId, started } of acceptedQueuePaints) {
+  for (const { taskId, clientId, intakeId, started, turnId, nativeMessageId } of acceptedQueuePaints) {
     const showingQueue = () => selectedTaskId === taskId && document.documentElement.dataset.view === "chat";
     if (!showingQueue()) continue;
     commandTrace.afterPaint("ui-render", "message-receipt-queue-paint", started, clientId,
@@ -4035,6 +4036,14 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
           .some(row => row.dataset.queueId === `local:${clientId}` || row.dataset.queueId === intakeId);
         return { outcome: retained ? "failed" : "succeeded", metadata: { retained } };
       }, showingQueue);
+    if (nativeMessageId) {
+      commandTrace.afterPaint("ui-render", "opencode-steer-message-paint", started, clientId,
+        { clientAssetRevision, documentInstanceId, turnId, nativeMessageId }, () => {
+          const rendered = Array.from(document.querySelectorAll('[data-chat-log] [data-role="user"][data-item-id]'))
+            .some(row => row.dataset.turnId === turnId && row.dataset.itemId === nativeMessageId && row.getClientRects().length);
+          return { outcome: rendered ? "succeeded" : "deferred", metadata: { rendered } };
+        }, showingQueue);
+    }
   }
   traceSnapshotGate(snapshot, {
     decision: "applied", id: effectiveSelectedId, before: priorSnapshotForTrace,
