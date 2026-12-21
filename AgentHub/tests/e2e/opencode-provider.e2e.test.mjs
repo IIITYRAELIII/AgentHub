@@ -1790,7 +1790,9 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       releaseManualAnswer.resolve();
       const terminal = await waitFor(async () => {
         const history = await control("task-history", { ...ref, limit: 8 });
-        return history.items.find(turn => turn.id === active.turnId && turn.answer === manualAnswer);
+        // The final answer can be visible before the history page has its users.
+        return history.items.find(turn => turn.id === active.turnId && turn.answer === manualAnswer
+          && turn.messages.some(message => message.role === "user"));
       }, "held original turn completed with its clarification", 20_000);
       const historyAt = Date.now();
       const users = terminal.messages.filter(message => message.role === "user");
