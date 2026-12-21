@@ -689,7 +689,7 @@ export async function createProviderApplicationComposition({
       metadata: { provider: "opencode", section, ...(requestTraceId ? { requestTraceId } : {}) },
     }, operation) ?? operation(),
     warn: message => console.warn(message),
-    complete: async (run, { status, answer, responseItemId }) => {
+    complete: async (run, { status, answer, responseItemId, terminalFailureCode }) => {
       let checkpoint = openCodeTerminalProgress.get(run);
       if (!checkpoint) {
         if (runtimeData.taskRuns.forTask(run) !== run || !taskRunIsActive(run)) return;
@@ -706,7 +706,7 @@ export async function createProviderApplicationComposition({
           completedAt: checkpoint.completedAt, operationKind: "user-turn", model: run.modelId,
           prompt: run.promptPreview, rawPrompt: run.rawPrompt, clientUserMessageId: run.clientUserMessageId,
           userMessages: run.userMessages, messageOrigin: run.messageOrigin, finalAnswer: answer,
-          responseAnnotationReferences: run.responseAnnotationReferences,
+          responseAnnotationReferences: run.responseAnnotationReferences, terminalFailureCode,
         }, { run });
         run.providerTerminalStatus = status;
         run.terminalRevision = checkpoint.committed.terminal?.terminalRevision;

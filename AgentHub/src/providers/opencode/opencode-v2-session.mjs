@@ -145,12 +145,25 @@ export function openCodeV2Response(result, { status, exchange } = {}) {
   };
 }
 
+function spendLimitFailureCode(terminal) {
+  const body = terminal.error?.response?.body;
+  if (typeof body !== "string") return undefined;
+  try {
+    const code = JSON.parse(body)?.error?.code;
+    if (code === "api_key_spend_limit_exceeded") return code;
+  } catch {
+    // Unknown or malformed provider bodies do not supply a public reason.
+  }
+}
+
 export function openCodeV2Final(result, exchange) {
   if (!result?.terminal) return null;
   const status = { succeeded: "completed", failed: "failed", interrupted: "aborted" }[result.terminal.outcome];
   if (!status) return null;
+  const terminalFailureCode = status === "failed" ? spendLimitFailureCode(result.terminal) : undefined;
   return {
     status,
+    ...(terminalFailureCode ? { terminalFailureCode } : {}),
     ...(Number.isSafeInteger(result.terminal.time?.created) && result.terminal.time.created > 0
       ? { nativeCompletedAtMs: result.terminal.time.created } : {}),
     ...openCodeV2Response(result, { status, exchange }),

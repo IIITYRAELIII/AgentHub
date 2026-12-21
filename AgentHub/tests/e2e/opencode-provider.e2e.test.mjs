@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { createReadStream } from "node:fs";
 import { createServer as createTcpServer } from "node:net";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rename, rmdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1012,7 +1013,14 @@ test("OpenCode retains queued input and history after ordinary Close and restart
   skip: !v2Executable || process.platform !== "win32", timeout: 180_000,
 }, (t) => openCodeBrowserFixture(v2Executable, true, t, { closeWorktree: true }));
 
-async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, closeWorktree = false } = {}) {
+const spendLimitExecutable = process.env.AGENT_HUB_TEST_OPENCODE_263_EXECUTABLE;
+test("OpenCode 2.6.3 shows the exact turn's spend limit failure before and after restart", {
+  skip: !spendLimitExecutable || process.platform !== "win32", timeout: 90_000,
+}, t => openCodeBrowserFixture(spendLimitExecutable, true, t, { terminalFailure: true }));
+
+async function openCodeBrowserFixture(executable, v2, t, {
+  catalogOnly = false, closeWorktree = false, terminalFailure = false,
+} = {}) {
   const app = path.resolve(import.meta.dirname, "../..");
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
@@ -1080,6 +1088,10 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
   const releaseTerminalModel = Promise.withResolvers();
   const terminalPrompt = "OpenCode isolated terminal delivery check";
   const terminalAnswer = "Canonical final from OpenCode.\nSecond complete paragraph.";
+  const spendLimitCode = "api_key_spend_limit_exceeded";
+  const otherFailureCode = "fixture_unknown_failure";
+  const rawErrorMarkers = ["fixture-project-id", "fixture-organization-id", "https://example.invalid/fixture-billing",
+    "sk-fixture-unpublished-key"];
   const modelRequestedAt = new Map();
   const managedToolOutputs = new Map();
   const upstream = createServer((req, res) => {
@@ -1149,6 +1161,16 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.equal(input.model, OPEN_CODE_MODEL);
       assert.equal(req.headers.authorization, `Bearer ${expectedOpenAIKey}`);
       assert.ok(!(input.tools ?? []).some(tool => ["apply_patch", "bash"].includes(tool.name)));
+      if (terminalFailure) {
+        const current = JSON.stringify(input.input.findLast(item => item.role === "user"));
+        const code = current.includes("fixture-spend-limit") ? spendLimitCode : otherFailureCode;
+        const { event } = startResponse(res, ++requests);
+        event("error", { error: { code, type: "invalid_request_error",
+          message: `Synthetic upstream request refused: ${rawErrorMarkers.join(" ")}`, param: null },
+        response_id: `resp_${requests}`, sequence_number: 2 });
+        res.end();
+        return;
+      }
       const summaryInput = JSON.stringify(input.input);
       if (v2 && summaryInput.includes("## Objective") && summaryInput.includes("## Requirements")) {
         summaryRequests += 1;
@@ -1265,6 +1287,20 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
     }
     const dataDir = path.join(root, "data");
+    const failureProfile = "v2-update-fixture";
+    const failureBinary = "toolchains/opencode/2.6.3/opencode.exe";
+    if (terminalFailure) {
+      const binary = path.join(root, failureBinary);
+      const profileDirectory = path.join(dataDir, "opencode");
+      await mkdir(path.dirname(binary), { recursive: true });
+      await mkdir(path.join(profileDirectory, failureProfile), { recursive: true });
+      await copyFile(executable, binary);
+      const digest = createHash("sha256");
+      for await (const chunk of createReadStream(binary)) digest.update(chunk);
+      await writeFile(path.join(profileDirectory, "managed-release.json"), JSON.stringify({
+        profile: failureProfile, version: "2.6.3", executableSha256: digest.digest("hex"),
+      }));
+    }
     const configFile = path.join(root, "config.json");
     const portProbe = createTcpServer();
     portProbe.listen(0, "127.0.0.1");
@@ -1278,7 +1314,8 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       allowedUserIds: [USER_ID], allowedChatIds: [CHAT_ID],
       miniApp: { host: "127.0.0.1", port: webPort, quickTunnel: { enabled: false }, worker: { enabled: false } },
       provider: "codex", projectRoot, dataDir,
-      openCode: { enabled: true, executable, workingDirectory: path.join(root, "legacy-pilot") },
+      openCode: { enabled: true, executable: terminalFailure ? failureBinary : executable,
+        workingDirectory: path.join(root, "legacy-pilot") },
       codexExecutable: process.execPath,
       codexExecutableArgs: [path.join(app, "e2e/fake-codex-app-server.mjs"), "--state", path.join(root, "fake-codex.json")],
       codexExecutableAutoUpdate: false, createInitialThreadOnStartup: false,
@@ -1472,6 +1509,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     Object.assign(env, {
       AGENT_HUB_CONFIG: configFile, AGENT_HUB_RUNTIME_ROOT: root, AGENT_HUB_ISOLATED_ACCEPTANCE: "1",
       AGENT_HUB_RELEASE_ID: "opencode-desktop-fixture",
+      ...(terminalFailure ? { AGENT_HUB_OPENCODE_API_KEY: initialOpenAIKey } : {}),
       USERPROFILE: path.join(root, "profile"),
       APPDATA: path.join(root, "profile", "roaming"), LOCALAPPDATA: path.join(root, "profile", "local"),
     });
@@ -1563,56 +1601,58 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     };
     await openHubPage();
     assert.match(await page.title(), /Agent Hub/u);
-    const accountRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
-      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
-      && request.postDataJSON()?.params?.view === "saved");
-    await openAccounts();
-    await accountSummary.getByText("Ключи пока не добавлены").waitFor();
-    assert.equal(await account.locator("input").count(), 0);
-    const catalogRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
-      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
-      && request.postDataJSON()?.params?.view === "catalog");
-    await openProviderDialog();
-    const [savedTraceId, catalogTraceId] = (await Promise.all([accountRead, catalogRead]))
-      .map(request => request.postDataJSON().params.clientTraceId);
-    const accountTrace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
-    try {
-      const readSpans = accountTrace.prepare("SELECT stage, outcome, monotonic_duration_ms AS ms, metadata_json AS metadata"
-        + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence");
-      const measured = await waitFor(() => {
-        const saved = readSpans.all(savedTraceId).filter(span => span.outcome === "succeeded");
-        const catalog = readSpans.all(catalogTraceId).filter(span => span.outcome === "succeeded");
-        const joined = catalog.find(span => span.stage === "opencode-account-catalog-join");
-        const native = joined
-          ? readSpans.all(JSON.parse(joined.metadata).requestTraceId).filter(span => span.outcome === "succeeded")
-          : catalog;
-        const savedStages = new Set(saved.map(span => span.stage));
-        const catalogStages = new Set(catalog.map(span => span.stage));
-        return ["opencode-account-vault", "opencode-account-budget", "response-send"]
-          .every(stage => savedStages.has(stage))
-          && ["opencode-account-connect", "opencode-catalog-attempt"].every(stage => native.some(span => span.stage === stage))
-          && catalogStages.has("response-send")
-          && catalog.some(span => span.stage === "ui-render"
-            && JSON.parse(span.metadata).action === "opencode-account-catalog-paint")
-          && { saved, catalog };
-      }, "saved account and native catalog traces through first paint", 12_000);
-      t.diagnostic(JSON.stringify({ savedTraceId, catalogTraceId, stages: Object.fromEntries(
-        Object.entries(measured).map(([key, spans]) => [key, spans.map(({ stage, ms, metadata }) =>
-          [stage, ms, JSON.parse(metadata).action])]),
-      ) }));
-    } finally { accountTrace.close(); }
-    if (!v2) {
-      assert.equal(await keyInput.isVisible(), false);
-      await providerSearch.fill("FIXTURE-VENDOR-80");
-      await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 80", exact: true }).waitFor();
-      assert.equal(await providerResults.getByRole("button").count(), 1);
-      await providerSearch.fill("synthetic catalog provider 81");
-      await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 81", exact: true }).waitFor();
-      await providerSearch.fill("no-such-provider-fixture");
-      await providerResults.getByText("Провайдеры не найдены").waitFor();
+    if (!terminalFailure) {
+      const accountRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+        && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+        && request.postDataJSON()?.params?.view === "saved");
+      await openAccounts();
+      await accountSummary.getByText("Ключи пока не добавлены").waitFor();
+      assert.equal(await account.locator("input").count(), 0);
+      const catalogRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+        && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+        && request.postDataJSON()?.params?.view === "catalog");
+      await openProviderDialog();
+      const [savedTraceId, catalogTraceId] = (await Promise.all([accountRead, catalogRead]))
+        .map(request => request.postDataJSON().params.clientTraceId);
+      const accountTrace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+      try {
+        const readSpans = accountTrace.prepare("SELECT stage, outcome, monotonic_duration_ms AS ms, metadata_json AS metadata"
+          + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence");
+        const measured = await waitFor(() => {
+          const saved = readSpans.all(savedTraceId).filter(span => span.outcome === "succeeded");
+          const catalog = readSpans.all(catalogTraceId).filter(span => span.outcome === "succeeded");
+          const joined = catalog.find(span => span.stage === "opencode-account-catalog-join");
+          const native = joined
+            ? readSpans.all(JSON.parse(joined.metadata).requestTraceId).filter(span => span.outcome === "succeeded")
+            : catalog;
+          const savedStages = new Set(saved.map(span => span.stage));
+          const catalogStages = new Set(catalog.map(span => span.stage));
+          return ["opencode-account-vault", "opencode-account-budget", "response-send"]
+            .every(stage => savedStages.has(stage))
+            && ["opencode-account-connect", "opencode-catalog-attempt"].every(stage => native.some(span => span.stage === stage))
+            && catalogStages.has("response-send")
+            && catalog.some(span => span.stage === "ui-render"
+              && JSON.parse(span.metadata).action === "opencode-account-catalog-paint")
+            && { saved, catalog };
+        }, "saved account and native catalog traces through first paint", 12_000);
+        t.diagnostic(JSON.stringify({ savedTraceId, catalogTraceId, stages: Object.fromEntries(
+          Object.entries(measured).map(([key, spans]) => [key, spans.map(({ stage, ms, metadata }) =>
+            [stage, ms, JSON.parse(metadata).action])]),
+        ) }));
+      } finally { accountTrace.close(); }
+      if (!v2) {
+        assert.equal(await keyInput.isVisible(), false);
+        await providerSearch.fill("FIXTURE-VENDOR-80");
+        await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 80", exact: true }).waitFor();
+        assert.equal(await providerResults.getByRole("button").count(), 1);
+        await providerSearch.fill("synthetic catalog provider 81");
+        await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 81", exact: true }).waitFor();
+        await providerSearch.fill("no-such-provider-fixture");
+        await providerResults.getByText("Провайдеры не найдены").waitFor();
+      }
+      await saveKey("OpenAI", initialOpenAIKey);
+      await closeProviderDialog();
     }
-    await saveKey("OpenAI", initialOpenAIKey);
-    await closeProviderDialog();
     const { createdWorkspace } = await control("create-workspace", {
       name: "OpenCode folder inheritance", settings: { workingDirectory: projectRoot },
     });
@@ -1626,6 +1666,69 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     assert.equal(provider, "opencode");
     assert.ok(streamId && threadId);
     const ref = { provider, streamId, threadId };
+    if (terminalFailure) {
+      const selectChat = async () => {
+        await page.locator('[data-view-button="chat"]').click();
+        await page.locator(`[data-stream-tab-id="${streamId}"]:visible`).click();
+      };
+      const history = () => control("task-history", { ...ref, limit: 10 });
+      const sendAndReadFailure = async (clientUserMessageId, upstreamCode, publicCode) => {
+        await control("send-message", { ...ref, clientUserMessageId, text: clientUserMessageId });
+        const item = await waitFor(async () => (await history()).items.find(turn => turn.status === "failed"
+          && turn.messages.some(message => message.clientUserMessageId === clientUserMessageId)),
+        `saved failed terminal for ${clientUserMessageId}`);
+        const native = new DatabaseSync(path.join(dataDir, "opencode", failureProfile, "data/opencode/opencode.db"),
+          { readOnly: true });
+        try {
+          const idle = native.prepare(`SELECT terminal.data FROM session_message root
+            JOIN session_message terminal ON terminal.session_id = root.session_id AND terminal.seq > root.seq
+            WHERE root.session_id = ? AND root.id = ? AND root.type = 'user' AND terminal.type = 'idle'
+            ORDER BY terminal.seq LIMIT 1`).get(threadId, item.id);
+          const errorBody = JSON.parse(idle.data).error.response.body;
+          assert.equal(JSON.parse(errorBody).error.code, upstreamCode);
+        } finally { native.close(); }
+        const runtime = new DatabaseSync(path.join(dataDir, "runtime.sqlite"), { readOnly: true });
+        try {
+          const stored = runtime.prepare(`SELECT payload_json FROM provider_turn_terminals
+            WHERE provider = 'opencode' AND thread_id = ? AND turn_id = ?`).get(threadId, item.id);
+          assert.equal(JSON.parse(stored.payload_json).completion.terminalFailureCode, publicCode);
+          for (const marker of [...rawErrorMarkers, otherFailureCode]) assert.ok(!stored.payload_json.includes(marker));
+        } finally { runtime.close(); }
+        assert.equal(item.terminalFailureCode, publicCode);
+        return item;
+      };
+      const reason = (id) => page.locator(`[data-chat-pane] [data-turn-id="${id}"] .msg-turn-failure-reason`);
+      const assertReasons = async (spendTurn, neighborTurn) => {
+        const first = reason(spendTurn.id);
+        await first.waitFor({ state: "visible" });
+        assert.match(await first.innerText(), /Достигнут лимит расходов API-ключа/u);
+        assert.match(await first.innerText(), /\bapi_key_spend_limit_exceeded\b/u);
+        if (neighborTurn) {
+          const second = reason(neighborTurn.id);
+          await second.waitFor({ state: "visible" });
+          assert.equal(await second.innerText(), "Провайдер завершил ход с ошибкой без подробностей.");
+        }
+        const projected = JSON.stringify(await history()) + await page.locator("[data-chat-pane]").innerText();
+        for (const marker of [...rawErrorMarkers, otherFailureCode]) assert.ok(!projected.includes(marker));
+      };
+
+      await selectChat();
+      const spendTurn = await sendAndReadFailure("fixture-spend-limit", spendLimitCode, spendLimitCode);
+      await assertReasons(spendTurn);
+      const neighborTurn = await sendAndReadFailure("fixture-neighbor-error", otherFailureCode);
+      assert.notEqual(neighborTurn.id, spendTurn.id);
+      await assertReasons(spendTurn, neighborTurn);
+      await page.goto("about:blank");
+      await stopHub();
+      startHub();
+      await waitReady();
+      await openHubPage();
+      await selectChat();
+      await assertReasons(spendTurn, neighborTurn);
+      assert.equal(requests, 2, "reload did not resubmit either failed turn");
+      assert.deepEqual(errors, []);
+      return;
+    }
     if (closeWorktree) {
       const settledOperation = async ({ taskOperation }) => waitFor(async () => {
         const { operation } = await control("board-task-read", {

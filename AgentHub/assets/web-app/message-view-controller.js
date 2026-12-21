@@ -796,9 +796,16 @@
       reason.className = "msg-turn-failure-reason";
       head.append(reason);
     }
-    reason.textContent = message.terminalFailureCode === "cyber_policy"
-      ? "Codex отклонил запрос по правилам кибербезопасности."
-      : "Провайдер завершил ход с ошибкой без подробностей.";
+    switch (message.terminalFailureCode) {
+      case "cyber_policy":
+        reason.textContent = "Codex отклонил запрос по правилам кибербезопасности.";
+        break;
+      case "api_key_spend_limit_exceeded":
+        reason.textContent = "Достигнут лимит расходов API-ключа (api_key_spend_limit_exceeded)";
+        break;
+      default:
+        reason.textContent = "Провайдер завершил ход с ошибкой без подробностей.";
+    }
   }
 
   function sameRenderedMessage(left, right) {
