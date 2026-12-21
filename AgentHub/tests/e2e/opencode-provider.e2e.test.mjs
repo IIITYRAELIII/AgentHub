@@ -1170,12 +1170,19 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         assert.ok(user.includes(manualRoot));
         const shellOutput = input.input.findLast(item => item.type === "function_call_output");
         if (!shellOutput) {
+          const shell = input.tools.find(tool => ["shell", "bash"].includes(tool.name));
+          assert.ok(shell, `OpenCode native shell tool is absent: ${input.tools.map(tool => tool.name).join(", ")}`);
           const code = "const fs=require('node:fs');fs.writeFileSync('shell-started',String(Date.now()));"
             + "const tick=setInterval(()=>{if(fs.existsSync('shell-release')){clearInterval(tick);"
             + "fs.writeFileSync('shell-finished',String(Date.now()));console.log('shell finished');}},25);";
-          return toolResponse(res, id, "shell", { command: `node -e "${code}"`, workdir: projectRoot }, "Holding native shell");
+          return toolResponse(res, id, shell.name, {
+            command: `node -e "${code}"`, workdir: projectRoot,
+            description: "Hold the fixture shell until its release file appears",
+          }, "Holding native shell");
         }
-        assert.match(JSON.stringify(shellOutput), /shell finished/u, "native shell must execute the fixture command");
+        const output = JSON.stringify(shellOutput);
+        if (!output.includes("shell finished")) t.diagnostic(output.slice(0, 800));
+        assert.match(output, /shell finished/u, "native shell must execute the fixture command");
         manualModelAt = Date.now();
         assert.ok(user.includes(manualText), "the next native step received the clarification");
         assert.ok(user.includes("fixture attachment body"));
@@ -1287,6 +1294,11 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       codexRolloutContext: { enabled: false }, codexRateLimitPolling: false, claudeRateLimitPolling: false,
       diagnostics: { sentry: { enabled: false, dsn: "" } },
     }));
+    if (manualSteer) {
+      const config = JSON.parse(await readFile(configFile, "utf8"));
+      config.openCode.allowTools = true;
+      await writeFile(configFile, JSON.stringify(config));
+    }
     const steerProof = path.join(root, "steer-inbox-proof");
     const manualSteerProof = path.join(root, "manual-steer-proof.jsonl");
     const idleProof = path.join(root, "queue-idle-proof.json");
