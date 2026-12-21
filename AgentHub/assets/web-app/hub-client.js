@@ -185,6 +185,7 @@ const BOARD_MOVE_401_TRACE_MAX_BYTES = 16 * 1024;
 const LONG_CONTROL_ACTIONS = new Set([
   "rotate-stream", "submit-bug-report", "browse-directory", "refresh-model-catalog",
   "voice-dictation-finish", "voice-dictation-window", "voice-dictation-package",
+  "connect-github-account", "github-browser-session",
 ]);
 const VSCODE_MESSAGE_CONTROL_TIMEOUT_MS = LONG_CONTROL_TIMEOUT_MS;
 const VSCODE_MESSAGE_RETRY_DELAYS_MS = Object.freeze([150, 600]);
@@ -8670,7 +8671,7 @@ function pollGitHubLogin(epoch, waitMs) {
       if (epoch !== githubLoginEpoch) return;
       if (result.login?.status === "pending") return pollGitHubLogin(epoch, result.login.waitMs);
       clearGitHubLogin();
-      agentHub.setGitHubAccount(result.githubAccount, result.login?.message ?? "");
+      agentHub.setGitHubAccount(result.githubAccount, result.login?.message ?? "", result.browserSession);
     } catch (error) {
       if (epoch !== githubLoginEpoch) return;
       clearGitHubLogin();
@@ -8681,10 +8682,6 @@ function pollGitHubLogin(epoch, waitMs) {
 agentHub.on("server:github-connect", () => runAction(async () => {
   clearGitHubLogin();
   const epoch = githubLoginEpoch;
-  // Reserve a tab during the click so delayed start cannot trip popup blocking.
-  const tab = !vscode ? window.open("about:blank", "_blank") : null;
-  if (tab) tab.opener = null;
-  let opened = false;
   try {
     const result = await control("connect-github-account", {});
     if (epoch !== githubLoginEpoch) return;
@@ -8696,13 +8693,21 @@ agentHub.on("server:github-connect", () => runAction(async () => {
     githubLogin = result.login;
     agentHub.setGitHubLogin(githubLogin);
     pollGitHubLogin(epoch, result.login.waitMs);
-    if (tab && !tab.closed) { tab.location.replace(url.href); opened = true; }
-    if (vscode) await openExternalHttpsPage(url.href).catch(() => {
+    if (vscode && !result.login.managed) await openExternalHttpsPage(url.href).catch(() => {
       if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
     });
   } catch (error) {
     if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message);
-  } finally { if (tab && !opened) tab.close(); }
+  }
+}));
+agentHub.on("server:github-browser-session", ({ open }) => runAction(async () => {
+  const epoch = githubLoginEpoch;
+  try {
+    const result = await control("github-browser-session", { open });
+    if (epoch === githubLoginEpoch) agentHub.setGitHubBrowserSession(result);
+  } catch (error) {
+    if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message);
+  }
 }));
 agentHub.on("server:github-cancel", () => runAction(async () => {
   const previous = githubLogin;

@@ -318,6 +318,88 @@ test("joining the ready mode renews time for a first tab", async t => {
   assert.match(resultText(first), /\(current\) about:blank/u);
 });
 
+test("GitHub sign-in is private and its website session persists for two Stream connections", {
+  skip: !useBrowser, timeout: 35_000,
+}, async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-chromium-github-"));
+  let context;
+  let revoked = false;
+  const launches = [];
+  const server = createServer((request, response) => {
+    response.setHeader("Content-Type", "text/html");
+    const login = !revoked && /\bfixture-session=([a-z-]+)\b/u.exec(request.headers.cookie ?? "")?.[1];
+    if (request.url === "/settings/profile" && !login) {
+      response.writeHead(302, { Location: "https://github.com/login" }).end();
+    } else if (request.url === "/session") {
+      response.setHeader("Set-Cookie", "fixture-session=owner; Path=/; HttpOnly; Max-Age=3600");
+      response.end("<h1>Signed in</h1>");
+    } else if (request.url === "/start") {
+      response.end('<a href="/session">Sign in</a><a href="/confirm" target="_blank">Confirm</a>');
+    } else if (request.url === "/settings/profile") {
+      response.end(`<!doctype html><meta name="user-login" content="${login}"><h1>Signed in as ${login}</h1>`);
+    } else response.end("<h1>Fixture</h1>");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const owner = new CodexEmbeddedBrowser({
+    dataDir, idleGraceMs: 100,
+    async launch(directory, signal, options) {
+      launches.push(options.mode);
+      // Real Chromium and cookies, with both logical modes hidden in the test.
+      context = await launchEmbeddedChromium(directory, signal, useBrowser, { ...options, mode: "headless" });
+      await context.route("https://github.com/login", route => route.fulfill({
+        status: 302, headers: { location: origin + "/start" },
+      }));
+      const request = context.request;
+      const get = request.get.bind(request);
+      request.get = (url, opts) => {
+        assert.equal(url, "https://github.com/settings/profile");
+        return get(origin + "/settings/profile", opts);
+      };
+      return context;
+    },
+  });
+  t.after(async () => {
+    await owner.stop();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  assert.deepEqual(await owner.inspectGitHubSession(), { status: "signed-out" });
+  const prompt = await owner.openGitHubSignIn("https://github.com/login");
+  const humanPage = context.pages()[0];
+  const popup = await Promise.all([
+    humanPage.waitForEvent("popup"), humanPage.getByRole("link", { name: "Confirm" }).click(),
+  ]).then(([page]) => page);
+  assert.equal(resultText(await call(owner, alpha, "browser_tabs", { action: "list" })), "No open tabs.");
+  assert.equal((await call(owner, alpha, "browser_tabs", { action: "select", index: 0 })).isError, true);
+  const workingTab = await call(owner, alpha, "browser_tabs", { action: "new", url: origin });
+  assert.equal(workingTab.isError, undefined, resultText(workingTab));
+  assert.equal((await owner.manage(beta, { action: "connect", mode: "headless" })).busy, true);
+  await owner.manage(alpha, { action: "disconnect" });
+  assert.equal(prompt.isOpen(), true);
+  await humanPage.getByRole("link", { name: "Sign in" }).click();
+  await humanPage.getByRole("heading", { name: "Signed in", exact: true }).waitFor();
+  const retired = once(context, "close", { signal: AbortSignal.timeout(8000) });
+  await prompt.close();
+  assert.equal(popup.isClosed(), true);
+  await retired;
+
+  for (const stream of [alpha, beta]) {
+    await owner.manage(stream, { action: "connect", mode: "headless" });
+    await waitReady(owner);
+    assert.deepEqual(await owner.inspectGitHubSession(), { status: "signed-in", login: "owner" });
+    const page = await call(owner, stream, "browser_navigate", { url: origin + "/settings/profile" });
+    assert.equal(page.isError, undefined, resultText(page));
+    assert.match(resultText(await call(owner, stream, "browser_snapshot", {})), /Signed in as owner/u);
+    const closed = once(context, "close", { signal: AbortSignal.timeout(8000) });
+    await owner.manage(stream, { action: "disconnect" });
+    await closed;
+  }
+  revoked = true;
+  assert.deepEqual(await owner.inspectGitHubSession(), { status: "signed-out" });
+  assert.deepEqual(launches, ["headless", "headed", "headless", "headless", "headless"]);
+});
+
 test("switches the shared profile only after its current working tabs close", {
   skip: useBrowser ? false : "set AGENT_HUB_TEST_CHROMIUM_CACHE to an isolated cache with the pinned Chromium",
   timeout: 65_000,

@@ -6,7 +6,7 @@
     if (className) node.className = className;
     return node;
   };
-  function render(root, accountState = {}, emit) {
+  function render(root, accountState = {}, emit, browserSession) {
     if (!root) return;
     let view = states.get(root);
     if (!view) {
@@ -16,7 +16,7 @@
       const question = element("summary", "?", "workspace-task-workflow-help");
       question.setAttribute("aria-label", "О подключении GitHub");
       question.setAttribute("aria-describedby", "github-account-help");
-      const note = element("div", "Общий Git-профиль Hub и агентов. Подтверди вход в браузере.", "workspace-task-workflow-tooltip");
+      const note = element("div", "Git и GitHub API используют подключённый аккаунт. Веб-сессия агентов хранится в Chromium на компьютере с Hub.", "workspace-task-workflow-tooltip");
       note.id = "github-account-help";
       note.setAttribute("role", "tooltip");
       help.append(question, note);
@@ -42,10 +42,26 @@
       error.setAttribute("role", "status");
       const actions = element("div", "", "server-account-actions");
       actions.append(connect, disconnect);
-      root.append(heading, status, identity, actions, login, error);
+      const browserStatus = element("small");
+      browserStatus.setAttribute("role", "status");
+      const browserActions = element("div", "", "server-account-actions");
+      const browserCheck = element("button", "Проверить сессию Chromium", "chip-button ghost");
+      const browserOpen = element("button", "Войти в Chromium", "chip-button");
+      browserCheck.type = browserOpen.type = "button";
+      browserActions.append(browserOpen, browserCheck);
+      root.append(heading, status, identity, actions, login, browserStatus, browserActions, error);
       view = { status, identity, connect, disconnect, error, login, link,
-        busy: false, waiting: false };
+        browserStatus, browserActions, browserCheck, browserOpen, busy: false, waiting: false, checking: false };
       states.set(root, view);
+      view.checkBrowser = (open = false) => {
+        if (view.busy || view.waiting || !view.accountKey) return;
+        view.busy = view.checking = true;
+        connect.disabled = disconnect.disabled = browserCheck.disabled = browserOpen.disabled = true;
+        browserStatus.textContent = "Проверяем сессию Chromium…";
+        emit("server:github-browser-session", { open });
+      };
+      browserCheck.addEventListener("click", () => view.checkBrowser());
+      browserOpen.addEventListener("click", () => view.checkBrowser(true));
       connect.addEventListener("click", () => {
         if (view.busy || connect.disabled) return;
         view.busy = true;
@@ -62,6 +78,10 @@
       });
     }
     const account = accountState.account;
+    const accountKey = account ? `${account.id}:${account.login}` : null;
+    if (view.accountKey !== accountKey) view.browserSession = null;
+    view.accountKey = accountKey;
+    if (browserSession) view.browserSession = browserSession;
     const available = Boolean(accountState.status && accountState.status !== "unavailable");
     view.status.textContent = ({ connected: "Подключён", disconnected: "Не подключён",
       recovering: "Доступ временно потерян — восстанавливаем вход",
@@ -71,6 +91,19 @@
     view.connect.hidden = view.waiting;
     view.connect.disabled = view.busy || !available;
     view.disconnect.disabled = view.busy || !available;
+    const web = view.browserSession;
+    view.browserActions.hidden = view.browserStatus.hidden = !account || view.waiting;
+    view.browserCheck.disabled = view.browserOpen.disabled = view.busy || !available;
+    view.browserOpen.hidden = !["signed-out", "mismatch"].includes(web?.status);
+    view.browserOpen.textContent = web?.status === "mismatch" ? "Сменить аккаунт в Chromium" : "Войти в Chromium";
+    view.browserStatus.textContent = view.checking ? "Проверяем сессию Chromium…" : web?.open
+      ? `В окне Chromium на компьютере с Hub выбери ${account?.login}. Затем проверь сессию.`
+      : ({
+          matched: `Сессия Chromium подтверждена для ${account?.login}`,
+          "signed-out": "В Chromium требуется вход в GitHub",
+          mismatch: `В Chromium открыт аккаунт ${web?.login}. Выбери ${account?.login}.`,
+          unavailable: "Не удалось проверить сессию Chromium",
+        })[web?.status] ?? "Сессия Chromium ещё не проверена";
   }
   function setLogin(root, login) {
     const view = states.get(root);
@@ -79,14 +112,18 @@
     view.login.hidden = !login;
     if (login?.authorizationUrl) view.link.href = login.authorizationUrl;
     else view.link.removeAttribute("href");
+    view.link.textContent = login?.managed ? "Открыть GitHub в этом браузере" : "Открыть GitHub";
     view.connect.hidden = view.waiting;
-    if (login) view.error.textContent = "Ожидание подтверждения на GitHub…";
+    view.browserActions.hidden = view.browserStatus.hidden = !view.accountKey || view.waiting;
+    if (login) view.error.textContent = login.managed
+      ? "Подтверди вход в окне Chromium на компьютере с Hub."
+      : login.openError || "Ожидание подтверждения на GitHub…";
   }
   function finish(root, message = "") {
     const view = states.get(root);
     if (!view) return;
-    view.busy = false;
+    view.busy = view.checking = false;
     view.error.textContent = message;
   }
-  window.AgentHubGitHubAccountPanel = { render, finish, setLogin };
+  window.AgentHubGitHubAccountPanel = { render, finish, setLogin, check: root => states.get(root)?.checkBrowser() };
 })();

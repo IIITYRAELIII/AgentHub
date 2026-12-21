@@ -58,6 +58,7 @@ const CONTROL_ACTIONS = new Set([
   "connect-github-account",
   "poll-github-account-login",
   "cancel-github-account-login",
+  "github-browser-session",
   "disconnect-github-account",
   "snapshot",
   "task-history",

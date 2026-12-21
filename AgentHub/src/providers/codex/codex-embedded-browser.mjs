@@ -30,6 +30,26 @@ const tabActions = new Set(tabTool.inputSchema.properties.action.enum);
 const noPage = () => new Error("The browser tab has closed. List the Hub tabs again.");
 const unavailable = () => new Error("The Hub browser is not ready");
 const inputError = error => ({ isError: true, content: [{ type: "text", text: error.message }] });
+const githubOrigin = "https://github.com";
+const githubProfileUrl = githubOrigin + "/settings/profile";
+
+async function readGitHubLogin(context) {
+  const response = await context.request.get(githubProfileUrl, {
+    maxRedirects: 0, timeout: 5000, headers: { "Cache-Control": "no-cache" },
+  });
+  try {
+    const location = response.headers().location;
+    if ([301, 302, 303, 307, 308].includes(response.status()) && location) {
+      const target = new URL(location, githubProfileUrl);
+      if (target.origin === githubOrigin && target.pathname === "/login") return { status: "signed-out" };
+    }
+    if (response.ok() && response.headers()["content-type"]?.startsWith("text/html")) {
+      const login = /<meta\s+name="user-login"\s+content="([a-z0-9-]{1,39})"\s*\/?>/iu.exec(await response.text())?.[1];
+      if (login) return { status: "signed-in", login };
+    }
+    return { status: "unavailable" };
+  } finally { await response.dispose(); }
+}
 
 function assertCaller(context) {
   if (!AGENT_PROVIDER_IDS.includes(context?.provider) || !context.workspaceId || !context.streamId) {
@@ -124,6 +144,7 @@ export class CodexEmbeddedBrowser {
   #accepting = true;
   #appPage;
   #reopening;
+  #githubPrompt;
 
   constructor({ dataDir, launch = (directory, signal, options) => launchEmbeddedChromium(directory, signal, undefined, options),
     idleGraceMs = 15_000, app = null }) {
@@ -208,7 +229,7 @@ export class CodexEmbeddedBrowser {
       error: "The active Chromium mode can change after its working tabs and commands finish." };
   }
 
-  #start(id, mode) {
+  #start(id, mode, owner = null) {
     if (!this.#accepting) throw new Error("The Hub browser is stopping");
     const requested = mode ?? this.#startingMode ?? (this.#closing ? "headless" : this.#mode ?? "headless");
     if (this.#starting) return requested === this.#startingMode ? this.#status() : this.#modeBusy(requested);
@@ -235,7 +256,7 @@ export class CodexEmbeddedBrowser {
       await Promise.allSettled(previousWork);
       if (retirement) await this.#closeClients();
       controller.signal.throwIfAborted();
-      const stream = requested === "headed" && !this.app ? await this.#stream(id) : null;
+      const visibleOwner = requested === "headed" && !this.app ? owner ?? await this.#stream(id) : null;
       controller.signal.throwIfAborted();
       const context = await this.launch(this.directory, controller.signal, { mode: requested, ...(this.app && { app: true }) });
       this.#profileOwner = context;
@@ -244,7 +265,7 @@ export class CodexEmbeddedBrowser {
         context.setDefaultTimeout(10_000);
         // Keep a blank tab in the visible window. Closing its last startup tab
         // would close the window before the agent can use it.
-        const firstPage = this.app ? context.pages()[0] : stream
+        const firstPage = this.app ? context.pages()[0] : visibleOwner
           ? context.pages().find(page => page.url() === "about:blank" && !page.isClosed()) ?? await context.newPage()
           : null;
         if (this.app) {
@@ -283,8 +304,9 @@ export class CodexEmbeddedBrowser {
         } else if (firstPage) {
           this.#register(context, firstPage);
           const tab = this.#pageTabs.get(firstPage);
-          this.#assignTab(tab, stream);
-          stream.selected = tab.id;
+          this.#assignTab(tab, visibleOwner);
+          if (owner) owner.tab = tab;
+          else visibleOwner.selected = tab.id;
         }
       } catch (error) {
         await this.#retire(context);
@@ -310,6 +332,60 @@ export class CodexEmbeddedBrowser {
       : this.#context ? "ready" : this.#error ? "failed" : "idle";
     return { route: this.app ? "hub" : "embedded", state, mode: this.#startingMode ?? this.#mode ?? null,
       ...(this.#error && { error: this.#error }) };
+  }
+
+  async inspectGitHubSession() {
+    if (this.app || !this.#accepting) return { status: "unavailable" };
+    this.#start(null);
+    try {
+      return await this.#inStream(readGitHubLogin, async () => {
+        await this.#starting;
+        if (!this.#context || this.#closing) return { status: "unavailable" };
+        return readGitHubLogin(this.#context);
+      });
+    } catch { return { status: "unavailable" }; }
+  }
+
+  async openGitHubSignIn(address) {
+    const url = new URL(address);
+    if (this.app || url.origin !== githubOrigin || url.username || url.password
+        || !["/", "/login", "/login/oauth/authorize"].includes(url.pathname)) {
+      throw new Error("Сервис вернул неверный адрес входа GitHub");
+    }
+    if (this.#githubPrompt) throw new Error("GitHub уже открыт в Chromium. Заверши вход или закрой вкладку.");
+    const owner = { private: true };
+    this.#githubPrompt = owner;
+    let closing;
+    const close = () => {
+      owner.retiring = true;
+      closing ??= Promise.allSettled([...this.#tabs.values()]
+        .filter(tab => tab.owner === owner).map(tab => tab.page.close())).then(() => {
+        if (this.#githubPrompt === owner) this.#githubPrompt = null;
+      });
+      return closing;
+    };
+    try {
+      if (this.#start(null, "headed", owner).busy) {
+        throw new Error("Chromium занят вкладками агентов. Повтори вход после завершения их работы.");
+      }
+      await this.#inStream(owner, async () => {
+        await this.#starting;
+        if (!this.#context || this.#closing) {
+          throw new Error("Не удалось открыть Chromium на компьютере с Hub.");
+        }
+        const { page } = owner.tab ?? await this.#open(owner);
+        owner.tab = this.#pageTabs.get(page);
+        page.once("close", () => { void close(); });
+        try {
+          await page.goto(url.href, { waitUntil: "commit", timeout: 10_000 });
+          await page.bringToFront();
+        } catch { throw new Error("Chromium не смог открыть страницу входа GitHub."); }
+      });
+      return { close, isOpen: () => !owner.tab.page.isClosed() };
+    } catch (error) {
+      await close();
+      throw error;
+    }
   }
 
   #register(context, page) {
@@ -472,7 +548,7 @@ export class CodexEmbeddedBrowser {
         if (stream.selected === id) stream.selected = null;
       }
     }
-    stream.listed = [...this.#tabs.keys()];
+    stream.listed = [...this.#tabs.values()].filter(tab => !tab.owner.private).map(tab => tab.id);
     const lines = stream.listed.map((id, i) => `- ${i}: ${id === stream.selected ? "(current) " : ""}${this.#tab(id).page.url()}`);
     return { content: [{ type: "text", text: lines.length ? "### Open tabs\n" + lines.join("\n") : "No open tabs." }] };
   }

@@ -123,6 +123,7 @@ const VOICE_RECORDING_ACTIONS = new Set(["voice-dictation-start", "voice-dictati
 const CONTROL_ACTIONS = new Set([
   ...VOICE_RECORDING_ACTIONS, "voice-dictation-package",
   ...GITHUB_OAUTH_CONTROL_ACTIONS,
+  "github-browser-session",
   "snapshot",
   "task-history",
   "rate-limit-history",
@@ -580,6 +581,9 @@ export function validateControlCommand(payload) {
   if (!CONTROL_ACTIONS.has(action)) throw new Error("control action is not allowed");
   if (source && !CONTROL_SOURCES.has(source)) throw new Error("control source is not allowed");
   if (!isPlainObject(params)) throw new Error("invalid control command params");
+  if (action === "github-browser-session") {
+    return { id, action, ...(source ? { source } : {}), params: params.open === true ? { open: true } : {} };
+  }
   if (GITHUB_OAUTH_CONTROL_ACTIONS.includes(action)) {
     const attemptId = params.attemptId;
     const attemptAction = action === "poll-github-account-login" || action === "cancel-github-account-login";

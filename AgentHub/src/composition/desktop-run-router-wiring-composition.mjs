@@ -299,6 +299,7 @@ export function createDesktopRunRouterWiring({
       connectGitHub: services.connectGitHub,
       pollGitHubLogin: services.pollGitHubLogin,
       cancelGitHubLogin: services.cancelGitHubLogin,
+      githubBrowserSession: services.githubBrowserSession,
       disconnectGitHub: services.disconnectGitHub,
       openCodeCredentials: services.openCodeCredentials,
       startOpenCodeInstallation: () => services.startOpenCodeInstallation(

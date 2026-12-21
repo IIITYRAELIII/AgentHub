@@ -2152,10 +2152,11 @@ test("Worker relay rejects unsupported actions, attachments, and unsigned servic
     ["poll-github-account-login", { attemptId }],
     ["cancel-github-account-login", { attemptId }],
     ["disconnect-github-account", {}],
+    ["github-browser-session", { open: true }],
   ];
   for (const [index, [action, expectedParams]] of githubActions.entries()) {
     const id = "018f6c86-3f34-7a31-8f27-16f5b96cce2" + index;
-    const params = { attemptId, token: "synthetic-credential-must-not-be-queued" };
+    const params = { attemptId, open: true, token: "synthetic-credential-must-not-be-queued" };
     const accepted = await enqueue({ id, action, params });
     assert.equal(accepted.status, 202);
     const queued = await storage.get("control:command:" + id);

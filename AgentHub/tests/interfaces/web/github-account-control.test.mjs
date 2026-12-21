@@ -15,6 +15,17 @@ test("authenticated Hub HTTP connects/disconnects shared account without secret 
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-github-control-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const token = "github_pat_SYNTHETIC_CONTROL_VALUE_123456";
+  const opened = [];
+  let observed = { status: "signed-out" };
+  let closes = 0;
+  const browser = {
+    inspectGitHubSession: async () => observed,
+    openGitHubSignIn: async url => {
+      opened.push(url);
+      let open = true;
+      return { isOpen: () => open, close: async () => { if (open) ++closes; open = false; } };
+    },
+  };
   let verifier;
   let now = Date.now();
   const fetchImpl = async (url, options) => {
@@ -26,15 +37,17 @@ test("authenticated Hub HTTP connects/disconnects shared account without secret 
     return url.endsWith("/user") ? Response.json({ id: 111, login: "hub-account", name: "Hub Account" }) : new Response("", { status: 403 });
   };
   const vault = new GitHubAccountVault({ directory, crypt: async bytes => Buffer.from(bytes).reverse(), protect: async () => {} });
-  const service = await new GitHubAccountService({ directory, vault,
+  const service = await new GitHubAccountService({ directory, vault, browser,
     fetchImpl, authorization: new GitHubBrowserAuthorization({ fetchImpl, now: () => now }),
   }).initialize();
+  t.after(() => service.dispose());
   const controller = new ServerControlController({ config: { projectRoot: directory, components: {}, miniApp: {} },
     desktopSnapshot: async () => ({}), spawnCapture: async () => ({}), preTurnInstructions: {},
     readAutostart: async () => ({}), githubAccount: service });
   const handlers = new Proxy({ connectGitHub: params => controller.connectGitHub(params),
     pollGitHubLogin: params => controller.pollGitHubLogin(params), cancelGitHubLogin: params => controller.cancelGitHubLogin(params),
-    disconnectGitHub: () => controller.disconnectGitHub(), snapshot: () => controller.snapshot() },
+    disconnectGitHub: () => controller.disconnectGitHub(), snapshot: () => controller.snapshot(),
+    githubBrowserSession: params => controller.githubBrowserSession(params) },
   { get: (target, name) => target[name] ?? (async () => ({})) });
   const dispatches = [], traces = [];
   const receiptFile = path.join(directory, "control-receipts.json");
@@ -66,8 +79,11 @@ test("authenticated Hub HTTP connects/disconnects shared account without secret 
   const localStart = await submit("connect-github-account", {}, device);
   assert.equal(localStart.status, 200);
   const { result: localAttempt } = await localStart.json();
+  assert.equal(localAttempt.login.managed, true);
+  assert.equal(opened[0], localAttempt.login.authorizationUrl);
   assert.equal(new URL(localAttempt.login.authorizationUrl).pathname, "/login/oauth/authorize");
   assert.equal((await submit("cancel-github-account-login", { attemptId: localAttempt.login.attemptId }, device)).status, 200);
+  assert.equal(closes, 1);
   const remoteStart = await submit("connect-github-account", {}, forwardedDevice);
   assert.equal(remoteStart.status, 200);
   const { result: started } = await remoteStart.json();
@@ -75,11 +91,34 @@ test("authenticated Hub HTTP connects/disconnects shared account without secret 
   const pollParams = { attemptId: started.login.attemptId };
   assert.equal((await submit("poll-github-account-login", pollParams)).status, 401);
   assert.equal((await submit("cancel-github-account-login", pollParams)).status, 401);
+  observed = { status: "signed-in", login: "HUB-ACCOUNT" };
   now += 5000;
   const poll = await submit("poll-github-account-login", pollParams, forwardedDevice);
   assert.equal(poll.status, 200);
   const { result: response } = await poll.json();
   assert.equal(response.githubAccount.status, "connected");
+  assert.deepEqual(response.browserSession, { status: "matched" });
+  assert.equal(closes, 2);
+  assert.equal((await submit("github-browser-session", { open: true })).status, 401);
+  const checkSession = async open => {
+    const reply = await submit("github-browser-session", { open }, forwardedDevice);
+    assert.equal(reply.status, 200);
+    return (await reply.json()).result.browserSession;
+  };
+  assert.deepEqual(await checkSession(true), { status: "matched" });
+  assert.equal(opened.length, 2, "a matching web session does not prompt again");
+  const connection = (await vault.read()).id;
+  observed = { status: "signed-in", login: "other-account" };
+  assert.deepEqual(await checkSession(false), { status: "mismatch", login: "other-account" });
+  assert.deepEqual(await checkSession(true), { status: "mismatch", login: "other-account", open: true });
+  assert.equal(opened.at(-1), "https://github.com/");
+  observed = { status: "signed-in", login: "hub-account" };
+  assert.deepEqual(await checkSession(false), { status: "matched" });
+  observed = { status: "signed-out" };
+  assert.deepEqual(await checkSession(true), { status: "signed-out", open: true });
+  assert.equal(opened.at(-1), "https://github.com/login");
+  assert.equal((await vault.read()).id, connection);
+  assert.equal((await service.request("/user")).ok, true);
   assert.match(verifier, /^[A-Za-z0-9_-]{43}$/u);
   assert.equal(JSON.stringify(started).includes(verifier), false);
   assert.equal(JSON.stringify(response).includes(token), false);
@@ -94,6 +133,7 @@ test("authenticated Hub HTTP connects/disconnects shared account without secret 
   assert.equal(disconnect.status, 200);
   const { result: disconnected } = await disconnect.json();
   assert.equal(disconnected.githubAccount.status, "disconnected");
+  assert.equal(closes, 4);
 });
 
 test("actual runtime resource phases fence and join account writes, recover admission, then dispose", async t => {
