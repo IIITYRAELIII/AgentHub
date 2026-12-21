@@ -1655,6 +1655,9 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         workspaceId, text: "Stable OpenCode Start fixture", operationId: "stable-start-card",
       }));
       const checkoutOf = id => path.join(dataDir, "task-worktrees", id, taskRepositoryKey(projectRoot));
+      const canonicalFinal = (item, clientId) => item.completed
+        && item.messages.some(message => message.role === "user" && message.clientUserMessageId === clientId)
+        && item.messages.some(message => message.role === "agent" && /^msg_[A-Za-z0-9]+$/u.test(message.itemId));
       await control("update-stream-settings", { streamId, mergeSettings: true, settings: { mode: "default", autoApprove: true } });
       await control("board-task-start", {
         id: stable.id, workspaceId, streamId, launchRequestId: "stable-start", message: "stable-start",
@@ -1662,14 +1665,14 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.deepEqual({ ...activeBinding() }, { threadId, projectRoot });
       const stableHistory = () => control("task-history", { ...ref, projectRoot, limit: 10 });
       const stableTurn = await waitFor(async () => (await stableHistory()).items.find(item =>
-        item.completed && item.answer === "Close fixture answer 2"), "stable Start terminal");
+        item.answer === "Close fixture answer 2" && canonicalFinal(item, "stable-start")), "stable Start terminal");
       assert.equal(managedDirectories.get("stable"), checkoutOf(stable.id));
       assert.equal(await readFile(path.join(checkoutOf(stable.id), "app.txt"), "utf8"), "main\nstable-start\n");
       assert.equal(await readFile(path.join(projectRoot, "app.txt"), "utf8"), "main\n");
       const ordinary = async (label, answer) => {
         await control("send-message", { ...ref, clientUserMessageId: label, text: label });
         const turn = await waitFor(async () => (await stableHistory()).items.find(item =>
-          item.completed && item.answer === answer), label);
+          item.answer === answer && canonicalFinal(item, label)), label);
         assert.deepEqual({ ...activeBinding() }, { threadId, projectRoot });
         return turn;
       };
@@ -1726,7 +1729,8 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         }
         const history = () => control("task-history", { ...target, projectRoot: activeBinding()?.projectRoot, limit: 10 });
         const original = await waitFor(async () => (await history()).items.find(item =>
-          item.completed && item.answer === `Close fixture answer ${initialRequests + 1}`), "original Close fixture turn");
+          item.answer === `Close fixture answer ${initialRequests + 1}` && canonicalFinal(item, `${label}-start`)),
+        "original Close fixture turn");
         await writeFile(closeQueueGate, bound.projectRoot);
         const submit = (clientUserMessageId, extra = {}) => control("send-message", {
           ...target, clientUserMessageId, text: clientUserMessageId, ...extra,
@@ -1797,7 +1801,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
           await restart();
         }
         const delivered = await waitFor(async () => (await history()).items.find(item =>
-          item.completed && item.answer?.includes(`Close fixture answer ${initialRequests + 2}`)),
+          item.answer?.includes(`Close fixture answer ${initialRequests + 2}`) && canonicalFinal(item, queuedId)),
         "original queued input after Close", 12_000).catch(async error => {
           const item = (await control("snapshot")).deferredInputs.find(item => item.id === queued.id);
           const trace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
@@ -2204,13 +2208,18 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const terminalTarget = managed.at(-1).streamId;
       const terminalTab = page.locator(`[data-stream-tab-id="${terminalTarget}"]:visible`);
       await terminalTab.click();
+      await page.locator(`[data-stream-tab-id="${terminalTarget}"][data-current]:visible`).waitFor();
+      await waitFor(async () => (await control("snapshot")).tasks.some(task =>
+        task.selected && task.streamId === terminalTarget && task.threadId === managed.at(-1).threadId),
+      "selected OpenCode Thread for the terminal test");
       const sendRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
         && request.method() === "POST" && request.postDataJSON()?.action === "send-message"
         && request.postDataJSON()?.params?.text === terminalPrompt);
       const composer = page.locator("[data-composer-input]");
       await composer.fill(terminalPrompt);
       await composer.press("Enter");
-      const { clientUserMessageId: terminalCommand } = (await sendRequest).postDataJSON().params;
+      const { clientUserMessageId: terminalCommand, streamId: submittedStream } = (await sendRequest).postDataJSON().params;
+      assert.equal(submittedStream, terminalTarget);
       assert.ok(terminalCommand);
       await waitFor(() => requests === 11, "isolated managed terminal request");
       const activeTerminal = await waitFor(async () => {
