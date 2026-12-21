@@ -15,6 +15,7 @@ export class GitHubAccountService {
   #paused = false;
   #disposed = false;
   #login = null;
+  #preparing = Promise.resolve();
   #webPrompt = null;
   #recoveryTimer = null;
   #recoveryGeneration = 0;
@@ -107,12 +108,13 @@ export class GitHubAccountService {
   async #snapshot() {
     const row = await this.vault.read();
     const account = row ? { id: row.account.id, login: row.account.login, name: row.account.name, email: row.account.email } : null;
-    return { status: await this.vault.connectionStatus(row), account };
+    return { status: await this.vault.connectionStatus(row), account, ...(row && { connectionId: row.id }) };
   }
   #clearLogin() {
     const login = this.#login;
     this.#login = null;
     clearTimeout(login?.pageExpiry);
+    login?.controller.abort();
     return login?.page?.close();
   }
   #closeWebPrompt() {
@@ -122,9 +124,9 @@ export class GitHubAccountService {
   }
   async #inspectBrowser(account) {
     const observed = await this.browser?.inspectGitHubSession();
-    if (observed?.status !== "signed-in") return observed ?? { status: "unavailable" };
-    return observed.login.toLowerCase() === account.login.toLowerCase()
-      ? { status: "matched" } : { status: "mismatch", login: observed.login };
+    if (observed?.status === "signed-out") return observed;
+    if (!Number.isSafeInteger(observed?.accountId) || observed.accountId <= 0) return { status: "unavailable" };
+    return { status: observed.accountId === account.id ? "matched" : "mismatch", login: observed.login };
   }
   browserSession({ open = false } = {}) { return this.#admit(async () => {
     const revision = this.#revision;
@@ -132,8 +134,7 @@ export class GitHubAccountService {
     if (!before.account) return { githubAccount: before, browserSession: { status: "unavailable" } };
     let browserSession = await this.#inspectBrowser(before.account);
     const assertCurrent = current => {
-      if (revision !== this.#revision || this.#paused || current.account?.id !== before.account.id
-          || current.account?.login !== before.account.login) {
+      if (revision !== this.#revision || this.#paused || current.connectionId !== before.connectionId) {
         throw new Error("Подключение GitHub изменилось. Проверь сессию Chromium ещё раз.");
       }
     };
@@ -154,40 +155,69 @@ export class GitHubAccountService {
     }
     return { githubAccount, browserSession };
   }); }
+  async #prepareLogin(login) {
+    const signal = login.controller.signal;
+    let request;
+    const start = () => {
+      signal.throwIfAborted();
+      return request ??= this.authorization.start({ signal });
+    };
+    try {
+      signal.throwIfAborted();
+      if (this.browser) {
+        try {
+          login.page = await this.browser.openGitHubSignIn(async () => {
+            const flow = await start();
+            signal.throwIfAborted();
+            if (this.now() >= flow.expiresAt) throw new Error("Время входа в GitHub истекло.");
+            return flow.authorizationUrl;
+          }, { signal });
+        } catch (error) { login.openError = error.message; }
+      }
+      login.flow = await start();
+      signal.throwIfAborted();
+      if (this.now() >= login.flow.expiresAt) throw new Error("Время входа в GitHub истекло.");
+      if (login.page) {
+        login.pageExpiry = setTimeout(() => { void login.page.close(); }, login.flow.expiresAt - this.now());
+        login.pageExpiry.unref();
+      }
+    } catch (error) {
+      await login.page?.close();
+      login.error = error;
+    } finally { login.prepared = true; }
+  }
+  async #loginView(login, status) {
+    const githubAccount = await this.snapshot();
+    if (this.#login !== login || login.revision !== this.#revision) throw new Error("Вход GitHub заменён более новым действием");
+    if (!login.prepared) {
+      return { githubAccount, login: { attemptId: login.attemptId, status: "preparing", waitMs: 1000 } };
+    }
+    if (login.error || this.now() >= login.flow.expiresAt) {
+      await this.#clearLogin();
+      throw login.error ?? new Error("Время входа в GitHub истекло.");
+    }
+    login.presented = true;
+    return { githubAccount, login: { attemptId: login.attemptId,
+      authorizationUrl: login.flow.authorizationUrl, expiresAt: login.flow.expiresAt, waitMs: login.flow.intervalMs,
+      ...(status && { status }), ...(login.page?.isOpen() && { managed: true }),
+      ...(login.openError && { openError: login.openError }) } };
+  }
   startLogin() { return this.#admit(async () => {
     const revision = ++this.#revision;
     await Promise.all([this.#clearLogin(), this.#closeWebPrompt()]);
-    const flow = await this.authorization.start();
-    const login = await this.#serialize(async () => {
+    const login = { attemptId: randomUUID(), revision, controller: new AbortController(), pending: null };
+    if (!this.browser) await this.#prepareLogin(login);
+    await this.#serialize(async () => {
       if (revision !== this.#revision || this.#paused) throw new Error("Вход GitHub заменён более новым действием");
-      return this.#login = { attemptId: randomUUID(), revision, flow, pending: null };
+      this.#login = login;
     });
-    let openError;
-    if (this.browser) {
-      try {
-        const page = await this.browser.openGitHubSignIn(flow.authorizationUrl);
-        if (this.#login !== login) await page.close();
-        else {
-          login.page = page;
-          login.pageExpiry = setTimeout(() => {
-            if (this.#login === login && !login.pending) void this.#clearLogin();
-            else void page.close();
-          }, Math.max(0, flow.expiresAt - this.now()));
-          login.pageExpiry.unref();
-        }
-      } catch (error) { openError = error.message; }
-    }
-    if (this.#login !== login) throw new Error("Вход GitHub заменён более новым действием");
-    const githubAccount = await this.snapshot();
-    if (this.#login !== login) throw new Error("Вход GitHub заменён более новым действием");
-    return { githubAccount, login: { attemptId: login.attemptId,
-      authorizationUrl: flow.authorizationUrl, expiresAt: flow.expiresAt, waitMs: flow.intervalMs,
-      ...(login.page && { managed: true }),
-      ...(openError && { openError }) } };
+    if (this.browser) this.#preparing = this.#preparing.then(() => this.#prepareLogin(login));
+    return this.#loginView(login);
   }); }
   pollLogin(attemptId) { return this.#admit(async () => {
     const login = this.#login;
     if (!login || login.attemptId !== attemptId) throw new Error("Вход GitHub уже завершён или заменён");
+    if (!login.presented) return this.#loginView(login, "pending");
     if (!login.pending) login.pending = (async () => {
       let keep = false;
       try {
@@ -200,10 +230,15 @@ export class GitHubAccountService {
         if (result.status === "authorized") {
           await this.#connect(result.token, { revision: login.revision, expiresAt: result.expiresAt,
             refreshToken: result.refreshToken, refreshExpiresAt: result.refreshExpiresAt });
-          const githubAccount = await this.snapshot();
+          let githubAccount = await this.snapshot();
           const current = () => this.#login === login && login.revision === this.#revision;
-          const browserSession = current() && login.page && githubAccount.account
-            ? await this.#inspectBrowser(githubAccount.account) : undefined;
+          let browserSession;
+          if (current() && login.page && githubAccount.account) {
+            const checked = await this.#inspectBrowser(githubAccount.account);
+            const latest = await this.snapshot();
+            if (latest.connectionId === githubAccount.connectionId) browserSession = checked;
+            githubAccount = latest;
+          }
           return { githubAccount, login: { status: "connected" },
             ...(browserSession && current() && { browserSession }) };
         }

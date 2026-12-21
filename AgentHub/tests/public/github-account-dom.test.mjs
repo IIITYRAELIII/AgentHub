@@ -20,17 +20,23 @@ for (const localWeb of [true, false]) test(
       fixtureSnapshot, surface: "web", localWeb, localSessionAuthorized: false,
     });
     await page.evaluate(authorizationUrl => {
+      let prepared = false;
       const bridge = window.__fixtureBridge;
       const send = bridge.postMessage.bind(bridge);
       bridge.postMessage = message => {
         let result;
         if (message.action === "connect-github-account") {
           result = { githubAccount: window.__agentHubFixture.snapshot.server.githubAccount,
-            login: { attemptId: "local-attempt", authorizationUrl, waitMs: 100, managed: true } };
+            login: { attemptId: "local-attempt", status: "preparing", waitMs: 350 } };
         } else if (message.action === "poll-github-account-login") {
-          const githubAccount = { status: "connected", account: { id: 22, login: "local-user", name: "Local User", email: "local@example.invalid" } };
-          window.__agentHubFixture.snapshot.server.githubAccount = githubAccount;
-          result = { githubAccount, login: { status: "connected" }, browserSession: { status: "matched" } };
+          if (!prepared) {
+            prepared = true;
+            result = { login: { attemptId: "local-attempt", status: "pending", authorizationUrl, waitMs: 100, managed: true } };
+          } else {
+            const githubAccount = { status: "connected", account: { id: 22, login: "local-user", name: "Local User", email: "local@example.invalid" } };
+            window.__agentHubFixture.snapshot.server.githubAccount = githubAccount;
+            result = { githubAccount, login: { status: "connected" }, browserSession: { status: "matched" } };
+          }
         } else return send(message);
         window.dispatchEvent(new MessageEvent("message", { data: {
           type: "agenthub:control-result", id: message.id, ok: true, result,
@@ -40,6 +46,8 @@ for (const localWeb of [true, false]) test(
     await page.locator('[data-view-button="server"]').click();
     const panel = page.locator("[data-github-account]");
     await panel.getByRole("button", { name: "Войти", exact: true }).click();
+    await panel.getByText("Готовим Chromium на компьютере с Hub…").waitFor();
+    assert.equal(await panel.getByRole("button", { name: "Отменить вход" }).isVisible(), true);
     await panel.getByText("local-user · Local User <local@example.invalid>", { exact: true }).waitFor();
     await panel.getByText("Сессия Chromium подтверждена для local-user").waitFor();
     assert.equal(popups, 0);
@@ -163,6 +171,7 @@ test("the connected account card checks and repairs the Chromium session without
     const page = await browser.newPage();
     const fixtureSnapshot = snapshot();
     fixtureSnapshot.server.githubAccount = { status: "connected",
+      connectionId: "before",
       account: { id: 22, login: "hub-user", name: "Hub User", email: "hub-user@example.invalid" } };
     const errors = await openClientEventFixture(page, { fixtureSnapshot });
     await page.evaluate(() => {
@@ -202,7 +211,8 @@ test("the connected account card checks and repairs the Chromium session without
     await page.waitForFunction(() => Boolean(window.__releaseBrowserResult));
     await page.evaluate(() => {
       const githubAccount = { status: "connected",
-        account: { id: 22, login: "renamed-user", name: "Hub User", email: "hub-user@example.invalid" } };
+        connectionId: "after",
+        account: { id: 22, login: "hub-user", name: "Hub User", email: "hub-user@example.invalid" } };
       window.AgentHub.setGitHubAccount(githubAccount);
       window.__releaseBrowserResult();
     });

@@ -16217,9 +16217,10 @@ const AgentHub = {
     window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit, browserSession);
   },
   setGitHubBrowserSession(result) {
-    const selected = lastServerPayload?.githubAccount?.account;
-    const checked = result.githubAccount?.account;
-    const matchesSelection = checked && selected?.id === checked.id && selected.login === checked.login;
+    const selected = lastServerPayload?.githubAccount;
+    const checked = result.githubAccount;
+    const matchesSelection = checked?.account && selected?.account?.id === checked.account.id
+      && selected.account.login === checked.account.login && selected.connectionId === checked.connectionId;
     this.setGitHubAccount(null, "", matchesSelection ? result.browserSession : undefined);
   },
   setGitHubLogin(login) {

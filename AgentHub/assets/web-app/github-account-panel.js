@@ -78,7 +78,7 @@
       });
     }
     const account = accountState.account;
-    const accountKey = account ? `${account.id}:${account.login}` : null;
+    const accountKey = account ? `${accountState.connectionId ?? account.id}:${account.login}` : null;
     if (view.accountKey !== accountKey) view.browserSession = null;
     view.accountKey = accountKey;
     if (browserSession) view.browserSession = browserSession;
@@ -96,12 +96,15 @@
     view.browserCheck.disabled = view.browserOpen.disabled = view.busy || !available;
     view.browserOpen.hidden = !["signed-out", "mismatch"].includes(web?.status);
     view.browserOpen.textContent = web?.status === "mismatch" ? "Сменить аккаунт в Chromium" : "Войти в Chromium";
+    const reusedLogin = web?.status === "mismatch" && web.login.toLowerCase() === account?.login.toLowerCase();
+    const selected = reusedLogin ? `аккаунт GitHub с ID ${account.id}` : account?.login;
     view.browserStatus.textContent = view.checking ? "Проверяем сессию Chromium…" : web?.open
-      ? `В окне Chromium на компьютере с Hub выбери ${account?.login}. Затем проверь сессию.`
+      ? `В окне Chromium на компьютере с Hub выбери ${selected}. Затем проверь сессию.`
       : ({
-          matched: `Сессия Chromium подтверждена для ${account?.login}`,
+          matched: `Сессия Chromium подтверждена для ${web?.login ?? account?.login}`,
           "signed-out": "В Chromium требуется вход в GitHub",
-          mismatch: `В Chromium открыт аккаунт ${web?.login}. Выбери ${account?.login}.`,
+          mismatch: reusedLogin ? `В Chromium открыт другой аккаунт GitHub. Выбери ${selected}.`
+            : `В Chromium открыт аккаунт ${web?.login}. Выбери ${selected}.`,
           unavailable: "Не удалось проверить сессию Chromium",
         })[web?.status] ?? "Сессия Chromium ещё не проверена";
   }
@@ -110,14 +113,15 @@
     if (!view) return;
     view.waiting = Boolean(login);
     view.login.hidden = !login;
+    view.link.hidden = !login?.authorizationUrl;
     if (login?.authorizationUrl) view.link.href = login.authorizationUrl;
     else view.link.removeAttribute("href");
     view.link.textContent = login?.managed ? "Открыть GitHub в этом браузере" : "Открыть GitHub";
     view.connect.hidden = view.waiting;
     view.browserActions.hidden = view.browserStatus.hidden = !view.accountKey || view.waiting;
-    if (login) view.error.textContent = login.managed
-      ? "Подтверди вход в окне Chromium на компьютере с Hub."
-      : login.openError || "Ожидание подтверждения на GitHub…";
+    if (login) view.error.textContent = login.status === "preparing" ? "Готовим Chromium на компьютере с Hub…"
+      : login.managed ? "Подтверди вход в окне Chromium на компьютере с Hub."
+        : login.openError || "Ожидание подтверждения на GitHub…";
   }
   function finish(root, message = "") {
     const view = states.get(root);

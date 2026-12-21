@@ -163,7 +163,8 @@ request matches the existing Git and GitHub CLI scope set
 account rights, and organization policies. No separate private email scope is
 requested; the authenticated account's numeric noreply address is the fallback.
 The same authorization URL opens in the Hub-owned agent Chromium when its
-visible mode is available. The GitHub web session stays in that Chromium
+visible mode is available. Preparing Chromium is cancellable and precedes
+issuing the OAuth attempt. The GitHub web session stays in that Chromium
 profile. Verifying or establishing a web session for an existing connection
 uses the website and leaves the Git credential lifecycle independent.
 See [ADR-HUB-768](../decisions/ADR-HUB-768-github-chromium-session.md).

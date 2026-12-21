@@ -318,12 +318,41 @@ test("joining the ready mode renews time for a first tab", async t => {
   assert.match(resultText(first), /\(current\) about:blank/u);
 });
 
+test("GitHub sign-in cancellation during Chromium startup never requests authorization", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-chromium-github-cancel-"));
+  const starting = Promise.withResolvers();
+  const user = new AbortController();
+  let issued = false;
+  const owner = new CodexEmbeddedBrowser({
+    dataDir,
+    async launch(_directory, signal) {
+      starting.resolve();
+      await delay(5000, undefined, { signal });
+      assert.fail("Chromium startup was not cancelled");
+    },
+  });
+  t.after(async () => {
+    await owner.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const signIn = owner.openGitHubSignIn(() => {
+    issued = true;
+    return "https://github.com/login/oauth/authorize";
+  }, { signal: user.signal });
+  await starting.promise;
+  user.abort();
+  await assert.rejects(signIn);
+  assert.equal(issued, false);
+  assert.equal((await owner.manage(alpha, { action: "status" })).state, "idle");
+});
+
 test("GitHub sign-in is private and its website session persists for two Stream connections", {
   skip: !useBrowser, timeout: 35_000,
 }, async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-chromium-github-"));
   let context;
   let revoked = false;
+  let identifiable = true;
   const launches = [];
   const server = createServer((request, response) => {
     response.setHeader("Content-Type", "text/html");
@@ -336,7 +365,8 @@ test("GitHub sign-in is private and its website session persists for two Stream 
     } else if (request.url === "/start") {
       response.end('<a href="/session">Sign in</a><a href="/confirm" target="_blank">Confirm</a>');
     } else if (request.url === "/settings/profile") {
-      response.end(`<!doctype html><meta name="user-login" content="${login}"><h1>Signed in as ${login}</h1>`);
+      const actor = identifiable ? '<meta content="111" name="octolytics-actor-id">' : "";
+      response.end(`<!doctype html><head><meta name="user-login" content="${login}">${actor}</head><h1>Signed in as ${login}</h1>`);
     } else response.end("<h1>Fixture</h1>");
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -387,7 +417,7 @@ test("GitHub sign-in is private and its website session persists for two Stream 
   for (const stream of [alpha, beta]) {
     await owner.manage(stream, { action: "connect", mode: "headless" });
     await waitReady(owner);
-    assert.deepEqual(await owner.inspectGitHubSession(), { status: "signed-in", login: "owner" });
+    assert.deepEqual(await owner.inspectGitHubSession(), { status: "signed-in", login: "owner", accountId: 111 });
     const page = await call(owner, stream, "browser_navigate", { url: origin + "/settings/profile" });
     assert.equal(page.isError, undefined, resultText(page));
     assert.match(resultText(await call(owner, stream, "browser_snapshot", {})), /Signed in as owner/u);
@@ -395,6 +425,8 @@ test("GitHub sign-in is private and its website session persists for two Stream 
     await owner.manage(stream, { action: "disconnect" });
     await closed;
   }
+  identifiable = false;
+  assert.deepEqual(await owner.inspectGitHubSession(), { status: "unavailable" });
   revoked = true;
   assert.deepEqual(await owner.inspectGitHubSession(), { status: "signed-out" });
   assert.deepEqual(launches, ["headless", "headed", "headless", "headless", "headless"]);

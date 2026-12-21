@@ -8663,13 +8663,30 @@ function clearGitHubLogin() {
   githubLogin = null;
   agentHub.setGitHubLogin(null);
 }
+function showGitHubLogin(login, epoch) {
+  const firstUrl = !githubLogin?.authorizationUrl && login.authorizationUrl;
+  if (login.status !== "preparing") {
+    const url = new URL(login.authorizationUrl);
+    if (url.origin !== "https://github.com" || url.pathname !== "/login/oauth/authorize" || url.username || url.password) {
+      throw new Error("Сервис вернул неверный адрес входа GitHub");
+    }
+    if (firstUrl && vscode && !login.managed) void openExternalHttpsPage(url.href).catch(() => {
+      if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
+    });
+  }
+  githubLogin = login;
+  agentHub.setGitHubLogin(login);
+}
 function pollGitHubLogin(epoch, waitMs) {
   githubLoginTimer = setTimeout(async () => {
     if (epoch !== githubLoginEpoch || !githubLogin) return;
     try {
       const result = await control("poll-github-account-login", { attemptId: githubLogin.attemptId });
       if (epoch !== githubLoginEpoch) return;
-      if (result.login?.status === "pending") return pollGitHubLogin(epoch, result.login.waitMs);
+      if (["preparing", "pending"].includes(result.login?.status)) {
+        if (result.login.authorizationUrl) showGitHubLogin(result.login, epoch);
+        return pollGitHubLogin(epoch, result.login.waitMs);
+      }
       clearGitHubLogin();
       agentHub.setGitHubAccount(result.githubAccount, result.login?.message ?? "", result.browserSession);
     } catch (error) {
@@ -8685,17 +8702,9 @@ agentHub.on("server:github-connect", () => runAction(async () => {
   try {
     const result = await control("connect-github-account", {});
     if (epoch !== githubLoginEpoch) return;
-    const url = new URL(result.login.authorizationUrl);
-    if (url.origin !== "https://github.com" || url.pathname !== "/login/oauth/authorize" || url.username || url.password) {
-      throw new Error("Сервис вернул неверный адрес входа GitHub");
-    }
     agentHub.setGitHubAccount(result?.githubAccount);
-    githubLogin = result.login;
-    agentHub.setGitHubLogin(githubLogin);
+    showGitHubLogin(result.login, epoch);
     pollGitHubLogin(epoch, result.login.waitMs);
-    if (vscode && !result.login.managed) await openExternalHttpsPage(url.href).catch(() => {
-      if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
-    });
   } catch (error) {
     if (epoch === githubLoginEpoch) agentHub.setGitHubAccount(null, error.message);
   }

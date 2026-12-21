@@ -78,7 +78,7 @@ First use lazily installs the Chromium version pinned by the official MCP.
 See [ADR-HUB-670-agent-browser](../decisions/ADR-HUB-670-agent-browser.md).
 
 Authenticated Server GitHub actions use this same profile. A session check
-reads the account identity from GitHub using the profile. A sign-in page and
+reads the numeric account identity from GitHub using the profile. A sign-in page and
 its popups belong to the owner and are outside the Stream tab list. They
 participate in the existing mode and idle lifecycle.
 See [ADR-HUB-768](../decisions/ADR-HUB-768-github-chromium-session.md).

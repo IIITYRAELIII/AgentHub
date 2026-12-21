@@ -44,8 +44,13 @@ async function readGitHubLogin(context) {
       if (target.origin === githubOrigin && target.pathname === "/login") return { status: "signed-out" };
     }
     if (response.ok() && response.headers()["content-type"]?.startsWith("text/html")) {
-      const login = /<meta\s+name="user-login"\s+content="([a-z0-9-]{1,39})"\s*\/?>/iu.exec(await response.text())?.[1];
-      if (login) return { status: "signed-in", login };
+      const head = (await response.text()).split(/<\/head\s*>/iu, 1)[0];
+      const login = /<meta\s+name="user-login"\s+content="([a-z0-9-]{1,39})"\s*\/?>/iu.exec(head)?.[1];
+      const actors = [...head.matchAll(/<meta\s+(?:name="octolytics-actor-id"\s+content="([1-9]\d*)"|content="([1-9]\d*)"\s+name="octolytics-actor-id")\s*\/?>/giu)];
+      const accountId = Number(actors[0]?.[1] ?? actors[0]?.[2]);
+      if (login && actors.length === 1 && Number.isSafeInteger(accountId)) {
+        return { status: "signed-in", login, accountId };
+      }
     }
     return { status: "unavailable" };
   } finally { await response.dispose(); }
@@ -247,21 +252,22 @@ export class CodexEmbeddedBrowser {
     const previousWork = [...this.#work.values()];
     this.#error = null;
     const controller = new AbortController();
+    const startupSignal = owner?.signal ? AbortSignal.any([controller.signal, owner.signal]) : controller.signal;
     this.#abort = controller;
     this.#startingMode = requested;
     this.#starting = (async () => {
       await retirement;
-      controller.signal.throwIfAborted();
+      startupSignal.throwIfAborted();
       if (this.#profileOwner) return;
       await Promise.allSettled(previousWork);
       if (retirement) await this.#closeClients();
-      controller.signal.throwIfAborted();
+      startupSignal.throwIfAborted();
       const visibleOwner = requested === "headed" && !this.app ? owner ?? await this.#stream(id) : null;
-      controller.signal.throwIfAborted();
-      const context = await this.launch(this.directory, controller.signal, { mode: requested, ...(this.app && { app: true }) });
+      startupSignal.throwIfAborted();
+      const context = await this.launch(this.directory, startupSignal, { mode: requested, ...(this.app && { app: true }) });
       this.#profileOwner = context;
       try {
-        controller.signal.throwIfAborted();
+        startupSignal.throwIfAborted();
         context.setDefaultTimeout(10_000);
         // Keep a blank tab in the visible window. Closing its last startup tab
         // would close the window before the agent can use it.
@@ -270,10 +276,10 @@ export class CodexEmbeddedBrowser {
           : null;
         if (this.app) {
           if (!firstPage || context.pages().length !== 1) throw new Error("Chromium did not create one app window");
-          await this.app.prepare(context, firstPage, controller.signal);
+          await this.app.prepare(context, firstPage, startupSignal);
         }
         await Promise.all(context.pages().filter(page => page !== firstPage).map(page => page.close()));
-        controller.signal.throwIfAborted();
+        startupSignal.throwIfAborted();
         if (firstPage?.isClosed()) {
           await this.#retire(context);
           return;
@@ -313,7 +319,7 @@ export class CodexEmbeddedBrowser {
         throw error;
       }
     })().catch(error => {
-      if (!controller.signal.aborted && !this.#error) {
+      if (!startupSignal.aborted && !this.#error) {
         this.#error = error.code === "BROWSER_DESKTOP_UNAVAILABLE" ? error.message
           : this.app ? "Could not open the Agent Hub window."
             : "Could not start Chromium. Check the browser download and retry.";
@@ -346,17 +352,15 @@ export class CodexEmbeddedBrowser {
     } catch { return { status: "unavailable" }; }
   }
 
-  async openGitHubSignIn(address) {
-    const url = new URL(address);
-    if (this.app || url.origin !== githubOrigin || url.username || url.password
-        || !["/", "/login", "/login/oauth/authorize"].includes(url.pathname)) {
-      throw new Error("Сервис вернул неверный адрес входа GitHub");
-    }
+  async openGitHubSignIn(address, { signal } = {}) {
+    signal?.throwIfAborted();
+    if (this.app) throw unavailable();
     if (this.#githubPrompt) throw new Error("GitHub уже открыт в Chromium. Заверши вход или закрой вкладку.");
-    const owner = { private: true };
+    const owner = { private: true, signal };
     this.#githubPrompt = owner;
     let closing;
     const close = () => {
+      signal?.removeEventListener("abort", close);
       owner.retiring = true;
       closing ??= Promise.allSettled([...this.#tabs.values()]
         .filter(tab => tab.owner === owner).map(tab => tab.page.close())).then(() => {
@@ -376,6 +380,14 @@ export class CodexEmbeddedBrowser {
         const { page } = owner.tab ?? await this.#open(owner);
         owner.tab = this.#pageTabs.get(page);
         page.once("close", () => { void close(); });
+        signal?.throwIfAborted();
+        signal?.addEventListener("abort", close, { once: true });
+        const url = new URL(typeof address === "function" ? await address() : address);
+        signal?.throwIfAborted();
+        if (url.origin !== githubOrigin || url.username || url.password
+            || !["/", "/login", "/login/oauth/authorize"].includes(url.pathname)) {
+          throw new Error("Сервис вернул неверный адрес входа GitHub");
+        }
         try {
           await page.goto(url.href, { waitUntil: "commit", timeout: 10_000 });
           await page.bringToFront();
