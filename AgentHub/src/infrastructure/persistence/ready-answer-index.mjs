@@ -1,6 +1,6 @@
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { isInterstreamOnlyTurn, sameInterstreamOrigin, trustedAuditedInterstreamBodyDetails, trustedInterstreamMessageDetails } from "../../domain/interstream-message.mjs";
-import { normalizeTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
+import { normalizeTerminalFailureCode, TERMINAL_FAILURE_CODES } from "../../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../../domain/provider-run-terminal.mjs";
 
 export const READY_ANSWER_STATUS_MIGRATION_KEY = "ready-answer-terminal-status-v1";
@@ -12,8 +12,10 @@ const legacyReadyStatusSql = alias => `CASE ${alias}.status
   WHEN 'aborted' THEN 'aborted' WHEN 'interrupted' THEN 'aborted' ELSE '' END`;
 
 // Only legacy rows need this expression. Guard malformed historical JSON.
+const legacyReadyFailureCodes = TERMINAL_FAILURE_CODES.map(code => `'${code}'`).join(", ");
 export const legacyReadyFailureCodeSql = alias => `CASE WHEN ${alias}.status='failed' AND json_valid(${alias}.last_message_json)
-  THEN CASE WHEN json_extract(${alias}.last_message_json,'$.terminalFailureCode')='cyber_policy' THEN 'cyber_policy' END END`;
+  THEN CASE WHEN json_extract(${alias}.last_message_json,'$.terminalFailureCode') IN (${legacyReadyFailureCodes})
+    THEN json_extract(${alias}.last_message_json,'$.terminalFailureCode') END END`;
 
 // WITHOUT ROWID primary keys here contain the message and terminal payload.
 // Snapshot queries only need pending membership and the current revision.
