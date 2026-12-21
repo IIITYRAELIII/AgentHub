@@ -112,6 +112,31 @@ test("first use joins the exact missing repair, never waits for a release switch
   assert.equal(calls, 1);
 });
 
+test("first use cannot wait on a release job replacing a working CLI", async () => {
+  const enteredWait = Promise.withResolvers();
+  const idle = Promise.withResolvers();
+  let active = true;
+  const service = updates({ claude: {
+    recommendedStatus: async () => ({ activeVersion: "2.1.300" }),
+    hasSavedLogin: async () => true,
+    exactRelease: async version => ({ version }),
+    prepare: async release => release,
+    apply: async () => true,
+  } }, {
+    activeRuns: () => active ? [{ provider: "claude" }] : [],
+    wait: () => {
+      enteredWait.resolve();
+      return idle.promise;
+    },
+  });
+  const update = service.updateRecommended("claude", "2.1.348");
+  await enteredWait.promise;
+  assert.equal(await service.updateRecommended("claude", "2.1.348", { missingOnly: true }), "retry");
+  active = false;
+  idle.resolve();
+  assert.equal(await update, "installed");
+});
+
 test("saved vendor login works without the CLI and account metadata alone does not authorize installation", async t => {
   const root = await temporary(t);
   const codex = path.join(root, "codex");

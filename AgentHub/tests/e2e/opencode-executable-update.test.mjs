@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { OpenCodeServer, openCodeSettings } from "../../src/providers/opencode/opencode-server.mjs";
 import { createProviderExecutableUpdateComposition } from "../../src/composition/provider-executable-update-composition.mjs";
+import { applyInstalledReleaseCliRecommendations } from "../../src/runtime/recommended-provider-cli.mjs";
 
 const previous = process.env.AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE;
 const candidate = process.env.AGENT_HUB_TEST_OPENCODE_UPDATE_EXECUTABLE;
@@ -24,16 +26,26 @@ async function install(source, target) {
   return hash.digest("hex");
 }
 
-test("OpenCode first use restores a missing executable for a saved account only", { skip: !canRun, timeout: 45_000 }, async t => {
+async function checkMissingExecutable(t, { duringUpgrade }) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-oc-recover-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const profileDirectory = path.join(directory, "profile");
   const config = openCodeSettings({ enabled: true, executable: baselinePath }, directory);
   const version = "2.5.1";
   let stages = 0;
+  let lookups = 0;
+  const lookingUp = Promise.withResolvers();
+  const allowRelease = Promise.withResolvers();
+  const enteredRecovery = Promise.withResolvers();
+  let observeRecovery = false;
+  let update;
   const server = new OpenCodeServer({
     config, profileDirectory,
-    recoverMissing: () => updater.updateRecommended("opencode", version, { missingOnly: true }),
+    recoverMissing: () => {
+      const recovery = updater.updateRecommended("opencode", version, { missingOnly: true });
+      if (observeRecovery) enteredRecovery.resolve();
+      return recovery;
+    },
     async stageUpdate(_directory, _minimumVersion, { release }) {
       assert.equal(release.version, version);
       stages++;
@@ -43,11 +55,16 @@ test("OpenCode first use restores a missing executable for a saved account only"
   server.listHubTools = () => [];
   server.callHubTool = async () => assert.fail("Compatibility check invoked a tool");
   const updater = createProviderExecutableUpdateComposition({
-    isReady: () => true, isStopping: () => false, activeRuns: () => [],
+    isReady: () => true, isStopping: () => false, activeRuns: () => [{ provider: "opencode" }],
     owners: { opencode: {
       recommendedStatus: () => server.recommendedStatus(),
       hasSavedLogin: async () => (await server.readSavedAccounts()).size > 0,
-      exactRelease: async v => ({ version: v }),
+      exactRelease: async v => {
+        lookups++;
+        lookingUp.resolve();
+        if (duringUpgrade) await allowRelease.promise;
+        return { version: v };
+      },
       recoverMissing: (release, options) => server.applyMissingUpdate(release, options),
     } },
   });
@@ -55,18 +72,50 @@ test("OpenCode first use restores a missing executable for a saved account only"
     await assert.rejects(server.connect(), { code: "OPENCODE_EXECUTABLE_MISSING" });
     assert.equal(stages, 0);
     await server.vault.update("openai", "synthetic-provider-key");
-    const [first, second] = await Promise.all([server.connect(), server.connect()]);
+    observeRecovery = true;
+    if (duringUpgrade) {
+      await writeFile(path.join(directory, "current.json"), JSON.stringify({ current: "new", previous: "old" }));
+      update = applyInstalledReleaseCliRecommendations({
+        runtimeRoot: directory, releaseId: "new", dataDir: directory, versions: { opencode: version },
+        update: updater.updateRecommended,
+      });
+      await lookingUp.promise;
+    }
+    const firstUse = Promise.all([server.connect(), server.connect()]);
+    if (duringUpgrade) {
+      const firstResult = firstUse.then(() => true, () => true);
+      await enteredRecovery.promise;
+      const settled = await Promise.race([
+        firstResult,
+        setImmediate(false),
+      ]);
+      assert.equal(settled, false, "The first request must wait for the already-running repair");
+    }
+    allowRelease.resolve();
+    const [first, second] = await firstUse;
     assert.equal(first, second);
     assert.equal((await first.request("/api/info")).version, version);
     assert.equal(stages, 1);
+    assert.equal(lookups, 1);
+    if (update) assert.deepEqual(await update, [["opencode", version, "installed"]]);
     const saved = JSON.parse(await readFile(path.join(profileDirectory, "managed-release.json"), "utf8"));
     assert.equal(saved.version, version);
     assert.equal(config.executable, path.join(directory, baselinePath));
   } finally {
+    allowRelease.resolve();
     updater.pause();
+    await update?.catch(() => {});
     await server.close();
   }
-});
+}
+
+test("OpenCode first use restores a missing executable for a saved account only", {
+  skip: !canRun, timeout: 45_000,
+}, t => checkMissingExecutable(t, { duringUpgrade: false }));
+
+test("First OpenCode connection joins a missing CLI repair already started by the Hub upgrade", {
+  skip: !canRun, timeout: 45_000,
+}, t => checkMissingExecutable(t, { duringUpgrade: true }));
 
 for (const rollback of [false, true]) {
   test(rollback ? "OpenCode failed readiness restores the old executable and its exact session"

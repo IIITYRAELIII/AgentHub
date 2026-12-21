@@ -95,13 +95,18 @@ export function createProviderExecutableUpdateComposition({
     if (!canWork(signal)) return "retry";
     if (state.job) {
       // An admitted turn must never wait on an upgrade that is waiting for it
-      // to leave provider admission. Only join another missing-copy repair.
-      return missingOnly && state.missingJob ? state.job : "retry";
+      // to leave provider admission. Wait only for the observation of whether
+      // the job repairs a missing copy, then join that exact job if it does.
+      const { job, repairsMissing } = state;
+      return missingOnly && await repairsMissing ? job : "retry";
     }
     const was = state.phase;
+    const classification = Promise.withResolvers();
     const job = Promise.resolve().then(async () => {
       if (!version) return "unconfigured";
       const current = await owner.recommendedStatus({ signal, missingOnly });
+      const repairsMissing = current?.missing === true && Boolean(owner.recoverMissing);
+      classification.resolve(repairsMissing);
       if (current?.supported === false) return "unsupported";
       if (missingOnly && !current?.missing) return "current";
       if (current?.activeVersion && compareCodexVersions(current.activeVersion, version) >= 0) return "current";
@@ -116,7 +121,7 @@ export function createProviderExecutableUpdateComposition({
       const release = await owner.exactRelease(version, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
       signal.throwIfAborted();
       if (release?.version !== version) throw new Error("Exact recommended release unavailable");
-      if (current.missing && owner.recoverMissing) {
+      if (repairsMissing) {
         await owner.recoverMissing(release, { signal, missingOnly, isIdle: () => canSwitch(provider, signal) });
       } else {
         await install(state, release, {
@@ -131,11 +136,12 @@ export function createProviderExecutableUpdateComposition({
       if (!signal.aborted) state.error = String(error.message ?? error).slice(0, 300);
       return "retry";
     }).finally(() => {
+      classification.resolve(false);
       if (["installing", "waiting"].includes(state.phase)) state.phase = was;
       state.job = null;
-      state.missingJob = false;
+      state.repairsMissing = null;
     });
-    state.missingJob = missingOnly;
+    state.repairsMissing = classification.promise;
     state.job = job;
     return job;
   }
