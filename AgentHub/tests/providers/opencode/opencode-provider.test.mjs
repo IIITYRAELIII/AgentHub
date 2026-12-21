@@ -450,27 +450,22 @@ for (const mode of ["foreign only", "exact and foreign", "exact only", "absent",
   });
 }
 
-function v2DeliveryFixture({ losePromptResponse = false, loseSteerResponse = false } = {}) {
+function v2DeliveryFixture({ losePromptResponse = false } = {}) {
   const threadId = "ses_v2_delivery";
   const target = { provider: "opencode", threadId, streamId: "stream", projectRoot: "fixture" };
   const route = "/api/session/" + threadId;
   const posts = [];
-  const inbox = [];
   const terminal = Promise.withResolvers();
   let original, visible = false, ended = false, external = false;
   const connection = { v2: true, lifetime: new AbortController().signal, assertHubPlugin: async () => {},
     async request(endpoint, { method, body } = {}) {
       if (endpoint === route) return { data: { id: threadId, location: { directory: "fixture" } } };
       if (endpoint === "/api/session/active") return { data: external || (visible && !ended) ? { [threadId]: { type: "running" } } : {} };
-      if (endpoint === route + "/inbox") return { data: inbox };
+      if (endpoint === route + "/inbox") return { data: [] };
       if (/\/(?:instructions\/entries\/agent-hub|model|agent)$/u.test(endpoint)) return {};
       if (endpoint.endsWith("/wait")) return terminal.promise;
       if (endpoint === route + "/prompt" && method === "POST") {
         posts.push(body);
-        if (loseSteerResponse && body.resume === false) {
-          inbox.push({ id: body.id, sessionID: threadId });
-          throw new Error("Native inbox receipt was lost");
-        }
         original = { id: body.id, sessionID: threadId, type: "user", time: { created: 1 } };
         if (losePromptResponse) throw new Error("Response lost before native projection");
         visible = true;
@@ -534,7 +529,18 @@ test("V2 reconciles a late original after losing the prompt response without a s
 });
 
 test("OpenCode proves an exact lost steer receipt from its running turn inbox", async t => {
-  const fixture = v2DeliveryFixture({ loseSteerResponse: true });
+  const fixture = v2DeliveryFixture();
+  const connection = fixture.server.connect();
+  const request = connection.request;
+  const inbox = [];
+  connection.request = async (endpoint, options) => {
+    if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
+      inbox.push({ id: options.body.id, sessionID: fixture.target.threadId });
+      throw new Error("Native inbox receipt was lost");
+    }
+    if (endpoint.endsWith("/inbox")) return { data: inbox };
+    return request(endpoint, options);
+  };
   const provider = fixture.makeProvider();
   const subject = { ...run("original", fixture.target.threadId), ...fixture.target };
   t.after(() => fixture.publishTerminal());
@@ -548,7 +554,8 @@ test("OpenCode proves an exact lost steer receipt from its running turn inbox", 
   assert.deepEqual(await provider.findTurnByClientMessage(target, "original-steer"), {
     steerPending: true, providerInboxAccepted: true, nativeMessageId: sent.nativeMessageId,
   });
-  assert.equal(fixture.posts.length, 2, "readback must not submit the clarification again");
+  assert.deepEqual(inbox.map(item => item.id), [sent.nativeMessageId],
+    "readback must not submit the clarification again");
 });
 
 test("definitely refused V2 attachment steer retains its input outside reconciliation", async t => {
