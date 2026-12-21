@@ -685,7 +685,7 @@ for (const provider of ["codex", "opencode"]) {
     const run = { id: "original-run", turnId: "original-turn", provider, threadId: item.threadId };
     const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
     const reads = Promise.withResolvers(), finishRead = Promise.withResolvers();
-    const sends = [], traces = [];
+    const sends = [], launches = [], traces = [];
     const commandTrace = { recordBestEffort: event => traces.push(event) };
     const send = async clientUserMessageId => {
       sends.push({ clientUserMessageId, turnId: run.turnId });
@@ -701,9 +701,11 @@ for (const provider of ["codex", "opencode"]) {
         return false;
       },
       steer: candidate => send(candidate.clientUserMessageId),
-      start: async () => assert.fail("The superseded read cannot launch the message as a new turn"),
+      start: async candidate => {
+        launches.push(candidate.clientUserMessageId);
+        return { id: "ordinary-run" };
+      },
     });
-    t.after(() => finishRead.resolve());
     const service = createService(item, {
       pendingInputs, queuedInputs, runForTask: () => run,
       isProcessing: id => controller.isManualActionBlocked?.(id) ?? controller.isProcessing(id),
@@ -713,6 +715,7 @@ for (const provider of ["codex", "opencode"]) {
     });
 
     const probe = controller.process(item.id);
+    t.after(async () => { finishRead.resolve(); await probe; });
     await reads.promise;
     const began = performance.now();
     const ack = await service.handle({ id: item.id, clientUserMessageId: item.clientUserMessageId, action: "steer" });
@@ -725,6 +728,7 @@ for (const provider of ["codex", "opencode"]) {
     assert.deepEqual(sends, [{ clientUserMessageId: item.clientUserMessageId, turnId: run.turnId }]);
     finishRead.resolve();
     await probe;
+    assert.deepEqual(launches, [], "the superseded read cannot launch the message as a new turn");
     assert.equal(queuedInputs.size, 0);
     assert.notEqual(item.waitReason, "obsolete-background-observation");
     assert.ok(traces.some(event => event.commandId === item.clientUserMessageId
@@ -770,6 +774,34 @@ for (const provider of ["codex", "opencode"]) {
     t.diagnostic(JSON.stringify({ provider, clientId: item.clientUserMessageId, refusalMs }));
   });
 }
+
+test("moving a queued input during eligibility keeps its new order after the stale read", async t => {
+  const item = { id: "first", clientUserMessageId: "first-client", input: "draft", provider: "opencode",
+    threadId: "thread", streamId: "stream", queueOrder: 1 };
+  const next = { ...item, id: "second", clientUserMessageId: "second-client", queueOrder: 2 };
+  const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item], [next.id, next]]);
+  const reading = Promise.withResolvers(), release = Promise.withResolvers();
+  const launches = [];
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, persist: async () => {}, updateMessage: async () => {},
+    setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+    isBlocked: async () => { reading.resolve(); await release.promise; return false; },
+    start: async candidate => { launches.push(candidate.id); return { id: "ordinary-run" }; },
+  });
+  const service = createService(item, {
+    pendingInputs, queuedInputs, isProcessing: id => controller.isManualActionBlocked(id),
+    withManualAction: controller.withManualAction.bind(controller),
+  });
+  const probe = controller.process(item.id);
+  t.after(async () => { release.resolve(); await probe; });
+  await reading.promise;
+  assert.equal((await service.handle({ id: item.id, action: "move", direction: "down" })).accepted, true);
+  release.resolve();
+  await probe;
+  assert.ok(next.queueOrder < item.queueOrder);
+  assert.equal(queuedInputs.get(item.id), item);
+  assert.deepEqual(launches, []);
+});
 
 test("a busy inbox evidence write cannot authorize a native DELETE before SQLite reopen", async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "hub-opencode-inbox-busy-"));

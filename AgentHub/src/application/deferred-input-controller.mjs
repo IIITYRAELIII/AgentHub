@@ -336,7 +336,7 @@ export class DeferredInputController {
     this.manualActions.set(id, manual);
     const item = this.queuedInputs.get(id) ?? this.pendingInputs.get(id);
     try {
-      if (item?.clientUserMessageId) this.commandTrace?.recordBestEffort?.({
+      if (item?.clientUserMessageId && (owner || item.dispatchingAt)) this.commandTrace?.recordBestEffort?.({
         commandId: item.clientUserMessageId, stage: "deferred-manual-ownership", transport: "desktop-control",
         outcome: "started", metadata: { itemId: id, subaction: action, waitReason: item?.waitReason,
           ownership: superseded ? "read-superseded" : item?.dispatchingAt ? "dispatch-reserved"
@@ -354,10 +354,13 @@ export class DeferredInputController {
   async readEligibility(item, operation) {
     const owner = this.processing.get(item.id);
     if (!owner) return operation(item);
+    // Eligibility may change its proposed wait reason, but cannot mutate the
+    // live entry until this processor still owns it after the read.
     const candidate = { ...item };
     owner.editable = true;
     const claimRecovery = () => {
       if (this.processing.get(item.id) !== owner) return false;
+      // Native worktree recovery crosses a separate effect boundary.
       owner.editable = false;
       return true;
     };

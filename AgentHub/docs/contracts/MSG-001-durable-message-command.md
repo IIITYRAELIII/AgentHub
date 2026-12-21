@@ -218,6 +218,11 @@ receipt, fingerprint and FIFO order remain unchanged. Legacy exact-target
 commands retain their one-time binding. Different Threads in one Stream are
 independent lanes; FIFO is preserved inside each exact lane.
 
+An addressed manual queue action can take ownership while the dispatcher is
+only reading eligibility. A superseded read cannot apply its old wait reason,
+reserve dispatch or send the input. A dispatch reservation or a provider
+effect that may already have happened retains its existing protection.
+
 One queue-to-run orchestrator derives occupancy from exact nonterminal managed
 runs and authoritative provider activity. Completed, failed or cancelled runs do
 not block admission while terminal delivery or projections are repaired. A
