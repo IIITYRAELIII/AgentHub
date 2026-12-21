@@ -1,4 +1,5 @@
 import { taskSourceProjection } from "./task-source-projection.mjs";
+import { retainedLineRanges } from "./git-line-ranges.mjs";
 
 const oid = /^[a-f0-9]{40}$/u;
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -61,12 +62,18 @@ export async function removeDevResult(git, { head, effects, resolveConflict }) {
   return tree;
 }
 
-async function devTreeDiff(git, before, after, format) {
+async function devTreeDiff(git, before, after) {
   const output = await git(["diff-tree", "--no-commit-id", "-r", "-t",
-    format, "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none",
+    "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none",
     "--no-ext-diff", "--no-textconv", "--no-color", before, after, "--"], { rawOutput: true });
   // Keep the Git path bytes distinct even for names that are invalid UTF-8.
-  return output.toString("latin1").split("\0").slice(0, -1);
+  const entries = output.toString("latin1").split("\0").slice(0, -1);
+  const changes = [];
+  for (let index = 0; index < entries.length; index += 2) {
+    const [beforeMode, afterMode, beforeObject, afterObject] = entries[index].slice(1).split(" ");
+    changes.push({ path: entries[index + 1], beforeMode, afterMode, beforeObject, afterObject });
+  }
+  return changes;
 }
 
 function isEffectEntry(mode, object) {
@@ -75,23 +82,88 @@ function isEffectEntry(mode, object) {
   return mode !== "000000" && (mode !== "040000" || object === emptyTree);
 }
 
-function integratedPaths(entries) {
-  const paths = [];
-  for (let index = 0; index < entries.length; index += 2) {
-    const [beforeMode, afterMode, beforeObject, afterObject] = entries[index].slice(1).split(" ");
-    if (isEffectEntry(beforeMode, beforeObject) || isEffectEntry(afterMode, afterObject)) {
-      paths.push(entries[index + 1]);
-    }
+async function devText(git, object) {
+  const bytes = await git(["cat-file", "blob", object], { rawOutput: true });
+  const text = bytes.toString("utf8");
+  return !text.includes("\0") && text.endsWith("\n") && Buffer.from(text).equals(bytes) ? text : null;
+}
+
+function uniqueLineOffset(text, snippet) {
+  const lines = "\n" + text;
+  const needle = "\n" + snippet;
+  const offset = lines.indexOf(needle);
+  if (offset < 0 || lines.indexOf(needle, offset + 1) !== -1) return null;
+  return text.slice(0, offset).split("\n").length - 1;
+}
+
+async function lateTextHunks(git, { beforeObject, afterObject }, readText) {
+  const before = await readText(beforeObject);
+  const after = await readText(afterObject);
+  if (before === null || after === null) return null;
+  const ranges = await retainedLineRanges(git, beforeObject, afterObject, 3);
+  if (!ranges?.length) return null;
+  const oldLines = before.split("\n");
+  const newLines = after.split("\n");
+  const hunks = [];
+  for (const { oldStart, oldCount, newStart, newCount } of ranges) {
+    if (!oldCount || !newCount) return null;
+    const oldSnippet = oldLines.slice(oldStart, oldStart + oldCount).join("\n") + "\n";
+    const newSnippet = newLines.slice(newStart, newStart + newCount).join("\n") + "\n";
+    if (uniqueLineOffset(before, oldSnippet) !== oldStart || uniqueLineOffset(after, newSnippet) !== newStart) return null;
+    hunks.push({ snippet: oldSnippet, count: oldCount });
   }
-  return paths;
+  return hunks;
+}
+
+async function disjointTextHunks(git, { beforeObject, afterObject }, hunks, readText) {
+  const before = await readText(beforeObject);
+  const after = await readText(afterObject);
+  if (before === null || after === null) return false;
+  const effect = await retainedLineRanges(git, beforeObject, afterObject);
+  if (!effect?.length) return false;
+  for (const { snippet, count } of hunks) {
+    const oldOffset = uniqueLineOffset(before, snippet);
+    const newOffset = uniqueLineOffset(after, snippet);
+    if (oldOffset === null || newOffset === null) return false;
+    let shift = 0;
+    for (const { oldStart, oldCount, newCount } of effect) {
+      const oldEnd = oldStart + oldCount;
+      const hunkEnd = oldOffset + count;
+      const hasEmptySide = oldCount === 0 || newCount === 0;
+      // An insertion or deletion exactly at a hunk boundary has an
+      // ambiguous anchor. Adjacent spans of actual lines remain disjoint.
+      if (oldStart > hunkEnd || (oldStart === hunkEnd && !hasEmptySide)) break;
+      if (oldEnd > oldOffset || (oldEnd === oldOffset && hasEmptySide)) return false;
+      shift += newCount - oldCount;
+    }
+    if (oldOffset + shift !== newOffset) return false;
+  }
+  return true;
 }
 
 async function retainsIntegratedPaths(git, tree, effects) {
-  const changed = new Set(await devTreeDiff(git, effects.at(-1).after, tree, "--name-only"));
+  const changed = new Map();
+  for (const change of await devTreeDiff(git, effects.at(-1).after, tree)) {
+    changed.set(change.path, changed.has(change.path) ? null : change);
+  }
   if (!changed.size) return true;
+  const texts = new Map();
+  const readText = object => {
+    if (!texts.has(object)) texts.set(object, devText(git, object));
+    return texts.get(object);
+  };
+  const lateHunks = new Map();
   for (const { before, after } of effects) {
-    const entries = await devTreeDiff(git, before, after, "--raw");
-    if (integratedPaths(entries).some(path => changed.has(path))) return false;
+    for (const entry of await devTreeDiff(git, before, after)) {
+      if (!changed.has(entry.path)
+          || !(isEffectEntry(entry.beforeMode, entry.beforeObject) || isEffectEntry(entry.afterMode, entry.afterObject))) continue;
+      const late = changed.get(entry.path);
+      if (!late || !/^100(?:644|755)$/u.test(late.beforeMode)
+          || ![late.afterMode, entry.beforeMode, entry.afterMode].every(mode => mode === late.beforeMode)) return false;
+      if (!lateHunks.has(entry.path)) lateHunks.set(entry.path, await lateTextHunks(git, late, readText));
+      const hunks = lateHunks.get(entry.path);
+      if (!hunks || !await disjointTextHunks(git, entry, hunks, readText)) return false;
+    }
   }
   return true;
 }

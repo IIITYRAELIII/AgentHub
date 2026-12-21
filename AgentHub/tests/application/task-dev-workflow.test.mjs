@@ -28,7 +28,7 @@ async function commit(cwd, message) {
   await git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message);
 }
 
-async function fixture(t, { maintenance = false } = {}) {
+async function fixture(t, { maintenance = false, notes = null } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-dev-release-"));
   const primary = path.join(root, "primary");
   const origin = path.join(root, "origin.git");
@@ -39,6 +39,7 @@ async function fixture(t, { maintenance = false } = {}) {
   await git(primary, "config", "core.autocrlf", "false");
   await writeFile(path.join(primary, ".gitattributes"), "* text eol=lf\n");
   await writeFile(path.join(primary, "app.txt"), "main\n");
+  if (notes !== null) await writeFile(path.join(primary, "notes.txt"), notes);
   await mkdir(path.join(primary, "AgentHub"));
   const packageMetadata = { name: "agent-hub", version: "2026.9.15" };
   await writeFile(path.join(primary, "AgentHub", "package.json"), JSON.stringify(packageMetadata));
@@ -143,7 +144,11 @@ test("dev workflow accepts without editing Git and defers the effective result a
 
 for (const advanced of [false, true]) {
   test(`Accept verifies overlapping Integrates ${advanced ? "after dev advances" : "at the exact dev head"}`, async t => {
-    const f = await fixture(t);
+    const notes = Array.from({ length: 32 }, (_, index) => `Notes section ${index + 1}\n`).join("");
+    const firstNotes = notes.replace("Notes section 8\n", "First integrated fragment\n");
+    const finalNotes = firstNotes.replace("Notes section 17\n", "Second integrated fragment\n");
+    const laterNotes = finalNotes.replace("Notes section 29\n", "Notes section 29\nDisjoint later insertion\n");
+    const f = await fixture(t, { notes });
     const task = f.store.create({ text: "Repeated Integrate", bucket: "workspace", workspaceId: f.workspace.id });
     const { projectRoot: worktree, branch, baseCommit } = await f.taskGitWorkspaces.prepare({
       taskId: task.id, taskNumber: task.taskNumber, projectRoot: f.primary,
@@ -174,6 +179,7 @@ for (const advanced of [false, true]) {
     await rename(path.join(worktree, "app.txt"), path.join(worktree, "renamed.txt"));
     await writeFile(path.join(worktree, "shared.txt"), "first\n");
     await writeFile(path.join(worktree, "foreign.txt"), "first side\n");
+    await writeFile(path.join(worktree, "notes.txt"), firstNotes);
     await commit(worktree, "first Task source");
     await assert.rejects(mergeSource(), error => /CONFLICT.*foreign\.txt/u.test(error.stdout));
     await writeFile(path.join(dev, "foreign.txt"), "first side\nforeign\nresolved\n");
@@ -185,6 +191,7 @@ for (const advanced of [false, true]) {
     const secondParent = await git(dev, "rev-parse", "HEAD");
 
     await writeFile(path.join(worktree, "second.txt"), "second\n");
+    await writeFile(path.join(worktree, "notes.txt"), finalNotes);
     await commit(worktree, "second Task source");
     await mergeSource();
     const result = await recordIntegrate("second-integrate", secondParent);
@@ -200,16 +207,21 @@ for (const advanced of [false, true]) {
 
     if (advanced) {
       await writeFile(path.join(dev, "unrelated.txt"), "later\n");
+      await writeFile(path.join(dev, "notes.txt"), laterNotes);
       await commit(dev, "disjoint advance of dev");
-      for (const [file, content] of [
-        ["app.txt", "main\n"], ["renamed.txt", null], ["foreign.txt", "first side\nforeign\n"],
+      for (const [operation, file, content] of [
+        ["restore-rename-source", "app.txt", "main\n"],
+        ["remove-rename-target", "renamed.txt", null],
+        ["remove-resolution", "foreign.txt", "first side\nforeign\n"],
+        ["delete-integrated-fragment", "notes.txt", laterNotes.replace("First integrated fragment\n", "")],
+        ["replace-integrated-fragment", "notes.txt", laterNotes.replace("Second integrated fragment", "Replaced fragment")],
       ]) {
         if (content === null) await rm(path.join(dev, file));
         else await writeFile(path.join(dev, file), content);
         await commit(dev, `lose earlier effect at ${file}`);
         const driftedRefs = await git(f.primary, "show-ref");
         await git(dev, "merge-base", "--is-ancestor", result, "HEAD");
-        await assert.rejects(status("awaiting_implementation", `reject-${file}`), /conflicting changes|no longer represented/u);
+        await assert.rejects(status("awaiting_implementation", operation), /conflicting changes|no longer represented/u);
         assert.equal(f.store.task(task.id).workflowStatus, "testing");
         assert.equal(await git(f.primary, "show-ref"), driftedRefs);
         await git(dev, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "revert", "--no-edit", "HEAD");
