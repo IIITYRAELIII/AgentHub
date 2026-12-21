@@ -471,14 +471,42 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     const address = url + "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId;
     const chat = page.locator("[data-chat-log]");
     const rows = chat.locator('[data-turn-id="interrupted-exact-turn"][data-item-id]');
-    const card = chat.locator(":scope > *").filter({ has: page.locator(
+    const turnStack = chat.locator(":scope > *").filter({ has: page.locator(
       '[data-turn-id="interrupted-exact-turn"][data-item-id]'
     ) });
+    const card = turnStack.locator(":scope > [data-retained-turn-transcript]");
     const disclosure = card.locator(":scope > details[data-turn-history]");
     const finalPlaceholder = chat.getByText("Ход прерван", { exact: true });
+    const historyLayout = article => article.evaluate(node => {
+      const head = node.querySelector(":scope > .msg-head");
+      const disclosure = node.querySelector(":scope > details[data-turn-history]");
+      const list = disclosure.querySelector(":scope > .turn-history-items");
+      const summary = disclosure.querySelector(":scope > summary");
+      const tool = list.querySelector(":scope > details.activity-feed > summary");
+      const commentary = [...list.querySelectorAll("p")].find(p => p.textContent === "First commentary");
+      const body = node.querySelector(":scope > .msg-body");
+      const style = (element, ...properties) => {
+        const values = getComputedStyle(element);
+        return properties.map(name => values[name]);
+      };
+      const left = node.getBoundingClientRect().left;
+      return {
+        padding: style(node, "padding", "borderRadius"),
+        width: node.getBoundingClientRect().width,
+        header: style(head, "fontFamily", "fontSize", "marginBottom"),
+        headerHeight: head.getBoundingClientRect().height,
+        disclosure: style(summary, "fontFamily", "fontSize", "height"),
+        list: style(list, "gap", "margin", "padding", "borderLeftWidth"),
+        commentary: style(commentary, "fontFamily", "fontSize", "lineHeight", "color"),
+        tool: style(tool, "fontFamily", "fontSize", "height"),
+        body: style(body, "fontFamily", "fontSize", "lineHeight", "paddingLeft"),
+        insets: [head, summary, commentary, tool, body].map(element => element.getBoundingClientRect().left - left),
+      };
+    });
     async function checkCard(interrupted = true) {
       await disclosure.locator(":scope > summary").waitFor();
-      assert.equal(await card.count(), 1);
+       assert.equal(await turnStack.count(), 1);
+       assert.equal(await card.count(), 1);
       assert.equal(await card.locator(":scope > .msg-head").count(), 1);
       assert.equal(await card.locator(".msg-agent").count(), 0);
       assert.equal(await card.locator('[data-turn-status="interrupted"]').count(), Number(interrupted));
@@ -497,7 +525,7 @@ test("interrupted history keeps the full ordered transcript on a direct link and
          messages.map(message => message.itemId));
       for (const { text } of messages) if (text !== quote) assert.equal(await card.getByText(text, { exact: true }).count(), 1, text);
       const ids = Object.fromEntries([...series].map(([id, [activity]]) => [activity.id, id]));
-      const visibleOrder = await disclosure.locator(".turn-transcript > *").evaluateAll(nodes => nodes.map(node =>
+       const visibleOrder = await disclosure.locator(".turn-history-items > *").evaluateAll(nodes => nodes.map(node =>
         node.dataset.traceGroupId ?? node.dataset.itemId ?? node.querySelector("[data-item-id]")?.dataset.itemId
           ?? node.querySelector(".turn-trace-reasoning")?.dataset.traceGroupId));
       assert.deepEqual(visibleOrder, [
@@ -513,6 +541,10 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     assert.equal(calls.activity, 0);
     await disclosure.locator(":scope > summary").click();
     await checkTranscript();
+    const interruptedLayout = await historyLayout(card);
+    const historyCount = locator => locator.locator(":scope > summary .activity-disclosure-count")
+      .evaluate(node => Number(node.textContent.match(/\d+/u)?.[0]));
+    assert.equal(await historyCount(disclosure), 13);
     assert.equal(calls.activity, 0);
     const clarification = card.locator('[data-item-id="steer"]');
     await clarification.getByRole("button", { name: `Открыть ${attachmentName}` }).click();
@@ -595,6 +627,13 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     assert.equal(await final.count(), 1);
     assert.equal(await final.getAttribute("data-item-id"), "native-final");
     assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), 0);
+    const ordinaryDisclosure = final.locator(":scope > details[data-turn-history]");
+    assert.equal(await ordinaryDisclosure.evaluate(node => node.open), false);
+    assert.equal(await final.locator(":scope > .msg-body").textContent(), "Actual provider final");
+    await ordinaryDisclosure.locator(":scope > summary").click();
+    await ordinaryDisclosure.getByText("First commentary", { exact: true }).waitFor();
+    assert.equal(await historyCount(ordinaryDisclosure), await ordinaryDisclosure.locator(".turn-history-items > *").count());
+    assert.deepEqual(await historyLayout(final), interruptedLayout, "ordinary and interrupted turn content use the same layout");
 
     Object.assign(item, { completed: false, status: "unknown", terminalRevision: null, localExecutionInterrupted: true,
       messages: [messages[0]], activityGroups: [{ ...reasoning, activities: [] }] });
@@ -627,6 +666,22 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     assert.equal(await chat.locator("[data-answer-end]").count(), 0);
     assert.equal(calls.activity, 1);
     assert.deepEqual(calls.writes, []);
+
+    Object.assign(item, turnActivityPreview(evidence), { messages });
+    await page.goto(address + "/message/agent/comment-a");
+    const commentary = card.locator('[data-item-id="comment-a"]').getByText("Last commentary", { exact: true });
+    const quotedCommentary = await commentary.evaluate(node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      return window.AgentHub.addSelectedAnnotation();
+    });
+    assert.equal(quotedCommentary, true);
+    await page.locator("[data-annotations] .annotation-quote").getByText("Last commentary", { exact: true }).waitFor();
+    assert.equal(calls.trace.length, 2, "a commentary item is quoted as its own message body");
   } finally {
     await browser?.close();
     await server.close();

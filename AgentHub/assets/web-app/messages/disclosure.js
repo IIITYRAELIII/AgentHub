@@ -291,6 +291,9 @@
     return range;
   }
 
+  const MESSAGE_BODY_SELECTOR = ".msg-body, [data-message-body]";
+  const traceReasoningSelector = ".turn-trace-reasoning:not([data-message-body])";
+
   function responseAnnotationSourceSurface(root, source) {
     const normalized = normalizedResponseAnnotationSource(source);
     if (!root || !normalized) return null;
@@ -304,11 +307,11 @@
         ? matches.find((node) => node.closest("[data-citation-trace]")) ?? matches[0] : null;
     }
     if (normalized.surfaceKind === "message-body") {
-      return Array.from(root.querySelectorAll(".msg-body"))
+      return Array.from(root.querySelectorAll(MESSAGE_BODY_SELECTOR))
         .filter(node => node.closest("[data-role]") === root)[normalized.surfaceIndex] ?? null;
     }
     const selector = normalized.surfaceKind === "trace-reasoning"
-      ? ".turn-trace-reasoning"
+      ? traceReasoningSelector
       : ".msg-reasoning";
     return Array.from(root.querySelectorAll(selector))[normalized.surfaceIndex] ?? null;
   }
@@ -319,8 +322,8 @@
       return { surfaceKind: "trace-reasoning", surfaceIndex: 0, traceGroupId: surface.dataset.traceGroupId };
     }
     const candidates = [
-      ["message-body", ".msg-body"],
-      ["trace-reasoning", ".turn-trace-reasoning"],
+      ["message-body", MESSAGE_BODY_SELECTOR],
+      ["trace-reasoning", traceReasoningSelector],
       ["reasoning", ".msg-reasoning"],
     ];
     for (const [surfaceKind, selector] of candidates) {
@@ -474,6 +477,7 @@
   }
 
   window.AgentHubMessageDisclosure = Object.freeze({
+    MESSAGE_BODY_SELECTOR,
     BODY_ANNOTATION_SOURCE_VERSION,
     USER_MESSAGE_COLLAPSE_HEIGHT_PX,
     TURN_TRACE_ACTIVITY_GROUP_ID,

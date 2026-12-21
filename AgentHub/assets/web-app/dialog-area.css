@@ -1175,6 +1175,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .msg-time,
 .msg-delivery,
+.msg-turn-status,
 .msg-stage {
   color: var(--dialog-text-3);
   font-family: var(--font-numeric);
@@ -1345,16 +1346,6 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 0 9px;
 }
 
-.turn-transcript {
-  display: grid;
-  gap: 12px;
-}
-
-.turn-transcript > :is(.msg-stack-user, .msg-user) {
-  justify-self: end;
-  width: min(35.75rem, 88%);
-}
-
 .turn-history-items > .turn-history-user {
   margin-inline-start: auto;
   min-width: 0;
@@ -1370,9 +1361,16 @@ html[data-view="chat"][data-surface][data-theme] {
   max-width: 100%;
 }
 
-.turn-history-items .msg-stack > .msg-actions {
+.turn-history-items .msg-stack:not(:has(> .msg-transcript-entry)) > .msg-actions {
   flex-wrap: wrap;
   position: static;
+}
+
+.turn-history-items .msg-transcript-entry + .msg-actions {
+  left: auto;
+  right: 0;
+  background: var(--dialog-bubble-agent);
+  border-radius: 7px;
 }
 
 .turn-history-items .msg-action {
