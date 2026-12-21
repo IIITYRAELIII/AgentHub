@@ -241,6 +241,7 @@
 
   function sourceContent(text, location) {
     const node = document.createElement("pre");
+    node.className = "attachment-viewer-source";
     if (!location?.line) {
       node.textContent = text;
       return { node };
@@ -263,7 +264,6 @@
     }
 
     const firstLineOffset = location.line - 1;
-    node.className = "attachment-viewer-source";
     node.style.setProperty("--source-line-offset", firstLineOffset);
     node.style.setProperty("--source-line-count", lastLine - firstLineOffset);
     const highlight = document.createElement("mark");

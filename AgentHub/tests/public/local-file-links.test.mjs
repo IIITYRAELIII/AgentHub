@@ -201,19 +201,20 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     <script>window.documentPreviewExecuted = true</script><iframe src="${remoteOrigin}/unexpected-document-request"></iframe>
     </body></html>`;
   const sourceLines = Array.from({ length: 6500 }, (_, index) => `const value${index + 1} = ${index + 1};`);
-  sourceLines[5974] = "globalThis.previewFixtureRan = true;";
+  sourceLines[5974] = `\tglobalThis.previewFixtureRan = true; // ${"x".repeat(320)}Z`;
   sourceLines[5976] = "";
   const source = sourceLines.join("\r\n");
   const script = path.join(workspace, "Исходник #1.js");
   await writeFile(script, source);
   const bsl = 'Процедура Проверка()\n    Сообщить("Привет");\nКонецПроцедуры\n';
+  const wideBsl = `    Сообщить("${"x".repeat(125)}");`;
   const readme = "Текст без расширения\nВторая строка\nТретья строка\n";
   const oneLineBsl = 'Сообщить("Привет");';
   const windows1251 = Buffer.from("d1eeeee1f9e8f2fc2822cff0e8e2e5f222293b", "hex");
   const unknownText = '<script>window.previewFixtureRan = true</script>\nСтрока для просмотра';
   const binary = Buffer.from([0x49, 0x49, 0x2a, 0, 0x08, 0, 0, 0, 0xff]);
   const documents = [["markup.md", markdown], ["page.html", html], ["paper.pdf", pdfFixture()],
-    ["module.mjs", "export const module = 1;\n"], ["Module.bsl", bsl], ["notes.customfixture", unknownText],
+    ["module.mjs", "export const module = 1;\n"], ["Module.bsl", bsl], ["Wide.bsl", wideBsl], ["notes.customfixture", unknownText],
     ["source/README", Buffer.from(`\ufeff${readme}`, "utf16le")], ["README", readme], ["OneLine.bsl", windows1251]];
   await mkdir(path.join(workspace, "source"));
   await Promise.all(documents.map(([name, body]) => writeFile(path.join(workspace, name), body)));
@@ -242,6 +243,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         ...documents.map(([name]) => `[${name}](${name})`),
         "[bsl-range](Module.bsl:2-3)",
         "[readme-range](README:2-3)",
+        "[plain-source](<Исходник #1.js>)",
         `[single-source](vscode://file/${encodeURI(script.replaceAll("\\", "/")).replaceAll("#", "%23")}:5975)`,
         "[range-source](<Исходник #1.js:5975-5980>)",
         "[column-source](<Исходник #1.js:5975:10>)",
@@ -293,7 +295,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   try {
     const { url } = await server.start();
     browser = await launchBrowser();
-    const context = await browser.newContext({ acceptDownloads: true });
+    const context = await browser.newContext({ acceptDownloads: true, viewport: { width: 1680, height: 900 } });
     const session = await context.request.post(`${url}api/local-session`, {
       headers: { Authorization: `local ${secret}` }, data: {} });
     assert.equal(session.status(), 200);
@@ -449,6 +451,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       await viewer.locator("[data-attachment-viewer-close]").click();
       await viewer.waitFor({ state: "hidden" });
     };
+    const previewWidth = () => preview.evaluate(node => node.getBoundingClientRect().width);
     for (const [label, expected] of [
       ["Module.bsl", bsl], ["source/README", readme], ["notes.customfixture", unknownText], ["OneLine.bsl", oneLineBsl],
     ]) {
@@ -470,10 +473,18 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.equal(await viewerOpenings.evaluate(read => read()), openingsBeforeDownload);
     await documentLink("markup.md").click();
     await preview.getByRole("heading", { name: "Markdown title" }).waitFor();
+    const formattedWidth = await previewWidth();
+    assert.equal(formattedWidth, await page.evaluate(() => 62 * parseFloat(getComputedStyle(document.documentElement).fontSize)));
     assert.equal(await preview.getByRole("listitem").textContent(), "A list item");
     assert.equal(await preview.getByRole("cell", { name: "Beta" }).isVisible(), true);
     assert.equal(await preview.getByRole("link", { name: "Guide" }).getAttribute("href"), "https://example.org/");
     assert.equal(await preview.locator("pre code").textContent(), "const value = 42;");
+    await closeDocument();
+    await documentLink("Wide.bsl").click();
+    assert.equal(await preview.locator("pre").textContent(), wideBsl);
+    const fittedWidth = await previewWidth();
+    assert.ok(fittedWidth > formattedWidth);
+    assert.equal(await preview.evaluate(node => node.scrollWidth === node.clientWidth), true);
     await closeDocument();
     const highlight = preview.locator("pre > mark");
     async function openSource(label, expected, shouldScroll = false) {
@@ -497,6 +508,65 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       JSON.stringify(geometry));
       if (shouldScroll) assert.ok(await preview.evaluate(node => node.scrollTop > 1000));
     }
+    async function longLineGeometry(addressed) {
+      return preview.locator("pre").evaluate((source, addressed) => {
+        const container = source.parentElement;
+        const view = container.getBoundingClientRect();
+        const stage = container.parentElement;
+        const stageStyle = getComputedStyle(stage);
+        const availableWidth = stage.clientWidth - parseFloat(stageStyle.paddingLeft) - parseFloat(stageStyle.paddingRight);
+        const initialLeft = container.scrollLeft;
+        const initialTop = container.scrollTop;
+        // Locate the same final glyph in the unaddressed text and in the marked range.
+        const text = addressed ? source.querySelector("mark").firstChild : source.firstChild;
+        const end = text.data.indexOf("Z");
+        const glyph = document.createRange();
+        glyph.setStart(text, end);
+        glyph.setEnd(text, end + 1);
+        const before = glyph.getBoundingClientRect();
+        const left = view.left + container.clientLeft;
+        const top = view.top + container.clientTop;
+        const right = left + container.clientWidth;
+        const bottom = top + container.clientHeight;
+        if (!addressed) container.scrollTop += before.top - top - container.clientHeight / 3;
+        const beforeHorizontal = glyph.getBoundingClientRect();
+        const verticalPosition = container.scrollTop;
+        container.scrollLeft = container.scrollWidth;
+        const after = glyph.getBoundingClientRect();
+        const hit = document.elementFromPoint((after.left + after.right) / 2, (after.top + after.bottom) / 2);
+        return {
+          width: view.width, availableWidth, left: view.left, right: view.right, viewportWidth: innerWidth,
+          initialLeft, initialTop, verticalPosition, scrollTop: container.scrollTop, scrollLeft: container.scrollLeft,
+          glyphStartedOutside: beforeHorizontal.left > right,
+          glyphVisibleAtEnd: after.left >= left && after.right <= right
+            && after.top >= top && after.bottom <= bottom && source.contains(hit),
+        };
+      }, addressed);
+    }
+    function assertLongLineGeometry(geometry, addressed) {
+      assert.ok(Math.abs(geometry.width - geometry.availableWidth) < 1
+        && geometry.left > 0 && geometry.right < geometry.viewportWidth, JSON.stringify(geometry));
+      assert.ok(geometry.initialLeft === 0 && geometry.scrollLeft > 0
+        && geometry.glyphStartedOutside && geometry.glyphVisibleAtEnd, JSON.stringify(geometry));
+      assert.ok((addressed ? geometry.initialTop > 1000 : geometry.initialTop === 0)
+        && geometry.scrollTop > 1000 && geometry.scrollTop === geometry.verticalPosition, JSON.stringify(geometry));
+    }
+    async function checkLongPreviews() {
+      await documentLink("plain-source").click();
+      assert.equal(await preview.locator("pre").textContent({ timeout: 5000 }), source);
+      assert.equal(await highlight.count(), 0);
+      const plain = await longLineGeometry(false);
+      await closeDocument();
+      await openSource("range-source", sourceLines.slice(5974, 5980).join("\n"), true);
+      const ranged = await longLineGeometry(true);
+      assert.equal(await viewer.getByRole("button", { name: "Открыть файл", exact: true }).isVisible(), true);
+      assert.equal(await viewer.getByRole("button", { name: "Скачать", exact: true }).isVisible(), true);
+      await closeDocument();
+      assertLongLineGeometry(plain, false);
+      assertLongLineGeometry(ranged, true);
+      return plain.width;
+    }
+    assert.ok(await checkLongPreviews() > fittedWidth);
     await openSource("single-source", sourceLines[5974], true);
     assert.equal(await page.evaluate(() => window.previewFixtureRan), undefined);
     await closeDocument();
@@ -505,6 +575,23 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     await openSource("readme-range", readme.split("\n").slice(1, 3).join("\n"));
     await closeDocument();
     await openSource("range-source", sourceLines.slice(5974, 5980).join("\n"), true);
+    await preview.hover();
+    await page.mouse.wheel(10_000, 0);
+    await page.waitForFunction(() => {
+      const panel = document.querySelector("[data-attachment-viewer-document]");
+      return panel.scrollLeft > 0 && panel.scrollLeft >= panel.scrollWidth - panel.clientWidth - 1;
+    });
+    // Capture the handoff to the browser without launching an external editor.
+    await page.evaluate(() => {
+      const open = window.open;
+      window.open = url => {
+        window.fixtureOpenedEditor = url;
+        window.open = open;
+      };
+    });
+    await viewer.getByRole("button", { name: "Открыть файл", exact: true }).click();
+    const editorUrl = await page.evaluate(() => window.fixtureOpenedEditor);
+    assert.match(decodeURI(editorUrl), /^vscode:\/\/file\/.*Исходник %231\.js:5975$/u);
     const rangeDownload = page.waitForEvent("download");
     await viewer.getByRole("button", { name: "Скачать", exact: true }).click();
     const rangeFile = await rangeDownload;
@@ -597,8 +684,12 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       assert.equal((await copying).status(), 200);
     }
     await page.setViewportSize({ width: 390, height: 844 });
-    await openSource("range-source", sourceLines.slice(5974, 5980).join("\n"), true);
-    await closeDocument();
+    await page.locator("[data-theme-select]").evaluate(select => {
+      select.value = "zero";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "zero");
+    await checkLongPreviews();
     await documentLink("markup.md").click();
     await preview.getByRole("heading", { name: "Markdown title" }).waitFor();
     assert.equal(await viewer.getByRole("button", { name: "Скачать", exact: true }).isVisible(), true);

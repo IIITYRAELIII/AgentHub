@@ -9505,13 +9505,14 @@ button.attachment-preparing-label {
 }
 
 .attachment-viewer-document {
+  --document-width: 62rem;
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: var(--radius-card, 0.75rem);
   box-sizing: border-box;
   color: var(--text);
   height: 100%;
-  max-width: 62rem;
+  max-width: var(--document-width);
   overflow: auto;
   overflow-wrap: anywhere;
   padding: clamp(1rem, 3vw, 2rem);
@@ -9527,17 +9528,28 @@ button.attachment-preparing-label {
   padding: 0.3rem 0.55rem;
 }
 
-.attachment-viewer-source {
-  line-height: 20px;
-  margin: 0;
+.attachment-viewer-document:has(> .attachment-viewer-source) {
+  max-width: 100%;
+  min-width: min(100%, var(--document-width));
+  width: max-content;
+}
+
+/* The document panel scrolls both axes; a scrollbar on the pre would
+   sit at the end of the file, outside the current vertical view. */
+.attachment-viewer-document > .attachment-viewer-source {
+  max-width: none;
   min-width: 100%;
-  padding-inline: 0.4rem;
-  position: relative;
+  overflow: visible;
   white-space: pre;
   width: max-content;
 }
 
-.attachment-viewer-source::before {
+.attachment-viewer-source:has(> mark) {
+  line-height: 20px;
+  position: relative;
+}
+
+.attachment-viewer-source:has(> mark)::before {
   background: var(--accent-soft);
   block-size: calc(var(--source-line-count) * 1lh);
   box-shadow: inset 3px 0 var(--accent);
@@ -9550,7 +9562,7 @@ button.attachment-preparing-label {
 
 /* The final newline can address a blank line. The generated marker keeps
    that row visible without adding a character to copied source. */
-.attachment-viewer-source::after {
+.attachment-viewer-source:has(> mark)::after {
   content: "\200b";
 }
 
