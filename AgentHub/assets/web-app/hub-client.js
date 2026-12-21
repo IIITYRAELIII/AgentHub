@@ -1683,7 +1683,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       if (projection.providerAccepted && String(receipt.turnId ?? "").trim()
         && (optimisticDeferredClientUserMessageIds.has(clientUserMessageId)
           || deferredClientUserMessageIds.has(clientUserMessageId))) {
-        onAcceptedQueue?.(stableTaskId, clientUserMessageId, receipt.id);
+        onAcceptedQueue?.(stableTaskId, clientUserMessageId, receipt.id, receipt);
       }
       retireAcceptedOutgoingQueue({ clientUserMessageId, provider, threadId, streamId,
         providerAccepted: projection.providerAccepted, turnId: receipt.turnId });
@@ -1746,7 +1746,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       threadId,
       streamId,
       turnId: String(receipt.turnId ?? ""),
-      itemId: receipt.steered === true ? clientUserMessageId : receipt.id ?? clientUserMessageId,
+      itemId: receipt.steered === true ? receipt.nativeMessageId ?? clientUserMessageId : receipt.id ?? clientUserMessageId,
       submissionId: String(receipt.submissionId ?? clientUserMessageId),
       operationKind: "user-turn",
       projectionAuthority: "canonical",
@@ -3909,8 +3909,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     if (snapshot.messageReceipts !== previousSnapshot?.messageReceipts
       || snapshot.tasks !== previousSnapshot?.tasks
       || optimisticDeferredClientUserMessageIds.size) {
-      applyMessageReceipts(snapshot, (taskId, clientId, intakeId) => {
-        acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now() });
+      applyMessageReceipts(snapshot, (taskId, clientId, intakeId, receipt) => {
+        acceptedQueuePaints.push({ taskId, clientId, intakeId, started: commandTrace.now(),
+          turnId: receipt.turnId, nativeMessageId: receipt.nativeMessageId });
       });
     }
     const acceptedRunReceipts = authoritativeRunMessageReceipts(snapshot.tasks);
@@ -4079,7 +4080,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       agentHub.setApprovals(stableTaskId, projectedTaskApprovals(snapshot, task, stableTaskId === serverSelectedId));
     }
   });
-  for (const { taskId, clientId, intakeId, started } of acceptedQueuePaints) {
+  for (const { taskId, clientId, intakeId, started, turnId, nativeMessageId } of acceptedQueuePaints) {
     const showingQueue = () => selectedTaskId === taskId && document.documentElement.dataset.view === "chat";
     if (!showingQueue()) continue;
     commandTrace.afterPaint("ui-render", "message-receipt-queue-paint", started, clientId,
@@ -4088,6 +4089,17 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
           .some(row => row.dataset.queueId === `local:${clientId}` || row.dataset.queueId === intakeId);
         return { outcome: retained ? "failed" : "succeeded", metadata: { retained } };
       }, showingQueue);
+    if (nativeMessageId) {
+      commandTrace.afterPaint("ui-render", "opencode-steer-message-paint", started, clientId,
+        { clientAssetRevision, documentInstanceId, turnId, nativeMessageId }, () => {
+          const users = document.querySelectorAll(
+            ':is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id]',
+          );
+          const rendered = Array.from(users)
+            .some(row => row.dataset.turnId === turnId && row.dataset.itemId === nativeMessageId && row.getClientRects().length);
+          return { outcome: rendered ? "succeeded" : "cancelled", metadata: { rendered } };
+        }, showingQueue);
+    }
   }
   traceSnapshotGate(snapshot, {
     decision: "applied", id: effectiveSelectedId, before: priorSnapshotForTrace,
@@ -7536,7 +7548,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
     result = await control("deferred-input", { id, action: "steer",
       clientTraceId,
       ...(clientUserMessageId ? { clientUserMessageId } : {}) });
-    if (result?.accepted !== true || result.steered !== true
+    if (result?.accepted !== true || (result.steered !== true && result.steerPending !== true)
       || (result.id != null && result.id !== id)
       || (clientUserMessageId && result.clientUserMessageId !== clientUserMessageId)
       || (deferred?.threadId && result.threadId !== deferred.threadId)) {
@@ -7549,6 +7561,10 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
       patchOutgoing(deferredTaskId, clientUserMessageId, deliveryPatch("queued"));
     }
     throw error;
+  }
+  if (result.steerPending === true && result.steered !== true) {
+    agentHub.toast(result.message);
+    return result;
   }
   // A confirmed move retires this queue address even if snapshot readback fails.
   acknowledgedQueueRemovals.add(id);

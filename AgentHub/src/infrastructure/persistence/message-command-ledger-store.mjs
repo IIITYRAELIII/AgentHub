@@ -828,7 +828,8 @@ export class MessageCommandLedgerStore {
         code: "ERR_DEFERRED_STEER_CONFLICT",
       });
     }
-    const { changed } = this.#projectSnapshot({ pendingInputs: [item] }, record);
+    const { changed } = this.#projectSnapshot(item.manualOpenCodeSteer
+      ? { queuedInputs: [item] } : { pendingInputs: [item] }, record);
     if (changed !== 1) throw Object.assign(new Error("Deferred steer reservation was not committed"), {
       code: "ERR_DEFERRED_STEER_CONFLICT",
     });

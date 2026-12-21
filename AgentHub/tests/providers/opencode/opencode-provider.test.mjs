@@ -687,6 +687,45 @@ test("definitely refused V2 attachment steer retains its input outside reconcili
   assert.equal(item.laneReleased, true);
 });
 
+test("a manual OpenCode steer confirms cancellation only after its exact inbox was observed", async t => {
+  for (const transferWins of [false, true]) await t.test(transferWins ? "delivery wins" : "inbox cancellation wins", async () => {
+    const threadId = "ses_terminal_steer";
+    const route = `/api/session/${threadId}`;
+    const target = { provider: "opencode", threadId, projectRoot: "fixture", manualOpenCodeSteer: true,
+      steerTargetTurnId: "msg_original", steerTargetRunId: "original-run" };
+    const original = { id: target.steerTargetTurnId, type: "user" };
+    const idle = { type: "idle", outcome: "interrupted" };
+    let nativeId, waiting = false, delivered = false;
+    const deletions = [];
+    const user = () => ({ id: nativeId, type: "user", metadata: { agentHubTurnId: original.id } });
+    const connection = { v2: true, async request(endpoint, { method } = {}) {
+      if (endpoint === route) return { data: { id: threadId, location: { directory: "fixture" } } };
+      if (endpoint === `${route}/message`) return { data: delivered ? [idle, user(), original] : [idle, original] };
+      if (endpoint.startsWith(`${route}/message/`)) {
+        nativeId = endpoint.split("/").at(-1);
+        if (delivered) return { data: user() };
+        throw Object.assign(new Error("Not in history"), { status: 404 });
+      }
+      if (endpoint === `${route}/inbox`) return { data: waiting ? [{ id: nativeId }] : [] };
+      assert.equal(method, "DELETE");
+      assert.equal(endpoint, `${route}/inbox/${nativeId}`);
+      deletions.push(nativeId);
+      waiting = false;
+      delivered = transferWins;
+    } };
+    const provider = providerFor({ connect: () => connection, ownsConnection: value => value === connection });
+    const read = binding => provider.findTurnByClientMessage(binding, "queued-steer");
+    assert.equal(await read(target), null);
+    assert.deepEqual(deletions, []);
+    waiting = true;
+    assert.deepEqual(await read(target), { steerPending: true, providerInboxAccepted: true, nativeMessageId: nativeId });
+    assert.deepEqual(deletions, [], "the owner persists this inbox evidence before deleting");
+    assert.deepEqual(await read({ ...target, nativeSteerMessageId: nativeId, nativeSteerInboxAccepted: true }),
+      transferWins ? { id: original.id, nativeMessageId: nativeId } : { steerRejected: true });
+    assert.deepEqual(deletions, [nativeId]);
+  });
+});
+
 test("a busy late V2 terminal retries the retained payload once for parallel readback", async t => {
   const fixture = v2DeliveryFixture({ losePromptResponse: true });
   const secondStarted = Promise.withResolvers();

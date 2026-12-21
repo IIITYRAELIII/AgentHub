@@ -1022,6 +1022,8 @@ async function openCodeBrowserFixture(executable, v2, t, {
   catalogOnly = false, closeWorktree = false, terminalFailure = false,
 } = {}) {
   const app = path.resolve(import.meta.dirname, "../..");
+  const cancelManualSteer = t.name === cancelManualSteerTest;
+  const manualSteer = t.name === manualSteerTest || cancelManualSteer;
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
   const externalDirectory = path.join(root, "Внешняя папка без Git");
@@ -1097,6 +1099,17 @@ async function openCodeBrowserFixture(executable, v2, t, {
   const rawErrorMarkers = [projectId, organizationId, errorUrl, errorKey];
   const modelRequestedAt = new Map();
   const managedToolOutputs = new Map();
+  const manualRoot = "manual-steer-original-shell";
+  const manualClient = "manual-steer-original-client";
+  const manualText = "Apply the queued clarification";
+  const manualAnswer = "OpenCode applied the clarification";
+  const independentPrompt = "independent-open-code-message";
+  const independentAnswer = "Independent OpenCode response";
+  const shellStarted = path.join(projectRoot, "shell-started");
+  const shellReleased = path.join(projectRoot, "shell-release");
+  const shellFinished = path.join(projectRoot, "shell-finished");
+  const releaseManualAnswer = Promise.withResolvers();
+  let manualModelAt;
   const upstream = createServer((req, res) => {
     void (async () => {
       if (req.method === "GET" && (req.url === "/api.json"
@@ -1179,6 +1192,36 @@ async function openCodeBrowserFixture(executable, v2, t, {
       if (v2 && summaryInput.includes("## Objective") && summaryInput.includes("## Requirements")) {
         summaryRequests += 1;
         return textResponse(res, "compact-summary", "## Objective\n- Retain the fixture context.");
+      }
+      if (manualSteer) {
+        const id = ++requests;
+        const user = JSON.stringify(input.input.filter(item => item.role === "user"));
+        if (user.includes(independentPrompt)) {
+          if (cancelManualSteer) assert.ok(!user.includes(manualText), "the cancelled inbox input stayed out of the next turn");
+          return textResponse(res, id, independentAnswer);
+        }
+        assert.ok(user.includes(manualRoot));
+        const shellOutput = input.input.findLast(item => item.type === "function_call_output");
+        if (!shellOutput) {
+          const shell = input.tools.find(tool => ["shell", "bash"].includes(tool.name));
+          assert.ok(shell, `OpenCode native shell tool is absent: ${input.tools.map(tool => tool.name).join(", ")}`);
+          const code = "const fs=require('node:fs');fs.writeFileSync('shell-started',String(Date.now()));"
+            + "const tick=setInterval(()=>{if(fs.existsSync('shell-release')){clearInterval(tick);"
+            + "fs.writeFileSync('shell-finished',String(Date.now()));console.log('shell finished');}},25);";
+          return toolResponse(res, id, shell.name, {
+            command: `node -e "${code}"`, workdir: projectRoot,
+            description: "Hold the fixture shell until its release file appears",
+          }, "Holding native shell");
+        }
+        const output = JSON.stringify(shellOutput);
+        if (!output.includes("shell finished")) t.diagnostic(output.slice(0, 800));
+        assert.match(output, /shell finished/u, "native shell must execute the fixture command");
+        manualModelAt = Date.now();
+        assert.ok(user.includes(manualText), "the next native step received the clarification");
+        assert.ok(user.includes("fixture attachment body"));
+        assert.ok(user.includes("fixture quoted excerpt"));
+        await releaseManualAnswer.promise;
+        return textResponse(res, id, manualAnswer);
       }
       const id = ++requests;
       const taskHint = () => {
@@ -1290,6 +1333,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
     } else {
       assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
     }
+    if (manualSteer) executable = await installHeldShellOpenCode(root, executable);
     const dataDir = path.join(root, "data");
     const failureProfile = "v2-update-fixture";
     const failureBinary = "toolchains/opencode/2.6.3/opencode.exe";
@@ -1326,7 +1370,13 @@ async function openCodeBrowserFixture(executable, v2, t, {
       codexRolloutContext: { enabled: false }, codexRateLimitPolling: false, claudeRateLimitPolling: false,
       diagnostics: { sentry: { enabled: false, dsn: "" } },
     }));
+    if (manualSteer) {
+      const config = JSON.parse(await readFile(configFile, "utf8"));
+      config.openCode.allowTools = true;
+      await writeFile(configFile, JSON.stringify(config));
+    }
     const steerProof = path.join(root, "steer-inbox-proof");
+    const manualSteerProof = path.join(root, "manual-steer-proof.jsonl");
     const idleProof = path.join(root, "queue-idle-proof.json");
     const releaseProjection = path.join(root, "release-queue-projection");
     const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
@@ -1459,6 +1509,17 @@ async function openCodeBrowserFixture(executable, v2, t, {
               if (queuePrompt) await recordQueuePrompt("accepted", value?.data?.id);
               if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
                 await writeFile(${JSON.stringify(steerProof)}, String(value?.data?.id ?? ""));
+                if (${manualSteer}) {
+                  const id = value?.data?.id;
+                  const receiptAt = Date.now();
+                  const route = endpoint.slice(0, -"/prompt".length);
+                  const { data } = await request(route + "/inbox", { directory: options.directory });
+                  const native = await request(route + "/message/" + id, { directory: options.directory })
+                    .then(result => result.data?.id === id, error => { if (error.status === 404) return false; throw error; });
+                  await appendFile(${JSON.stringify(manualSteerProof)}, JSON.stringify({
+                    id, receiptAt, inInbox: data.some(entry => entry.id === id), inHistory: native,
+                  }) + "\\n");
+                }
               }
               return value;
             };
@@ -1517,6 +1578,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
       USERPROFILE: path.join(root, "profile"),
       APPDATA: path.join(root, "profile", "roaming"), LOCALAPPDATA: path.join(root, "profile", "local"),
     });
+    if (manualSteer) env.AGENT_HUB_OPENCODE_API_KEY = initialOpenAIKey;
     const cache = path.join(dataDir, "opencode", "cache");
     const catalogFile = path.join(cache, "opencode", `models-${createHash("sha1").update(modelsURL).digest("hex")}.json`);
     const refreshVendorCache = async () => {
@@ -1604,6 +1666,14 @@ async function openCodeBrowserFixture(executable, v2, t, {
       answer, 20_000);
     };
     await openHubPage();
+    if (manualSteer) {
+      const { createdWorkspace } = await control("create-workspace", {
+        name: "OpenCode manual steer", settings: { workingDirectory: projectRoot },
+      });
+      const workspaceId = createdWorkspace.workspace.id;
+      const { createdTask } = await control("new-task", { provider: "opencode", workspaceId });
+      return await verifyManualSteer(createdTask, workspaceId);
+    }
     assert.match(await page.title(), /Agent Hub/u);
     if (!terminalFailure) {
       const accountRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
@@ -1669,6 +1739,206 @@ async function openCodeBrowserFixture(executable, v2, t, {
     const { provider, streamId, threadId } = tasks.createdTask;
     assert.equal(provider, "opencode");
     assert.ok(streamId && threadId);
+    async function verifyManualSteer({ provider, streamId, threadId }, workspaceId) {
+      const ref = { provider, streamId, threadId };
+      const other = (await control("new-task", { provider, workspaceId })).createdTask;
+      const otherRef = { provider, streamId: other.streamId, threadId: other.threadId };
+      await control("send-message", { ...ref, clientUserMessageId: "manual-steer-original", text: manualRoot });
+      const heldAt = Number(await waitFor(() => readFile(shellStarted, "utf8").catch(() => ""), "native shell started"));
+      const active = await waitFor(async () => {
+        const board = await control("snapshot");
+        return board.tasks.find(task => task.threadId === threadId)?.run;
+      }, "original Hub run");
+      const attachmentRoot = path.join(root, "attachments");
+      await mkdir(attachmentRoot, { recursive: true });
+      const file = path.join(attachmentRoot, createAttachmentStorageName("steer-fixture.txt"));
+      await writeFile(file, "fixture attachment body");
+      const responseAnnotations = [{ text: "fixture quoted excerpt", annotation: "check this quote" }];
+      const text = `# Response annotations:\n<response-annotations>\n${JSON.stringify(responseAnnotations)}`
+        + `\n</response-annotations>\n\n## My request:\n${manualText}`;
+      const queued = await control("send-message", { ...ref, clientUserMessageId: manualClient, text,
+        displayText: manualText, responseAnnotations, responseAnnotationRequest: manualText,
+        attachments: [file], followUpMode: "queue" });
+      assert.equal(queued.queued, true);
+      const tab = id => page.locator(`[data-stream-tab-id="${id}"]:visible`);
+      await page.locator('[data-view-button="chat"]').click();
+      await page.locator(`[data-workspace-select="${workspaceId}"]:visible`).click();
+      await tab(streamId).click();
+      const row = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
+      const action = row.getByRole("button", { name: "В текущий ход" });
+      await action.waitFor();
+      const attempts = [];
+      const observeControl = request => {
+        if (request.method() !== "POST" || new URL(request.url()).pathname !== "/api/control") return;
+        const payload = request.postDataJSON();
+        const { action, id, clientUserMessageId } = payload?.params ?? {};
+        if (payload?.action === "deferred-input" || action === "steer") {
+          attempts.push({ action, id, clientUserMessageId });
+        }
+      };
+      page.on("request", observeControl);
+      const clickedAt = Date.now();
+      const [wire] = await Promise.all([
+        page.waitForRequest(value => value.method() === "POST" && new URL(value.url()).pathname === "/api/control"
+          && value.postDataJSON()?.params?.id === queued.id && value.postDataJSON()?.params?.action === "steer"),
+        action.click({ timeout: 8_000 }),
+      ]).catch(async error => {
+        const { tasks, deferredInputs } = await control("snapshot");
+        const run = tasks.find(task => task.threadId === threadId)?.run;
+        const input = deferredInputs.find(item => item.id === queued.id);
+        t.diagnostic(JSON.stringify({ attempts, clickedAt, turnId: run?.turnId, waitReason: input?.waitReason,
+          state: input?.state, finished: Boolean(await readFile(shellFinished, "utf8").catch(() => null)) }));
+        throw error;
+      }).finally(() => page.off("request", observeControl));
+      const acknowledged = await wire.response();
+      const ackAt = Date.now();
+      const payload = await acknowledged.json();
+      if (!acknowledged.ok()) t.diagnostic(JSON.stringify({ clickedAt, ackAt, status: acknowledged.status() }));
+      assert.equal(acknowledged.ok(), true, payload.error);
+      assert.equal(payload.result?.steerPending, true, "HTTP acknowledges storage without claiming native delivery");
+      const native = await waitFor(async () => {
+        const evidence = await readFile(manualSteerProof, "utf8").catch(() => "");
+        return evidence && JSON.parse(evidence.trim());
+      }, "OpenCode inbox receipt while shell is held");
+      assert.equal(native.inInbox, true);
+      assert.equal(native.inHistory, false);
+      await row.getByText("OpenCode принял уточнение в очередь текущего хода.").waitFor();
+      const inboxPaintAt = Date.now();
+      const repeat = await control("deferred-input", { id: queued.id, action: "steer", clientUserMessageId: manualClient });
+      assert.equal(repeat.steerPending, true);
+      if (cancelManualSteer) {
+        const stopped = await control("cancel-run", ref);
+        assert.equal(stopped.stopRequested, true);
+        const history = () => control("task-history", { ...ref, limit: 10 });
+        await waitFor(async () => (await history()).items.find(turn => turn.id === active.turnId && turn.status === "aborted"),
+          "native terminal for the original turn");
+        await row.getByRole("button", { name: "После хода" }).waitFor();
+        assert.equal(await row.getByRole("button", { name: "В текущий ход" }).count(), 0);
+        await sendAndProve(ref, independentPrompt, independentAnswer);
+        assert.equal(requests, 2, "the original and the separately requested new turn reached the model");
+        assert.equal((await readFile(manualSteerProof, "utf8")).trim().split("\n").length, 1);
+        const database = new DatabaseSync(path.join(dataDir, "opencode", heldShellProfile, "data/opencode/opencode.db"),
+          { readOnly: true });
+        try {
+          assert.equal(database.prepare("SELECT id FROM session_inbox WHERE session_id=? AND id=?").get(threadId, native.id), undefined);
+          assert.equal(database.prepare("SELECT id FROM session_message WHERE session_id=? AND id=?").get(threadId, native.id), undefined);
+        } finally { database.close(); }
+        const declined = (await control("snapshot")).deferredInputs.find(item => item.id === queued.id);
+        assert.equal(declined.state, "pending");
+        assert.equal(declined.clientUserMessageId, manualClient);
+        assert.deepEqual(errors, []);
+        t.diagnostic(JSON.stringify({ clientId: manualClient, threadId, runId: active.id, turnId: active.turnId,
+          nativeId: native.id, originalStatus: "aborted", inboxRemoved: true, nextTurnAnswered: true }));
+        return;
+      }
+      const independentAt = Date.now();
+      await sendAndProve(otherRef, independentPrompt, independentAnswer);
+      await tab(other.streamId).click();
+      await page.getByText(independentAnswer, { exact: true }).first().waitFor();
+      const independentPaintAt = Date.now();
+      await tab(streamId).click();
+      await row.waitFor();
+      const remaining = native.receiptAt + 10_500 - Date.now();
+      if (remaining > 0) await delay(remaining);
+      assert.equal(await readFile(shellFinished, "utf8").catch(() => null), null);
+      const releaseAt = Date.now();
+      await writeFile(shellReleased, "");
+      await row.waitFor({ state: "detached" });
+      const liveUser = await waitFor(async () => {
+        const { tasks } = await control("snapshot");
+        const run = tasks.find(task => task.threadId === threadId)?.run;
+        return run?.turnId === active.turnId && run.userMessages.find(user =>
+          user.itemId === native.id && user.clientUserMessageId === manualClient);
+      }, "exact clarification in the live Hub snapshot");
+      assert.deepEqual(liveUser.responseAnnotations, responseAnnotations);
+      const message = page.locator(
+        `:is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id="${native.id}"]:visible`,
+      );
+      await message.waitFor();
+      const paintAt = Date.now();
+      assert.equal(await message.count(), 1);
+      assert.match(await message.innerText(), /Apply the queued clarification/u);
+      await message.getByText("fixture quoted excerpt", { exact: true }).waitFor();
+      await message.getByText("steer-fixture.txt", { exact: true }).waitFor();
+      releaseManualAnswer.resolve();
+      const terminal = await waitFor(async () => {
+        const history = await control("task-history", { ...ref, limit: 8 });
+        // The final answer can be visible before the history page has its users.
+        return history.items.find(turn => turn.id === active.turnId && turn.answer === manualAnswer
+          && turn.messages.some(message => message.role === "user"));
+      }, "held original turn completed with its clarification", 20_000);
+      const historyAt = Date.now();
+      const users = terminal.messages.filter(message => message.role === "user");
+      assert.deepEqual(users.map(message => message.clientUserMessageId), ["manual-steer-original", manualClient]);
+      assert.equal(users.at(-1).itemId, native.id);
+      assert.deepEqual(users.at(-1).responseAnnotations, responseAnnotations);
+      assert.equal((await readFile(manualSteerProof, "utf8")).trim().split("\n").length, 1);
+      assert.equal(requests, 3, "one held shell step, one independent turn, and one continued step");
+      const finishAt = Number(await readFile(shellFinished, "utf8"));
+      const database = new DatabaseSync(path.join(dataDir, "opencode", heldShellProfile, "data/opencode/opencode.db"),
+        { readOnly: true });
+      let nativeAt;
+      let previousStepAt;
+      try {
+        const stored = database.prepare(`SELECT seq, time_created, json_extract(data, '$.metadata.agentHubTurnId') AS turn
+          FROM session_message WHERE session_id=? AND id=? AND type='user'`).get(threadId, native.id);
+        assert.equal(stored.turn, active.turnId);
+        nativeAt = stored.time_created;
+        previousStepAt = database.prepare(`SELECT json_extract(data, '$.time.completed') AS at
+          FROM session_message WHERE session_id=? AND seq<? AND type='assistant' ORDER BY seq DESC LIMIT 1`)
+          .get(threadId, stored.seq)?.at;
+      } finally { database.close(); }
+      assert.ok(ackAt < releaseAt && native.receiptAt < releaseAt && independentPaintAt < releaseAt);
+      assert.ok(finishAt >= releaseAt && previousStepAt >= finishAt && nativeAt >= previousStepAt
+        && manualModelAt >= nativeAt && paintAt >= nativeAt && historyAt >= paintAt);
+      const wireTraceId = wire.postDataJSON().params.clientTraceId;
+      const traces = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+      let timing;
+      try {
+        const readTrace = traces.prepare(`SELECT stage, outcome, observed_at_ms AS at, metadata_json
+          FROM command_trace_spans WHERE command_id = ? ORDER BY sequence`);
+        timing = await waitFor(() => {
+          const action = readTrace.all(wireTraceId);
+          const delivery = readTrace.all(manualClient);
+          const saved = action.find(row => row.stage === "deferred-steer-reservation" && row.outcome === "succeeded");
+          const nativeSpans = delivery.filter(row => row.stage === "opencode-steer-native");
+          const sent = nativeSpans.find(row => row.outcome === "started");
+          const queued = nativeSpans.find(row => row.outcome === "queued");
+          const applied = nativeSpans.find(row => row.outcome === "succeeded");
+          const retired = delivery.find(row => row.stage === "deferred-steer-retired" && row.outcome === "succeeded");
+          const painted = delivery.find(row => row.stage === "ui-render" && row.outcome === "succeeded"
+            && JSON.parse(row.metadata_json).action === "opencode-steer-message-paint");
+          if (!saved || !sent || !queued || !applied || !retired || !painted) return null;
+          assert.equal(JSON.parse(saved.metadata_json).targetClientUserMessageId, manualClient);
+          for (const row of [sent, queued, applied, retired]) {
+            const { runId, turnId, nativeMessageId } = JSON.parse(row.metadata_json);
+            assert.deepEqual({ runId, turnId, nativeMessageId }, {
+              runId: active.id, turnId: active.turnId, nativeMessageId: native.id,
+            });
+          }
+          const nativeTiming = JSON.parse(applied.metadata_json);
+          assert.equal(nativeTiming.previousStepCompletedAtMs, previousStepAt);
+          assert.equal(nativeTiming.nativeAcceptedAtMs, nativeAt);
+          const paint = JSON.parse(painted.metadata_json);
+          assert.equal(paint.turnId, active.turnId);
+          assert.equal(paint.nativeMessageId, native.id);
+          return { savedAt: saved.at, sendAt: sent.at, inboxTraceAt: queued.at, retiredAt: retired.at, paintTraceAt: painted.at };
+        }, "linked reservation, native delivery and paint traces").catch(error => {
+          const stages = id => readTrace.all(id).map(({ stage, outcome, metadata_json }) => ({
+            stage, outcome, action: JSON.parse(metadata_json).action,
+          }));
+          t.diagnostic(JSON.stringify({ action: stages(wireTraceId), delivery: stages(manualClient) }));
+          throw error;
+        });
+      } finally { traces.close(); }
+      assert.ok(timing.savedAt <= ackAt && timing.savedAt <= timing.sendAt && timing.sendAt <= native.receiptAt);
+      assert.ok(nativeAt <= timing.retiredAt && nativeAt <= timing.paintTraceAt);
+      assert.deepEqual(errors, []);
+      t.diagnostic(JSON.stringify({ wireTraceId, clientId: manualClient, threadId, runId: active.id,
+        turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt, ...timing,
+        inboxAt: native.receiptAt, inboxPaintAt, independentAt, independentPaintAt, releaseAt, finishAt,
+        previousStepAt, nativeAt, nextModelAt: manualModelAt, historyAt, paintAt }));
+    }
     const ref = { provider, streamId, threadId };
     if (terminalFailure) {
       const selectChat = async () => {
@@ -2721,6 +2991,8 @@ async function openCodeBrowserFixture(executable, v2, t, {
     throw owner.failure(error);
   } finally {
     firstDelta.resolve();
+    releaseManualAnswer.resolve();
+    if (manualSteer) await writeFile(shellReleased, "").catch(() => {});
     await browser?.close();
     if (owner.child?.connected) {
       owner.child.send("shutdown");
@@ -2732,6 +3004,33 @@ async function openCodeBrowserFixture(executable, v2, t, {
     upstream.close();
     await cleanupE2eTemporaryRoot(root);
   }
+}
+
+const manualSteerTest = "OpenCode manual steer returns before a held native shell applies it";
+const cancelManualSteerTest = "OpenCode cancels the exact manual steer inbox after the original turn stops";
+const heldShellExecutable = process.env.AGENT_HUB_TEST_OPENCODE_263_EXECUTABLE;
+const heldShellProfile = "v2-update-heldShell";
+for (const name of [manualSteerTest, cancelManualSteerTest]) {
+  test(name, {
+    skip: !heldShellExecutable || process.platform !== "win32", timeout: 120_000,
+  }, t => openCodeBrowserFixture(heldShellExecutable, true, t));
+}
+
+async function installHeldShellOpenCode(root, executable) {
+  const relative = "toolchains/opencode/2.6.3/opencode.exe";
+  const binary = path.join(root, relative);
+  const profileDirectory = path.join(root, "data", "opencode");
+  const { copyFile } = await import("node:fs/promises");
+  const { createReadStream } = await import("node:fs");
+  await mkdir(path.dirname(binary), { recursive: true });
+  await mkdir(path.join(profileDirectory, heldShellProfile), { recursive: true });
+  await copyFile(executable, binary);
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(binary)) hash.update(chunk);
+  await writeFile(path.join(profileDirectory, "managed-release.json"), JSON.stringify({
+    profile: heldShellProfile, version: "2.6.3", executableSha256: hash.digest("hex"),
+  }));
+  return relative;
 }
 
 for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {

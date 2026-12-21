@@ -968,6 +968,12 @@ queue actions; neither action runs before its own click. The generic current-tur
 action is absent from both definite and unknown exact-steer decisions, and the
 server rejects a forged generic retarget action. An unknown provider effect
 remains fail-closed and does not expose the after-turn conversion.
+For a manual OpenCode steer, Hub acknowledgement confirms the durable
+reservation for the original run. A confirmed native inbox receipt shows
+waiting in OpenCode; only the exact native user occurrence in the original
+turn retires the queue row and projects the clarification into that turn.
+The request does not wait for an executing tool or model step. A restart
+after the dispatch checkpoint resumes exact readback without sending again.
 Ordinary Stream input instead follows MSG-001's current-or-queue transition;
 that definite old-turn race does not create an attention-required row. Idle
 intake retains its `message-intake` projection and the existing captured

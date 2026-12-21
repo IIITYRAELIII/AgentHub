@@ -12,6 +12,8 @@ import { DesktopDeferredInputService } from "../../../src/interfaces/desktop/des
 import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
+import { restoreDeferredInput } from "../../../src/domain/deferred-input.mjs";
+import { createOpenCodeProvider } from "../../../src/providers/opencode/opencode-provider.mjs";
 import { DeferredComposerTransferRegistry } from "../../../src/application/deferred-composer-transfer-registry.mjs";
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
 import { createInterstreamMessage } from "../../../src/domain/interstream-message.mjs";
@@ -566,6 +568,206 @@ test("an existing queued release event steers under its original IDs and an acce
   await assert.rejects(service.handle({ id: original.id, action: "steer" }), /уже отправляется/u);
   assert.equal(calls.length, 1);
   assert.equal(queuedInputs.get(original.id), item);
+});
+
+test("manual OpenCode steer responds before dispatch and reconciles late delivery after restart", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "hub-open-code-steer-recovery-"));
+  const store = new RuntimeStateStore({ dataDir });
+  let reopened;
+  t.after(async () => {
+    await reopened?.close();
+    await store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const item = { id: "queued-steer", clientUserMessageId: "original-client-id", provider: "opencode",
+    threadId: "ses_original", projectRoot: dataDir, conflictKind: "message-intake", input: "clarification",
+    createdAt: new Date().toISOString() };
+  const receipt = { provider: item.provider, threadId: item.threadId, clientUserMessageId: item.clientUserMessageId,
+    fingerprint: "fixed", result: { id: item.id, accepted: true, queued: true, deferred: true } };
+  await store.saveDeferredIntake({ item, destination: "queued", receipt });
+  const pendingInputs = new Map();
+  const queuedInputs = new Map([[item.id, item]]);
+  const posts = [];
+  const scheduled = [];
+  const nativeMessageId = "msg_late_native";
+  const failure = Object.assign(new Error("OpenCode timed out"), { deliveryOutcome: "unknown", nativeMessageId });
+  let now = Date.parse("2026-12-21T09:42:21.862Z");
+  const service = createService(item, {
+    pendingInputs, queuedInputs, scheduleQueued: (entry, delay) => scheduled.push([entry.id, delay]),
+    runForTask: () => ({ id: "original-run", turnId: "msg_original", threadId: item.threadId, provider: item.provider }),
+    reserveSteer: item => store.reserveDeferredSteer(item),
+    steerActiveInput: async ({ target }) => {
+      posts.push([target.steerTargetRunId, target.steerTargetTurnId]);
+      throw failure;
+    },
+  });
+  const action = { id: item.id, action: "steer", clientUserMessageId: item.clientUserMessageId };
+  assert.equal((await service.handle(action)).steerPending, true);
+  assert.equal((await service.handle(action)).steerPending, true);
+  assert.deepEqual(posts, []);
+  const reservation = store.messageCommand(item.clientUserMessageId).item;
+  assert.equal(reservation.steerTargetTurnId, "msg_original");
+  assert.equal(restoreDeferredInput(reservation).destination, "queued");
+  assert.equal(scheduled.length, 1);
+  const wake = () => ({});
+  const first = new DeferredInputController({
+    pendingInputs, queuedInputs, now: () => now, setTimeoutImpl: wake, clearTimeoutImpl() {},
+    persist: async () => {},
+    persistDispatch: item => store.reserveDeferredDispatch(item, receipt),
+    steer: async item => {
+      posts.push([item.steerTargetRunId, item.steerTargetTurnId, item.clientUserMessageId]);
+      now += 10_000;
+      throw failure;
+    },
+    start: async () => assert.fail("Unknown steer was replayed as a new turn"),
+  });
+  await first.process(item.id);
+  assert.deepEqual(posts, [["original-run", "msg_original", item.clientUserMessageId]]);
+  assert.equal(pendingInputs.size, 0);
+  assert.equal(queuedInputs.get(item.id), item);
+  assert.equal(item.waitReason, "provider-steer-unconfirmed");
+  assert.equal(item.nativeSteerMessageId, nativeMessageId);
+  await store.close();
+  reopened = new RuntimeStateStore({ dataDir });
+  const { value } = await reopened.load();
+  // Only the pre-POST checkpoint survived. It is enough to fence a replay.
+  const restored = restoreDeferredInput(value.queuedInputs[0]);
+  assert.equal(restored.destination, "queued");
+  const restoredQueue = new Map([[item.id, restored.item]]);
+  const confirmations = [];
+  const restarted = new DeferredInputController({
+    pendingInputs: new Map(), queuedInputs: restoredQueue, now: () => now,
+    setTimeoutImpl: wake, clearTimeoutImpl() {}, persist: async () => {}, updateMessage: async () => {},
+    findSteered: async candidate => {
+      assert.equal(candidate.steerTargetTurnId, "msg_original");
+      return now < Date.parse("2026-12-21T09:42:35.084Z") ? null
+        : { steered: true, turnId: "msg_original", runId: "original-run", nativeMessageId };
+    },
+    onStateChange: (_item, state, receipt) => { if (state === "steered") confirmations.push(receipt); },
+    steer: async () => assert.fail("Unknown steer was retried after restart"),
+    start: async () => assert.fail("Unknown steer was replayed after restart"),
+  });
+  await restarted.process(item.id);
+  assert.equal(confirmations.length, 0);
+  now += 3_222;
+  await restarted.process(item.id);
+  await restarted.process(item.id);
+  assert.equal(restoredQueue.size, 0);
+  assert.deepEqual(confirmations.map(receipt => [receipt.turnId, receipt.nativeMessageId]), [["msg_original", nativeMessageId]]);
+});
+
+test("a definite refusal of a manual OpenCode steer waits for an explicit queue decision", async () => {
+  const item = { id: "refused-steer", clientUserMessageId: "refused-client", provider: "opencode", threadId: "ses_refused",
+    streamId: "stream", clientSource: "desktop", conflictKind: "message-steer", manualOpenCodeSteer: true,
+    steerTargetRunId: "run", steerTargetTurnId: "msg_target", waitReason: "provider-steer-scheduled" };
+  const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, persist: async () => {}, updateMessage: async () => {},
+    pendingKeyboard: () => ({}), notifyReturned: async () => {},
+    setTimeoutImpl: () => ({}), clearTimeoutImpl() {},
+    steer: async () => { throw Object.assign(new Error("Rejected"), { deliveryOutcome: "not-sent" }); },
+    start: async () => assert.fail("The refusal did not authorize a new turn"),
+  });
+  await controller.process(item.id);
+  await controller.process(item.id);
+  assert.equal(item.manualOpenCodeSteer, undefined);
+  assert.equal(pendingInputs.get(item.id), item);
+  const service = createService(item, { pendingInputs, queuedInputs });
+  await service.handle({ id: item.id, action: "queue" });
+  assert.equal(queuedInputs.get(item.id), item);
+  assert.equal(item.conflictKind, "message-intake");
+});
+
+test("a busy inbox evidence write cannot authorize a native DELETE before SQLite reopen", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "hub-opencode-inbox-busy-"));
+  let store = new RuntimeStateStore({ dataDir });
+  const writer = new DatabaseSync(messageCommandLedgerPath(dataDir));
+  t.after(async () => {
+    writer.close();
+    await store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const item = { id: "inbox-item", clientUserMessageId: "inbox-client", provider: "opencode", projectRoot: dataDir,
+    threadId: "ses_ended", input: "draft", conflictKind: "message-steer", manualOpenCodeSteer: true,
+    steerTargetTurnId: "msg_original", steerTargetRunId: "original-run", waitReason: "provider-steer-unconfirmed",
+    dispatchingAt: new Date().toISOString() };
+  const receipt = { provider: item.provider, threadId: item.threadId, clientUserMessageId: item.clientUserMessageId,
+    fingerprint: "fixed", result: { id: item.id, accepted: true, queued: true, deferred: true } };
+  await store.saveDeferredIntake({ item, destination: "queued", receipt });
+  await store.reserveDeferredDispatch(item, receipt);
+  const storedInput = () => store.messageCommand(item.clientUserMessageId).item;
+  assert.equal(storedInput().waitReason, "provider-steer-unconfirmed");
+
+  const route = `/api/session/${item.threadId}`;
+  const deletions = [];
+  let nativeId, waiting = true;
+  const connection = { v2: true, async request(endpoint, { method } = {}) {
+    if (endpoint === route) return { data: { id: item.threadId, location: { directory: dataDir } } };
+    if (endpoint === `${route}/message`) {
+      return { data: [{ type: "idle", outcome: "interrupted" }, { type: "user", id: item.steerTargetTurnId }] };
+    }
+    if (endpoint.startsWith(`${route}/message/`)) {
+      nativeId = endpoint.split("/").at(-1);
+      throw Object.assign(new Error("Not in history"), { status: 404 });
+    }
+    if (endpoint === `${route}/inbox`) return { data: waiting ? [{ id: nativeId }] : [] };
+    assert.equal(method, "DELETE");
+    assert.equal(endpoint, `${route}/inbox/${nativeId}`);
+    deletions.push([storedInput().waitReason, storedInput().nativeSteerMessageId]);
+    waiting = false;
+  } };
+  const provider = createOpenCodeProvider({
+    server: { connect: () => connection, ownsConnection: value => value === connection, assertDirectory: value => value },
+  });
+  const setup = candidate => {
+    const busy = [];
+    const pendingInputs = new Map(), queuedInputs = new Map([[candidate.id, candidate]]);
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs,
+      setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+      updateMessage: async () => {}, pendingKeyboard: () => ({}), notifyReturned: async () => {},
+      persist: async () => {
+        try {
+          await store.save({ pendingInputs: [...pendingInputs.values()], queuedInputs: [...queuedInputs.values()] });
+        } catch (error) {
+          busy.push(error);
+          throw error;
+        }
+      },
+      findSteered: value => provider.findTurnByClientMessage({
+        ...value, nativeSteerInboxAccepted: value.waitReason === "provider-steer-inbox",
+      }, value.clientUserMessageId),
+      steer: async () => assert.fail("The original provider POST must not be replayed"),
+      start: async () => assert.fail("A refused steer cannot become a new turn automatically"),
+    });
+    return { busy, controller, pendingInputs };
+  };
+
+  const first = setup(item);
+  first.controller.schedule(item, 0);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    await first.controller.timers.get(item.id).callback();
+    assert.equal(first.busy.length, 2, "both the evidence save and the recovery save hit SQLite contention");
+    assert.ok(first.busy.every(error => /locked|busy/iu.test(error.message)));
+    await first.controller.timers.get(item.id).callback();
+    assert.deepEqual(deletions, []);
+    assert.equal(storedInput().waitReason, "provider-steer-unconfirmed");
+  } finally { writer.exec("ROLLBACK"); }
+
+  await store.close();
+  store = new RuntimeStateStore({ dataDir });
+  const { value } = await store.load();
+  const restored = restoreDeferredInput(value.queuedInputs[0]).item;
+  assert.equal(restored.waitReason, "provider-steer-unconfirmed");
+  const second = setup(restored);
+  await second.controller.process(restored.id);
+  assert.equal(storedInput().waitReason, "provider-steer-inbox");
+  assert.equal(storedInput().nativeSteerMessageId, nativeId);
+  assert.deepEqual(deletions, []);
+  await second.controller.process(restored.id);
+  assert.deepEqual(deletions, [["provider-steer-inbox", nativeId]]);
+  assert.equal(second.pendingInputs.get(restored.id).steerRequiresDecision, true);
 });
 
 test("manual steer checkpoints the exact ledger row before the provider and saves the outcome once", async (t) => {

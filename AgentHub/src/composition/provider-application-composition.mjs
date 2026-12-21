@@ -673,6 +673,16 @@ export async function createProviderApplicationComposition({
     saveState: api.saveState,
     reindexRun: (run, previous) => runtimeData.taskRuns.reindex(run, previous),
     progress: (run) => runtimeData.taskRuns.touch(run),
+    pendingManualSteers: (run) => [
+      ...runtimeData.pendingInputs.values(), ...runtimeData.queuedInputs.values(),
+    ].filter(item => item.manualOpenCodeSteer && item.provider === run.provider && item.threadId === run.threadId
+      && item.steerTargetTurnId === run.turnId && item.steerTargetRunId === run.id && item.clientUserMessageId),
+    wakeManualSteer: item => late.runCoordinator().scheduleDeferred(item, 0),
+    runForSteer: (target) => runtimeData.taskRuns.forTask(target),
+    traceSteer: ({ clientUserMessageId, ...identity }, outcome) => commandTraceService?.recordBestEffort({
+      commandId: clientUserMessageId, stage: "opencode-steer-native",
+      transport: "opencode-server", outcome, metadata: identity,
+    }),
     observeTerminal: (run, { status, nativeCompletedAtMs }) => commandTraceService?.recordBestEffort({
       commandId: run.clientUserMessageId ?? run.id, stage: "opencode-terminal-observed",
       transport: "opencode-server", outcome: "succeeded",

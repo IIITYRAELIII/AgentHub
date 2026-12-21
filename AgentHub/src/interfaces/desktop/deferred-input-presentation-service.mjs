@@ -65,12 +65,15 @@ export class DeferredInputPresentationService {
         deferred: false,
         queued: false,
         reason: null,
+        dispatching: false,
+        steerPending: false,
         cancelled: false,
         steered: true,
         id: item.id,
         runId: started?.runId ?? null,
         threadId: started?.threadId ?? item.threadId,
         turnId: started?.turnId ?? null,
+        ...(started?.nativeMessageId ? { nativeMessageId: started.nativeMessageId } : {}),
         clientUserMessageId: item.clientUserMessageId,
         attachments: deferredInputAttachments(item, this.describeAttachments),
       });
@@ -97,11 +100,11 @@ export class DeferredInputPresentationService {
       deferred: true,
       queued,
       dispatching: ["dispatching", "reconciling"].includes(state),
-      ...(unsupportedSteer ? { steerPending: false } : {}),
+      ...(item.manualOpenCodeSteer ? { steerPending: true } : unsupportedSteer ? { steerPending: false } : {}),
       reason: unsupportedSteer ? "provider-steer-unsupported" : state === "pending"
         ? "launch-failed"
         : state === "reconciling"
-          ? "provider-start-unconfirmed"
+          ? item.waitReason ?? "provider-start-unconfirmed"
           : item.conflictKind ?? "task-running",
       message: unsupportedSteer ? `${PROVIDER_STEER_UNSUPPORTED_MESSAGE} Сообщение сохранено в очереди потока.` : state === "dispatching"
         ? "Сообщение отправляется в поток."

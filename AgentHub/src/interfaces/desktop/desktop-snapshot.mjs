@@ -55,6 +55,7 @@ function deferredWaitProjection(item) {
   const waitReason = item.waitReason ?? deferredLaunchWaitReason(item.lastError);
   return {
     ...(waitReason ? { waitReason } : {}),
+    ...(item.manualOpenCodeSteer ? { manualOpenCodeSteer: true } : {}),
     lastError: waitReason ? null : item.lastError ?? null,
   };
 }
@@ -150,7 +151,7 @@ export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle
   const waitProjection = deferredWaitProjection(item);
   return {
     id: item.id,
-    state: item.manualAction === "steer" ? "steering" : "pending",
+    state: item.manualAction === "steer" || item.manualOpenCodeSteer ? "steering" : "pending",
     ...(item.manualAction !== "steer" && waitProjection.lastError ? { attentionRequired: true } : {}),
     provider: item.provider,
     threadId: item.threadId,
@@ -396,6 +397,7 @@ export function createDesktopSnapshotFactory({
         id: result.id ?? null,
         runId: result.runId ?? null,
         turnId: result.turnId ?? null,
+        ...(result.steered === true && result.nativeMessageId ? { nativeMessageId: result.nativeMessageId } : {}),
         deliveredAt: result.deliveredAt ?? null,
         message: result.message ?? null,
         displayText: envelope?.text ?? displayText,

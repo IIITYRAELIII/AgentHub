@@ -8,6 +8,7 @@ import { attachmentContentType, attachmentDescriptor, imageMatchesContentType, n
 import { appendRunActivity, replaceRunActivityGroups } from "../../domain/run-activity.mjs";
 import { normalizedResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../../domain/codex-response-annotation.mjs";
 import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
+import { deferredInputText } from "../../domain/deferred-input.mjs";
 import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from "../../domain/opencode-billing-cycle.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
@@ -171,6 +172,10 @@ function finishFromMessage(message, threadId, turnId) {
 export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete, compactions, worktreeRecovery,
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
   observeTerminal = () => {},
+  pendingManualSteers = () => [],
+  wakeManualSteer = () => {},
+  runForSteer = () => null,
+  traceSteer = () => {},
   measureAccount = (_trace, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
@@ -726,7 +731,32 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       ?? { role: "user", itemId: run.turnId, clientUserMessageId: run.clientUserMessageId, text: run.rawPrompt };
     const steersById = new Map(messages.filter(message => message.clientUserMessageId)
       .map(message => [v2MessageId("steer", run.turnId, message.clientUserMessageId), message]));
-    const inputs = [original, ...Array.from(view.steers, id => steersById.get(id))].map(message =>
+    if (view.steers.size) {
+      // Use the reserved Hub input for display; the native occurrence proves
+      // delivery and order even if its idle wins the race with queue readback.
+      let added = false;
+      for (const item of pendingManualSteers(run)) {
+        const id = v2MessageId("steer", run.turnId, item.clientUserMessageId);
+        const native = view.steers.get(id);
+        if (!native || steersById.has(id)) continue;
+        steersById.set(id, {
+          role: "user", itemId: id, clientUserMessageId: item.clientUserMessageId, turnUserSlot: "steer",
+          text: deferredInputText(item.input),
+          time: Number.isFinite(native.time?.created) ? new Date(native.time.created).toISOString() : null,
+          ...(item.persistentFiles ? { attachments: (item.temporaryFiles ?? []).map(attachmentDescriptor) } : {}),
+        });
+        if (item.dispatchingAt) wakeManualSteer(item);
+        added = true;
+      }
+      if (added) {
+        const previous = run.userMessages ?? [];
+        const addedMessages = [...view.steers.keys()].map(id => steersById.get(id))
+          .filter(message => message && !messages.includes(message));
+        run.userMessages = [...previous, ...addedMessages];
+        progress(run);
+      }
+    }
+    const inputs = [original, ...Array.from(view.steers.keys(), id => steersById.get(id))].map(message =>
       message && { ...message, ...responseAnnotationFields(message) });
     return count => ({
       annotationTarget: responseAnnotationTargetForMessages(inputs.slice(0, count + 1)),
@@ -1092,30 +1122,53 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     catch (error) { throw unsentTurn(error); }
     const route = openCodeV2Route(target.threadId);
     const id = v2MessageId("steer", state.turnId, clientUserMessageId);
+    const evidence = { clientUserMessageId, runId: run.id, threadId: run.threadId, turnId: state.turnId,
+      nativeMessageId: id };
     const { request } = connection;
     const isActive = async () => await readNativeActivity(connection, target.threadId, directory) === "running";
-    const delivered = async () => (await readOpenCodeV2Message(request, route, directory, id))
-      && (await readV2Turn(state))?.steers.has(id);
+    const delivered = async () => {
+      if (!await readOpenCodeV2Message(request, route, directory, id)) return null;
+      const view = await readV2Turn(state);
+      if (!view?.steers.has(id)) return null;
+      v2Exchanges(run, view);
+      return { turnId: state.turnId, nativeMessageId: id };
+    };
     const work = async () => {
-      if (!await isActive() || !current()) throw ended();
+      let running;
+      try { running = await isActive(); }
+      catch (error) { throw unsentTurn(error); }
+      if (!running || !current()) throw ended();
+      traceSteer(evidence, "started");
       let admitted = false;
+      let nativeReply = "unexpected-receipt";
       try {
         const { data } = await request(`${route}/prompt`, { directory, method: "POST", body: openCodeV2Input(id, parts, {
           delivery: "steer", resume: false, metadata: { agentHubTurnId: state.turnId },
         }) });
         admitted = data?.id === id && data.sessionID === target.threadId;
+        if (admitted) nativeReply = "inbox";
       } catch (error) {
-        if (error.status >= 400 && error.status < 500 && error.status !== 409) throw unsentTurn(error);
+        if (error.status >= 400 && error.status < 500 && ![408, 409].includes(error.status)) throw unsentTurn(error);
+        nativeReply = error.name === "TimeoutError" || error.status === 408
+          || ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"].includes(error.code ?? error.cause?.code)
+          ? "timeout" : "missing-receipt";
+      }
+      if (target.manualOpenCodeSteer) {
+        // A prompt receipt owns the inbox input, not its application to the
+        // running model. Release this RPC lane; the exact reader settles it.
+        return { steerPending: true, providerInboxAccepted: admitted, nativeMessageId: id, nativeReply };
       }
       const deadline = performance.now() + 10_000;
       try {
         do {
-          if (await delivered()) return { turnId: state.turnId };
+          const accepted = await delivered();
+          if (accepted) return accepted;
           if (!await isActive()) {
             await request(`${route}/inbox/${id}`, { directory, method: "DELETE" }).catch(error => {
               if (error.status !== 404) throw error;
             });
-            if (await delivered()) return { turnId: state.turnId };
+            const finalAccepted = await delivered();
+            if (finalAccepted) return finalAccepted;
             const message = await readOpenCodeV2Message(request, route, directory, id);
             const inbox = await request(`${route}/inbox`, { directory });
             if (admitted && !message && Array.isArray(inbox.data) && !inbox.data.some(item => item.id === id)) throw ended();
@@ -1127,13 +1180,71 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         if (error.deliveryOutcome === "not-sent") throw error;
       }
       throw Object.assign(new Error("OpenCode did not confirm delivery of the clarification"), {
-        deliveryOutcome: "unknown",
+        deliveryOutcome: "unknown", nativeMessageId: id,
       });
     };
     const turn = (state.steering ?? Promise.resolve()).catch(() => {}).then(work);
     state.steering = turn;
-    try { return await turn; }
+    try {
+      const result = await turn;
+      traceSteer(result.nativeReply ? { ...evidence, nativeReply: result.nativeReply } : evidence,
+        !result.steerPending ? "succeeded" : result.providerInboxAccepted ? "queued" : "unknown");
+      return result;
+    }
+    catch (error) {
+      traceSteer(evidence, error.deliveryOutcome === "unknown" ? "unknown" : "failed");
+      throw error;
+    }
     finally { if (state.steering === turn) state.steering = null; }
+  }
+
+  async function reconcileV2Steer(connection, state, directory, target, clientUserMessageId) {
+    const { threadId, steerTargetTurnId: expected, steerTargetRunId: runId } = target;
+    const id = v2MessageId("steer", expected, clientUserMessageId);
+    if (target.nativeSteerMessageId && target.nativeSteerMessageId !== id) return null;
+    const route = openCodeV2Route(threadId);
+    const { request } = connection;
+    const readMessage = () => readOpenCodeV2Message(request, route, directory, id);
+    const readTurn = () => readOpenCodeV2Turn(request, route, directory, expected);
+    const message = await readMessage();
+    if (!message && (!target.manualOpenCodeSteer
+      || (state?.turnId === expected && !state.confirmedTerminal))) return null;
+    let view = await readTurn();
+    const evidence = { clientUserMessageId, threadId, runId, turnId: expected, nativeMessageId: id };
+    if (!message && !view?.steers.has(id) && openCodeV2Final(view)) {
+      const readInbox = async () => {
+        const { data } = await request(`${route}/inbox`, { directory });
+        if (!Array.isArray(data)) throw new Error("Invalid OpenCode V2 inbox");
+        return data.some(item => item.id === id);
+      };
+      if (!target.nativeSteerInboxAccepted) {
+        // Record positive inbox evidence durably before attempting cancellation.
+        // An empty inbox cannot resolve a prompt whose reply was lost.
+        return await readInbox() && server.ownsConnection(connection)
+          ? { steerPending: true, providerInboxAccepted: true, nativeMessageId: id } : null;
+      }
+      if (!server.ownsConnection(connection)) return null;
+      // Cancellation is a no-op for an input already transferred to history.
+      // Recheck both surfaces after the successful DELETE; delivery wins.
+      await request(`${route}/inbox/${id}`, { directory, method: "DELETE" });
+      const waiting = await readInbox();
+      const delivered = await readMessage();
+      view = await readTurn();
+      if (!server.ownsConnection(connection)) return null;
+      if (!waiting && !delivered && !view?.steers.has(id) && openCodeV2Final(view)) {
+        traceSteer({ ...evidence, nativeReply: "inbox-cancelled" }, "failed");
+        return { steerRejected: true };
+      }
+    }
+    if (!view?.steers.has(id) || !server.ownsConnection(connection)) return null;
+    const run = state?.turnId === expected ? state.run : runForSteer(target);
+    if (run?.turnId === expected && (!runId || run.id === runId)) v2Exchanges(run, view);
+    if (!target.manualOpenCodeSteer) return { id: expected };
+    const ordinal = [...view.steers.keys()].indexOf(id) + 1;
+    const priorStep = view.steps.findLast(step => view.stepSteerCounts.get(step.id) < ordinal);
+    traceSteer({ ...evidence, nativeAcceptedAtMs: view.steers.get(id).time?.created,
+      previousStepCompletedAtMs: priorStep?.time?.completed }, "succeeded");
+    return { id: expected, nativeMessageId: id };
   }
 
   return {
@@ -1220,7 +1331,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         await settleTurn(state, state.confirmedTerminal);
         return { id: state.turnId };
       }
-      if (state?.accepted && state.run.clientUserMessageId === clientUserMessageId
+      if (!expected && state?.accepted && state.run.clientUserMessageId === clientUserMessageId
         && (!state.connection.v2 || !state.uncertain)) return { id: state.turnId };
       if (typeof clientUserMessageId !== "string" || !clientUserMessageId) return null;
       const connection = state && server.ownsConnection(state.connection) ? state.connection : await server.connect();
@@ -1229,12 +1340,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       await readSession(connection, target.threadId, directory);
       const route = openCodeV2Route(target.threadId);
       if (typeof expected === "string" && expected) {
-        const id = v2MessageId("steer", expected, clientUserMessageId);
-        const message = await readOpenCodeV2Message(connection.request, route, directory, id);
-        if (message && (await readOpenCodeV2Turn(connection.request, route, directory, expected))?.steers.has(id)) {
-          return { id: expected };
-        }
-        return null;
+        return reconcileV2Steer(connection, state, directory, target, clientUserMessageId);
       }
       const id = v2MessageId("turn", target.threadId, clientUserMessageId);
       const message = await readOpenCodeV2Message(connection.request, route, directory, id);
