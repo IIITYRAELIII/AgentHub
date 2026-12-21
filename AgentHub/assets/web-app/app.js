@@ -7901,6 +7901,11 @@ function matchesMessageTarget(message, { turnId, itemId, provider, threadId, rol
 
 function renderedMessageTarget(identity) {
   const turnTarget = identity?.turnTarget;
+  if (identity?.retainedTurnCard && turnTarget) {
+    return Array.from(chatLog.children).find(node => node.hasAttribute("data-retained-turn-transcript")
+      && node.dataset.provider === turnTarget.provider && node.dataset.threadId === turnTarget.threadId
+      && node.dataset.turnId === turnTarget.turnId) ?? null;
+  }
   return [...chatLog.querySelectorAll("[data-item-id]")].find((node) => (
     matchesMessageTarget(node.dataset, identity)
     && (!turnTarget || (node.dataset.provider === turnTarget.provider && node.dataset.threadId === turnTarget.threadId
@@ -7981,6 +7986,7 @@ function syncDeferredUserMessageBody(body, expanded) {
 }
 
 function measureUserMessageDisclosure(article) {
+  if (article.closest(".turn-transcript")?.parentElement.open === false) return null;
   const body = article.querySelector(".msg-body[data-user-message-disclosure]");
   if (!body) return;
   const bubble = article.querySelector(".msg-user-bubble");
@@ -8223,14 +8229,74 @@ function patchInterruptedTurnCard(card, spec) {
   head.firstElementChild.textContent = renderedMessageAuthor(spec.owner, "agent");
   head.children[1].textContent = MessageView.messageTimestampLabel(spec.owner.turnStartedAt ?? spec.owner.time);
   MessageView.syncTurnStatus(head, spec.owner);
-  MessageView.reconcileKeyedChildren(card.lastElementChild, spec.entries, createRenderedMessage,
-    (node, entry) => patchRenderedMessage(node, entry.message, { transcriptEntry: true }));
+  card.lastElementChild.hidden = !head.querySelector('[data-turn-status="interrupted"]');
+  const details = head.nextElementSibling;
+  const [summary, content, actions] = details.children;
+  const owner = { ...spec.owner, streamId: currentTask()?.streamId };
+  const history = spec.history;
+  const actionOptions = turnHistoryActionOptions(history, owner);
+  const entries = interruptedTurnTimeline(spec.entries, history);
+  const omission = traceOmissionNode(history.groups, owner);
+  if (omission) entries.unshift({ key: "omission", signature: JSON.stringify(history.groups), omission });
+  renderActivityDisclosureSummary(summary, { count: entries.length + (actionOptions?.count ?? 0) });
+  MessageView.reconcileKeyedChildren(content, entries, entry => {
+    if (entry.message) return createRenderedMessage(entry);
+    return entry.omission ?? turnHistoryEntryNode(entry.trace, history, owner);
+  }, (node, entry) => {
+    if (entry.message) patchRenderedMessage(node, entry.message, { transcriptEntry: true });
+  });
+  actions.hidden = !actionOptions;
+  if (actionOptions) configureActionDisclosure(details, actions, owner, actionOptions.scope, "", undefined,
+    { inline: true, count: actionOptions.count });
+  else {
+    clearActionDisclosure(details);
+    actions.replaceChildren();
+  }
+  if (!details.open) preserveSelectedTurnHistory(details, content, history, owner, currentTask());
+}
+
+function interruptedTurnTimeline(entries, history) {
+  const inputEntries = new Map(entries.map(entry => [entry.sourceMessage, entry]));
+  const phaseKey = (itemId, phase) => JSON.stringify([itemId, phase]);
+  const outputEntries = new Map(entries.filter(({ message }) => message.role === "agent"
+    && message.kind !== "subagent" && message.itemId && message.phase)
+    .map(entry => [phaseKey(entry.message.itemId, entry.message.phase), entry]));
+  const positioned = new Set();
+  const timeline = [];
+  for (const [index, item] of history.items.entries()) {
+    const { user, group, series, activity } = item;
+    const message = user ? inputEntries.get(user)
+      : group?.textInTranscript ? outputEntries.get(phaseKey(group.sourceItemId, group.phase)) : null;
+    if (message && !positioned.has(message)) {
+      positioned.add(message);
+      timeline.push(message);
+    }
+    if (user || (message && (history.hasToolTimeline || !history.perPhaseActions || !group.activityCount))) continue;
+    const trace = !message && group?.textInTranscript ? { group: { ...group, textInTranscript: false } } : item;
+    timeline.push({ key: `trace:${series?.seriesId ?? group?.id ?? activity?.id ?? ""}:${index}`,
+      signature: JSON.stringify(trace), trace });
+  }
+  // Some older rows have no exact trace anchor. Keep their saved message
+  // order relative to the next placed message, without comparing timestamps.
+  const unplaced = entries.filter(entry => !positioned.has(entry));
+  let next = 0;
+  const ordered = [];
+  for (const entry of timeline) {
+    if (entry.message) {
+      while (unplaced[next]?.message.interruptedTranscriptIndex < entry.message.interruptedTranscriptIndex) {
+        ordered.push(unplaced[next++]);
+      }
+    }
+    ordered.push(entry);
+  }
+  return [...ordered, ...unplaced.slice(next)];
 }
 
 function createChatHistoryCard(spec) {
   if (!spec.entries) return createRenderedMessage(spec);
   const card = el("article", {
     class: "msg msg-agent",
+    "data-retained-turn-transcript": "",
     "data-provider": spec.owner.provider,
     "data-thread-id": spec.owner.threadId,
     "data-turn-id": spec.owner.turnId,
@@ -8239,8 +8305,17 @@ function createChatHistoryCard(spec) {
       el("span", { class: "msg-author" }),
       el("span", { class: "msg-time" }),
     ]),
-    el("div", { class: "turn-transcript turn-history-items" }),
+    el("details", { class: "turn-trace", "data-turn-history": "" }, [
+      activityDisclosureSummary(),
+      el("div", { class: "turn-transcript turn-history-items" }),
+      el("div", { class: "activity-list", hidden: true }),
+    ]),
+    el("p", { class: "msg-body", text: "Ход прерван", hidden: true }),
   ]);
+  const details = card.querySelector("details");
+  details.addEventListener("toggle", () => {
+    if (details.open) scheduleUserMessageDisclosureSync(Array.from(card.querySelectorAll(".msg-user[data-message-id]")));
+  });
   patchInterruptedTurnCard(card, spec);
   return card;
 }
@@ -8378,7 +8453,8 @@ function renderMessagesContent({
   const lastAgentByTurn = new Map();
   for (const message of messages) {
     const turn = turnExchangeKey(message);
-    if (message.role === "agent" && message.kind !== "subagent" && turn && (!hasLive || turn !== liveTurn)) {
+    if (message.role === "agent" && message.kind !== "subagent" && turn && (!hasLive || turn !== liveTurn)
+      && !Number.isSafeInteger(message.interruptedTranscriptIndex)) {
       lastAgentByTurn.set(turn, message);
     }
   }
@@ -8396,12 +8472,15 @@ function renderMessagesContent({
     const turn = turnExchangeKey(message);
     if (!turn) continue;
     const transcript = transcripts.get(turn) ?? { key: "transcript:" + turn, entries: [], first: message };
-    transcript.entries.push({ ...specFor(message, index), transcriptEntry: true });
+    transcript.entries.push({ ...specFor(message, index), transcriptEntry: true, sourceMessage: message });
     if (!transcript.owner || message.localExecutionInterrupted === true
       || (message.role === "agent" && message.kind !== "subagent" && !transcript.owner.localExecutionInterrupted)) {
       transcript.owner = message;
     }
     transcripts.set(turn, transcript);
+  }
+  for (const transcript of transcripts.values()) {
+    transcript.history = turnHistoryPlan(transcript.owner, exchangeUsers, { transcript: true });
   }
   let prependedNodes = null;
   let newTailMessages = 0;
@@ -9420,7 +9499,8 @@ function traceSelectionSource(group, owner) {
   const part = groupId.startsWith(phasePrefix) ? groupId.slice(phasePrefix.length) : "";
   const groupKey = source.provider === "opencode" && ["partial_answer", "commentary"].includes(group.phase)
     && /^(?:0|[1-9]\d*)$/u.test(part) ? ["text-part", part] : ["group", groupId];
-  return { key: JSON.stringify([source.messageKey, "trace", ...groupKey]), text: String(group.reasoning ?? "") };
+  return { key: JSON.stringify([source.messageKey, "trace", ...groupKey]), text: String(group.reasoning ?? ""),
+    ownerKey: MessageView.messageKey(owner) };
 }
 
 function traceReasoningNode(group, identity = null) {
@@ -9461,9 +9541,9 @@ function turnExchangeUsers(messages) {
   return users;
 }
 
-function turnHistoryPlan(owner, exchangeUsers) {
+function turnHistoryPlan(owner, exchangeUsers, { transcript = false } = {}) {
   const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
-  const steers = Number.isSafeInteger(owner.interruptedTranscriptIndex) ? [] : users.filter(message => message.turnUserSlot === "steer");
+  const steers = transcript ? users : users.filter(message => message.turnUserSlot === "steer");
   const groups = visibleTurnTraceGroups(owner.activityGroups);
   const hasToolTimeline = Array.isArray(owner.activityTimeline);
   const perPhaseActions = groups.some(group => group.phase === "partial_answer");
@@ -9480,10 +9560,10 @@ function turnHistoryPlan(owner, exchangeUsers) {
     }
     items.push(item);
   }
+  if (transcript && steers[0]?.turnUserSlot === "root") items.push({ user: steers[placedSteers++] });
   const entries = hasToolTimeline ? activityTimelineItems(owner.activityGroups, owner.activityTimeline)
-    .filter(({ group }) => !group?.textInTranscript)
     : groups.length ? groups.flatMap(group => [
-    ...((!group.textInTranscript && String(group.reasoning ?? "").trim())
+    ...(String(group.reasoning ?? "").trim()
       || (perPhaseActions && group.activityCount > 0) ? [{ group }] : []),
     ...(group.activities ?? []).map(activity => ({ activity })),
   ]) : (owner.activities ?? []).map(activity => ({ activity }));
@@ -9502,29 +9582,36 @@ function turnHistoryPlan(owner, exchangeUsers) {
     for (const [index, { slot }] of sequence.entries()) entries[slot] = ordered[index].entry;
   }
   for (const entry of entries) place(entry, (entry.group ?? entry.activity ?? entry.series).exchangeAfterUser);
-  while (placedSteers < steers.length) items.push({ user: steers[placedSteers++] });
+  if (!transcript) {
+    while (placedSteers < steers.length) items.push({ user: steers[placedSteers++] });
+  }
   return { items, groups, perPhaseActions, hasToolTimeline };
 }
 
 function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask(), actionFeeds } = {}) {
   const omission = traceOmissionNode(history.groups, owner);
-  const nodes = history.items.map(({ user, group, activity, series }) => {
-    if (series) return toolSeriesNode(series, owner, { actionFeeds });
-    if (activity) return el("div", { class: "activity-list" }, [activityItemNode(activity)]);
-    if (group) {
-      const actions = !history.hasToolTimeline && history.perPhaseActions && group.activityCount > 0
-        ? activityFeedNode(null, { count: group.activityCount, identity: owner, groupId: group.id,
-          scope: "group", existing: actionFeeds?.get(group.id) }) : null;
-      return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId }, [
-        ...(group.textInTranscript ? [] : traceOutputNodes(group, owner)),
-        ...(actions ? [actions] : []),
-      ]);
-    }
-    const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
-    return el("section", { class: "turn-history-user",
-      "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
-  }).filter(Boolean);
+  const nodes = history.items.map(item => turnHistoryEntryNode(item, history, owner, { readOnly, task, actionFeeds }))
+    .filter(Boolean);
   return omission ? [omission, ...nodes] : nodes;
+}
+
+function turnHistoryEntryNode({ user, group, activity, series }, history, owner, {
+  readOnly = false, task = currentTask(), actionFeeds,
+} = {}) {
+  if (series) return toolSeriesNode(series, owner, { actionFeeds });
+  if (activity) return el("div", { class: "activity-list" }, [activityItemNode(activity)]);
+  if (group) {
+    const actions = !history.hasToolTimeline && history.perPhaseActions && group.activityCount > 0
+      ? activityFeedNode(null, { count: group.activityCount, identity: owner, groupId: group.id,
+        scope: "group", existing: actionFeeds?.get(group.id) }) : null;
+    return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId }, [
+      ...(group.textInTranscript ? [] : traceOutputNodes(group, owner)),
+      ...(actions ? [actions] : []),
+    ]);
+  }
+  const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
+  return el("section", { class: "turn-history-user",
+    "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
 }
 
 function turnHistoryActionOptions(history, owner) {
@@ -9990,14 +10077,16 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
       syncRejectedMessageAction(head, message);
     }
   }
-  const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
-  const trace = message.turnHistory
-    ? savedTurnHistoryNode(message.turnHistory, traceIdentity, { readOnly, task })
-    : turnTraceNode(traceIdentity);
-  if (trace) article.append(trace);
-  else {
-    const activity = activityFeedNode(message.activities, { count: message.activityCount, identity: traceIdentity });
-    if (activity) article.append(activity);
+  if (!transcriptEntry) {
+    const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
+    const trace = message.turnHistory
+      ? savedTurnHistoryNode(message.turnHistory, traceIdentity, { readOnly, task })
+      : turnTraceNode(traceIdentity);
+    if (trace) article.append(trace);
+    else {
+      const activity = activityFeedNode(message.activities, { count: message.activityCount, identity: traceIdentity });
+      if (activity) article.append(activity);
+    }
   }
   const attachmentStrip = Array.isArray(message.attachments) && message.attachments.length > 0
     ? renderAttachmentStrip(message.attachments, {
@@ -10528,9 +10617,11 @@ async function matchingCitationRange(message, surface, source) {
   return range && await responseAnnotationSha256(range.toString().trim()) === source.selectionHash ? { start, end } : null;
 }
 
-function renderedCitationArticle(projection) {
+function renderedCitationArticle(projection, trace = false) {
   if (!projection) return null;
   const owner = revealCitationMessageRoot(MessageView.messageKey(projection.message, projection.index));
+  const transcript = trace && owner?.closest("[data-retained-turn-transcript]");
+  if (transcript) return transcript;
   const article = "article.msg, details.msg, article.msg-transcript-entry";
   return owner?.matches(article) ? owner : owner?.querySelector(article);
 }
@@ -10597,7 +10688,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   if (!source) return false;
   if (source.version === 3) return focusWholeMessageSource(source, { current, streamId, commandId });
   let projection = sourceMessageProjection(source);
-  let article = renderedCitationArticle(projection);
+  let article = renderedCitationArticle(projection, source.surfaceKind === "trace-reasoning");
   materializeDeferredCitationSource(article, source.surfaceKind);
   if (article && source.surfaceKind === "trace-reasoning") {
     for (const details of article.querySelectorAll("details.turn-trace")) {
@@ -12563,7 +12654,8 @@ function selectionBoundary(node) {
   const element = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
   const surface = element?.closest?.(QUOTABLE_SURFACE_SELECTOR) ?? null;
   return {
-    message: surface?.closest?.("[data-role]") ?? null,
+    message: surface?.closest?.("[data-role]")
+      ?? (traceDetailSources.has(surface) ? surface.closest("[data-retained-turn-transcript]") : null),
     surface,
   };
 }
@@ -12695,7 +12787,7 @@ function intersectedQuotableSelection(range) {
   const commonElement = range.commonAncestorContainer?.nodeType === Node.ELEMENT_NODE
     ? range.commonAncestorContainer
     : range.commonAncestorContainer?.parentElement;
-  const containingMessage = commonElement?.closest?.("[data-role]") ?? null;
+  const containingMessage = selectionBoundary(commonElement).message ?? commonElement?.closest?.("[data-role]") ?? null;
   const messages = containingMessage
     ? [containingMessage]
     : [...(commonElement?.querySelectorAll?.("[data-role]") ?? [])];
@@ -12817,11 +12909,12 @@ function sourceMessageForSelection(selection) {
   if (renderedRoot && chatLive.contains(renderedRoot)) renderedRoot = chatLive;
   else if (renderedRoot?.parentElement !== chatLog) {
     const transcript = renderedRoot?.closest(".turn-transcript");
-    const history = transcript?.parentElement?.parentElement === chatLog ? transcript : chatLog;
+    const history = transcript?.closest("[data-retained-turn-transcript]")?.parentElement === chatLog ? transcript : chatLog;
     renderedRoot = Array.from(history.children).find(node => node.contains(renderedRoot));
   }
   if (!renderedRoot?.contains(selection.surface)) return null;
-  const renderedKey = String(renderedRoot.dataset.messageKey ?? "");
+  const renderedKey = String(group && renderedRoot.hasAttribute("data-retained-turn-transcript")
+    ? traceSelectionSources.get(selection.surface)?.ownerKey ?? "" : renderedRoot.dataset.messageKey ?? "");
   if (!renderedKey) return null;
   const messages = selectedResponseAnnotationSourceMessages();
   const index = messages.findIndex((message, messageIndex) => (

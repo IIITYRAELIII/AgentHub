@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
+import { turnActivityPreview, turnActivitySeries } from "../../src/domain/run-activity.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
@@ -348,10 +353,16 @@ for (const projection of ["legacy-outside-page", "legacy-sparse-page", "versione
   });
 }
 
-test("interrupted history keeps the full ordered transcript on a direct link and reload", { timeout: 30_000 }, async () => {
+test("interrupted history keeps the full ordered transcript on a direct link and reload", { timeout: 30_000 }, async (t) => {
   const catalog = snapshot();
   const { provider, threadId, streamId } = catalog.tasks[0];
   const turnId = "interrupted-exact-turn";
+  const attachmentDirectory = await mkdtemp(path.join(tmpdir(), "hub-interrupted-attachment-"));
+  t.after(() => rm(attachmentDirectory, { recursive: true, force: true }));
+  const attachmentName = "Original report.txt";
+  const attachmentId = createAttachmentStorageName(attachmentName, "interrupted-history-fixture");
+  const attachmentText = "Exact file from the saved clarification";
+  await writeFile(path.join(attachmentDirectory, attachmentId), attachmentText);
   // IDs and timings deliberately disagree with the saved sequence.
   const quote = "Цитата 1";
   const messages = [
@@ -360,34 +371,51 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     { role: "user", itemId: "steer", clientUserMessageId: "follow-up", text: "Original clarification",
       responseAnnotationRequest: "Original clarification",
       responseAnnotations: [{ text: "Saved citation source", annotation: "Saved citation note" }],
-      attachments: [{ id: "original-report", name: "Original report.txt", type: "text/plain" }] },
+       attachments: [{ id: attachmentId, name: attachmentName, type: "text/plain" }] },
     { role: "agent", itemId: "comment-m", phase: "commentary", text: "Middle commentary" },
+    { role: "system", itemId: "system-notice", text: "Saved system event" },
+    { role: "user", itemId: "service", kind: "interstream", text: "Incoming service message" },
     { role: "agent", itemId: "partial", phase: "partial_answer", text: quote,
       responseAnnotationReferences: [{ index: 1, position: { start: 0, end: quote.length },
         target: { explicitBatch: true, batchScoped: true, clientUserMessageId: "follow-up" } }] },
     { role: "agent", itemId: "comment-a", phase: "commentary", text: "Last commentary" },
   ];
+  const user = itemId => ({ itemId });
+  const tool = (id, afterUser) => ({ id, label: id, type: "read", exchangeAfterUser: user(afterUser) });
   const reasoning = { id: "reasoning:native-reasoning", phase: "reasoning",
-    sourceItemId: "native-reasoning", reasoning: "Exact retained reasoning excerpt." };
+    sourceItemId: "native-reasoning", reasoning: "Exact retained reasoning excerpt.",
+    exchangeAfterUser: user("root"), activities: [tool("Read original files", "root")] };
+  const evidence = { messages, activityGroups: [
+    reasoning,
+    { id: "comment-z", sourceItemId: "comment-z", phase: "commentary", reasoning: "First commentary",
+      exchangeAfterUser: user("root"), activities: [tool("Call after reply", "root"), tool("Call after clarification", "steer")] },
+    { id: "comment-m", sourceItemId: "comment-m", phase: "commentary", reasoning: "Middle commentary",
+      exchangeAfterUser: user("steer"), activities: [tool("Call after incoming message", "service")] },
+    { id: "partial", sourceItemId: "partial", phase: "partial_answer", reasoning: quote, exchangeAfterUser: user("service") },
+    { id: "comment-a", sourceItemId: "comment-a", phase: "commentary", reasoning: "Last commentary",
+      exchangeAfterUser: user("service") },
+  ] };
+  const { series } = turnActivitySeries(evidence);
   const item = { id: turnId, provider, threadId, active: false, completed: false,
     status: "unknown", localExecutionInterrupted: true, terminalRevision: null,
     startedAt: "2026-12-20T12:00:00Z", messages,
-    activityGroups: [reasoning, ...messages.filter(message => message.role === "agent").map(({ itemId, phase, text }) => ({
-      id: itemId, sourceItemId: itemId, phase, reasoning: text,
-    }))],
-    activityCount: 2,
+    ...turnActivityPreview(evidence),
   };
   const secret = "h".repeat(43);
   const calls = { open: 0, activity: 0, trace: [], writes: [] };
   const newer = { id: "newer-turn", provider, threadId, completed: true,
     startedAt: "2026-12-20T12:06:00Z",
-    messages: [{ itemId: "newer-root", role: "user", text: "Newer ordinary page" }],
+    messages: [{ itemId: "newer-root", role: "user", text: "Newer ordinary page",
+      responseAnnotationRequest: "Newer ordinary page" }],
   };
-  const history = () => ({ provider, threadId, streamId, items: item.terminalProjectionPending ? [newer] : [item],
-    start: 0, end: 1, total: 1, messageTotal: messages.length, nextBefore: null,
-    version: item.completed ? "terminal" : item.terminalProjectionPending ? "terminal-pending" : "interrupted" });
+  const history = () => {
+    const items = item.terminalProjectionPending ? [newer] : [item, newer];
+    return { provider, threadId, streamId, items, start: 0, end: items.length, total: items.length,
+      messageTotal: items.reduce((count, turn) => count + turn.messages.length, 0), nextBefore: null,
+      version: item.completed ? "terminal" : item.terminalProjectionPending ? "terminal-pending" : "interrupted" };
+  };
   const server = new MiniAppServer({
-    host: "127.0.0.1", port: 0, localAccessSecret: secret,
+    host: "127.0.0.1", port: 0, localAccessSecret: secret, attachmentDirectory,
     journalDatabase: { subscribe: () => () => {} },
     health: { snapshot: () => ({ live: true, ready: true, status: "ready" }) },
     controlHandler: async ({ action, params }) => {
@@ -416,11 +444,13 @@ test("interrupted history keeps the full ordered transcript on a direct link and
       }
       if (action === "task-history" && params.activityPage) {
         assert.equal(params.activityPage.turnId, turnId);
+        assert.equal(params.activityPage.scope, "series");
+        const entries = series.get(params.activityPage.groupId);
+        assert.ok(entries?.length);
         calls.activity++;
         return { provider, threadId, streamId, turnId, activityPage: {
           ...params.activityPage, groupId: params.activityPage.groupId ?? "",
-          generation: "saved-trace", nextOffset: null,
-          entries: [{ id: "original-tool", label: "Read original files", type: "read" }] } };
+          generation: "saved-trace", nextOffset: null, entries } };
       }
       if (action === "task-history") return history();
       if (["send-message", "cancel-task", "deferred-input"].includes(action)) calls.writes.push(action);
@@ -444,27 +474,55 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     const card = chat.locator(":scope > *").filter({ has: page.locator(
       '[data-turn-id="interrupted-exact-turn"][data-item-id]'
     ) });
-    async function checkTranscript(interrupted = true) {
-      await chat.getByText("Last commentary", { exact: true }).waitFor();
+    const disclosure = card.locator(":scope > details[data-turn-history]");
+    const finalPlaceholder = chat.getByText("Ход прерван", { exact: true });
+    async function checkCard(interrupted = true) {
+      await disclosure.locator(":scope > summary").waitFor();
       assert.equal(await card.count(), 1);
       assert.equal(await card.locator(":scope > .msg-head").count(), 1);
       assert.equal(await card.locator(".msg-agent").count(), 0);
-      assert.deepEqual(await card.locator("[data-item-id]").evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
-        messages.map(message => message.itemId));
-      for (const { text } of messages) if (text !== quote) assert.equal(await card.getByText(text, { exact: true }).count(), 1, text);
       assert.equal(await card.locator('[data-turn-status="interrupted"]').count(), Number(interrupted));
+      assert.equal(await finalPlaceholder.isVisible(), interrupted);
       assert.equal(await chat.locator("[data-answer-end]").count(), 0);
     }
+    async function checkCollapsed(interrupted = true) {
+      await checkCard(interrupted);
+      assert.equal(await disclosure.evaluate(node => node.open), false);
+      assert.equal(await rows.first().isVisible(), false);
+    }
+    async function checkTranscript(interrupted = true) {
+      await checkCard(interrupted);
+      await chat.getByText("Last commentary", { exact: true }).waitFor();
+      assert.deepEqual(await card.locator("[data-item-id]").evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
+         messages.map(message => message.itemId));
+      for (const { text } of messages) if (text !== quote) assert.equal(await card.getByText(text, { exact: true }).count(), 1, text);
+      const ids = Object.fromEntries([...series].map(([id, [activity]]) => [activity.id, id]));
+      const visibleOrder = await disclosure.locator(".turn-transcript > *").evaluateAll(nodes => nodes.map(node =>
+        node.dataset.traceGroupId ?? node.dataset.itemId ?? node.querySelector("[data-item-id]")?.dataset.itemId
+          ?? node.querySelector(".turn-trace-reasoning")?.dataset.traceGroupId));
+      assert.deepEqual(visibleOrder, [
+        "root", reasoning.id, ids["Read original files"], "comment-z", ids["Call after reply"], "steer",
+        ids["Call after clarification"], "comment-m", "system-notice", "service", ids["Call after incoming message"],
+        "partial", "comment-a",
+      ]);
+    }
     await page.goto(address);
-    await checkTranscript();
+    await checkCollapsed();
+    await page.locator("[data-retained-turn-transcript]:focus").waitFor();
     assert.equal(calls.open, 1);
     assert.equal(calls.activity, 0);
+    await disclosure.locator(":scope > summary").click();
+    await checkTranscript();
+    assert.equal(calls.activity, 0);
     const clarification = card.locator('[data-item-id="steer"]');
-    await clarification.getByText("Original report.txt", { exact: true }).waitFor();
+    await clarification.getByRole("button", { name: `Открыть ${attachmentName}` }).click();
+    const viewer = page.locator("[data-attachment-viewer]");
+    await viewer.getByText(attachmentText, { exact: true }).waitFor();
+    await viewer.locator("[data-attachment-viewer-close]").click();
     await card.locator('[data-item-id="partial"] [data-response-citation-target]').click();
     await clarification.locator(".msg-annotation-content.is-citation-target")
       .getByText("Saved citation source", { exact: true }).waitFor();
-    await chat.locator('[data-item-id="comment-a"] [data-turn-history] > summary').click();
+    await disclosure.locator("details.activity-feed > summary").first().click();
     await chat.getByText("Read original files", { exact: true }).waitFor();
     assert.equal(calls.activity, 1);
     assert.deepEqual(calls.trace, []);
@@ -483,12 +541,29 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     await page.locator("[data-annotations] .annotation-quote")
       .getByText(reasoning.reasoning, { exact: true }).waitFor();
     await checkTranscript();
+    newer.messages[0].responseAnnotations = [await page.evaluate(async ({ provider, threadId, turnId, group }) => {
+      const api = window.AgentHubMessageDisclosure;
+      const message = { provider, threadId, turnId, itemId: group.sourceItemId, role: "agent", activityGroups: [group] };
+      const text = group.reasoning;
+      const source = { version: 1, ...api.responseAnnotationSourceIdentity(message),
+        surfaceKind: "trace-reasoning", surfaceIndex: 0, traceGroupId: group.id, start: 0, end: text.length };
+      source.contentHash = await api.responseAnnotationSha256(api.responseAnnotationSourceContent(message, source));
+      source.surfaceHash = source.selectionHash = await api.responseAnnotationSha256(text);
+      return { text, annotation: "Earlier reasoning", source };
+    }, { provider, threadId, turnId, group: reasoning })];
     await page.reload();
-    await checkTranscript();
+    await checkCollapsed();
     assert.equal(calls.open, 2);
     assert.equal(calls.activity, 1);
+    await chat.locator('[data-item-id="newer-root"] [data-response-annotation-source]').click();
+    const highlightedSource = disclosure.locator(".turn-trace-reasoning .msg-source-citation-highlight");
+    await highlightedSource.waitFor();
+    assert.equal(await highlightedSource.textContent(), reasoning.reasoning);
+    assert.equal(await disclosure.evaluate(node => node.open), true);
+    assert.equal(calls.trace.length, 1, "a saved quote can find its exact visible group without a new read");
     await page.goto(url + "#/chat/codex/" + threadId);
-    await checkTranscript();
+    await page.reload();
+    await checkCollapsed();
     assert.equal(calls.open, 2);
     await page.goto(address + "/message/agent/comment-a");
     await checkTranscript();
@@ -503,9 +578,8 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     await page.goto(address);
     await page.reload();
     await chat.getByText("Newer ordinary page", { exact: true }).waitFor();
-    await rows.first().waitFor();
-    assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
-      messages.map(message => message.itemId));
+    await checkCollapsed(false);
+    await disclosure.locator(":scope > summary").click();
     await checkTranscript(false);
     assert.equal(await chat.getByText("Native journal terminal", { exact: true }).count(), 0);
     assert.equal(calls.activity, 1);

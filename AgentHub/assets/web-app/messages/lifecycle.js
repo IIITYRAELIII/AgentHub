@@ -1803,7 +1803,7 @@ function historicalMessagesForDisplay(item) {
   const visible = messages.filter((message) => (
     message?.role === "user"
     || message?.kind === "subagent"
-    || (retainedTranscript ? message?.role === "agent" : message === visibleAgent)
+    || (retainedTranscript ? ["agent", "system"].includes(message?.role) : message === visibleAgent)
   ));
   if (!visible.some((message) => message?.role === "user") && String(item?.prompt ?? "").trim()) {
     visible.unshift({
