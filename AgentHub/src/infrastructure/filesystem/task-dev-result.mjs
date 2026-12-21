@@ -110,35 +110,35 @@ async function lateTextHunks(git, { beforeObject, afterObject }, readText) {
     const oldSnippet = oldLines.slice(oldStart, oldStart + oldCount).join("\n") + "\n";
     const newSnippet = newLines.slice(newStart, newStart + newCount).join("\n") + "\n";
     if (uniqueLineOffset(before, oldSnippet) !== oldStart || uniqueLineOffset(after, newSnippet) !== newStart) return null;
-    hunks.push({ snippet: oldSnippet, count: oldCount });
+    hunks.push({ snippet: oldSnippet, start: oldStart, count: oldCount });
   }
   return hunks;
 }
 
-async function disjointTextHunks(git, { beforeObject, afterObject }, hunks, readText) {
-  const before = await readText(beforeObject);
-  const after = await readText(afterObject);
-  if (before === null || after === null) return false;
-  const effect = await retainedLineRanges(git, beforeObject, afterObject);
-  if (!effect?.length) return false;
-  for (const { snippet, count } of hunks) {
-    const oldOffset = uniqueLineOffset(before, snippet);
-    const newOffset = uniqueLineOffset(after, snippet);
-    if (oldOffset === null || newOffset === null) return false;
+async function traceTextHunks(git, from, to, hunks, readText) {
+  if (from === to) return hunks;
+  const target = await readText(to);
+  if (target === null) return null;
+  const ranges = await retainedLineRanges(git, from, to);
+  if (!ranges?.length) return null;
+  const traced = [];
+  for (const { snippet, start, count } of hunks) {
     let shift = 0;
-    for (const { oldStart, oldCount, newCount } of effect) {
+    for (const { oldStart, oldCount, newCount } of ranges) {
       const oldEnd = oldStart + oldCount;
-      const hunkEnd = oldOffset + count;
+      const hunkEnd = start + count;
       const hasEmptySide = oldCount === 0 || newCount === 0;
       // An insertion or deletion exactly at a hunk boundary has an
       // ambiguous anchor. Adjacent spans of actual lines remain disjoint.
       if (oldStart > hunkEnd || (oldStart === hunkEnd && !hasEmptySide)) break;
-      if (oldEnd > oldOffset || (oldEnd === oldOffset && hasEmptySide)) return false;
+      if (oldEnd > start || (oldEnd === start && hasEmptySide)) return null;
       shift += newCount - oldCount;
     }
-    if (oldOffset + shift !== newOffset) return false;
+    const mapped = start + shift;
+    if (uniqueLineOffset(target, snippet) !== mapped) return null;
+    traced.push({ snippet, start: mapped, count });
   }
-  return true;
+  return traced;
 }
 
 async function retainsIntegratedPaths(git, tree, effects) {
@@ -152,17 +152,26 @@ async function retainsIntegratedPaths(git, tree, effects) {
     if (!texts.has(object)) texts.set(object, devText(git, object));
     return texts.get(object);
   };
-  const lateHunks = new Map();
-  for (const { before, after } of effects) {
+  const textProofs = new Map();
+  for (const { before, after } of effects.toReversed()) {
     for (const entry of await devTreeDiff(git, before, after)) {
       if (!changed.has(entry.path)
           || !(isEffectEntry(entry.beforeMode, entry.beforeObject) || isEffectEntry(entry.afterMode, entry.afterObject))) continue;
       const late = changed.get(entry.path);
       if (!late || !/^100(?:644|755)$/u.test(late.beforeMode)
           || ![late.afterMode, entry.beforeMode, entry.afterMode].every(mode => mode === late.beforeMode)) return false;
-      if (!lateHunks.has(entry.path)) lateHunks.set(entry.path, await lateTextHunks(git, late, readText));
-      const hunks = lateHunks.get(entry.path);
-      if (!hunks || !await disjointTextHunks(git, entry, hunks, readText)) return false;
+      const next = textProofs.get(entry.path) ?? {
+        blob: late.beforeObject, hunks: await lateTextHunks(git, late, readText),
+      };
+      if (!next.hunks) return false;
+      // Trace exact line positions through both the intervening dev edits and
+      // the Task's own delta. A matching snippet from another position cannot
+      // supply evidence for the late edit.
+      const afterHunks = await traceTextHunks(git, next.blob, entry.afterObject, next.hunks, readText);
+      if (!afterHunks) return false;
+      const beforeHunks = await traceTextHunks(git, entry.afterObject, entry.beforeObject, afterHunks, readText);
+      if (!beforeHunks) return false;
+      textProofs.set(entry.path, { blob: entry.beforeObject, hunks: beforeHunks });
     }
   }
   return true;

@@ -6,23 +6,36 @@ import path from "node:path";
 import test from "node:test";
 import { composeDevTrees, devCommit, devTree, verifyDevResult } from "../../../src/infrastructure/filesystem/task-dev-result.mjs";
 
+async function bareRepository(t) {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "hub-dev-tree-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  const git = (args, { input, rawOutput = false, acceptableExitCodes = [] } = {}) => {
+    let output;
+    try { output = execFileSync("git", args, { cwd, input, windowsHide: true }); }
+    catch (error) {
+      if (!acceptableExitCodes.includes(error.status)) throw error;
+      output = error.stdout;
+    }
+    return rawOutput ? output : output.toString("utf8").trim();
+  };
+  git(["init", "--bare"]);
+  const tree = (...entries) => git(["mktree"], { input: entries.join("\n") + (entries.length ? "\n" : "") });
+  const file = (name, content) => {
+    const blob = git(["hash-object", "-w", "--stdin"], { input: content });
+    return `100644 blob ${blob}\t${name}`;
+  };
+  return { git, tree, file };
+}
+
 for (const emptied of [false, true]) {
   const change = emptied ? "emptied by the last Integrate" : "added empty by the first Integrate";
   test(`repeated Integrates retain a subtree ${change} and allow a disjoint sibling`, async t => {
-    const cwd = await mkdtemp(path.join(os.tmpdir(), "hub-dev-tree-"));
-    t.after(() => rm(cwd, { force: true, recursive: true }));
-    const git = (args, { input, rawOutput = false } = {}) => {
-      const output = execFileSync("git", args, { cwd, input, windowsHide: true });
-      return rawOutput ? output : output.toString("utf8").trim();
-    };
-    git(["init", "--bare"]);
-    const tree = (...entries) => git(["mktree"], { input: entries.join("\n") + (entries.length ? "\n" : "") });
-    const blob = content => git(["hash-object", "-w", "--stdin"], { input: content });
-    const firstFile = `100644 blob ${blob("first\n")}\tfirst.txt`;
-    const secondFile = `100644 blob ${blob("second\n")}\tsecond.txt`;
-    const sibling = `100644 blob ${blob("later\n")}\tsibling.txt`;
+    const { git, tree, file } = await bareRepository(t);
+    const firstFile = file("first.txt", "first\n");
+    const secondFile = file("second.txt", "second\n");
+    const sibling = file("sibling.txt", "later\n");
     const empty = `040000 tree ${tree()}\tbare`;
-    const lastFile = `100644 blob ${blob("removed in the second Integrate\n")}\tlast.txt`;
+    const lastFile = file("last.txt", "removed in the second Integrate\n");
     const firstSubtree = emptied ? `040000 tree ${tree(lastFile)}\tbare` : empty;
     const folder = (...entries) => `040000 tree ${tree(...entries)}\tfolder`;
     const base = await devCommit(git, tree(), [], "main");
@@ -48,3 +61,44 @@ for (const emptied of [false, true]) {
     await assert.rejects(verify(removed), { code: "TASK_DEV_RESULT_MISSING" });
   });
 }
+
+test("Accept follows the same text through intervening changes between Integrates", async t => {
+  const { git, tree, file } = await bareRepository(t);
+  const lines = (name, count) => Array.from({ length: count }, (_, index) => `${name} ${index + 1}`);
+  const block = (name, middle) => [...lines(`${name} top`, 3), middle, ...lines(`${name} bottom`, 3)];
+  const separator = lines("separator", 12);
+  const accepted = "line added by first Integrate";
+  const previous = "original destination line";
+  const originalCopy = block("context", accepted);
+  const original = [...originalCopy, ...separator, ...block("destination", previous)];
+  const firstText = [...originalCopy, ...separator, ...block("destination", accepted)];
+  const shared = body => file("shared.txt", body.join("\n") + "\n");
+  const extra = file("second.txt", "second independent effect\n");
+
+  const base = await devCommit(git, tree(shared(original)), [], "main");
+  const firstSource = await devCommit(git, tree(shared(firstText)), [base], "first source");
+  const firstTree = await composeDevTrees(git, { base, head: base, incoming: firstSource });
+  const first = await devCommit(git, firstTree, [base, firstSource], "first Integrate");
+  const resultCommit = await devCommit(git, tree(shared(firstText), extra), [firstSource], "second source");
+  async function verifyAfterInterveningChange(interveningText, lateText) {
+    const foreign = await devCommit(git, tree(shared(interveningText)), [first], "intervening edit");
+    const secondTree = await composeDevTrees(git, { base: firstSource, head: foreign, incoming: resultCommit });
+    assert.equal(secondTree, tree(shared(interveningText), extra));
+    const second = await devCommit(git, secondTree, [foreign, resultCommit], "second Integrate");
+    const lateTree = tree(shared(lateText), extra);
+    const head = await devCommit(git, lateTree, [second], "later edit");
+    git(["merge-base", "--is-ancestor", resultCommit, head]);
+    return verifyDevResult(git, { head, tree: lateTree, resultCommit, results: [
+      { operationId: "first", resultCommit: firstSource, devBeforeCommit: base, devCommit: first },
+      { operationId: "second", resultCommit, devBeforeCommit: foreign, devCommit: second },
+    ] });
+  }
+
+  const shifted = ["intervening preface", ...firstText];
+  const changedOtherCopy = ["intervening preface", ...block("context", "later change to original copy"),
+    ...separator, ...block("destination", accepted)];
+  assert.equal((await verifyAfterInterveningChange(shifted, changedOtherCopy)).resultCommit, resultCommit);
+  await assert.rejects(verifyAfterInterveningChange(
+    [...separator, ...block("context", accepted)], [...separator, ...block("context", previous)],
+  ), { code: "TASK_DEV_RESULT_CONFLICT" });
+});
