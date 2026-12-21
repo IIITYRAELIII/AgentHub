@@ -2023,11 +2023,14 @@ function createHistoryMessageProjection({
     const itemThreadId = String(item?.threadId ?? history.threadId ?? "");
     const visible = historicalMessagesForDisplay(item);
     const rootUserIndex = visible.findIndex((message) => message.role === "user");
-    const traceMessageIndex = visible.findLastIndex((message) => (
+    const retainedTranscript = item.localExecutionInterrupted === true || item.terminalProjectionPending === true;
+    const lastAgentIndex = visible.findLastIndex((message) => (
       message?.role === "agent" && message?.kind !== "subagent"
     ));
-    const interruptionIndex = traceMessageIndex >= 0 ? traceMessageIndex : rootUserIndex;
-    const retainedTranscript = item.localExecutionInterrupted === true || item.terminalProjectionPending === true;
+    // Retired work can have saved reasoning before its first assistant message.
+    // The existing input carries that turn data without adding a reply row.
+    const traceMessageIndex = retainedTranscript && lastAgentIndex < 0 && visible.length
+      ? Math.max(0, rootUserIndex) : lastAgentIndex;
     const transcriptPhases = retainedTranscript ? new Map(visible.filter(message => message.role === "agent"
       && message.phase && String(message.text ?? "").trim()).map(message => [message.itemId, message.phase])) : null;
     const activityGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
@@ -2060,7 +2063,7 @@ function createHistoryMessageProjection({
       ...(retainedTranscript ? {
         interruptedTranscriptIndex: messageIndex,
         ...(message.role === "user" ? { providerAccepted: true } : {}),
-        ...(messageIndex === interruptionIndex ? { localExecutionInterrupted: item.localExecutionInterrupted === true } : {}),
+        ...(messageIndex === traceMessageIndex ? { localExecutionInterrupted: item.localExecutionInterrupted === true } : {}),
       } : {}),
       projectionState: canonicalProjectionState({
         status: item.status,

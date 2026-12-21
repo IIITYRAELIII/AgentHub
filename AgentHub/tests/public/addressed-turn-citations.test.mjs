@@ -595,6 +595,38 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     assert.equal(await final.count(), 1);
     assert.equal(await final.getAttribute("data-item-id"), "native-final");
     assert.equal(await chat.locator('[data-turn-status="interrupted"]').count(), 0);
+
+    Object.assign(item, { completed: false, status: "unknown", terminalRevision: null, localExecutionInterrupted: true,
+      messages: [messages[0]], activityGroups: [{ ...reasoning, activities: [] }] });
+    delete item.activityTimeline;
+    await page.reload();
+    await checkCollapsed();
+    await disclosure.locator(":scope > summary").click();
+    await trace.waitFor();
+    assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.itemId)), ["root"]);
+    assert.equal(await finalPlaceholder.isVisible(), true);
+    await disclosure.locator(":scope > summary").click();
+    await chat.locator('[data-item-id="newer-root"] [data-response-annotation-source]').click();
+    await highlightedSource.waitFor();
+    assert.equal(await highlightedSource.textContent(), reasoning.reasoning);
+    assert.equal(calls.trace.length, 1, "the original reasoning remains the source of the saved quote");
+    const quotedReasoning = await trace.evaluate(node => {
+      const text = document.createTreeWalker(node, NodeFilter.SHOW_TEXT).nextNode();
+      const range = document.createRange();
+      range.setStart(text, 0);
+      range.setEnd(text, "Exact".length);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      return window.AgentHub.addSelectedAnnotation();
+    });
+    assert.equal(quotedReasoning, true);
+    await page.locator("[data-annotations] .annotation-quote").getByText("Exact", { exact: true }).waitFor();
+    assert.deepEqual(calls.trace[1], { provider, threadId, streamId, turnId, groupId: reasoning.id });
+    assert.equal(await chat.locator("[data-answer-end]").count(), 0);
+    assert.equal(calls.activity, 1);
+    assert.deepEqual(calls.writes, []);
   } finally {
     await browser?.close();
     await server.close();

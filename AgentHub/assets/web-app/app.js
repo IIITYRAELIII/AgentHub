@@ -8226,7 +8226,8 @@ function createRenderedMessage(spec) {
 
 function patchInterruptedTurnCard(card, spec) {
   const head = card.firstElementChild;
-  head.firstElementChild.textContent = renderedMessageAuthor(spec.owner, "agent");
+  head.firstElementChild.textContent = spec.owner.role === "agent" ? renderedMessageAuthor(spec.owner, "agent")
+    : providerLabels[spec.owner.provider] ?? "Агент";
   head.children[1].textContent = MessageView.messageTimestampLabel(spec.owner.turnStartedAt ?? spec.owner.time);
   MessageView.syncTurnStatus(head, spec.owner);
   card.lastElementChild.hidden = !head.querySelector('[data-turn-status="interrupted"]');
@@ -12926,7 +12927,7 @@ function sourceMessageForSelection(selection) {
     : null;
   if ((group && !groupIdentity) || messages.some((candidate, offset) =>
     offset !== index && MessageView.messageKey(candidate, offset) === renderedKey)) return null;
-  return { message: group ? { ...messages[index], itemId: groupIdentity.itemId, activityGroups: [group] }
+  return { message: group ? { ...messages[index], role: groupIdentity.role, itemId: groupIdentity.itemId, activityGroups: [group] }
     : messages[index], root: renderedRoot };
 }
 

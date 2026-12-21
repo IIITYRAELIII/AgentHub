@@ -38,19 +38,24 @@
     const provider = cleanSourceIdentity(message?.provider, 20).toLowerCase();
     const threadId = cleanSourceIdentity(message?.threadId);
     const inputRole = String(message?.role ?? "").trim().toLowerCase();
-    const role = ["agent", "assistant"].includes(inputRole) ? "agent" : inputRole === "user" ? "user" : "";
-    const useClientIdentity = role === "user" && Boolean(source ? source.clientUserMessageId : message?.clientUserMessageId);
-    const clientUserMessageId = useClientIdentity ? cleanSourceIdentity(message?.clientUserMessageId) : "";
-    if (useClientIdentity && !clientUserMessageId) return null;
+    let role = ["agent", "assistant"].includes(inputRole) ? "agent" : inputRole === "user" ? "user" : "";
     const turnId = cleanSourceIdentity(message?.turnId);
     let itemId = cleanSourceIdentity(message?.itemId);
-    if (role === "agent" && source?.traceGroupId) {
+    const retainedTraceOwner = Number.isSafeInteger(message?.interruptedTranscriptIndex);
+    if ((role === "agent" || retainedTraceOwner) && source?.traceGroupId) {
       const groups = (message?.activityGroups ?? []).filter((group) => group.id === source.traceGroupId);
       const nativeItemId = groups.length === 1 ? cleanSourceIdentity(groups[0].sourceItemId) : "";
       // New locators bind the selected surface's actual provider item. Retained
       // parent-item locators retain their existing identity/hash interpretation.
-      if (nativeItemId && (!source.itemId || source.itemId === nativeItemId)) itemId = nativeItemId;
+      if (nativeItemId && (!source.itemId || source.itemId === nativeItemId)) {
+        itemId = nativeItemId;
+        // A retained input can carry the trace, but the native group is agent output.
+        role = "agent";
+      }
     }
+    const useClientIdentity = role === "user" && Boolean(source ? source.clientUserMessageId : message?.clientUserMessageId);
+    const clientUserMessageId = useClientIdentity ? cleanSourceIdentity(message?.clientUserMessageId) : "";
+    if (useClientIdentity && !clientUserMessageId) return null;
     if (source && ((source.turnId && source.turnId !== turnId)
       || (source.itemId && source.itemId !== itemId))) return null;
     const messageKey = responseAnnotationSourceMessageKey({ provider, threadId, turnId, itemId, role, clientUserMessageId });
