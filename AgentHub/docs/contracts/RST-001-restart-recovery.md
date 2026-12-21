@@ -49,8 +49,10 @@ disable opens the panel.
 Channel presence preserves the display only. Ready proof and session
 promotion are still required for business routes and agent calls.
 The installed shortcut shows the cause of a failed open and the launcher log
-location without launching the ordinary browser. An incomplete pinned Chromium cache with an installation marker and
-a missing executable is repaired before launch. The worker confirms the
+location without launching the ordinary browser. If the worker exits before
+confirmation, the report gives its exit code and available stage and error
+from that same open attempt. An incomplete pinned Chromium cache with an
+installation marker and a missing executable is repaired before launch. The worker confirms the
 window after loading and branding it. Closing it leaves Hub and the panel
 running. Restart and package update preserve an existing independent window
 and leave a closed window closed. On the first upgrade, a legacy chat exits

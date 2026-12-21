@@ -62,10 +62,12 @@ test("Windows shortcut and VS Code start against a desktop shell in a Job", {
   await execute(compiler, ["/nologo", "/target:winexe", `/out:${binary}`, ...nativeReferences, isolatedSource], { timeout: 10000 });
   const binaryBytes = await readFile(binary);
   const bridge = path.join(source, "VSCodeExtension/agent-hub-bridge.js");
-  for (const { label, policy, succeeds } of [
+  for (const { label, policy, succeeds, workerFailure } of [
     { label: "explicit", policy: 0x800, succeeds: true },
     { label: "silent", policy: 0x1000, succeeds: true },
     { label: "blocked", policy: 0, succeeds: false },
+    { label: "worker-current", policy: 0x800, succeeds: true, workerFailure: "current" },
+    { label: "worker-other", policy: 0x800, succeeds: true, workerFailure: "other" },
   ]) await t.test(label, async () => {
     const root = path.join(temporary, label), release = path.join(root, "releases", "fixture");
     const panelEntry = "src/infrastructure/process/chromium-window-owner.mjs";
@@ -87,6 +89,15 @@ test("Windows shortcut and VS Code start against a desktop shell in a Job", {
       const deadline = Date.now() + 20000;
       while (!fs.existsSync(${JSON.stringify(stop)}) && Date.now() < deadline)
         await new Promise(resolve => setTimeout(resolve, 30));
+    `));
+    if (workerFailure) files.set(panelEntry, Buffer.from(`
+      import fs from 'node:fs';
+      import path from 'node:path';
+      const diagnostics = path.join(process.argv[2], 'chromium-window');
+      fs.mkdirSync(diagnostics, {recursive:true});
+      const attempt = ${workerFailure === "current"} ? process.env.AGENT_HUB_CHROMIUM_OPEN_ATTEMPT : 'd'.repeat(32);
+      fs.writeFileSync(path.join(diagnostics, 'last-failure.json'), JSON.stringify({attempt, stage:'launch', code:'EACCES'}));
+      process.exitCode = 7;
     `));
     for (const [name, bytes] of files) await writeFile(path.join(release, name), bytes);
     await writeFile(path.join(release, "runtime-manifest.json"), JSON.stringify({
@@ -119,7 +130,8 @@ test("Windows shortcut and VS Code start against a desktop shell in a Job", {
           if (${succeeds}) {
             const errors = [];
             try { await bridge.ensureRuntimeStarted(); } catch (error) { errors.push(["VS Code", error.message]); }
-            try { open(); } catch (error) { errors.push(["shortcut", error.message]); }
+            if (${Boolean(workerFailure)}) assert.throws(open, {status:1});
+            else try { open(); } catch (error) { errors.push(["shortcut", error.message]); }
             assert.deepEqual(errors, []);
           } else {
             const expected = {code:"AGENT_HUB_RUNTIME_START_REFUSED", message:/Independent RuntimeHost creation failed/u};
@@ -141,6 +153,14 @@ test("Windows shortcut and VS Code start against a desktop shell in a Job", {
       if (failure) assert.fail(`${failure.stderr || failure.message}\n${log}`);
       if (succeeds) {
         assert.ok(Number(await waitForFile(path.join(root, "node-ready"))) > 0);
+      }
+      if (workerFailure) {
+        const dialog = await waitForFile(path.join(root, "shortcut-dialog"));
+        assert.match(dialog, /exited before confirming an open window \(exit 7\)/u);
+        assert.match(log, /\(exit 7\)/u);
+        if (workerFailure === "current") assert.match(dialog, /launch \/ EACCES/u);
+        else assert.doesNotMatch(dialog, /EACCES/u);
+      } else if (succeeds) {
         assert.ok(Number(await waitForFile(path.join(root, "panel-ready"))) > 0);
       } else {
         assert.equal([...log.matchAll(/Independent RuntimeHost creation failed/gu)].length, 2);

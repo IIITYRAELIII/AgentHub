@@ -651,9 +651,8 @@ namespace AgentHub.RuntimeHost
                     return OpenLocalBrowser(runtimeRoot);
                 if (args.Length == 1 && args[0] == "--open-chromium-app")
                 {
-                    if (TryOpenChromiumApp(runtimeRoot, reportCreationFailure: true)) return 0;
-                    ShowChromiumShortcutFailure(runtimeRoot, "The window worker did not confirm an open window.");
-                    return 2;
+                    if (TryOpenChromiumApp(runtimeRoot, reportFailure: true)) return 0;
+                    throw new InvalidOperationException("This installation has no compatible Agent Hub window worker.");
                 }
                 if (args.Length == 1 && args[0] == "--open-owned-chromium-app")
                     return TryOpenChromiumApp(runtimeRoot, true) ? 0 : 2;
@@ -668,7 +667,7 @@ namespace AgentHub.RuntimeHost
                         Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), StringComparison.OrdinalIgnoreCase))
                         throw new InvalidOperationException("Chromium panel worker is outside its verified release");
                     using (var opened = EventWaitHandle.OpenExisting(ChromiumPanelOpenEvent(runtimeRoot, attempt)))
-                        return OpenChromiumPanel(runtimeRoot, directory, opened);
+                        return OpenChromiumPanel(runtimeRoot, directory, opened, attempt);
                 }
                 if (args.Length == 1 && args[0] == "--claim-chromium-app-first-open")
                     return ClaimChromiumAppFirstOpen(runtimeRoot);
@@ -1521,22 +1520,22 @@ namespace AgentHub.RuntimeHost
         }
 
         internal static bool TryOpenChromiumApp(string root, bool requireIndependentOwner = false,
-            bool reportCreationFailure = false)
+            bool reportFailure = false)
         {
             string directory = VerifyChromiumEntry(root, ReadCurrentRelease(root));
             if (CanStartChromiumPanel(directory) && ManifestDeclares(directory, ChromiumWindowEntry))
-                return StartChromiumPanel(root, directory, reportCreationFailure);
+                return StartChromiumPanel(root, directory, reportFailure);
 
             var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
             if (pointer.ContainsKey("localWindowRelease"))
             {
                 string retained = VerifyChromiumEntry(root, RequiredString(pointer, "localWindowRelease"));
                 if (CanStartChromiumPanel(retained) && ManifestDeclares(retained, ChromiumWindowEntry))
-                    return StartChromiumPanel(root, retained, reportCreationFailure);
+                    return StartChromiumPanel(root, retained, reportFailure);
                 if (!CanStartChromiumPanel(directory)) directory = retained;
             }
             if (requireIndependentOwner || !CanStartChromiumPanel(directory)) return false;
-            return StartChromiumPanel(root, directory, reportCreationFailure);
+            return StartChromiumPanel(root, directory, reportFailure);
         }
 
         private static string VerifyChromiumEntry(string root, string release)
@@ -1576,7 +1575,7 @@ namespace AgentHub.RuntimeHost
                 && ManifestDeclares(directory, "AgentHub.RuntimeHost.exe");
         }
 
-        private static bool StartChromiumPanel(string root, string directory, bool reportCreationFailure)
+        private static bool StartChromiumPanel(string root, string directory, bool reportFailure)
         {
             Guid attempt = Guid.NewGuid();
             using (var opened = new EventWaitHandle(false, EventResetMode.ManualReset, ChromiumPanelOpenEvent(root, attempt)))
@@ -1594,7 +1593,7 @@ namespace AgentHub.RuntimeHost
                     try { worker = CreateIndependentProcess(executable, arguments, directory, out parent); }
                     catch (IndependentProcessCreationRefusedException error)
                     {
-                        if (reportCreationFailure) throw;
+                        if (reportFailure) throw;
                         WriteFailure(root, error);
                         return false;
                     }
@@ -1607,16 +1606,52 @@ namespace AgentHub.RuntimeHost
                         IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, directory, ref startup, out worker))
                     {
                         var error = new Win32Exception(Marshal.GetLastWin32Error(), "Chromium panel worker creation failed");
-                        if (reportCreationFailure) throw error;
+                        if (reportFailure) throw error;
                         WriteFailure(root, error);
                         return false;
                     }
                 }
                 // Wait failures and timeouts are separate from creation refusal:
                 // the exact child can still open a window.
-                try { return WaitForChromiumPanelOpen(opened, worker.Process); }
+                try
+                {
+                    bool confirmed = WaitForChromiumPanelOpen(opened, worker.Process);
+                    if (!confirmed && reportFailure)
+                        throw ChromiumPanelExit(root, worker.Process, attempt);
+                    return confirmed;
+                }
                 finally { CloseHandle(worker.Thread); CloseHandle(worker.Process); }
             }
+        }
+
+        private static Exception ChromiumPanelExit(string root, IntPtr worker, Guid attempt)
+        {
+            uint code;
+            string reason = "The Agent Hub window worker exited before confirming an open window";
+            if (GetExitCodeProcess(worker, out code))
+                reason += " (exit " + code.ToString(CultureInfo.InvariantCulture) + ")";
+            string failure = Path.Combine(root, "chromium-window", "last-failure.json");
+            try
+            {
+                EnsurePathWithoutReparsePoints(root, failure);
+                EnsureRegularFile(failure, "Chromium window failure report is unavailable");
+                using (var reader = new StreamReader(failure, Encoding.UTF8))
+                {
+                    var buffer = new char[1024];
+                    int count = reader.ReadBlock(buffer, 0, buffer.Length);
+                    if (count > 0 && count < buffer.Length)
+                    {
+                        var report = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(new string(buffer, 0, count));
+                        string stage = RequiredString(report, "stage"), cause = RequiredString(report, "code");
+                        if (RequiredString(report, "attempt") == attempt.ToString("N")
+                            && Regex.IsMatch(stage, "\\A[a-z][a-z0-9-]{0,31}\\z", RegexOptions.CultureInvariant)
+                            && Regex.IsMatch(cause, "\\A[A-Z0-9_]{2,64}\\z", RegexOptions.CultureInvariant))
+                            reason += ": " + stage + " / " + cause;
+                    }
+                }
+            }
+            catch (Exception) { /* The observed native exit remains the reason if no matching report is readable. */ }
+            return new InvalidOperationException(reason + ".");
         }
 
         private static bool WaitForChromiumPanelOpen(EventWaitHandle opened, IntPtr worker)
@@ -1629,7 +1664,7 @@ namespace AgentHub.RuntimeHost
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
 
-        private static int OpenChromiumPanel(string root, string directory, EventWaitHandle opened)
+        private static int OpenChromiumPanel(string root, string directory, EventWaitHandle opened, Guid attempt)
         {
             string name = ChromiumPanelJob(root);
             bool independent = ManifestDeclares(directory, ChromiumWindowEntry);
@@ -1666,9 +1701,11 @@ namespace AgentHub.RuntimeHost
                         var refresh = ChromiumCommand(root, directory, true);
                         refresh.Arguments = QuoteArgument(Path.Combine(directory, ChromiumWindowEntry))
                             + " " + QuoteArgument(root) + " --refresh";
+                        refresh.EnvironmentVariables["AGENT_HUB_CHROMIUM_OPEN_ATTEMPT"] = attempt.ToString("N");
                         using (Process refreshProcess = Process.Start(refresh))
                         {
-                            if (!refreshProcess.WaitForExit(45000) || refreshProcess.ExitCode != 0) return 2;
+                            if (!refreshProcess.WaitForExit(45000)) return 2;
+                            if (refreshProcess.ExitCode != 0) return refreshProcess.ExitCode;
                         }
                     }
                     opened.Set();
@@ -1685,6 +1722,7 @@ namespace AgentHub.RuntimeHost
                     job = CreateRuntimeJob(name);
                     var command = ChromiumCommand(root, directory, true);
                     command.EnvironmentVariables["AGENT_HUB_LAUNCHER"] = Path.Combine(root, "AgentHub.RuntimeHost.exe");
+                    command.EnvironmentVariables["AGENT_HUB_CHROMIUM_OPEN_ATTEMPT"] = attempt.ToString("N");
                     command.RedirectStandardOutput = true;
                     using (Process host = Process.Start(command))
                     {
@@ -1696,7 +1734,8 @@ namespace AgentHub.RuntimeHost
                         }
                         else if (state == "hub-ready") opened.Set();
                         host.WaitForExit();
-                        if (host.ExitCode != 0 || (state != "chromium-panel-ready" && state != "hub-ready")) return 2;
+                        if (host.ExitCode != 0) return host.ExitCode;
+                        if (state != "chromium-panel-ready" && state != "hub-ready") return 2;
                     }
                     return 0;
                 }

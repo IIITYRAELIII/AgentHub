@@ -15,7 +15,11 @@ no child and authorizes no other launch. A suspended child that fails validation
 is joined through its original handle. The replacement's fresh Job and the
 Chromium owner's per-installation Job are still assigned by their existing owners.
 
-The interactive shortcut shows the launch cause and log location. VS Code
+The interactive shortcut shows the launch cause and log location. When the
+window worker exits before confirming an open, the shortcut retains its exit
+code and reads the existing `last-failure.json` only for its own attempt.
+An older worker can still open a window; without matching diagnostics an
+early exit is reported by its observed code. VS Code
 reports a definite native refusal through its existing launcher/health path
 and limits automatic reattempts against the same executable. Those reports
 do not claim a new runtime is ready and do not change or retire a current owner.

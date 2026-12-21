@@ -250,14 +250,29 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const runtimeRoot = process.argv[2];
   if (process.argv[3] === "--refresh") {
+    const started = performance.now();
     try {
       await callDesktopControl("refresh-window", {}, { runtimeRoot: windowRoot(runtimeRoot), timeoutMs: 40_000 });
-    } catch {
+    } catch (error) {
+      await writeWindowFailure(windowRoot(runtimeRoot), windowFailure("refresh", error), started);
       process.exitCode = 2;
     }
   } else {
     await runWorker(runtimeRoot, process.argv[3] ?? LOCAL_WINDOW_ORIGIN);
   }
+}
+
+function windowFailure(stage, error) {
+  const code = error?.code;
+  return { stage, code: typeof code === "string" && /^[A-Z0-9_]{2,64}$/u.test(code) ? code : "FAILED" };
+}
+
+function writeWindowFailure(directory, event, started) {
+  const attempt = process.env.AGENT_HUB_CHROMIUM_OPEN_ATTEMPT;
+  return writeFile(path.join(directory, "last-failure.json"), JSON.stringify({
+    ...event, elapsedMs: Math.round(performance.now() - started),
+    ...(/^[0-9a-f]{32}$/u.test(attempt ?? "") ? { attempt } : {}),
+  }) + "\n").catch(() => {});
 }
 
 async function runWorker(runtimeRoot, panelOrigin) {
@@ -267,13 +282,11 @@ async function runWorker(runtimeRoot, panelOrigin) {
   let previous = "";
   let diagnostics = Promise.resolve();
   function record(stage, error) {
-    const code = error?.code;
-    const event = { stage, code: typeof code === "string" && /^[A-Z0-9_]{2,64}$/u.test(code) ? code : "FAILED" };
+    const event = windowFailure(stage, error);
     const identity = JSON.stringify(event);
     if (previous === identity) return;
     previous = identity;
-    diagnostics = diagnostics.then(() => writeFile(path.join(directory, "last-failure.json"),
-      JSON.stringify({ ...event, elapsedMs: Math.round(performance.now() - started) }) + "\n")).catch(() => {});
+    diagnostics = diagnostics.then(() => writeWindowFailure(directory, event, started));
   }
   try {
     await runChromiumWindow(runtimeRoot, {
