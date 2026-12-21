@@ -51,11 +51,19 @@ function isConfirmedIntakeRejection(result) {
     : result.deliveryOutcome === "not-sent";
 }
 
-function deferredWaitProjection(item) {
+function deferredWaitProjection(item, deferred) {
   const waitReason = item.waitReason ?? deferredLaunchWaitReason(item.lastError);
   return {
     ...(waitReason ? { waitReason } : {}),
     ...(item.manualOpenCodeSteer ? { manualOpenCodeSteer: true } : {}),
+    ...(item.clientUserMessageId && deferred.hasDurableSteerInbox?.(item) ? {
+      steerInbox: {
+        runId: item.steerTargetRunId,
+        turnId: item.steerTargetTurnId,
+        nativeMessageId: item.nativeSteerMessageId,
+        dispatchedAt: item.dispatchingAt,
+      },
+    } : {}),
     lastError: waitReason ? null : item.lastError ?? null,
   };
 }
@@ -148,7 +156,7 @@ function liveReceiptBody(receipt, display, identity, observedOrigin, sourceText)
 }
 
 export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle = item?.taskTitle ?? null) {
-  const waitProjection = deferredWaitProjection(item);
+  const waitProjection = deferredWaitProjection(item, deferred);
   return {
     id: item.id,
     state: item.manualAction === "steer" || item.manualOpenCodeSteer ? "steering" : "pending",
@@ -1173,7 +1181,7 @@ export function createDesktopSnapshotFactory({
           manualPaused: item.manualPaused === true,
           conflictKind: item.conflictKind ?? null,
           ...(legacyIntakeHasBacklog(item) ? { waitReason: "queue-backlog" } : {}),
-          ...deferredWaitProjection(item),
+          ...deferredWaitProjection(item, deferred),
           attempts: Number(item.attempts) || 0,
           queueOrder: Number.isFinite(Number(item.queueOrder)) ? Number(item.queueOrder) : null,
           createdAt: item.createdAt ?? null,

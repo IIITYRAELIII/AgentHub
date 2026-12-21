@@ -140,6 +140,7 @@ export function createDesktopReadSystemWiring({
         pendingValues: services.pendingValues,
         queuedValues: services.queuedValues,
         queuedBehindPending: services.queuedBehindPending,
+        hasDurableSteerInbox: services.hasDurableSteerInbox,
         inputPreview: runInputPreview,
         editableText: deferredEditableText,
         responseAnnotations: (input) => deferredResponseAnnotations(input)?.annotations ?? [],

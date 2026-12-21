@@ -135,10 +135,12 @@ test("OpenCode steers share an inbox only after the preceding receipt is durable
   const processing = state.controller.process(first.id);
   t.after(async () => { allowSave.resolve(); await processing; });
   await startedSaving.promise;
+  assert.equal(state.controller.hasDurableSteerInbox(first), false, "the snapshot must not project an unsaved receipt");
   await state.controller.process(second.id);
   assert.deepEqual(sent, [first.id], "an in-memory receipt is not enough");
   allowSave.resolve();
   await processing;
+  assert.equal(state.controller.hasDurableSteerInbox(first), true);
   const wake = state.timers[state.controller.timers.get(second.id) - 1];
   assert.equal(wake.delay, 0);
   await wake.callback();
@@ -168,6 +170,7 @@ test("an unknown OpenCode receipt blocks a later steer until exact inbox readbac
   });
   for (const item of [first, second]) state.queuedInputs.set(item.id, item);
   await state.controller.process(first.id);
+  assert.equal(state.controller.hasDurableSteerInbox(first), false, "unknown delivery must not project as waiting in the turn");
   await state.controller.process(second.id);
   assert.deepEqual(sent, [first.id], "an uncertain provider effect cannot release its place in FIFO");
   inboxObserved = true;

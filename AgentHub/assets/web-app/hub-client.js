@@ -244,7 +244,8 @@ const pendingStreamRotations = new Map();
 const activeMaintenanceByTask = new Map();
 const batchedMessageRenders = new Map();
 let deferredClientUserMessageIds = new Set();
-let acceptedRunQueueKeys = new Set();
+let hiddenRunQueueKeys = new Set();
+const inboxSteerPaints = new Set();
 let previousCanonicalCompletionKeys = new Set();
 let composerRecoveryReady = false;
 const composerRecoveryBarrier = agentHub.whenComposerRecoveryReady().then(() => {
@@ -1387,6 +1388,7 @@ function reconciledMessages(taskIdValue) {
       ...(activeMaintenance ? [activeMaintenance] : []),
     ]),
     liveUserMessagesByTask.get(taskIdValue) ?? {},
+    { inboxSteers: liveUserMessagesByTask.get(taskIdValue)?.inboxSteers },
   ));
   const pending = outgoingMessages(taskIdValue);
   const outgoing = [...pending.values()];
@@ -1396,7 +1398,7 @@ function reconciledMessages(taskIdValue) {
     return {
       ...mergeReconciledUserMessage(message, local),
       attachments: local.attachments?.length ? local.attachments : message.attachments,
-      ...deliveryPatch("delivered"),
+      ...(message.deliveryState !== "awaiting-application" ? deliveryPatch("delivered") : {}),
     };
   });
   for (const message of outgoing) {
@@ -1460,7 +1462,7 @@ function deferredEntriesForTask(snapshot, taskIdValue) {
   ));
   return (snapshot?.deferredInputs ?? []).filter((item) => (
     queuedCommandUsesQueue(item, snapshot?.messageReceipts)
-    && !acceptedRunQueueKeys.has(queueMessageIdentity(item))
+    && !hiddenRunQueueKeys.has(queueMessageIdentity(item))
     && !acceptedHistoryIds.has(String(item?.clientUserMessageId ?? item?.clientMessageId ?? "").trim())
     && !optimisticQueueSteerIds.has(String(item.id ?? ""))
     && !acknowledgedQueueRemovals.has(String(item.id ?? ""))
@@ -1478,7 +1480,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
   return [...outgoingMessages(taskIdValue).values()]
     .filter((message) => (
       !acceptedHistoryIds.has(String(message?.clientUserMessageId ?? "").trim())
-      && !acceptedRunQueueKeys.has(queueMessageIdentity(message))
+      && !hiddenRunQueueKeys.has(queueMessageIdentity(message))
       && !acknowledgedQueueRemovals.has(String(message.queueAdmission?.id ?? message.itemId ?? "").trim())
       && !optimisticQueueSteerIds.has(String(message.queueAdmission?.id ?? ""))
       && (
@@ -1799,6 +1801,65 @@ function applyObservedOpenCodeSteers(snapshot, onAcceptedQueue) {
     }
   }
   return accepted;
+}
+
+function projectOpenCodeInboxSteers(snapshot, tasks) {
+  const byTask = new Map();
+  const keys = new Set();
+  const tasksById = new Map(tasks.map(task => [taskId(task.provider, task.threadId, task.streamId), task]));
+  for (const item of snapshot.deferredInputs ?? []) {
+    const proof = item.steerInbox;
+    if (item.provider !== "opencode" || !item.clientUserMessageId || !proof?.nativeMessageId) continue;
+    const id = taskId(item.provider, item.threadId, item.streamId);
+    const task = tasksById.get(id);
+    if (!task || !sameIdentity(item, task)) continue;
+    const run = projectedActiveUserRun(id, task);
+    if (!run || run.id !== proof.runId || run.turnId !== proof.turnId || !runHasAuthoritativeProviderAcceptance(run)
+      || run.userMessages?.some(message => message.turnUserSlot === "steer"
+        && message.clientUserMessageId === item.clientUserMessageId && message.itemId === proof.nativeMessageId)) continue;
+    const entries = byTask.get(id) ?? [];
+    entries.push({
+      role: "user", turnUserSlot: "steer", itemId: proof.nativeMessageId,
+      clientUserMessageId: item.clientUserMessageId,
+      submittedAt: item.createdAt, dispatchedAt: proof.dispatchedAt,
+      text: item.text, author: item.author, origin: item.origin,
+      ...(item.origin ? { kind: "interstream" } : {}),
+      attachments: attachmentViews(item.attachments),
+      responseAnnotations: item.annotations,
+      ...(item.annotations?.length ? { responseAnnotationRequest: item.text } : {}),
+    });
+    byTask.set(id, entries);
+    keys.add(queueMessageIdentity(item));
+  }
+  for (const entries of byTask.values()) entries.sort((a, b) => String(a.dispatchedAt).localeCompare(String(b.dispatchedAt)));
+  return { byTask, keys };
+}
+
+function observeOpenCodeInboxPaint(taskIdValue, entries, live, snapshot) {
+  if (!entries?.length || !live || taskIdValue !== selectedTaskId || document.hidden
+    || document.documentElement.dataset.view !== "chat") return;
+  const scroll = document.querySelector("[data-chat-scroll]");
+  if (!scroll) return;
+  const started = commandTrace.now();
+  for (const entry of entries) {
+    const key = JSON.stringify([live.runId, live.turnId, entry.itemId]);
+    if (inboxSteerPaints.has(key)) continue;
+    const inViewport = () => {
+      const row = scroll.querySelector(`[data-role="user"][data-turn-id="${CSS.escape(live.turnId)}"]`
+        + `[data-item-id="${CSS.escape(entry.itemId)}"][data-delivery-state="awaiting-application"]`);
+      return Boolean(row && liveContentIntersectsViewport(row, scroll));
+    };
+    if (!inViewport()) continue;
+    inboxSteerPaints.add(key);
+    if (inboxSteerPaints.size > 128) inboxSteerPaints.delete(inboxSteerPaints.values().next().value);
+    const scheduled = commandTrace.afterPaint("ui-render", "opencode-steer-inbox-paint", started, entry.clientUserMessageId,
+      { clientAssetRevision, documentInstanceId, runId: live.runId, turnId: live.turnId, nativeMessageId: entry.itemId,
+        requestTraceId: commandTrace.objectId(snapshot) },
+      () => ({ outcome: inViewport() ? "succeeded" : "cancelled" }),
+      () => selectedTaskId === taskIdValue && document.documentElement.dataset.view === "chat",
+      outcome => { if (outcome !== "succeeded") inboxSteerPaints.delete(key); });
+    if (!scheduled) inboxSteerPaints.delete(key);
+  }
 }
 
 function observeCompletionBoundary(taskIdValue, completion, durableMessages) {
@@ -2141,7 +2202,7 @@ function syncHistoryPagination(taskIdValue) {
   });
 }
 
-function updateLiveMessage(taskIdValue, selected) {
+function updateLiveMessage(taskIdValue, selected, inboxSteers = []) {
   // Only an explicitly classified user turn may own the live card. Internal or
   // unknown projections must also clear a previously cached card so stale
   // maintenance cannot keep later user input queued behind false activity.
@@ -2184,7 +2245,8 @@ function updateLiveMessage(taskIdValue, selected) {
     startedAt: runTiming.startedAt,
     time: runTiming.submittedAt,
     attachments: attachmentViews(run.attachments),
-    signature: liveUserMessagesSignature(run),
+    inboxSteers,
+    signature: JSON.stringify([liveUserMessagesSignature(run), inboxSteers]),
   };
   const previousLiveUsers = liveUserMessagesByTask.get(taskIdValue);
   const liveUsersChanged = previousLiveUsers?.signature !== nextLiveUsers.signature;
@@ -3802,6 +3864,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   settleCatalogReadbacks(snapshot, false);
   const priorSnapshotForTrace = lastSnapshot;
   const acceptedQueuePaints = [];
+  let selectedInboxPaint = null;
   let effectiveSelectedId = "";
   let tasks = [];
   runBatchedMessageRenders(() => {
@@ -3902,14 +3965,15 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       ...authoritativeRunMessageReceipts(snapshot.tasks),
       ...applyObservedOpenCodeSteers(snapshot, acceptedQueue),
     ];
+    const inboxSteers = projectOpenCodeInboxSteers(snapshot, representativeTasks);
     const acceptedRunClientUserMessageIds = new Set(
       acceptedRunReceipts.map((receipt) => receipt.clientUserMessageId),
     );
     // A live provider acceptance can reach the client before the queue row
     // and receipt projections catch up. Both chat and queue use that proof.
-    acceptedRunQueueKeys = new Set(acceptedRunReceipts.map(queueMessageIdentity));
+    hiddenRunQueueKeys = new Set([...acceptedRunReceipts.map(queueMessageIdentity), ...inboxSteers.keys]);
     const deferredInputs = (snapshot.deferredInputs ?? []).filter((item) => (
-      !acceptedRunQueueKeys.has(queueMessageIdentity(item))
+      !hiddenRunQueueKeys.has(queueMessageIdentity(item))
     ));
     const serverDeferredClientUserMessageIds = new Set(queuedCommandClientUserMessageIds(
       deferredInputs,
@@ -3920,6 +3984,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       for (const messages of outgoingByTask.values()) {
         const message = messages.get(clientUserMessageId);
         if (message) retireAcceptedOutgoingQueue(message);
+        if (message && inboxSteers.keys.has(queueMessageIdentity(message))) {
+          optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
+        }
       }
       if (
         serverDeferredClientUserMessageIds.has(clientUserMessageId)
@@ -4047,9 +4114,11 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     for (const task of representativeTasks) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
       const liveStarted = commandTrace.now();
-      const live = updateLiveMessage(stableTaskId, task);
+      const pendingSteers = inboxSteers.byTask.get(stableTaskId);
+      const live = updateLiveMessage(stableTaskId, task, pendingSteers);
       agentHub.setLive(stableTaskId, live);
       if (stableTaskId === effectiveSelectedId) {
+        selectedInboxPaint = { id: stableTaskId, entries: pendingSteers, live };
         observeCompletedLiveFinal(stableTaskId, live, liveStarted, commandTrace.objectId(snapshot),
           task.run?.responseAnnotationReferences);
         observeFirstResponsePaint(stableTaskId, live, liveStarted);
@@ -4067,6 +4136,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       agentHub.setApprovals(stableTaskId, projectedTaskApprovals(snapshot, task, stableTaskId === serverSelectedId));
     }
   });
+  if (selectedInboxPaint) {
+    observeOpenCodeInboxPaint(selectedInboxPaint.id, selectedInboxPaint.entries, selectedInboxPaint.live, snapshot);
+  }
   for (const { taskId, clientId, intakeId, started, turnId, nativeMessageId } of acceptedQueuePaints) {
     const showingQueue = () => selectedTaskId === taskId && document.documentElement.dataset.view === "chat";
     if (!showingQueue()) continue;
@@ -4083,7 +4155,8 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
             ':is([data-chat-log], [data-live-turn-layout]) [data-role="user"][data-item-id]',
           );
           const rendered = Array.from(users)
-            .some(row => row.dataset.turnId === turnId && row.dataset.itemId === nativeMessageId && row.getClientRects().length);
+            .some(row => row.dataset.turnId === turnId && row.dataset.itemId === nativeMessageId
+              && row.dataset.deliveryState !== "awaiting-application" && row.getClientRects().length);
           return { outcome: rendered ? "succeeded" : "cancelled", metadata: { rendered } };
         }, showingQueue);
     }

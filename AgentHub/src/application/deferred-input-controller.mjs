@@ -1281,6 +1281,12 @@ export class DeferredInputController {
     return blocked;
   }
 
+  hasDurableSteerInbox(item) {
+    return item.manualOpenCodeSteer === true && item.provider === "opencode"
+      && Boolean(item.dispatchingAt && item.nativeSteerMessageId && item.steerTargetRunId && item.steerTargetTurnId)
+      && item.waitReason === "provider-steer-inbox" && !this.processing.get(item.id)?.savingSteerInbox;
+  }
+
   oldestForTask(item, { includePending = false, runnableOnly = false, streamMessagesOnly = false,
     openCodeSteerTarget = null } = {}) {
     const key = this.taskKey(item);
@@ -1293,12 +1299,10 @@ export class DeferredInputController {
       if (streamMessagesOnly && !streamMessage(candidate)) continue;
       if (!deferredFifoEligible(candidate, this.pendingInputs.has(candidate.id), runnableOnly)) continue;
       if (this.taskKey(candidate) !== key) continue;
-      if (openCodeSteerTarget && candidate.manualOpenCodeSteer && candidate.provider === "opencode"
-        && candidate.threadId === openCodeSteerTarget.threadId && candidate.steerTargetRunId
+      if (openCodeSteerTarget && this.hasDurableSteerInbox(candidate)
+        && candidate.threadId === openCodeSteerTarget.threadId
         && candidate.steerTargetRunId === openCodeSteerTarget.steerTargetRunId
-        && candidate.steerTargetTurnId && candidate.steerTargetTurnId === openCodeSteerTarget.steerTargetTurnId
-        && candidate.dispatchingAt && candidate.nativeSteerMessageId && candidate.waitReason === "provider-steer-inbox"
-        && !this.processing.get(candidate.id)?.savingSteerInbox) continue;
+        && candidate.steerTargetTurnId === openCodeSteerTarget.steerTargetTurnId) continue;
       const candidateAt = deferredFifoOrder(candidate);
       if (!oldest || candidateAt < oldestAt) {
         oldest = candidate;
