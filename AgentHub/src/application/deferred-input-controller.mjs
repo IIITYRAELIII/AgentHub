@@ -739,6 +739,14 @@ export class DeferredInputController {
         this.scheduleNextForTask(item);
         return;
       }
+      if (item.manualOpenCodeSteer && recovered?.steerRejected) {
+        await this.requireSteerDecision(item);
+        return;
+      }
+      if (item.manualOpenCodeSteer && recovered?.steerPending) {
+        await this.reconcileSteer(item, recovered);
+        return;
+      }
       if (recovered) {
         await this.finishSteer(item, recovered);
         return;

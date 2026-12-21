@@ -271,6 +271,7 @@ export function createRunAdmissionComposition({
       ...(item.manualOpenCodeSteer ? {
         manualOpenCodeSteer: true,
         nativeSteerMessageId: item.nativeSteerMessageId,
+        nativeSteerInboxAccepted: item.waitReason === "provider-steer-inbox",
       } : {}),
       ...(item.messageOrigin ? { messageOrigin: item.messageOrigin } : {}),
     };
@@ -381,6 +382,7 @@ export function createRunAdmissionComposition({
         logger.warn(`Cannot reconcile deferred provider steer ${item.clientUserMessageId}: ${error.message}`);
         return null;
       });
+      if (item.manualOpenCodeSteer && (exactTurn?.steerRejected || exactTurn?.steerPending)) return exactTurn;
       const turnId = String(exactTurn?.id ?? exactTurn?.turnId ?? "").trim();
       if (!turnId || (item.steerTargetTurnId && item.steerTargetTurnId !== turnId)) return null;
       const run = runCoordinator.activeRun(deferredTarget(item));

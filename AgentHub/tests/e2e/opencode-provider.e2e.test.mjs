@@ -1013,7 +1013,8 @@ test("OpenCode retains queued input and history after ordinary Close and restart
 
 async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, closeWorktree = false } = {}) {
   const app = path.resolve(import.meta.dirname, "../..");
-  const manualSteer = t.name === manualSteerTest;
+  const cancelManualSteer = t.name === cancelManualSteerTest;
+  const manualSteer = t.name === manualSteerTest || cancelManualSteer;
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
   const externalDirectory = path.join(root, "Внешняя папка без Git");
@@ -1167,7 +1168,10 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       if (manualSteer) {
         const id = ++requests;
         const user = JSON.stringify(input.input.filter(item => item.role === "user"));
-        if (user.includes(independentPrompt)) return textResponse(res, id, independentAnswer);
+        if (user.includes(independentPrompt)) {
+          if (cancelManualSteer) assert.ok(!user.includes(manualText), "the cancelled inbox input stayed out of the next turn");
+          return textResponse(res, id, independentAnswer);
+        }
         assert.ok(user.includes(manualRoot));
         const shellOutput = input.input.findLast(item => item.type === "function_call_output");
         if (!shellOutput) {
@@ -1729,6 +1733,31 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const inboxPaintAt = Date.now();
       const repeat = await control("deferred-input", { id: queued.id, action: "steer", clientUserMessageId: manualClient });
       assert.equal(repeat.steerPending, true);
+      if (cancelManualSteer) {
+        const stopped = await control("cancel-run", ref);
+        assert.equal(stopped.stopRequested, true);
+        const history = () => control("task-history", { ...ref, limit: 10 });
+        await waitFor(async () => (await history()).items.find(turn => turn.id === active.turnId && turn.status === "aborted"),
+          "native terminal for the original turn");
+        await row.getByRole("button", { name: "После хода" }).waitFor();
+        assert.equal(await row.getByRole("button", { name: "В текущий ход" }).count(), 0);
+        await sendAndProve(ref, independentPrompt, independentAnswer);
+        assert.equal(requests, 2, "the original and the separately requested new turn reached the model");
+        assert.equal((await readFile(manualSteerProof, "utf8")).trim().split("\n").length, 1);
+        const database = new DatabaseSync(path.join(dataDir, "opencode", heldShellProfile, "data/opencode/opencode.db"),
+          { readOnly: true });
+        try {
+          assert.equal(database.prepare("SELECT id FROM session_inbox WHERE session_id=? AND id=?").get(threadId, native.id), undefined);
+          assert.equal(database.prepare("SELECT id FROM session_message WHERE session_id=? AND id=?").get(threadId, native.id), undefined);
+        } finally { database.close(); }
+        const declined = (await control("snapshot")).deferredInputs.find(item => item.id === queued.id);
+        assert.equal(declined.state, "pending");
+        assert.equal(declined.clientUserMessageId, manualClient);
+        assert.deepEqual(errors, []);
+        t.diagnostic(JSON.stringify({ clientId: manualClient, threadId, runId: active.id, turnId: active.turnId,
+          nativeId: native.id, originalStatus: "aborted", inboxRemoved: true, nextTurnAnswered: true }));
+        return;
+      }
       const independentAt = Date.now();
       await sendAndProve(otherRef, independentPrompt, independentAnswer);
       await tab(other.streamId).click();
@@ -2776,11 +2805,14 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
 }
 
 const manualSteerTest = "OpenCode manual steer returns before a held native shell applies it";
+const cancelManualSteerTest = "OpenCode cancels the exact manual steer inbox after the original turn stops";
 const heldShellExecutable = process.env.AGENT_HUB_TEST_OPENCODE_263_EXECUTABLE;
 const heldShellProfile = "v2-update-heldShell";
-test(manualSteerTest, {
-  skip: !heldShellExecutable || process.platform !== "win32", timeout: 120_000,
-}, t => openCodeBrowserFixture(heldShellExecutable, true, t));
+for (const name of [manualSteerTest, cancelManualSteerTest]) {
+  test(name, {
+    skip: !heldShellExecutable || process.platform !== "win32", timeout: 120_000,
+  }, t => openCodeBrowserFixture(heldShellExecutable, true, t));
+}
 
 async function installHeldShellOpenCode(root, executable) {
   const relative = "toolchains/opencode/2.6.3/opencode.exe";
