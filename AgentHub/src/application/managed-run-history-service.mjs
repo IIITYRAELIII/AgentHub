@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { normalizeTerminalFailureCode, retainedTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
+import { applyTerminalFailureFields, retainedTerminalFailure } from "../domain/provider-terminal-failure.mjs";
 import { codexAssistantResponseProjection } from "../domain/codex-response-annotation.mjs";
 import { receiptUserDisplay } from "../domain/user-message-display.mjs";
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
@@ -34,6 +34,7 @@ export class ManagedRunHistoryService {
     answer = "",
     status = "inProgress",
     terminalFailureCode = null,
+    terminalFailureDetail = null,
     active = true,
     turnId = run?.turnId,
     terminalRevision = null,
@@ -129,11 +130,8 @@ export class ManagedRunHistoryService {
         current.active = active;
         current.completed = !active;
         current.status = status;
-        const failureCode = normalizeTerminalFailureCode(
-          terminalFailureCode ?? retainedTerminalFailureCode(current, resolvedTerminalRevision), status,
-        );
-        if (failureCode && !active) current.terminalFailureCode = failureCode;
-        else delete current.terminalFailureCode;
+        applyTerminalFailureFields(current, { terminalFailureCode, terminalFailureDetail }, active ? null : status,
+          retainedTerminalFailure(current, resolvedTerminalRevision));
         current.answer = projection.text.trim();
         current.activities = Array.isArray(run.activities)
           ? run.activities.map((item) => ({ ...item }))

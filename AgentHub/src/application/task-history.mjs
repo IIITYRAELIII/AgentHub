@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { boundedTraceId } from "../domain/codex-trace-budget.mjs";
-import { codexTerminalFailureCode, normalizeTerminalFailureCode, retainedTerminalFailureCode, terminalFailureRevision } from "../domain/provider-terminal-failure.mjs";
+import { applyTerminalFailureFields, codexTerminalFailureFields, retainedTerminalFailure, terminalFailureRevision } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { codexSubagentActivity } from "../domain/run-activity.mjs";
 import {
@@ -587,7 +587,6 @@ export function codexThreadHistory(turns, options = {}) {
     const answer = turn?.status === "completed"
       ? codexFinalTurnAnswer(turn)
       : visibleAnswer;
-    const failureCode = codexTerminalFailureCode(turn);
     return [{
       id: String(turn?.id ?? ""),
       userMessageSnapshotAuthority: "complete",
@@ -596,7 +595,7 @@ export function codexThreadHistory(turns, options = {}) {
       status: String(turn?.status ?? ""),
       active: turn?.status === "inProgress",
       completed: turn?.status === "completed" || turn?.status === "failed",
-      ...(failureCode ? { terminalFailureCode: failureCode } : {}),
+      ...codexTerminalFailureFields(turn),
       ...(userMessage?.responseAnnotations?.length
         ? {
           promptAnnotations: userMessage.responseAnnotations.map((annotation) => ({ ...annotation })),
@@ -815,11 +814,7 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
     ?? normalizeProviderRunTerminalStatus(current.status)
     ?? "completed";
   const terminalRevision = terminalFailureRevision(completedTurn);
-  const failureCode = normalizeTerminalFailureCode(
-    completedTurn.terminalFailureCode ?? retainedTerminalFailureCode(current, terminalRevision), current.status,
-  );
-  if (failureCode) current.terminalFailureCode = failureCode;
-  else delete current.terminalFailureCode;
+  applyTerminalFailureFields(current, completedTurn, current.status, retainedTerminalFailure(current, terminalRevision));
   current.answer = answer;
   if (terminalRevision > 0) {
     current.terminalRevision = terminalRevision;

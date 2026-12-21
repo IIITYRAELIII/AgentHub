@@ -1,4 +1,5 @@
 import { bindResponseAnnotationTarget, codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { normalizeTerminalFailureDetail, terminalFailureFields } from "../../domain/provider-terminal-failure.mjs";
 
 export function openCodeV2Route(sessionID) {
   if (!/^ses_[\w-]+$/u.test(sessionID)) throw new Error("Invalid OpenCode session identity");
@@ -145,25 +146,37 @@ export function openCodeV2Response(result, { status, exchange } = {}) {
   };
 }
 
-function spendLimitFailureCode(terminal) {
-  const body = terminal.error?.response?.body;
-  if (typeof body !== "string") return undefined;
-  try {
-    const code = JSON.parse(body)?.error?.code;
-    if (code === "api_key_spend_limit_exceeded") return code;
-  } catch {
-    // Unknown or malformed provider bodies do not supply a public reason.
+export function openCodeTerminalFailureFields(error, status) {
+  if (status !== "failed" || !error) return {};
+  const data = error.data ?? error;
+  const body = data.response?.body ?? data.responseBody;
+  let apiError;
+  if (typeof body === "string") {
+    try { apiError = JSON.parse(body)?.error; }
+    catch { /* A non-JSON body is not a diagnostic to expose. */ }
   }
+  const code = typeof apiError?.code === "string" && /^[a-z][a-z0-9_.-]{0,63}$/iu.test(apiError.code)
+    ? apiError.code : null;
+  const message = normalizeTerminalFailureDetail(apiError?.message, status)
+    ?? normalizeTerminalFailureDetail(data.message, status);
+  const type = error.type ?? error.name;
+  const httpStatus = data.response?.status ?? data.statusCode;
+  const diagnosis = message || (Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599
+    ? `HTTP ${httpStatus}` : typeof type === "string" ? type : "");
+  return terminalFailureFields({
+    terminalFailureCode: code,
+    terminalFailureDetail: code === "api_key_spend_limit_exceeded" ? null
+      : code ? `${code}${diagnosis ? `: ${diagnosis}` : ""}` : diagnosis,
+  }, status);
 }
 
 export function openCodeV2Final(result, exchange) {
   if (!result?.terminal) return null;
   const status = { succeeded: "completed", failed: "failed", interrupted: "aborted" }[result.terminal.outcome];
   if (!status) return null;
-  const terminalFailureCode = status === "failed" ? spendLimitFailureCode(result.terminal) : undefined;
   return {
     status,
-    ...(terminalFailureCode ? { terminalFailureCode } : {}),
+    ...openCodeTerminalFailureFields(result.terminal.error, status),
     ...(Number.isSafeInteger(result.terminal.time?.created) && result.terminal.time.created > 0
       ? { nativeCompletedAtMs: result.terminal.time.created } : {}),
     ...openCodeV2Response(result, { status, exchange }),

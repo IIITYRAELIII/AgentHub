@@ -167,7 +167,7 @@ function completedLiveAgentMessage(previous, selected) {
     author: previous.author,
     phase: failure ? (previous.responsePhase || "commentary") : "final",
     ...(failure ? { projectionState: "failed", terminalRevision: failure.revision,
-      terminalFailureCode: failure.terminalFailureCode } : {}),
+      terminalFailureCode: failure.terminalFailureCode, terminalFailureDetail: failure.terminalFailureDetail } : {}),
     text: answer,
     traceOnly: !answer,
     attachments: Array.isArray(previous.attachments)
@@ -208,7 +208,8 @@ function snapshotCompletionCandidate(selected, incomingTurnId = "") {
     turnId,
     answer,
     revision: failure?.revision ?? (Number(selected.lastAnswerRevision) || 0),
-    ...(failure ? { status: "failed", terminalFailureCode: failure.terminalFailureCode } : {}),
+    ...(failure ? { status: "failed", terminalFailureCode: failure.terminalFailureCode,
+      terminalFailureDetail: failure.terminalFailureDetail } : {}),
     ...(references && !failure ? { references } : {}),
     time: failure?.completedAt ?? selected?.lastAnswerAt ?? null,
   };
@@ -227,13 +228,16 @@ function snapshotCompletionReplacement(existing, completion, { bindInitialRevisi
       answer: String(completion.answer ?? "").trim() || String(final.text ?? "").trim(),
       terminalFailureCode: completion.terminalFailureCode
         ?? (completion.revision > 0 && completion.revision === previousRevision ? final.terminalFailureCode : undefined),
+      terminalFailureDetail: completion.terminalFailureDetail
+        ?? (completion.revision > 0 && completion.revision === previousRevision ? final.terminalFailureDetail : undefined),
     };
   }
   const answer = String(completion.answer ?? "").trim();
   if (!answer && completion.status !== "failed") return null;
   if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision
     && (completion.status === "failed") === (final?.projectionState === "failed")
-    && completion.terminalFailureCode === final?.terminalFailureCode) {
+    && completion.terminalFailureCode === final?.terminalFailureCode
+    && completion.terminalFailureDetail === final?.terminalFailureDetail) {
     if (!completion.references || (previousRevision && !completion.revision)
       || JSON.stringify(completion.references) === JSON.stringify(final?.responseAnnotationReferences)) return null;
   }
@@ -887,6 +891,7 @@ function completedConversationTurnVisible(messages, {
     && (Number(message.terminalRevision) > failedTerminal.terminalRevision
       || (message.projectionState === "failed"
         && (!failedTerminal.terminalFailureCode || message.terminalFailureCode === failedTerminal.terminalFailureCode)
+        && (!failedTerminal.terminalFailureDetail || message.terminalFailureDetail === failedTerminal.terminalFailureDetail)
         && (!answer || String(message.text ?? "").trim()))));
   const hasUser = turnMessages.some(userMessageHasVisibleContent);
   if (!hasUser) return false;
@@ -2095,7 +2100,7 @@ function createHistoryMessageProjection({
       }),
       terminalRevision: item.completed === true ? Number(item.terminalRevision) || 1 : 0,
       ...(item.completed === true && item.status === "failed" && messageIndex === traceMessageIndex
-        ? { terminalFailureCode: item.terminalFailureCode } : {}),
+        ? { terminalFailureCode: item.terminalFailureCode, terminalFailureDetail: item.terminalFailureDetail } : {}),
       ...(item.completed === true && !Number(item.terminalRevision)
         ? { terminalRevisionMigrationGuard: "legacy-terminal-revision" }
         : {}),
@@ -2178,7 +2183,7 @@ function createHistoryMessageProjection({
         role: message.role,
         ...(itemId === focusedTraceItemId && focusedTurn.status === "failed"
           ? { projectionState: "failed", terminalRevision: Number(focusedTurn.terminalRevision) || 1,
-            terminalFailureCode: focusedTurn.terminalFailureCode } : {}),
+            terminalFailureCode: focusedTurn.terminalFailureCode, terminalFailureDetail: focusedTurn.terminalFailureDetail } : {}),
         ...(message.role === "agent" && message.phase ? { phase: message.phase } : {}),
         ...(message.kind ? { kind: message.kind } : {}),
         ...(message.origin ? { origin: message.origin } : {}),
@@ -2246,7 +2251,8 @@ function createHistoryMessageProjection({
       author: focusedTurn.provider === "opencode" ? "OpenCode" : focusedTurn.provider === "claude" ? "Claude" : "Codex",
       text: focusedTurn.answer || focusedTurn.title || (focusedTurn.status === "failed" ? "" : "Ход завершён"),
       ...(focusedTurn.status === "failed" ? { projectionState: "failed",
-        terminalRevision: Number(focusedTurn.terminalRevision) || 1, terminalFailureCode: focusedTurn.terminalFailureCode } : {}),
+        terminalRevision: Number(focusedTurn.terminalRevision) || 1, terminalFailureCode: focusedTurn.terminalFailureCode,
+        terminalFailureDetail: focusedTurn.terminalFailureDetail } : {}),
       ...(focusedTurn.answer && focusedTurn.terminalRevision > 0 ? {
         terminalRevision: focusedTurn.terminalRevision, semanticSlot: "final", phase: "final",
         projectionState: canonicalProjectionState({ status: focusedTurn.status,

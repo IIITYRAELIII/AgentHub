@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import path from "node:path";
 import { open, stat } from "node:fs/promises";
-import { codexTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
+import { codexTerminalFailureFields } from "../../domain/provider-terminal-failure.mjs";
 import { normalizedResponseAnnotationItemId } from "../../domain/response-annotation-source.mjs";
 import {
   codexSubagentNotificationDetails,
@@ -341,20 +341,20 @@ function rememberCodexTerminalLifecycle(metadata, entry) {
   if (!turnId) return;
   if (kind === "task_started") {
     metadata.terminalStatusesByTurnId.delete(turnId);
-    metadata.terminalFailureCodesByTurnId.delete(turnId);
+    metadata.terminalFailuresByTurnId.delete(turnId);
   } else if (kind === "task_complete" || kind === "turn_aborted") {
     const status = kind === "turn_aborted" ? "aborted" : entry.payload?.error ? "failed" : "completed";
     metadata.terminalStatusesByTurnId.set(turnId, status);
-    const failureCode = codexTerminalFailureCode(entry.payload, status);
-    if (failureCode) metadata.terminalFailureCodesByTurnId.set(turnId, failureCode);
-    else metadata.terminalFailureCodesByTurnId.delete(turnId);
+    const failure = codexTerminalFailureFields(entry.payload, status);
+    if (failure.terminalFailureCode || failure.terminalFailureDetail) metadata.terminalFailuresByTurnId.set(turnId, failure);
+    else metadata.terminalFailuresByTurnId.delete(turnId);
   }
   while (!metadata.fullHistory && metadata.terminalStatusesByTurnId.size > CODEX_TERMINAL_STATUS_CACHE_LIMIT) {
     const removable = [...metadata.terminalStatusesByTurnId.keys()]
       .find((candidate) => candidate !== metadata.requestedTerminalTurnId);
     const evicted = removable ?? metadata.terminalStatusesByTurnId.keys().next().value;
     metadata.terminalStatusesByTurnId.delete(evicted);
-    metadata.terminalFailureCodesByTurnId.delete(evicted);
+    metadata.terminalFailuresByTurnId.delete(evicted);
   }
 }
 
@@ -1377,7 +1377,7 @@ export function parseCodexRolloutActivity(text, options = {}) {
     latestAgentMessages: new Map(),
     finalMessages: new Map(),
     terminalStatusesByTurnId: new Map(),
-    terminalFailureCodesByTurnId: new Map(),
+    terminalFailuresByTurnId: new Map(),
     responseAnnotationReferences: new Map(),
     userMessages: new Map(),
     generatedImageSources: new Map(),
@@ -1439,7 +1439,7 @@ export function parseCodexRolloutActivity(text, options = {}) {
       ? { latestAgentMessages: Object.fromEntries(metadata.latestAgentMessages) } : {}),
     finalMessages: Object.fromEntries(metadata.finalMessages),
     terminalStatusesByTurnId: Object.fromEntries(metadata.terminalStatusesByTurnId),
-    terminalFailureCodesByTurnId: Object.fromEntries(metadata.terminalFailureCodesByTurnId),
+    terminalFailuresByTurnId: Object.fromEntries(metadata.terminalFailuresByTurnId),
     ...(metadata.responseAnnotationReferences.size
       ? { responseAnnotationReferences: Object.fromEntries(metadata.responseAnnotationReferences) }
       : {}),
@@ -1869,7 +1869,7 @@ async function scanRolloutActivity(
         ? { latestAgentMessages: Object.fromEntries(cached.latestAgentMessages) } : {}),
       finalMessages: Object.fromEntries(cached?.finalMessages ?? []),
       terminalStatusesByTurnId: Object.fromEntries(cached?.terminalStatusesByTurnId ?? []),
-      terminalFailureCodesByTurnId: Object.fromEntries(cached?.terminalFailureCodesByTurnId ?? []),
+      terminalFailuresByTurnId: Object.fromEntries(cached?.terminalFailuresByTurnId ?? []),
       ...((cached?.responseAnnotationReferences ?? []).length
         ? { responseAnnotationReferences: Object.fromEntries(cached.responseAnnotationReferences) }
         : {}),
@@ -1920,7 +1920,7 @@ async function scanRolloutActivity(
         ? { latestAgentMessages: Object.fromEntries(cached.latestAgentMessages) } : {}),
       finalMessages: Object.fromEntries(cached.finalMessages ?? []),
       terminalStatusesByTurnId: Object.fromEntries(cached.terminalStatusesByTurnId ?? []),
-      terminalFailureCodesByTurnId: Object.fromEntries(cached.terminalFailureCodesByTurnId ?? []),
+      terminalFailuresByTurnId: Object.fromEntries(cached.terminalFailuresByTurnId ?? []),
       ...((cached.responseAnnotationReferences ?? []).length
         ? { responseAnnotationReferences: Object.fromEntries(cached.responseAnnotationReferences) }
         : {}),
@@ -1975,7 +1975,7 @@ async function scanRolloutActivity(
     finalMessages: new Map(appendOnly ? cached.finalMessages ?? [] : []),
     requestedTerminalTurnId,
     terminalStatusesByTurnId: new Map(appendOnly ? cached.terminalStatusesByTurnId ?? [] : []),
-    terminalFailureCodesByTurnId: new Map(appendOnly ? cached.terminalFailureCodesByTurnId ?? [] : []),
+    terminalFailuresByTurnId: new Map(appendOnly ? cached.terminalFailuresByTurnId ?? [] : []),
     responseAnnotationReferences: new Map(
       appendOnly ? cached.responseAnnotationReferences ?? [] : [],
     ),
@@ -2279,7 +2279,7 @@ async function scanRolloutActivity(
     latestAgentMessages: [...metadata.latestAgentMessages],
     finalMessages: [...metadata.finalMessages],
     terminalStatusesByTurnId: [...metadata.terminalStatusesByTurnId],
-    terminalFailureCodesByTurnId: [...metadata.terminalFailureCodesByTurnId],
+    terminalFailuresByTurnId: [...metadata.terminalFailuresByTurnId],
     scannedTerminalTurnIds: [...new Set([
       ...(appendOnly ? cached.scannedTerminalTurnIds ?? [] : []),
       ...(requestedTerminalTurnId && (observationStart === 0 || scanExactTerminalBeforeTail)
@@ -2343,7 +2343,7 @@ async function scanRolloutActivity(
       ? { latestAgentMessages: Object.fromEntries(metadata.latestAgentMessages) } : {}),
     finalMessages: Object.fromEntries(metadata.finalMessages),
     terminalStatusesByTurnId: Object.fromEntries(metadata.terminalStatusesByTurnId),
-    terminalFailureCodesByTurnId: Object.fromEntries(metadata.terminalFailureCodesByTurnId),
+    terminalFailuresByTurnId: Object.fromEntries(metadata.terminalFailuresByTurnId),
     ...(metadata.responseAnnotationReferences.size
       ? { responseAnnotationReferences: Object.fromEntries(metadata.responseAnnotationReferences) }
       : {}),
@@ -2543,7 +2543,7 @@ export function codexRolloutTurnState(
     ? requestedActive
     : Boolean(activeTurnId) || Boolean(threadActive);
   const terminalStatus = String(activity.terminalStatusesByTurnId?.[turnId] ?? "").trim();
-  const terminalFailureCode = activity.terminalFailureCodesByTurnId?.[turnId];
+  const failure = activity.terminalFailuresByTurnId?.[turnId];
   const latestAnswer = turnId
     ? codexRolloutLatestAnswer(activity, turnId)
     : String(activity.unscopedLatestMessage ?? "").trim();
@@ -2564,7 +2564,7 @@ export function codexRolloutTurnState(
     active,
     completed: !active && Boolean(terminalStatus),
     terminalStatus,
-    ...(terminalStatus === "failed" && terminalFailureCode ? { terminalFailureCode } : {}),
+    ...(terminalStatus === "failed" ? failure : {}),
     userMessageSnapshotAuthority: turnId
       ? activity.userMessageSnapshotAuthorityByTurnId?.[turnId]
         ?? activity.userMessageSnapshotAuthority

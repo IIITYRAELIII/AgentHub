@@ -264,6 +264,7 @@ export class TurnEndDeliveryService {
       ...(responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       updatedAt: completion.completedAt,
       terminalFailureCode: completion.terminalFailureCode,
+      terminalFailureDetail: completion.terminalFailureDetail,
       ...(Number.isSafeInteger(completion.terminalRevision) && completion.terminalRevision > 0
         ? { terminalRevision: completion.terminalRevision }
         : {}),
@@ -374,9 +375,11 @@ export class TurnEndDeliveryService {
   }
 
   async #persistTerminalHistory(history, completion, body, { historyOnly = false, onHistoryWriteTiming } = {}) {
+    const answer = completion.status === "failed" ? completion.finalAnswer || completion.message?.text || "" : body;
     const result = await this.persistHistory(history, {
-      answer: body, status: completion.status, active: false,
+      answer, status: completion.status, active: false,
       ...(completion.terminalFailureCode ? { terminalFailureCode: completion.terminalFailureCode } : {}),
+      ...(completion.terminalFailureDetail ? { terminalFailureDetail: completion.terminalFailureDetail } : {}),
       turnId: completion.turnId, terminalRevision: completion.terminalRevision, completedAt: completion.completedAt,
       ...(historyOnly ? { historyOnly: true } : {}),
       ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),

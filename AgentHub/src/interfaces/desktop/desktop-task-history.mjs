@@ -1,6 +1,6 @@
 import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { normalizeTerminalFailureCode, retainedTerminalFailureCode, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
+import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureFields, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { isDeepStrictEqual } from "node:util";
 import {
   displayUserPrompt,
@@ -332,11 +332,7 @@ export function mergeDurableTaskHistory(hydratedHistory, durableHistory) {
         : current.activityGroups,
     };
     const revision = terminalFailureRevision(durable);
-    const failureCode = normalizeTerminalFailureCode(
-      durable.terminalFailureCode ?? retainedTerminalFailureCode(current, revision), merged.status,
-    );
-    if (failureCode) merged.terminalFailureCode = failureCode;
-    else delete merged.terminalFailureCode;
+    applyTerminalFailureFields(merged, durable, merged.status, retainedTerminalFailure(current, revision));
     merged.messages = mergeDurableMessages(
       current.messages,
       durable?.messages,
@@ -1446,6 +1442,7 @@ export function createDesktopTaskHistoryFactory({
         completedAt: completed.updatedAt,
         status: completed.status,
         terminalFailureCode: completed.terminalFailureCode,
+        terminalFailureDetail: completed.terminalFailureDetail,
         terminalRevision: completed.terminalRevision,
         ...(committedOpenCodeTurn ? { responseItemId: completed.responseItemId || syntheticItemId,
           responseAnnotationReferences: completed.responseAnnotationReferences } : {}),
@@ -1652,7 +1649,7 @@ export function createDesktopTaskHistoryFactory({
           promptRequest: String(item.promptRequest ?? ""),
           answer: answer.slice(0, maxAnswerChars),
           status: String(item.status ?? ""),
-          ...(item.status === "failed" && item.terminalFailureCode ? { terminalFailureCode: item.terminalFailureCode } : {}),
+          ...terminalFailureFields(item),
           active: item.active === true,
           completed: item.completed === true,
           terminalRevision: Number.isSafeInteger(terminalRevision) && terminalRevision > 0 ? terminalRevision : null,

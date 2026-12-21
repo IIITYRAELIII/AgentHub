@@ -3,11 +3,11 @@ import test from "node:test";
 import { openCodeV2Final, openCodeV2Route, readOpenCodeV2Turn } from "../../../src/providers/opencode/opencode-v2-session.mjs";
 
 const code = "api_key_spend_limit_exceeded";
-const raw = "sk-fixture-unpublished-key https://example.invalid/billing fixture-org fixture-project";
+const raw = "sk-fixture-unpublished-key https://example.invalid/billing org-fixture proj-fixture";
 
 function refusal(id, outcome, errorCode) {
   return { id, type: "idle", outcome, error: { type: "provider.quota", message: `${code} ${raw}`,
-    response: { body: JSON.stringify({ type: "error", error: { code: errorCode, message: raw } }) } } };
+    response: { body: JSON.stringify({ type: "error", error: { code: errorCode, message: `Quota rejected: ${raw}` } }) } } };
 }
 
 test("OpenCode V2 projects only the typed refusal of the exact user's first idle", async () => {
@@ -31,11 +31,12 @@ test("OpenCode V2 projects only the typed refusal of the exact user's first idle
   const nextTurn = openCodeV2Final(await readOpenCodeV2Turn(request, route, "fixture", neighbor.id));
   assert.equal(nextTurn.status, "failed");
   assert.equal(nextTurn.terminalFailureCode, undefined);
+  assert.match(nextTurn.terminalFailureDetail, /^insufficient_quota: Quota rejected:/u);
   assert.ok(!JSON.stringify(nextTurn).includes(code));
-  assert.ok(!JSON.stringify(nextTurn).includes(raw));
+  for (const marker of raw.split(" ")) assert.ok(!JSON.stringify(nextTurn).includes(marker));
 });
 
-test("OpenCode V2 does not infer a refusal from malformed bodies, text or nonfailed idle", () => {
+test("OpenCode V2 does not infer a typed refusal from malformed bodies, text or nonfailed idle", () => {
   for (const terminal of [
     refusal("msg_interrupted", "interrupted", code),
     refusal("msg_success", "succeeded", code),
@@ -44,6 +45,6 @@ test("OpenCode V2 does not infer a refusal from malformed bodies, text or nonfai
   ]) {
     const result = openCodeV2Final({ terminal, steps: [] });
     assert.equal(result.terminalFailureCode, undefined);
-    assert.ok(!JSON.stringify(result).includes(code));
+    assert.equal(result.terminalFailureDetail, terminal.outcome === "failed" ? code : undefined);
   }
 });

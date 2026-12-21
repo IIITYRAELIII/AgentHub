@@ -12,7 +12,7 @@ import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
-import { openCodeV2Final, openCodeV2Input, openCodeV2Response, openCodeV2Route, readOpenCodeV2Compaction,
+import { openCodeTerminalFailureFields, openCodeV2Final, openCodeV2Input, openCodeV2Response, openCodeV2Route, readOpenCodeV2Compaction,
   readOpenCodeV2Message, readOpenCodeV2Turn } from "./opencode-v2-session.mjs";
 import {
   DOCX_MIME, PDF_MIME, ZIP_MIME, openCodeArchiveText, openCodePdfText, requireOpenCodePdf, validateNativeOpenCodePdf,
@@ -159,8 +159,10 @@ function finishFromMessage(message, threadId, turnId) {
   const parts = message?.parts ?? [];
   if (!isAssistantForTurn(info, threadId, turnId) || !Array.isArray(parts)) return null;
   const error = info.error?.name;
+  const status = error === "MessageAbortedError" ? "aborted" : error ? "failed" : "completed";
   return {
-    status: error === "MessageAbortedError" ? "aborted" : error ? "failed" : "completed",
+    status,
+    ...openCodeTerminalFailureFields(info.error, status),
     answer: parts.filter(part => part?.type === "text").map(part => part.text).join("\n"),
     responseItemId: info.id,
   };

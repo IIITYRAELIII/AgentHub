@@ -1663,7 +1663,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
           const stored = runtime.prepare(`SELECT payload_json FROM provider_turn_terminals
             WHERE provider = 'opencode' AND thread_id = ? AND turn_id = ?`).get(threadId, item.id);
           assert.equal(JSON.parse(stored.payload_json).completion.terminalFailureCode, publicCode);
-          for (const marker of [...rawErrorMarkers, otherFailureCode]) assert.ok(!stored.payload_json.includes(marker));
+          for (const marker of rawErrorMarkers) assert.ok(!stored.payload_json.includes(marker));
         } finally { runtime.close(); }
         assert.equal(item.terminalFailureCode, publicCode);
         return item;
@@ -1677,10 +1677,11 @@ async function openCodeBrowserFixture(executable, v2, t, {
         if (neighborTurn) {
           const second = reason(neighborTurn.id);
           await second.waitFor({ state: "visible" });
-          assert.equal(await second.innerText(), "Провайдер завершил ход с ошибкой без подробностей.");
+          assert.match(await second.innerText(), /^fixture_unknown_failure: Synthetic upstream request refused:/u);
+          assert.doesNotMatch(await second.innerText(), /\bapi_key_spend_limit_exceeded\b/u);
         }
         const projected = JSON.stringify(await history()) + await page.locator("[data-chat-pane]").innerText();
-        for (const marker of [...rawErrorMarkers, otherFailureCode]) assert.ok(!projected.includes(marker));
+        for (const marker of rawErrorMarkers) assert.ok(!projected.includes(marker));
       };
 
       await selectChat();

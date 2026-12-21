@@ -588,13 +588,14 @@ test("two exact batches survive a terminal history handoff and sparse same-revis
   } finally { await browser.close(); }
 });
 
-for (const { status, terminalFailureCode, detail } of [
+for (const { status, terminalFailureCode, terminalFailureDetail, detail = terminalFailureDetail } of [
   { status: "failed", terminalFailureCode: "cyber_policy", detail: "Codex отклонил запрос по правилам кибербезопасности." },
-  { status: "failed", detail: "Провайдер завершил ход с ошибкой без подробностей." },
+  { status: "failed", terminalFailureDetail: "Unsupported model" },
+  { status: "failed" },
   { status: "aborted" },
   { status: "completed" },
 ]) {
-  test(`terminal chat distinguishes ${terminalFailureCode ?? status} through live, Stream switching and reload`, {
+  test(`terminal chat distinguishes ${terminalFailureCode ?? terminalFailureDetail ?? status} through live, Stream switching and reload`, {
     timeout: 30_000,
   }, async () => {
     const browser = await launchBrowser();
@@ -630,18 +631,18 @@ for (const { status, terminalFailureCode, detail } of [
       const task = complete.tasks[0];
       const final = {
         provider: "codex", threadId: "thread-a", turnId, revision: 1,
-        completedAt: new Date().toISOString(), status, terminalFailureCode,
+        completedAt: new Date().toISOString(), status, terminalFailureCode, terminalFailureDetail,
       };
       Object.assign(task, { running: false, run: null, lastAnswer: status === "failed" ? "" : answer,
         lastAnswerTurnId: turnId, lastAnswerRevision: 1, latestFinal: final, readyAnswers: [final], unread: true });
       complete.selected = complete.tasks[1];
       const history = { ...finalHistory, version: "failure-durable", items: [{
-        id: turnId, status, terminalFailureCode, completed: true, terminalRevision: 1,
+        id: turnId, status, terminalFailureCode, terminalFailureDetail, completed: true, terminalRevision: 1,
         messages: [user, { role: "agent", itemId: "answer-partial",
           phase: status === "failed" ? "commentary" : "final", text: answer }],
       }] };
       await applyFixtureSnapshot(page, complete);
-      if (detail) {
+      if (status === "failed") {
         await expectAttentionIcon(tab("stream-a"), "Ошибка хода");
         await expectAttentionIcon(rail("stream-a"), "Ошибка хода");
       } else {
@@ -658,9 +659,10 @@ for (const { status, terminalFailureCode, detail } of [
       assert.equal(await marker(tab("stream-a"), "Открытый вопрос").count(), 0);
       await tab("stream-a").click();
       const liveStatus = page.locator("[data-chat-log] [data-turn-status='failed']");
-      if (detail) {
+      if (status === "failed") {
         await liveStatus.waitFor();
-        await page.locator("[data-chat-log]").getByText(detail, { exact: true }).waitFor();
+        if (detail) await page.locator("[data-chat-log]").getByText(detail, { exact: true }).waitFor();
+        else assert.equal(await page.locator("[data-chat-log] .msg-turn-failure-reason").count(), 0);
       }
       await page.evaluate(value => { window.__agentHubFixture.history = value; }, history);
       await question.click();
@@ -669,8 +671,9 @@ for (const { status, terminalFailureCode, detail } of [
         const log = page.locator("[data-chat-log]");
         await log.getByText(answer, { exact: true }).waitFor();
         assert.equal(await log.getByText(answer, { exact: true }).count(), 1);
-        if (detail) {
-          await log.getByText(detail, { exact: true }).waitFor();
+        if (status === "failed") {
+          if (detail) await log.getByText(detail, { exact: true }).waitFor();
+          else assert.equal(await log.locator(".msg-turn-failure-reason").count(), 0);
           assert.equal(await liveStatus.count(), 1);
           assert.equal(await liveStatus.textContent(), "Ошибка");
         } else {
@@ -686,7 +689,7 @@ for (const { status, terminalFailureCode, detail } of [
       await cold.evaluate(() => window.AgentHub.showSelectedTask());
       const coldLog = cold.locator("[data-chat-log]");
       await coldLog.getByText(answer, { exact: true }).waitFor();
-      assert.equal(await coldLog.locator("[data-turn-status='failed']").count(), detail ? 1 : 0);
+      assert.equal(await coldLog.locator("[data-turn-status='failed']").count(), status === "failed" ? 1 : 0);
       if (detail) await coldLog.getByText(detail, { exact: true }).waitFor();
       if (status === "aborted") await coldLog.getByText("Остановлен", { exact: true }).waitFor();
       assert.deepEqual([...errors, ...coldErrors], []);
@@ -753,7 +756,7 @@ test("compact failed revisions preserve commentary and hand the same revision's 
     const liveText = "Текст из текущего хода";
     const historyText = "Текст из истории хода";
     const reason = "Codex отклонил запрос по правилам кибербезопасности.";
-    const fallback = "Провайдер завершил ход с ошибкой без подробностей.";
+    const revisedReason = "Unsupported model";
     const user = run.userMessages[0];
     Object.assign(run, { response: liveText, responseItemId: "failed-commentary", responsePhase: "commentary" });
     const pending = { ...finalHistory, version: "failure-history-active",
@@ -763,11 +766,11 @@ test("compact failed revisions preserve commentary and hand the same revision's 
     const log = page.locator("[data-chat-log]");
     const tab = id => page.locator(`.stream-tab[data-stream-task-id="${id}"]`).first();
     const completedAt = new Date().toISOString();
-    const publish = (revision, terminalFailureCode) => {
+    const publish = (revision, terminalFailureCode, terminalFailureDetail) => {
       const value = structuredClone(initial);
       value.version = "failed-revision-" + revision;
       const final = { provider: "codex", threadId: "thread-a", turnId: run.turnId,
-        revision, completedAt, status: "failed", terminalFailureCode };
+        revision, completedAt, status: "failed", terminalFailureCode, terminalFailureDetail };
       Object.assign(value.tasks[0], { running: false, run: null, latestFinal: final,
         readyAnswers: [final], lastAnswer: "", lastAnswerTurnId: run.turnId, lastAnswerRevision: 1 });
       return applyFixtureSnapshot(page, value);
@@ -791,8 +794,8 @@ test("compact failed revisions preserve commentary and hand the same revision's 
     await tab("stream-b").click();
     await tab("stream-a").click();
     await assertCard(2, historyText, reason);
-    await publish(3);
-    await assertCard(3, historyText, fallback);
+    await publish(3, undefined, revisedReason);
+    await assertCard(3, historyText, revisedReason);
     assert.equal(await log.getByText(reason, { exact: true }).count(), 0);
 
     const empty = structuredClone(initial);
@@ -803,7 +806,8 @@ test("compact failed revisions preserve commentary and hand the same revision's 
       readyAnswers: [emptyFinal], lastAnswerTurnId: emptyFinal.turnId, lastAnswerRevision: 1 });
     await applyFixtureSnapshot(page, empty);
     const emptyCard = log.locator('[data-role="agent"][data-turn-id="empty-failed"]');
-    await emptyCard.getByText(fallback, { exact: true }).waitFor();
+    await emptyCard.getByText("Ошибка", { exact: true }).waitFor();
+    assert.equal(await emptyCard.locator(".msg-turn-failure-reason").count(), 0);
     assert.equal(await emptyCard.getByText(historyText, { exact: true }).count(), 0);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }

@@ -1507,8 +1507,11 @@ ready identities on explicit user action. One selects finals of purely
 inter-Stream turns and the other selects all ready finals. Both use the existing
 account-scoped read cursor and exact-revision receipt. Opening the current queue leaves it intact. A newer revision retains its own marker.
 
-A confirmed failed turn shows "Ошибка" and a short reason in live chat and
-retained history. Unknown or absent reasons show the generic failure detail.
+A confirmed failed turn shows "Ошибка" in live chat and retained history.
+Show its exact provider diagnostic when available: a recognized localized
+reason or the safe diagnostic from the same terminal revision. When there
+is no diagnostic, the status stands on its own. See
+[ADR-HUB-772](../decisions/ADR-HUB-772-turn-failure-details.md).
 The existing chat projection keeps commentary with its source phase.
 Stream cards show running, compaction, unread final, unread failed turn and
 outstanding question independently. The question marker is a speech bubble

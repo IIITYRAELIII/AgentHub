@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { normalizeTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
+import { applyTerminalFailureFields, terminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 import { setImmediate } from "node:timers/promises";
 import {
   mergeTerminalResponseAttachments, normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence,
@@ -227,9 +227,7 @@ export class TerminalTurnCommitService {
       durableCompletion.providerAcceptedAt = exactRun ? providerTurnAcceptance(run).acceptedAt : null;
     }
     durableCompletion.status = normalizeProviderRunTerminalStatus(completion.status) ?? completion.status;
-    const terminalFailureCode = normalizeTerminalFailureCode(completion.terminalFailureCode, durableCompletion.status);
-    if (terminalFailureCode) durableCompletion.terminalFailureCode = terminalFailureCode;
-    else delete durableCompletion.terminalFailureCode;
+    applyTerminalFailureFields(durableCompletion, completion, durableCompletion.status);
     const completionRootMessage = (Array.isArray(durableCompletion.userMessages)
       ? durableCompletion.userMessages
       : []).find((message) => message?.role === "user") ?? null;
@@ -261,7 +259,7 @@ export class TerminalTurnCommitService {
       updatedAt: completion.completedAt,
       startedAt: completion.startedAt || null,
       status: durableCompletion.status,
-      ...(terminalFailureCode ? { terminalFailureCode } : {}),
+      ...terminalFailureFields(durableCompletion),
     };
     const terminalHistory = historySnapshot(run, durableCompletion);
     const commandId = terminalMessageCommandEvidence({
@@ -319,6 +317,7 @@ export class TerminalTurnCommitService {
     completedAt,
     finalAnswer = "",
     terminalFailureCode = null,
+    terminalFailureDetail = null,
   } = {}) {
     if (identity?.provider !== "codex" || !identity.threadId || !identity.turnId) {
       throw new Error("exact Codex terminal identity is required for correction");
@@ -345,9 +344,7 @@ export class TerminalTurnCommitService {
       finalAnswer: answer,
       message: answer ? { text: answer } : null,
     };
-    const failureCode = normalizeTerminalFailureCode(terminalFailureCode, status);
-    if (failureCode) completion.terminalFailureCode = failureCode;
-    else delete completion.terminalFailureCode;
+    applyTerminalFailureFields(completion, { terminalFailureCode, terminalFailureDetail }, status);
     const history = {
       ...structuredClone(current.payload?.history ?? {}),
       responseText: answer,
@@ -358,7 +355,7 @@ export class TerminalTurnCommitService {
       finalAnswer: answer,
       usageIdentity: current.usageIdentity,
       lastMessage: answer || status === "failed" ? { text: answer || "Ход завершился с ошибкой.", updatedAt: completedAt, status,
-        startedAt: completion.startedAt ?? null, ...(failureCode ? { terminalFailureCode: failureCode } : {}) } : null,
+        startedAt: completion.startedAt ?? null, ...terminalFailureFields(completion) } : null,
       payload: { ...structuredClone(current.payload), completion, history },
       expectedTerminalRevision: current.terminalRevision,
       terminalStatusCorrection: true,
