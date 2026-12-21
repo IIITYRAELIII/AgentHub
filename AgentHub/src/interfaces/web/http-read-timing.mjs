@@ -70,6 +70,14 @@ export function createHttpReadTiming({ commandId, route, response, record,
             ...(mutationPriority ? { mutationPriority, overtook, timesOvertaken } : {}) }, queueWaitMs + executionMs);
       };
     },
+    worker(stage) {
+      const queuedAtMs = clock();
+      return ({ startedAtMs, finishedAtMs, outcome }) => {
+        const queueWaitMs = Math.max(0, startedAtMs - queuedAtMs);
+        const executionMs = Math.max(0, finishedAtMs - startedAtMs);
+        emit(stage, outcome, queuedAtMs, { queueWaitMs, executionMs }, queueWaitMs + executionMs);
+      };
+    },
     start(stage, { synchronous = false } = {}) {
       const before = readCounters(), at = clock();
       emit(stage, "started", at, {});

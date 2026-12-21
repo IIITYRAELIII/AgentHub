@@ -138,6 +138,9 @@ test("read diagnostics keep original identity, errors, sync CPU and aborted outc
   now += 59;
   repair({ queueWaitMs: 15, executionMs: 44, persistenceMs: 12, contentionWaitMs: 32,
     attempts: 3, outcome: "error", error: "private repair failure" });
+  const workerRead = timing.worker("history-missing-turn-candidates-worker");
+  now += 10;
+  workerRead({ startedAtMs: 1092, finishedAtMs: 1098, outcome: "succeeded", error: "private worker data" });
   response.emit("close"); response.emit("finish");
   assert.ok(spans.every(x => x.commandId === "original-1"));
   const encode = spans.find(x => x.stage === "http-json-encode" && x.outcome === "succeeded");
@@ -151,10 +154,16 @@ test("read diagnostics keep original identity, errors, sync CPU and aborted outc
   assert.equal(sqlite.observedAtMs, 1089);
   assert.deepEqual(sqlite.metadata, { route: "snapshot", operationSpanId: encode.metadata.operationSpanId,
     startedAtMs: 1030, queueWaitMs: 15, executionMs: 44, persistenceMs: 12, contentionWaitMs: 32, attempts: 3 });
+  const worker = spans.find(x => x.stage === "history-missing-turn-candidates-worker");
+  assert.equal(worker.outcome, "succeeded");
+  assert.equal(worker.monotonicDurationMs, 9);
+  assert.deepEqual(worker.metadata, { route: "snapshot", operationSpanId: encode.metadata.operationSpanId,
+    startedAtMs: 1089, queueWaitMs: 3, executionMs: 6 });
   assert.equal(spans.at(-1).metadata.failureKind, "aborted");
   assert.equal(spans.filter(x => x.stage === "http-read" && x.outcome !== "started").length, 1);
   assert.doesNotMatch(JSON.stringify(spans), /private body/u);
   assert.doesNotMatch(JSON.stringify(spans), /private repair failure/u);
+  assert.doesNotMatch(JSON.stringify(spans), /private worker data/u);
   assert.equal(createHttpReadTiming({ commandId: "secret invalid id", route: "snapshot" }), null);
 });
 

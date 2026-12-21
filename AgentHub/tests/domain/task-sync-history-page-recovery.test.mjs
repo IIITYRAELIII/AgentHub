@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { zstdCompressSync } from "node:zlib";
 import { AsyncSqliteMutationQueue } from "../../src/infrastructure/persistence/async-sqlite-mutation-queue.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
@@ -726,10 +727,144 @@ test("a full chat window does not replay older completed turns it would immediat
   } finally {
     await journal.close();
   }
-  const find = () => store.missingRecentHistoryTurns([task], { maximumPayloadBytes: 1024 * 1024 });
-  assert.deepEqual(find().map(candidate => candidate.turnId), [inWindow.id]);
+  const measured = [];
+  const timing = { worker: stage => sample => measured.push({ stage, ...sample }) };
+  const find = () => store.missingRecentHistoryTurns([task], { maximumPayloadBytes: 1024 * 1024, timing });
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [inWindow.id]);
   assert.equal(store.historyTurn({ ...task, turnId: prior.id }), null);
-  assert.deepEqual(find().map(candidate => candidate.turnId), [inWindow.id]);
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [inWindow.id]);
+  assert.equal(measured.length, 2);
+  assert.ok(measured.every(sample => sample.stage === "history-missing-turn-candidates-worker"
+    && sample.outcome === "succeeded" && sample.finishedAtMs >= sample.startedAtMs));
+});
+
+test("a cold first page is independent of another history recovery lookup", async () => {
+  const discovery = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const replayed = [];
+  const references = [task];
+  const committed = { items: [{ turn: { id: "retained" } }] };
+  const candidate = { ...task, turnId: "missing" };
+  let lookups = 0;
+  const projection = createDesktopHistoryProjection({
+    taskSyncStore: {
+      readHistoryPage: async () => committed,
+      missingRecentHistoryTurns: async () => {
+        lookups++;
+        started.resolve();
+        return discovery.promise;
+      },
+    },
+    turnEndDelivery: { async restoreMissingHistoryTurn(identity) { replayed.push(identity); } },
+  });
+  const refresh = projection.readHistoryPage(references);
+  try {
+    await started.promise;
+    const anotherRefresh = projection.readHistoryPage(references);
+    assert.equal(await projection.readHistoryPage(references, { deferRecovery: true }), committed);
+    assert.equal(lookups, 1);
+    discovery.resolve([candidate]);
+    assert.equal((await refresh).recoveryDeferred, true);
+    assert.equal((await anotherRefresh).recoveryDeferred, true);
+    assert.equal(await projection.waitForHistoryRecovery(references), false);
+    assert.deepEqual(replayed, [candidate]);
+  } finally {
+    discovery.resolve([]);
+    await refresh;
+  }
+});
+
+test("closing the store discards a queued recovery response and prevents replay", async t => {
+  const missing = legacyTurn("close-gap");
+  const { store, options } = await fixture(t, [], [{ turnId: missing.id, users: [] }]);
+  const journal = new JournalDatabase(options.databaseFile);
+  try {
+    await journal.upsertRecords([{
+      ...task, turnId: missing.id, taskThreadId: task.threadId, status: "completed",
+      startedAt: missing.startedAt, completedAt: missing.startedAt, prompt: missing.prompt, body: missing.answer,
+    }]);
+  } finally {
+    await journal.close();
+  }
+  const find = () => store.missingRecentHistoryTurns([task], { maximumPayloadBytes: 1024 * 1024 });
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [missing.id]);
+  const replayed = [];
+  const projection = createDesktopHistoryProjection({
+    taskSyncStore: store,
+    turnEndDelivery: { async restoreMissingHistoryTurn(identity) { replayed.push(identity); } },
+  });
+  let closing;
+  const emit = Worker.prototype.emit;
+  const receive = t.mock.method(Worker.prototype, "emit", function(event, ...args) {
+    if (event === "message" && args[0]?.candidates?.[0]?.turnId === missing.id) closing = store.close();
+    return emit.call(this, event, ...args);
+  });
+  const closed = { code: "ERR_TASK_HISTORY_RECOVERY_READER_CLOSED" };
+  await assert.rejects(projection.readHistoryPage([task]), closed);
+  assert.ok(closing);
+  assert.throws(find, closed);
+  assert.equal(await projection.waitForHistoryRecovery([task]), false);
+  assert.deepEqual(replayed, []);
+  await closing;
+  receive.mock.restore();
+
+  await store.load();
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [missing.id]);
+  const timing = {
+    sync: (_, operation) => operation(),
+    measure: (_, operation) => operation(),
+    worker: () => () => { closing = store.close(); },
+  };
+  // Closing after the promise resolves still prevents its waiting page from starting replay.
+  await assert.rejects(projection.readHistoryPage([task], { timing }), closed);
+  await closing;
+  assert.deepEqual(replayed, []);
+});
+
+test("reopening during replay recovers the remaining history in the new page batch", async t => {
+  const first = legacyTurn("reload-first", "02");
+  const second = legacyTurn("reload-second", "01");
+  const { store, options } = await fixture(t, [], [first, second].map(turn => ({ turnId: turn.id, users: [] })));
+  const journal = new JournalDatabase(options.databaseFile);
+  try {
+    await journal.upsertRecords([first, second].map(turn => ({
+      ...task, turnId: turn.id, taskThreadId: task.threadId, status: "completed",
+      startedAt: turn.startedAt, completedAt: turn.startedAt, prompt: turn.prompt, body: turn.answer,
+    })));
+  } finally {
+    await journal.close();
+  }
+  const firstEntered = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const replayed = [];
+  const projection = createDesktopHistoryProjection({
+    taskSyncStore: store,
+    turnEndDelivery: { async restoreMissingHistoryTurn({ turnId }) {
+      replayed.push(turnId);
+      if (turnId === first.id) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+      }
+      const history = turnId === first.id ? [first] : [second, first];
+      await store.recordHistory(task, history);
+    } },
+  });
+  try {
+    assert.equal((await projection.readHistoryPage([task])).recoveryDeferred, true);
+    await firstEntered.promise;
+    await store.close();
+    await store.load();
+    assert.equal((await projection.readHistoryPage([task])).recoveryDeferred, true);
+    const pending = projection.waitForHistoryRecovery([task]);
+    releaseFirst.resolve();
+    assert.equal(await pending, false);
+    const readback = await projection.readHistoryPage([task], { recoveryReadback: true });
+    assert.deepEqual(replayed, [first.id, second.id]);
+    assert.deepEqual(readback.items.map(({ turn }) => turn.id), [second.id, first.id]);
+  } finally {
+    releaseFirst.resolve();
+    await projection.waitForHistoryRecovery([task]);
+  }
 });
 
 test("cold read returns before exact terminal identity recovery enters the writer", async (t) => {

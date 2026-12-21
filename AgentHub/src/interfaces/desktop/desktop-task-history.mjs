@@ -416,17 +416,27 @@ export function createDesktopHistoryProjection({
   taskSyncStore, turnEndDelivery, readStateStore, readArchivedInputAttachments, warn = () => {},
 }) {
   const recovering = new Map();
-  const recoveringPages = new Map();
+  let pageRecovery;
+  const currentPageRecovery = () => {
+    const signal = taskSyncStore.historyRecoverySignal;
+    if (!pageRecovery || pageRecovery.signal !== signal) {
+      pageRecovery = { signal, checkingPages: new Map(), recoveringPages: new Map() };
+    }
+    return pageRecovery;
+  };
   const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
-  const recover = (identity, timing, interactiveRecovery = false) => {
+  const recover = (identity, { timing, signal = taskSyncStore.historyRecoverySignal, interactiveRecovery = false } = {}) => {
     const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId]);
-    if (recovering.has(key)) return recovering.get(key);
-    const operation = Promise.resolve()
-      .then(() => turnEndDelivery.restoreMissingHistoryTurn(identity, { timing, interactiveRecovery }))
-      .catch(error => { warn("Cannot recover missing terminal history", error?.code ?? error?.name); })
-      .finally(() => recovering.delete(key));
-    recovering.set(key, operation);
-    return operation;
+    return Promise.resolve().then(() => {
+      if (signal?.aborted) return;
+      // Share a replay already handed to the writer, including across reloads.
+      if (recovering.has(key)) return recovering.get(key);
+      const operation = (async () => turnEndDelivery.restoreMissingHistoryTurn(identity, { timing, interactiveRecovery }))()
+        .catch(error => { warn("Cannot recover missing terminal history", error?.code ?? error?.name); })
+        .finally(() => recovering.delete(key));
+      recovering.set(key, operation);
+      return operation;
+    });
   };
   return {
     async readCommittedCitation(identity) {
@@ -475,12 +485,13 @@ export function createDesktopHistoryProjection({
     },
     async waitForHistoryRecovery(references) {
       const key = pageKey(references);
+      const { signal, recoveringPages } = currentPageRecovery();
       const operation = recoveringPages.get(key);
-      if (!operation) return false;
+      if (!operation || signal?.aborted) return false;
       let timeout;
       try {
         await Promise.race([operation, new Promise(resolve => { timeout = setTimeout(resolve, 20_000); })]);
-        return recoveringPages.has(key);
+        return !signal?.aborted && recoveringPages.has(key);
       } finally {
         clearTimeout(timeout);
       }
@@ -491,9 +502,11 @@ export function createDesktopHistoryProjection({
         return taskSyncStore.readHistoryPage(references, options);
       }
       const key = pageKey(references);
+      const { signal, checkingPages, recoveringPages } = currentPageRecovery();
       const page = await taskSyncStore.readHistoryPage(references, {
         ...options, deferRecovery: true, reportRecovery: true,
       });
+      signal?.throwIfAborted();
       if (recoveringPages.has(key)) return { ...page, recoveryDeferred: true };
       if (recoveryReadback) {
         // The waiter observed completion. Do not retry failed or ineligible
@@ -501,17 +514,33 @@ export function createDesktopHistoryProjection({
         const { recoveryDeferred, ...committed } = page;
         return committed;
       }
-      const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
-        maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
-      });
-      const candidates = timing ? timing.sync("history-missing-turn-candidates", findCandidates) : findCandidates();
+      let checking = checkingPages.get(key);
+      if (!checking) {
+        const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
+          maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES, timing,
+        });
+        checking = Promise.resolve(timing ? timing.measure("history-missing-turn-candidates", findCandidates) : findCandidates());
+        checkingPages.set(key, checking);
+      }
+      let candidates;
+      try {
+        candidates = await checking;
+      } finally {
+        if (checkingPages.get(key) === checking) checkingPages.delete(key);
+      }
+      signal?.throwIfAborted();
+      if (recoveringPages.has(key)) return { ...page, recoveryDeferred: true };
       if (!candidates.length && !page.recoveryDeferred) return page;
       const operation = Promise.resolve().then(async () => {
         for (const identity of candidates) {
-          if (timing) await timing.measure("history-missing-turn-replay", () => recover(identity, timing, true));
-          else await recover(identity, null, true);
+          if (signal?.aborted) return;
+          const replay = () => recover(identity, { timing, signal, interactiveRecovery: true });
+          if (timing) await timing.measure("history-missing-turn-replay", replay);
+          else await replay();
         }
-        await taskSyncStore.readHistoryPage(references, { ...options, interactiveRecovery: true });
+        if (!signal?.aborted) {
+          await taskSyncStore.readHistoryPage(references, { ...options, interactiveRecovery: true });
+        }
       }).catch(error => warn("Cannot recover history page identities", error?.code ?? error?.name))
         .finally(() => recoveringPages.delete(key));
       recoveringPages.set(key, operation);
