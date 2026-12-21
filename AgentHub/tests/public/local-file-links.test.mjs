@@ -876,6 +876,163 @@ test("text preview changes wrap immediately and restores the shared choice in a 
   }
 });
 
+test("a saved text wrap choice survives snapshots requested before its acknowledgement", { timeout: 35_000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-preview-wrap-ack-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, "CHECKS.log"), `${"long preview entry ".repeat(15)}\nDone`);
+  let current = snapshot();
+  Object.assign(current.tasks[0], { projectRoot: root, sessionCwd: root });
+  const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    items: [{ id: "wrap-ack", completed: true, status: "completed", terminalRevision: 1, answer: "[CHECKS.log](CHECKS.log)" }],
+    start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "wrap-ack" };
+  const withVersion = (version, value) => ({ ...current, version, settings: { ...current.settings, textPreviewWordWrap: value } });
+  const gates = new Map();
+  const releases = [];
+  function hold(action) {
+    assert.equal(gates.has(action), false);
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    gates.set(action, { started, response });
+    releases.push(response.resolve);
+    return { entered: started.promise, release: response.resolve };
+  }
+  const writes = [];
+  const secret = "j".repeat(43);
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret,
+    controlHandler: async ({ action, params }) => {
+      const gate = gates.get(action);
+      if (gate) gates.delete(action);
+      gate?.started.resolve(params);
+      if (action === "snapshot") return gate ? await gate.response.promise : current;
+      if (action === "update-setting") {
+        assert.equal(params.name, "textPreviewWordWrap");
+        writes.push(params.value);
+        const refusal = await gate?.response.promise;
+        if (refusal) throw new Error(refusal);
+        current = withVersion(`saved-wrap-${writes.length}`, params.value);
+        return { ...current, setting: { name: params.name, value: String(params.value), changed: true } };
+      }
+      if (action === "task-history") return history;
+      if (action === "open-task") return { history, snapshot: current };
+      if (action === "runtime-health") return { ok: true, ready: true };
+      return current;
+    } });
+  let browser;
+  try {
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const context = await browser.newContext({ viewport: { width: 820, height: 760 } });
+    assert.equal((await context.request.post(`${url}api/local-session`, {
+      headers: { Authorization: `local ${secret}` }, data: {},
+    })).status(), 200);
+    const button = page => page.getByRole("button", { name: "Переносить по словам" });
+    const panel = page => page.locator("[data-attachment-viewer-document]");
+    async function openPreview(page) {
+      await page.getByRole("link", { name: "CHECKS.log", exact: true }).click();
+      await panel(page).waitFor();
+    }
+    async function openChat() {
+      const page = await context.newPage();
+      await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+      await page.clock.install();
+      await page.goto(`${url}#/chat/codex/thread-a`);
+      await openPreview(page);
+      return page;
+    }
+    const page = await openChat();
+    const painted = async () => {
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      return {
+        pressed: await button(page).getAttribute("aria-pressed") === "true",
+        wraps: await panel(page).evaluate(view => view.scrollWidth <= view.clientWidth),
+      };
+    };
+    const snapshotReply = () => page.waitForResponse(response => new URL(response.url()).pathname === "/api/snapshot");
+    const awaitWrite = () => page.waitForResponse(response =>
+      response.url().endsWith("/api/control") && response.request().postDataJSON()?.action === "update-setting");
+    const off = { pressed: false, wraps: false };
+    const on = { pressed: true, wraps: true };
+    assert.deepEqual(await painted(), off);
+
+    const firstWrite = hold("update-setting");
+    await button(page).click();
+    assert.equal((await firstWrite.entered).value, true);
+    const clicked = await painted();
+    const firstPoll = hold("snapshot");
+    await page.clock.fastForward(5_500);
+    await firstPoll.entered;
+    const firstReply = snapshotReply();
+    firstPoll.release(withVersion("old-poll-applied", false));
+    await firstReply;
+    const between = await painted();
+    const oldPoll = hold("snapshot");
+    await page.clock.fastForward(5_500);
+    assert.equal((await oldPoll.entered).knownVersion, "old-poll-applied");
+    const writeReply = awaitWrite();
+    firstWrite.release();
+    assert.equal((await writeReply).ok(), true);
+    const acknowledged = await painted();
+    const catchUp = hold("snapshot");
+    const staleReply = snapshotReply();
+    oldPoll.release(withVersion("old-poll-delayed", false));
+    assert.equal((await (await staleReply).json()).settings.textPreviewWordWrap, false);
+    const readbackVersion = (await catchUp.entered).knownVersion;
+    const afterStale = await painted();
+    const currentReply = snapshotReply();
+    catchUp.release(current);
+    await currentReply;
+    const afterCurrent = await painted();
+    t.diagnostic(JSON.stringify({ clicked, between, acknowledged, afterStale, afterCurrent, readbackVersion }));
+    assert.deepEqual([clicked, between, acknowledged, afterStale, afterCurrent], [on, on, on, on, on]);
+    assert.equal(readbackVersion, "", "an exact write acknowledgement invalidates the old snapshot version");
+
+    const rapidWrite = hold("update-setting");
+    await button(page).click();
+    assert.equal((await rapidWrite.entered).value, false);
+    assert.deepEqual(await painted(), off);
+    await button(page).click();
+    assert.deepEqual(await painted(), on);
+    const rapidAck = page.waitForResponse(response => response.url().endsWith("/api/control")
+      && response.request().postDataJSON()?.action === "update-setting"
+      && response.request().postDataJSON().params.value === true);
+    const latestWrite = hold("update-setting");
+    rapidWrite.release();
+    assert.equal((await latestWrite.entered).value, true);
+    assert.deepEqual(await painted(), on);
+    latestWrite.release();
+    assert.equal((await rapidAck).ok(), true);
+    assert.deepEqual(await painted(), on);
+    assert.deepEqual(writes, [true, false, true]);
+    await page.getByRole("button", { name: "Вернуться в чат" }).click();
+    await openPreview(page);
+    assert.deepEqual(await painted(), on);
+
+    const secondWindow = await openChat();
+    assert.equal(await button(secondWindow).getAttribute("aria-pressed"), "true");
+    const externalWrite = secondWindow.waitForResponse(response => response.url().endsWith("/api/control")
+      && response.request().postDataJSON()?.action === "update-setting");
+    await button(secondWindow).click();
+    assert.equal((await externalWrite).ok(), true);
+    await secondWindow.close();
+    const externalPoll = snapshotReply();
+    await page.clock.fastForward(5_500);
+    await externalPoll;
+    assert.deepEqual(await painted(), off);
+
+    const denied = hold("update-setting");
+    await button(page).click();
+    await denied.entered;
+    assert.deepEqual(await painted(), on);
+    denied.release("Не удалось сохранить режим в тесте");
+    await page.locator("[data-toast]").getByText("Не удалось сохранить режим в тесте").waitFor();
+    assert.deepEqual(await painted(), off);
+  } finally {
+    for (const release of releases) release();
+    await browser?.close();
+    await server.close();
+  }
+});
+
 test("real Edge opens images and documents in live and retained commentary", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-commentary-image-"));
   t.after(() => rm(root, { recursive: true, force: true }));
