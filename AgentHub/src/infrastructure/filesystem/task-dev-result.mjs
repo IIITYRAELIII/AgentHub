@@ -60,21 +60,37 @@ export async function removeDevResult(git, { head, effects, resolveConflict }) {
   return tree;
 }
 
-async function changedDevPaths(git, before, after, options = []) {
-  const paths = await git(["diff-tree", "--no-commit-id", "-r", ...options,
-    "--name-only", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none",
-    "--no-ext-diff", "--no-textconv", before, after, "--"], { rawOutput: true });
+async function devTreeDiff(git, before, after, format) {
+  const output = await git(["diff-tree", "--no-commit-id", "-r", "-t",
+    format, "-z", "--no-renames", "--no-relative", "--ignore-submodules=none",
+    "--no-ext-diff", "--no-textconv", "--no-color", before, after, "--"], { rawOutput: true });
   // Keep the Git path bytes distinct even for names that are invalid UTF-8.
-  return paths.toString("latin1").split("\0").filter(Boolean);
+  return output.toString("latin1").split("\0").slice(0, -1);
+}
+
+function integratedPaths(entries) {
+  const files = new Set();
+  const trees = new Set();
+  const parents = new Set();
+  for (let index = 0; index < entries.length; index += 2) {
+    const modes = entries[index].slice(1, 14).split(" ");
+    const path = entries[index + 1];
+    if (modes.every(mode => mode === "040000" || mode === "000000")) trees.add(path);
+    else files.add(path);
+    const slash = path.lastIndexOf("/");
+    if (slash !== -1) parents.add(path.slice(0, slash));
+  }
+  // Recursive diffs with -t list every changed ancestor. Keep terminal tree
+  // entries (such as an empty subtree) without claiming siblings of changed files.
+  return [...files, ...[...trees].filter(tree => !parents.has(tree))];
 }
 
 async function retainsIntegratedPaths(git, tree, effects) {
-  // Include tree entries so a previously affected path replacing a directory
-  // (or replaced by one) cannot hide a change below that path.
-  const changed = new Set(await changedDevPaths(git, effects.at(-1).after, tree, ["-t"]));
+  const changed = new Set(await devTreeDiff(git, effects.at(-1).after, tree, "--name-only"));
   if (!changed.size) return true;
   for (const { before, after } of effects) {
-    if ((await changedDevPaths(git, before, after)).some(path => changed.has(path))) return false;
+    const entries = await devTreeDiff(git, before, after, "--raw");
+    if (integratedPaths(entries).some(path => changed.has(path))) return false;
   }
   return true;
 }
