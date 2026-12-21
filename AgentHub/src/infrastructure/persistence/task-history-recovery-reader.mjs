@@ -6,6 +6,8 @@ export class TaskHistoryRecoveryReader {
   #pending = new Map();
   #nextId = 0;
   #exited = false;
+  #closing;
+  #closeReason;
 
   constructor(options) {
     const worker = new Worker(new URL("./task-history-recovery-worker.mjs", import.meta.url), { workerData: options });
@@ -18,8 +20,7 @@ export class TaskHistoryRecoveryReader {
       const error = Object.assign(new Error(`Task history recovery reader exited (${code})`, { cause }), {
         code: "ERR_TASK_HISTORY_RECOVERY_READER_EXITED",
       });
-      for (const { reject } of this.#pending.values()) reject(error);
-      this.#pending.clear();
+      this.#rejectPending(error);
     });
     worker.on("message", ({ id, candidates, error, startedAtMs, finishedAtMs }) => {
       const pending = this.#pending.get(id);
@@ -38,6 +39,7 @@ export class TaskHistoryRecoveryReader {
   }
 
   read(references, maximumPayloadBytes, onTiming) {
+    if (this.#closeReason) return Promise.reject(this.#closeReason);
     const id = ++this.#nextId;
     return new Promise((resolve, reject) => {
       this.#pending.set(id, { resolve, reject, onTiming });
@@ -52,7 +54,16 @@ export class TaskHistoryRecoveryReader {
     });
   }
 
-  close() {
-    return this.#worker.terminate();
+  #rejectPending(error) {
+    for (const { reject } of this.#pending.values()) reject(error);
+    this.#pending.clear();
+  }
+
+  close(reason) {
+    if (this.#closing) return this.#closing;
+    this.#closeReason = reason;
+    this.#rejectPending(reason);
+    this.#closing = this.#worker.terminate();
+    return this.#closing;
   }
 }

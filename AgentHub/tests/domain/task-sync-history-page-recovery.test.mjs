@@ -7,6 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { zstdCompressSync } from "node:zlib";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -386,7 +387,7 @@ async function fixture(t, histories, terminals, { recent = false, ...storeOption
   };
   let store = new LocalTaskSyncStore(options);
   t.after(async () => {
-    store.close();
+    await store.close();
     await rm(directory, { recursive: true, force: true });
   });
   await store.load();
@@ -767,6 +768,53 @@ test("a cold first page is independent of another history recovery lookup", asyn
     discovery.resolve([]);
     await refresh;
   }
+});
+
+test("closing the store discards a queued recovery response and prevents replay", async t => {
+  const missing = legacyTurn("close-gap");
+  const { store, options } = await fixture(t, [], [{ turnId: missing.id, users: [] }]);
+  const journal = new JournalDatabase(options.databaseFile);
+  try {
+    await journal.upsertRecords([{
+      ...task, turnId: missing.id, taskThreadId: task.threadId, status: "completed",
+      startedAt: missing.startedAt, completedAt: missing.startedAt, prompt: missing.prompt, body: missing.answer,
+    }]);
+  } finally {
+    await journal.close();
+  }
+  const find = () => store.missingRecentHistoryTurns([task], { maximumPayloadBytes: 1024 * 1024 });
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [missing.id]);
+  const replayed = [];
+  const projection = createDesktopHistoryProjection({
+    taskSyncStore: store,
+    turnEndDelivery: { async restoreMissingHistoryTurn(identity) { replayed.push(identity); } },
+  });
+  let closing;
+  const emit = Worker.prototype.emit;
+  const receive = t.mock.method(Worker.prototype, "emit", function(event, ...args) {
+    if (event === "message" && args[0]?.candidates?.[0]?.turnId === missing.id) closing = store.close();
+    return emit.call(this, event, ...args);
+  });
+  const closed = { code: "ERR_TASK_HISTORY_RECOVERY_READER_CLOSED" };
+  await assert.rejects(projection.readHistoryPage([task]), closed);
+  assert.ok(closing);
+  assert.throws(find, closed);
+  assert.equal(await projection.waitForHistoryRecovery([task]), false);
+  assert.deepEqual(replayed, []);
+  await closing;
+  receive.mock.restore();
+
+  await store.load();
+  assert.deepEqual((await find()).map(candidate => candidate.turnId), [missing.id]);
+  const timing = {
+    sync: (_, operation) => operation(),
+    measure: (_, operation) => operation(),
+    worker: () => () => { closing = store.close(); },
+  };
+  // Closing after the promise resolves still prevents its waiting page from starting replay.
+  await assert.rejects(projection.readHistoryPage([task], { timing }), closed);
+  await closing;
+  assert.deepEqual(replayed, []);
 });
 
 test("cold read returns before exact terminal identity recovery enters the writer", async (t) => {

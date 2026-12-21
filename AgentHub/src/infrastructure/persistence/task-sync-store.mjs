@@ -1690,6 +1690,8 @@ export class LocalTaskSyncStore {
   #writeHistoryInWorker;
   #historyWriter;
   #historyRecoveryReader;
+  #historyRecoveryLifetime = new AbortController();
+  #closing;
   #mutationTimeoutMs;
   #revision = 0;
 
@@ -2903,6 +2905,8 @@ export class LocalTaskSyncStore {
   }
 
   async load({ startStartupSpan = null } = {}) {
+    if (this.#closing) await this.#closing;
+    if (this.#historyRecoveryLifetime.signal.aborted) this.#historyRecoveryLifetime = new AbortController();
     await this.#open();
     await this.#migrateLegacyFile();
     const startupSqlite = startStartupSpan?.("pre-web-task-sync-sqlite");
@@ -3443,7 +3447,12 @@ export class LocalTaskSyncStore {
     };
   }
 
+  get historyRecoverySignal() {
+    return this.#historyRecoveryLifetime.signal;
+  }
+
   missingRecentHistoryTurns(references, { maximumPayloadBytes, timing }) {
+    this.historyRecoverySignal.throwIfAborted();
     if (!this.#database) throw new Error("Task history store is closed");
     if (!this.#historyRecoveryReader || this.#historyRecoveryReader.exited) {
       this.#historyRecoveryReader = new TaskHistoryRecoveryReader({
@@ -3749,15 +3758,30 @@ export class LocalTaskSyncStore {
     return this.#revision;
   }
 
-  close() {
-    if (this.#mutations.diagnostics().queued > 0) return this.#mutations.idle().then(() => this.close());
+  #closeHistoryWriter() {
+    if (this.#mutations.diagnostics().queued > 0) {
+      return this.#mutations.idle().then(() => this.#closeHistoryWriter());
+    }
     this.#database?.close();
     this.#database = null;
     const writer = this.#historyWriter;
     this.#historyWriter = null;
+    return writer?.close();
+  }
+
+  close() {
+    if (this.#closing) return this.#closing;
+    const reason = Object.assign(new Error("Task history store is closed"), {
+      code: "ERR_TASK_HISTORY_RECOVERY_READER_CLOSED",
+    });
+    this.#historyRecoveryLifetime.abort(reason);
     const reader = this.#historyRecoveryReader;
     this.#historyRecoveryReader = null;
-    if (reader) return Promise.all([reader.close(), writer?.close()]);
-    return writer?.close();
+    const readerClose = reader?.close(reason);
+    const writerClose = this.#closeHistoryWriter();
+    if (readerClose || writerClose) {
+      this.#closing = Promise.all([readerClose, writerClose]).finally(() => { this.#closing = undefined; });
+      return this.#closing;
+    }
   }
 }
