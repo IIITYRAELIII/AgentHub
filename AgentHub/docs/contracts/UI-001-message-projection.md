@@ -819,12 +819,17 @@ assert provider cancellation or finality. A current exact execution or a
 real provider terminal takes precedence. If the terminal ledger has committed
 while the retained page still reports active, the historical transcript stays
 visible and inactive until the normal history owner publishes the actual final.
-The original turn remains addressable
-through its retained history if the journal has no terminal record. The
-read preserves the saved order and original IDs of user messages and every
-agent phase, including partial answers. Attachments remain on their messages.
-The existing actions disclosure loads on demand and omits text already shown
-in the transcript. Reading this history does not recover the old execution.
+The original turn remains addressable through its retained history if the
+journal has no terminal record. One card keeps the saved message IDs, phases,
+attachments and citations. Its collapsed "Выполненные действия" disclosure
+interleaves saved inputs, reasoning, commentary, partial responses and
+consecutive tool series using the canonical timeline and exact user anchors.
+Each series still loads its details explicitly. A plain turn link focuses the
+card; an exact item link opens the disclosure and focuses the original item.
+"Ход прерван" remains visible outside the disclosure for a proven local
+interruption, without becoming a provider answer. The genuine later final uses
+the ordinary terminal projection. Reading this history does not recover the old
+execution. See [ADR-HUB-766](../decisions/ADR-HUB-766-interrupted-turn-timeline.md).
 
 Live and retained chat updates keep the browser's current native text selection
 in the same source and at the same UTF-16 offsets, including reverse selections.

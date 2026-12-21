@@ -181,6 +181,8 @@
         "src/providers/codex/codex-task-snapshot-service.mjs",
         "src/infrastructure/persistence/task-read-state-store.mjs",
         "src/infrastructure/persistence/task-sync-store.mjs",
+        "docs/decisions/ADR-HUB-766-interrupted-turn-timeline.md",
+        "tests/public/addressed-turn-citations.test.mjs",
         "tests/public/composer-send-isolation.test.mjs",
         "tests/public/task-operation-interruption-dom.test.mjs",
         "tests/public/workspace-file-client.test.mjs",

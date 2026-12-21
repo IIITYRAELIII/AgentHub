@@ -2067,8 +2067,11 @@ function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigatio
   const messages = reconciledMessages(taskIdValue);
   if (exactNavigation?.turnTarget) {
     const final = exactNavigation.turnTarget;
-    const target = answerTarget(messages, final);
-    if (target) agentHub.setMessagesForExactNavigation(taskIdValue, messages, { ...exactNavigation, itemId: target.itemId });
+    const retainedTurnCard = !final.revision && messages.some(message => Number.isSafeInteger(message.interruptedTranscriptIndex)
+      && message.provider === final.provider && message.threadId === final.threadId && message.turnId === final.turnId);
+    const target = retainedTurnCard ? null : answerTarget(messages, final);
+    if (retainedTurnCard) agentHub.setMessagesForExactNavigation(taskIdValue, messages, { ...exactNavigation, retainedTurnCard });
+    else if (target) agentHub.setMessagesForExactNavigation(taskIdValue, messages, { ...exactNavigation, itemId: target.itemId });
     else {
       agentHub.setMessagesPreservingScroll(taskIdValue, messages);
       if (selectedTaskId === taskIdValue) agentHub.pinChatToBottom();
