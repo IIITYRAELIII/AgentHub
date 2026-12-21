@@ -11114,6 +11114,11 @@ function renderQueueForTask(taskId, container) {
         "data-action": "queue-remove", "data-queue-id": entry.id,
         "aria-description": "Отменить отложенное сообщение",
       }));
+    } else {
+      actions.push(queueActionButton("Отменить", "cancel", {
+        disabled: true,
+        "aria-description": "Hub проверяет результат отправки в текущий ход",
+      }));
     }
     const entryAnnotations = Array.isArray(entry.annotations) ? entry.annotations : [];
     const waitingProvider = providerLabels[entry.provider || task?.provider];

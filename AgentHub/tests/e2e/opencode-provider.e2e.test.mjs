@@ -1168,12 +1168,14 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         const user = JSON.stringify(input.input.filter(item => item.role === "user"));
         if (user.includes(independentPrompt)) return textResponse(res, id, independentAnswer);
         assert.ok(user.includes(manualRoot));
-        if (!input.input.some(item => item.type === "function_call_output")) {
+        const shellOutput = input.input.findLast(item => item.type === "function_call_output");
+        if (!shellOutput) {
           const code = "const fs=require('node:fs');fs.writeFileSync('shell-started',String(Date.now()));"
             + "const tick=setInterval(()=>{if(fs.existsSync('shell-release')){clearInterval(tick);"
             + "fs.writeFileSync('shell-finished',String(Date.now()));console.log('shell finished');}},25);";
-          return toolResponse(res, id, "shell", { command: `node -e "${code}"`, timeout: 40_000 }, "Holding native shell");
+          return toolResponse(res, id, "shell", { command: `node -e "${code}"`, workdir: projectRoot }, "Holding native shell");
         }
+        assert.match(JSON.stringify(shellOutput), /shell finished/u, "native shell must execute the fixture command");
         manualModelAt = Date.now();
         assert.ok(user.includes(manualText), "the next native step received the clarification");
         assert.ok(user.includes("fixture attachment body"));
@@ -1678,7 +1680,9 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const wire = await request;
       const acknowledged = await wire.response();
       const ackAt = Date.now();
-      assert.equal(acknowledged.ok(), true);
+      const payload = await acknowledged.json();
+      assert.equal(acknowledged.ok(), true, payload.error);
+      assert.equal(payload.result?.steerPending, true, "HTTP acknowledges storage without claiming native delivery");
       const native = await waitFor(async () => {
         const evidence = await readFile(manualSteerProof, "utf8").catch(() => "");
         return evidence && JSON.parse(evidence.trim());

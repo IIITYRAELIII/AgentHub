@@ -4,6 +4,15 @@ Emergency restart reports retirement, launch and Ready under the same local
 operation ID. It starts the installed files without a Git or build phase.
 Branch launch reports its build separately, before replacing the active Hub.
 
+Manual OpenCode steer returns after its exact durable reservation. The
+deferred dispatcher checkpoints once and records the native inbox reply
+separately from delivery at the next model step. A held tool does not hold
+the interactive request or another Stream's dispatch or history read.
+Trace the click and reservation with the original client message ID,
+and record native send, inbox receipt or uncertainty, exact history
+confirmation, durable queue retirement and observed client paint separately.
+The trace carries identifiers and timestamps without message or tool content.
+
 Deferred Codex admission reads the existing rollout activity evidence on a
 bounded path independent of history backfill and trace pages. A missing source
 can be rediscovered through the normal Thread read. An absent .jsonl can use
