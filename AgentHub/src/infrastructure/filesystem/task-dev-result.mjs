@@ -141,6 +141,50 @@ async function traceTextHunks(git, from, to, hunks, readText) {
   return traced;
 }
 
+async function firstParentGap(git, from, to) {
+  if (from === to) return [];
+  const history = await git(["rev-list", "--first-parent", "--parents", from, `^${to}`]);
+  const parents = [];
+  let commit = from;
+  for (const row of history.split("\n")) {
+    const [head, parent] = row.split(" ");
+    if (head !== commit || !oid.test(parent)) return null;
+    parents.push(parent);
+    commit = parent;
+  }
+  return commit === to ? parents : null;
+}
+
+async function gapBlob(git, commit, file, pathBytes, expectedMode) {
+  const output = await git(["--literal-pathspecs", "ls-tree", "--full-tree", "-z", commit, "--", file],
+    { rawOutput: true });
+  const [record, terminator, extra] = output.toString("latin1").split("\0");
+  const tab = record.indexOf("\t");
+  if (terminator !== "" || extra !== undefined || tab < 0 || record.slice(tab + 1) !== pathBytes) return null;
+  const [mode, type, blob] = record.slice(0, tab).split(" ");
+  return mode === expectedMode && type === "blob" && oid.test(blob) ? blob : null;
+}
+
+async function traceDevGap(git, next, after, entry, readGap, readText) {
+  const parents = await readGap(next.commit, after);
+  if (!parents) return null;
+  if (!parents.length) return next.blob === entry.afterObject ? next.hunks : null;
+  const pathBytes = Buffer.from(entry.path, "latin1");
+  const file = pathBytes.toString("utf8");
+  if (!Buffer.from(file).equals(pathBytes)) return null;
+  let { blob, hunks } = next;
+  // Endpoint blobs can hide an intervening replacement of the hunk's original
+  // occurrence. Follow each first-parent state, including merge resolutions.
+  for (const parent of parents) {
+    const parentBlob = parent === after ? entry.afterObject : await gapBlob(git, parent, file, entry.path, entry.afterMode);
+    if (!parentBlob) return null;
+    hunks = await traceTextHunks(git, blob, parentBlob, hunks, readText);
+    if (!hunks) return null;
+    blob = parentBlob;
+  }
+  return hunks;
+}
+
 async function retainsIntegratedPaths(git, tree, effects) {
   const changed = new Map();
   for (const change of await devTreeDiff(git, effects.at(-1).after, tree)) {
@@ -152,6 +196,13 @@ async function retainsIntegratedPaths(git, tree, effects) {
     if (!texts.has(object)) texts.set(object, devText(git, object));
     return texts.get(object);
   };
+  const gaps = new Map();
+  const readGap = (from, to) => {
+    const key = `${from}:${to}`;
+    if (!gaps.has(key)) gaps.set(key, firstParentGap(git, from, to));
+    return gaps.get(key);
+  };
+  const tested = effects.at(-1).after;
   const textProofs = new Map();
   for (const { before, after } of effects.toReversed()) {
     for (const entry of await devTreeDiff(git, before, after)) {
@@ -161,17 +212,17 @@ async function retainsIntegratedPaths(git, tree, effects) {
       if (!late || !/^100(?:644|755)$/u.test(late.beforeMode)
           || ![late.afterMode, entry.beforeMode, entry.afterMode].every(mode => mode === late.beforeMode)) return false;
       const next = textProofs.get(entry.path) ?? {
-        blob: late.beforeObject, hunks: await lateTextHunks(git, late, readText),
+        commit: tested, blob: late.beforeObject, hunks: await lateTextHunks(git, late, readText),
       };
       if (!next.hunks) return false;
       // Trace exact line positions through both the intervening dev edits and
       // the Task's own delta. A matching snippet from another position cannot
       // supply evidence for the late edit.
-      const afterHunks = await traceTextHunks(git, next.blob, entry.afterObject, next.hunks, readText);
+      const afterHunks = await traceDevGap(git, next, after, entry, readGap, readText);
       if (!afterHunks) return false;
       const beforeHunks = await traceTextHunks(git, entry.afterObject, entry.beforeObject, afterHunks, readText);
       if (!beforeHunks) return false;
-      textProofs.set(entry.path, { blob: entry.beforeObject, hunks: beforeHunks });
+      textProofs.set(entry.path, { commit: before, blob: entry.beforeObject, hunks: beforeHunks });
     }
   }
   return true;

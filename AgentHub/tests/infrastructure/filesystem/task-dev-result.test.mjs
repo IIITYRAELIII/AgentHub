@@ -62,43 +62,55 @@ for (const emptied of [false, true]) {
   });
 }
 
-test("Accept follows the same text through intervening changes between Integrates", async t => {
-  const { git, tree, file } = await bareRepository(t);
-  const lines = (name, count) => Array.from({ length: count }, (_, index) => `${name} ${index + 1}`);
-  const block = (name, middle) => [...lines(`${name} top`, 3), middle, ...lines(`${name} bottom`, 3)];
-  const separator = lines("separator", 12);
-  const accepted = "line added by first Integrate";
-  const previous = "original destination line";
-  const originalCopy = block("context", accepted);
-  const original = [...originalCopy, ...separator, ...block("destination", previous)];
-  const firstText = [...originalCopy, ...separator, ...block("destination", accepted)];
-  const shared = body => file("shared.txt", body.join("\n") + "\n");
-  const extra = file("second.txt", "second independent effect\n");
+for (const multipleEdits of [false, true]) {
+  const gap = multipleEdits ? "several intervening commits" : "one intervening commit";
+  test(`Accept follows the same text through ${gap}`, async t => {
+    const { git, tree, file } = await bareRepository(t);
+    const lines = (name, count) => Array.from({ length: count }, (_, index) => `${name} ${index + 1}`);
+    const block = (name, middle) => [...lines(`${name} top`, 3), middle, ...lines(`${name} bottom`, 3)];
+    const separator = multipleEdits ? ["shared separator", "original slot end"] : lines("separator", 12);
+    const tail = multipleEdits ? ["shared separator", ...lines("tail", 3)] : [];
+    const accepted = "line added by first Integrate";
+    const previous = "original destination line";
+    const originalCopy = block("context", accepted);
+    const original = [...originalCopy, ...separator, ...block("destination", previous), ...tail];
+    const firstText = [...originalCopy, ...separator, ...block("destination", accepted), ...tail];
+    const shared = body => file("shared.txt", body.join("\n") + "\n");
+    const extra = file("second.txt", "second independent effect\n");
 
-  const base = await devCommit(git, tree(shared(original)), [], "main");
-  const firstSource = await devCommit(git, tree(shared(firstText)), [base], "first source");
-  const firstTree = await composeDevTrees(git, { base, head: base, incoming: firstSource });
-  const first = await devCommit(git, firstTree, [base, firstSource], "first Integrate");
-  const resultCommit = await devCommit(git, tree(shared(firstText), extra), [firstSource], "second source");
-  async function verifyAfterInterveningChange(interveningText, lateText) {
-    const foreign = await devCommit(git, tree(shared(interveningText)), [first], "intervening edit");
-    const secondTree = await composeDevTrees(git, { base: firstSource, head: foreign, incoming: resultCommit });
-    assert.equal(secondTree, tree(shared(interveningText), extra));
-    const second = await devCommit(git, secondTree, [foreign, resultCommit], "second Integrate");
-    const lateTree = tree(shared(lateText), extra);
-    const head = await devCommit(git, lateTree, [second], "later edit");
-    git(["merge-base", "--is-ancestor", resultCommit, head]);
-    return verifyDevResult(git, { head, tree: lateTree, resultCommit, results: [
-      { operationId: "first", resultCommit: firstSource, devBeforeCommit: base, devCommit: first },
-      { operationId: "second", resultCommit, devBeforeCommit: foreign, devCommit: second },
-    ] });
-  }
+    const base = await devCommit(git, tree(shared(original)), [], "main");
+    const firstSource = await devCommit(git, tree(shared(firstText)), [base], "first source");
+    const firstTree = await composeDevTrees(git, { base, head: base, incoming: firstSource });
+    const first = await devCommit(git, firstTree, [base, firstSource], "first Integrate");
+    const resultCommit = await devCommit(git, tree(shared(firstText), extra), [firstSource], "second source");
+    async function verifyAfterInterveningChanges(edits, lateText) {
+      let foreign = first;
+      for (const edit of edits) {
+        foreign = await devCommit(git, tree(shared(edit)), [foreign], "intervening edit");
+      }
+      const secondTree = await composeDevTrees(git, { base: firstSource, head: foreign, incoming: resultCommit });
+      assert.equal(secondTree, tree(shared(edits.at(-1)), extra));
+      const second = await devCommit(git, secondTree, [foreign, resultCommit], "second Integrate");
+      const lateTree = tree(shared(lateText), extra);
+      const head = await devCommit(git, lateTree, [second], "later edit");
+      git(["merge-base", "--is-ancestor", resultCommit, head]);
+      return verifyDevResult(git, { head, tree: lateTree, resultCommit, results: [
+        { operationId: "first", resultCommit: firstSource, devBeforeCommit: base, devCommit: first },
+        { operationId: "second", resultCommit, devBeforeCommit: foreign, devCommit: second },
+      ] });
+    }
 
-  const shifted = ["intervening preface", ...firstText];
-  const changedOtherCopy = ["intervening preface", ...block("context", "later change to original copy"),
-    ...separator, ...block("destination", accepted)];
-  assert.equal((await verifyAfterInterveningChange(shifted, changedOtherCopy)).resultCommit, resultCommit);
-  await assert.rejects(verifyAfterInterveningChange(
-    [...separator, ...block("context", accepted)], [...separator, ...block("context", previous)],
-  ), { code: "TASK_DEV_RESULT_CONFLICT" });
-});
+    const shifted = ["intervening preface", ...firstText];
+    const changedOtherCopy = ["intervening preface", ...block("context", "later change to original copy"),
+      ...separator, ...block("destination", accepted), ...tail];
+    assert.equal((await verifyAfterInterveningChanges([shifted], changedOtherCopy)).resultCommit, resultCommit);
+    const replacedContext = block("context", "previous occurrence retired");
+    const edits = multipleEdits ? [
+      [...replacedContext, ...separator, ...block("destination", accepted), ...tail],
+      [...replacedContext, ...separator, ...originalCopy, ...tail],
+      [...originalCopy, ...tail],
+    ] : [[...separator, ...originalCopy]];
+    const reverted = multipleEdits ? [...block("context", previous), ...tail] : [...separator, ...block("context", previous)];
+    await assert.rejects(verifyAfterInterveningChanges(edits, reverted), { code: "TASK_DEV_RESULT_CONFLICT" });
+  });
+}
