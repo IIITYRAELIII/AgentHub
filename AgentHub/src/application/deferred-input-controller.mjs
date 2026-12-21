@@ -105,6 +105,7 @@ const AUTO_RELEASABLE_PENDING_CONFLICTS = new Set([
   "task-running",
   "activity-unknown",
 ]);
+const SUPERSEDED_ELIGIBILITY = Symbol("superseded eligibility");
 
 function autoReleasablePendingConflict(item) {
   return AUTO_RELEASABLE_PENDING_CONFLICTS.has(String(item?.conflictKind ?? ""))
@@ -234,7 +235,8 @@ export class DeferredInputController {
     this.clearTimeoutImpl = clearTimeoutImpl;
     this.commandTrace = commandTrace;
     this.timers = new Map();
-    this.processing = new Set();
+    this.processing = new Map();
+    this.manualActions = new Map();
     for (const item of [...this.pendingInputs.values(), ...this.queuedInputs.values()]) {
       if (item?.lastError == null && item?.lastErrorCode == null) continue;
       const detail = safeDeferredError({ code: item.lastErrorCode });
@@ -319,17 +321,81 @@ export class DeferredInputController {
   }
 
   isProcessing(id) {
+    return this.processing.has(id) || this.manualActions.has(id);
+  }
+
+  isManualActionBlocked(id) {
     return this.processing.has(id);
   }
 
+  async withManualAction(id, action, operation) {
+    const owner = this.processing.get(id);
+    const superseded = owner?.editable === true;
+    if (superseded) this.processing.delete(id);
+    const item = this.queuedInputs.get(id) ?? this.pendingInputs.get(id);
+    const manual = { wake: superseded, moving: action === "move" ? item : null };
+    this.manualActions.set(id, manual);
+    try {
+      if (item?.clientUserMessageId && (owner || item.dispatchingAt)) this.commandTrace?.recordBestEffort?.({
+        commandId: item.clientUserMessageId, stage: "deferred-manual-ownership", transport: "desktop-control",
+        outcome: "started", metadata: { itemId: id, subaction: action, waitReason: item?.waitReason,
+          ownership: superseded ? owner.savingWaitReason ? "wait-save-superseded" : "read-superseded"
+            : item?.dispatchingAt ? "dispatch-reserved"
+            : owner?.worktreeRecovery ? "worktree-recovery" : "queue-transition" },
+      });
+    } catch { /* Diagnostics cannot change queue ownership. */ }
+    try {
+      return await operation();
+    } finally {
+      this.manualActions.delete(id);
+      if (manual.wakeLane) this.wakeLane(manual.moving);
+      else if (manual.wake && !this.timers.has(id)) this.schedule(this.queuedInputs.get(id) ?? this.pendingInputs.get(id), 0);
+    }
+  }
+
+  async readEligibility(item, operation) {
+    const owner = this.processing.get(item.id);
+    if (!owner) return operation(item);
+    // Eligibility may change its proposed wait reason, but cannot mutate the
+    // live entry until this processor still owns it after the read.
+    const candidate = { ...item };
+    owner.editable = true;
+    const stillOwned = () => this.processing.get(item.id) === owner;
+    const claimRecovery = () => {
+      if (!stillOwned()) return false;
+      // The recovery owner calls this at its checkpoint or native move.
+      owner.editable = false;
+      owner.worktreeRecovery = true;
+      return true;
+    };
+    try {
+      const result = await operation(candidate, claimRecovery);
+      if (!stillOwned()) return SUPERSEDED_ELIGIBILITY;
+      if (candidate.waitReason == null) delete item.waitReason;
+      else item.waitReason = candidate.waitReason;
+      return result;
+    } catch (error) {
+      if (!stillOwned()) return SUPERSEDED_ELIGIBILITY;
+      throw error;
+    } finally {
+      owner.editable = false;
+    }
+  }
+
   async process(id) {
+    const manual = this.manualActions.get(id);
+    if (manual) {
+      manual.wake = true;
+      return;
+    }
     this.expireCommands?.();
     let queuedItem = this.queuedInputs.get(id);
     const pendingItem = this.pendingInputs.get(id);
     const item = queuedItem ?? (autoReleasablePendingConflict(pendingItem) || streamMessage(pendingItem)
       || pendingItem?.manualOpenCodeSteer ? pendingItem : null);
     if (!item || item.manualAction || item.composerTransfer?.token || this.processing.has(id)) return;
-    this.processing.add(id);
+    const owner = { editable: false };
+    this.processing.set(id, owner);
     try {
       if (item.manualOpenCodeSteer) {
         if (item.steerTargetTurnId) await this.processSteer(item, {
@@ -394,7 +460,8 @@ export class DeferredInputController {
           }
           return;
         }
-        const released = await this.releaseResolvedTaskConflict(item);
+        const released = await this.releaseResolvedTaskConflict(item, owner);
+        if (this.processing.get(id) !== owner) return;
         if (released) this.schedule(item, 0);
         else if (this.pendingInputs.has(id)) {
           item.blockedChecks = Number(item.blockedChecks ?? 0) + 1;
@@ -424,13 +491,18 @@ export class DeferredInputController {
           ].flatMap((key) => target[key] == null ? [] : [[key, target[key]]]));
           delete item.paused;
           delete item.waitReason;
-          if (await this.traceAdmissionStep(item, "deferred-steer-barrier", () => this.isSteerDispatchBlocked(item))) {
+          const barrier = await this.readEligibility(item, candidate =>
+            this.traceAdmissionStep(candidate, "deferred-steer-barrier", () => this.isSteerDispatchBlocked(candidate)));
+          if (barrier === SUPERSEDED_ELIGIBILITY) return;
+          if (barrier) {
             this.schedule(item, this.retryDelayMs);
             return;
           }
           if (intentionallyPaused(item)) return;
         }
-        const occupancy = await this.occupancy(item, this.admissionTrace(item));
+        const occupancy = await this.readEligibility(item, (candidate, claimRecovery) =>
+          this.occupancy(candidate, this.admissionTrace(candidate), claimRecovery));
+        if (occupancy === SUPERSEDED_ELIGIBILITY) return;
         if (intentionallyPaused(item)) return;
         if (streamMessage(item)) {
           const run = occupancy?.run;
@@ -531,7 +603,9 @@ export class DeferredInputController {
       }
       const priorWaitReason = item.waitReason;
       const trace = this.admissionTrace(item);
-      const blocked = await trace("deferred-eligibility", () => this.isBlocked(item, trace));
+      const blocked = await this.readEligibility(item, (candidate, claimRecovery) =>
+        trace("deferred-eligibility", () => this.isBlocked(candidate, trace, claimRecovery)));
+      if (blocked === SUPERSEDED_ELIGIBILITY) return;
       if (this.queuedInputs.get(id) !== item || intentionallyPaused(item)) return;
       if (blocked) {
         const activityError = ACTIVITY_WAIT_ERRORS[item.waitReason];
@@ -540,9 +614,8 @@ export class DeferredInputController {
           return;
         }
         if (priorWaitReason !== item.waitReason) {
-          this.onStateChange(item, "queued");
-          await this.persist();
-          if (intentionallyPaused(item)) return;
+          await this.persistWaitReason(item, owner, trace);
+          if (this.processing.get(id) !== owner || intentionallyPaused(item)) return;
         }
         if (item.waitReason === "provider-thread-active") {
           await this.pauseForDeferredActivity(item);
@@ -552,6 +625,7 @@ export class DeferredInputController {
         this.schedule(item, this.retryDelay(item.blockedChecks));
         return;
       }
+      if (!this.canReserveFifoDispatch(item)) return;
       await this.reserveDispatch(item);
       // A manual pause may arrive while eligibility or its durable save waits.
       // No provider call has happened yet, so leave the same item cancellable.
@@ -661,18 +735,50 @@ export class DeferredInputController {
       await this.updateMessage(item, `▶️ Сообщение из очереди отправлено в поток «${item.taskTitle}».`);
       this.scheduleNextForTask(item);
     } finally {
-      this.processing.delete(id);
-      if (item.recheckRequested === true
-        && (this.queuedInputs.has(id) || this.pendingInputs.has(id))) {
-        delete item.recheckRequested;
-        this.cancelSchedule(id);
-        this.schedule(item, 0);
+      if (this.processing.get(id) === owner) {
+        this.processing.delete(id);
+        if (item.recheckRequested === true
+          && (this.queuedInputs.has(id) || this.pendingInputs.has(id))) {
+          delete item.recheckRequested;
+          this.cancelSchedule(id);
+          this.schedule(item, 0);
+        }
       }
     }
   }
 
   admissionTrace(item) {
     return (stage, operation, metadata) => this.traceAdmissionStep(item, stage, operation, metadata);
+  }
+
+  async persistWaitReason(item, owner, trace) {
+    this.onStateChange(item, "queued");
+    // The runtime writer orders snapshots. A wait-only update cannot reserve
+    // dispatch; the next owner may act while that snapshot is saving.
+    owner.editable = !owner.worktreeRecovery && !item.dispatchingAt;
+    owner.savingWaitReason = true;
+    try {
+      await trace("deferred-wait-reason-persist", () => this.persist());
+    } catch (error) {
+      if (this.processing.get(item.id) === owner) throw error;
+    } finally {
+      owner.editable = false;
+      owner.savingWaitReason = false;
+    }
+  }
+
+  canReserveFifoDispatch(item, streamMessagesOnly = false) {
+    // A move updates order in memory before its save can succeed or roll back.
+    for (const manual of this.manualActions.values()) {
+      if (manual.moving && this.taskKey(manual.moving) === this.taskKey(item)) {
+        manual.wakeLane = true;
+        return false;
+      }
+    }
+    const oldest = this.oldestForTask(item, { includePending: true, runnableOnly: true, streamMessagesOnly });
+    if (oldest === item) return true;
+    this.schedule(oldest, 0);
+    return false;
   }
 
   async reserveDispatch(item) {
@@ -793,6 +899,7 @@ export class DeferredInputController {
       this.schedule(item, this.retryDelay(item.blockedChecks));
       return;
     }
+    if (streamMessage(item) && !this.canReserveFifoDispatch(item, true)) return;
     await this.reserveDispatch(item);
     if (intentionallyPaused(item)) {
       delete item.dispatchingAt;
@@ -1003,40 +1110,50 @@ export class DeferredInputController {
     this.scheduleNextForTask(item);
   }
 
-  async releaseResolvedTaskConflict(item) {
+  async releaseResolvedTaskConflict(item, owner = null) {
     if (!item || !autoReleasablePendingConflict(item) || !this.pendingInputs.has(item.id)) {
       return false;
     }
-    if (await this.isBlocked(item)) return false;
-    if (!this.pendingInputs.has(item.id)) return false;
-    const previous = Object.getOwnPropertyDescriptors(item);
-    this.pendingInputs.delete(item.id);
-    item.conflictKind = null;
-    item.allowForce = false;
-    delete item.lastError;
-    delete item.lastErrorCode;
-    delete item.waitReason;
-    delete item.paused;
-    delete item.recheckRequested;
-    delete item.laneReleased;
-    delete item.processRecoveryChecks;
-    this.queuedInputs.set(item.id, item);
-    this.onStateChange(item, "queued");
-    try {
-      await this.persist();
-    } catch (error) {
-      this.queuedInputs.delete(item.id);
-      for (const key of Reflect.ownKeys(item)) delete item[key];
-      Object.defineProperties(item, previous);
-      this.pendingInputs.set(item.id, item);
-      this.onStateChange(item, "pending", safeDeferredError(error));
-      throw error;
+    const localOwner = owner ?? { editable: false };
+    if (!owner) {
+      if (this.isProcessing(item.id)) return false;
+      this.processing.set(item.id, localOwner);
     }
-    await this.updateMessage(
-      item,
-      `▶️ Предыдущий ход завершён. Сообщение поставлено в очередь потока «${item.taskTitle}».`,
-    );
-    return true;
+    try {
+      const blocked = await this.readEligibility(item, (candidate, claimRecovery) =>
+        this.isBlocked(candidate, this.admissionTrace(candidate), claimRecovery));
+      if (blocked || this.pendingInputs.get(item.id) !== item) return false;
+      const previous = Object.getOwnPropertyDescriptors(item);
+      this.pendingInputs.delete(item.id);
+      item.conflictKind = null;
+      item.allowForce = false;
+      delete item.lastError;
+      delete item.lastErrorCode;
+      delete item.waitReason;
+      delete item.paused;
+      delete item.recheckRequested;
+      delete item.laneReleased;
+      delete item.processRecoveryChecks;
+      this.queuedInputs.set(item.id, item);
+      this.onStateChange(item, "queued");
+      try {
+        await this.persist();
+      } catch (error) {
+        this.queuedInputs.delete(item.id);
+        for (const key of Reflect.ownKeys(item)) delete item[key];
+        Object.defineProperties(item, previous);
+        this.pendingInputs.set(item.id, item);
+        this.onStateChange(item, "pending", safeDeferredError(error));
+        throw error;
+      }
+      await this.updateMessage(
+        item,
+        `▶️ Предыдущий ход завершён. Сообщение поставлено в очередь потока «${item.taskTitle}».`,
+      );
+      return true;
+    } finally {
+      if (!owner && this.processing.get(item.id) === localOwner) this.processing.delete(item.id);
+    }
   }
 
   async pauseForDeferredActivity(item, options = {}) {
@@ -1072,8 +1189,9 @@ export class DeferredInputController {
   }
 
   async refreshActiveWriterWait(item) {
-    const current = await this.occupancy(item, this.admissionTrace(item));
-    if (this.queuedInputs.get(item.id) !== item || intentionallyPaused(item)) return true;
+    const current = await this.readEligibility(item, (candidate, claimRecovery) =>
+      this.occupancy(candidate, this.admissionTrace(candidate), claimRecovery));
+    if (current === SUPERSEDED_ELIGIBILITY || this.queuedInputs.get(item.id) !== item || intentionallyPaused(item)) return true;
     if (current?.occupied) {
       const activityError = ACTIVITY_WAIT_ERRORS[current.waitReason];
       if (activityError) {

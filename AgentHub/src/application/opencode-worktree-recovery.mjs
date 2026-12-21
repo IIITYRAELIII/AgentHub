@@ -92,7 +92,7 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
       closeOperationId: close.operationId, repositoryIdentity } };
   }
 
-  async function recover(target, relocate, trace) {
+  async function recover(target, relocate, trace, mayRecoverWorktree) {
     const resolved = resolveTarget(target);
     if (resolved !== target) return { directory: resolved.projectRoot };
     const proof = await trace("opencode-worktree-proof", () => proveClose(target),
@@ -108,8 +108,9 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
       })));
     const authorize = async () => {
       if (!await verifyDestination()) return false;
-      const reserved = await trace("opencode-worktree-reserve", () =>
-        workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "reserved"));
+      const reserved = await trace("opencode-worktree-reserve",
+        () => mayRecoverWorktree() && workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "reserved"),
+        result => ({ state: result ? "reserved" : "not-reserved" }));
       return reserved && await verifyDestination();
     };
     const state = await relocate(move, {
@@ -119,16 +120,17 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
     if (state !== "confirmed") {
       return { waitReason: state === "waiting" ? "opencode-worktree-moving" : "opencode-worktree-closed" };
     }
-    const committed = await verifyDestination() && await trace("opencode-worktree-commit", () =>
-      workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "confirmed"));
+    const committed = await verifyDestination() && await trace("opencode-worktree-commit",
+      () => mayRecoverWorktree() && workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "confirmed"),
+      result => ({ state: result ? "confirmed" : "not-confirmed" }));
     return committed ? { directory: move.to } : { waitReason: "opencode-worktree-closed" };
   }
 
-  function recoverMissing(target, relocate, trace) {
+  function recoverMissing(target, relocate, trace, mayRecoverWorktree = () => true) {
     const key = `${target.streamId}\0${target.threadId}\0${target.projectRoot}`;
     const existing = inFlight.get(key);
     if (existing) return existing;
-    const work = recover(target, relocate, trace).finally(() => inFlight.delete(key));
+    const work = recover(target, relocate, trace, mayRecoverWorktree).finally(() => inFlight.delete(key));
     inFlight.set(key, work);
     return work;
   }

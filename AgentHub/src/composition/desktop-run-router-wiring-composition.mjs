@@ -186,6 +186,7 @@ export function createDesktopRunRouterWiring({
       queuedInputs: services.queuedInputs,
       findReceiptByResultId: services.findReceiptByResultId,
       isProcessing: services.isDeferredInputProcessing,
+      withManualAction: services.withDeferredInputAction,
       cancelSchedule: services.cancelDeferredInputSchedule,
       saveState: services.saveState,
       updateReceipt: services.updateDeferredReceipt,

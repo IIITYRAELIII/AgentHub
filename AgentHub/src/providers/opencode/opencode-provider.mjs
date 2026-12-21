@@ -539,7 +539,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (!latest || path.relative(latest, from) !== "") return "refused";
       // The native move API does not take an idempotency key. With a durable
       // reservation, recovery can observe the original effect but cannot send it.
-      if (admitted || busy || !mayRecoverWorktree() || reservesAdmission(active.get(threadId))) return "waiting";
+      if (admitted || busy || reservesAdmission(active.get(threadId))) return "waiting";
       if (!await authorize()) return "refused";
       const dispatch = await trace("opencode-worktree-move", async () => {
         if (!mayRecoverWorktree() || !server.ownsConnection(connection) || reservesAdmission(active.get(threadId))) return "waiting";
@@ -1367,10 +1367,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         // Passive activity reads must not move a session. Admission examines
         // the exact durable queue head and has already checked the Hub run.
         if (!mayRecoverWorktree) return { state: "unknown", waitReason: "opencode-directory-missing" };
-        if (!mayRecoverWorktree()) return { state: "unknown" };
         const recovered = await worktreeRecovery.recoverMissing(target,
           (move, options) => relocateClosedWorktree(move, options, mayRecoverWorktree),
-          admissionTrace ?? ((_stage, operation) => operation()));
+          admissionTrace ?? ((_stage, operation) => operation()), mayRecoverWorktree);
         if (!recovered.directory) return { state: "unknown", waitReason: recovered.waitReason };
         directory = await server.assertDirectory(recovered.directory);
       }

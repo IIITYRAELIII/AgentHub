@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -12,7 +12,10 @@ import { DesktopDeferredInputService } from "../../../src/interfaces/desktop/des
 import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
+import { RunCoordinator } from "../../../src/application/run-coordinator.mjs";
+import { createOpenCodeWorktreeRecovery } from "../../../src/application/opencode-worktree-recovery.mjs";
 import { restoreDeferredInput } from "../../../src/domain/deferred-input.mjs";
+import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
 import { createOpenCodeProvider } from "../../../src/providers/opencode/opencode-provider.mjs";
 import { DeferredComposerTransferRegistry } from "../../../src/application/deferred-composer-transfer-registry.mjs";
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
@@ -676,6 +679,356 @@ test("a definite refusal of a manual OpenCode steer waits for an explicit queue 
   await service.handle({ id: item.id, action: "queue" });
   assert.equal(queuedInputs.get(item.id), item);
   assert.equal(item.conflictKind, "message-intake");
+});
+
+for (const provider of ["codex", "opencode"]) {
+  test(`${provider} manual steer takes ownership during a wait-only save`, async t => {
+    const item = { id: "queued", clientUserMessageId: `${provider}-wait-save-client`, provider,
+      threadId: "original-thread", streamId: "stream", conflictKind: "message-intake", input: "draft" };
+    const run = { id: "original-run", turnId: "original-turn", provider, threadId: item.threadId };
+    const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+    const saving = Promise.withResolvers(), release = Promise.withResolvers();
+    const sends = [], traces = [];
+    let reservations = 0;
+    const send = async candidate => {
+      sends.push(candidate.clientUserMessageId);
+      return { steered: true, runId: run.id, turnId: run.turnId };
+    };
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs, updateMessage: async () => {},
+      commandTrace: { recordBestEffort: event => traces.push(event) },
+      setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+      isBlocked: async candidate => { candidate.waitReason = "task-running"; return true; },
+      persist: async () => {
+        if (item.waitReason !== "task-running") return;
+        saving.resolve();
+        await release.promise;
+        throw Object.assign(new Error("old observation could not be saved"), { code: "SQLITE_BUSY" });
+      },
+      persistDispatch: async () => { reservations++; },
+      steer: send, start: () => assert.fail("A wait-only save cannot launch the input"),
+    });
+    const service = createService(item, {
+      pendingInputs, queuedInputs, runForTask: () => run,
+      isProcessing: id => controller.isManualActionBlocked(id),
+      withManualAction: controller.withManualAction.bind(controller),
+      cancelSchedule: id => controller.cancelSchedule(id), scheduleQueued: (...args) => controller.schedule(...args),
+      reserveSteer: async () => true, steerActiveInput: send,
+    });
+    const probe = controller.process(item.id);
+    t.after(async () => { release.resolve(); await probe; });
+    await saving.promise;
+    assert.equal(item.dispatchingAt, undefined);
+    assert.equal(reservations, 0);
+    const begin = performance.now();
+    const response = await service.handle({ id: item.id, action: "steer", clientUserMessageId: item.clientUserMessageId });
+    assert.equal(response.accepted, true);
+    const actionMs = performance.now() - begin;
+    if (provider === "opencode") {
+      assert.equal(response.steerPending, true);
+      await controller.timers.get(item.id).callback();
+    }
+    release.resolve();
+    await probe;
+    assert.deepEqual(sends, [item.clientUserMessageId]);
+    assert.equal(reservations, provider === "opencode" ? 1 : 0);
+    assert.equal(queuedInputs.size, 0);
+    assert.equal(controller.timers.size, 0);
+    assert.ok(traces.some(event => event.commandId === item.clientUserMessageId
+      && event.metadata.ownership === "wait-save-superseded"));
+    t.diagnostic(JSON.stringify({ provider, clientId: item.clientUserMessageId, actionMs, sends: sends.length }));
+  });
+
+  test(`${provider} manual steer supersedes a reversible eligibility read`, async t => {
+    const item = { id: "queued", clientUserMessageId: `${provider}-queued-client`, provider,
+      threadId: "original-thread", streamId: "stream", conflictKind: "message-intake", input: "draft" };
+    const run = { id: "original-run", turnId: "original-turn", provider, threadId: item.threadId };
+    const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+    const reads = Promise.withResolvers(), finishRead = Promise.withResolvers();
+    const sends = [], launches = [], traces = [];
+    const commandTrace = { recordBestEffort: event => traces.push(event) };
+    const send = async clientUserMessageId => {
+      sends.push({ clientUserMessageId, turnId: run.turnId });
+      return { steered: true, runId: run.id, turnId: run.turnId };
+    };
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs, commandTrace, persist: async () => {}, updateMessage: async () => {},
+      setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+      isBlocked: async candidate => {
+        reads.resolve();
+        await finishRead.promise;
+        candidate.waitReason = "obsolete-background-observation";
+        return false;
+      },
+      steer: candidate => send(candidate.clientUserMessageId),
+      start: async candidate => {
+        launches.push(candidate.clientUserMessageId);
+        return { id: "ordinary-run" };
+      },
+    });
+    const service = createService(item, {
+      pendingInputs, queuedInputs, runForTask: () => run,
+      isProcessing: id => controller.isManualActionBlocked?.(id) ?? controller.isProcessing(id),
+      withManualAction: controller.withManualAction?.bind(controller),
+      cancelSchedule: id => controller.cancelSchedule(id), scheduleQueued: (...args) => controller.schedule(...args),
+      reserveSteer: async () => true, steerActiveInput: input => send(input.clientUserMessageId),
+    });
+
+    const probe = controller.process(item.id);
+    t.after(async () => { finishRead.resolve(); await probe; });
+    await reads.promise;
+    const began = performance.now();
+    const ack = await service.handle({ id: item.id, clientUserMessageId: item.clientUserMessageId, action: "steer" });
+    const ackMs = performance.now() - began;
+    assert.equal(ack.accepted, true);
+    if (provider === "opencode") {
+      assert.equal(ack.steerPending, true);
+      await controller.timers.get(item.id).callback();
+    }
+    assert.deepEqual(sends, [{ clientUserMessageId: item.clientUserMessageId, turnId: run.turnId }]);
+    finishRead.resolve();
+    await probe;
+    assert.deepEqual(launches, [], "the superseded read cannot launch the message as a new turn");
+    assert.equal(queuedInputs.size, 0);
+    assert.notEqual(item.waitReason, "obsolete-background-observation");
+    assert.ok(traces.some(event => event.commandId === item.clientUserMessageId
+      && event.metadata.ownership === "read-superseded"));
+    t.diagnostic(JSON.stringify({ provider, clientId: item.clientUserMessageId, ackMs, sends: sends.length }));
+  });
+
+  test(`${provider} manual steer refuses after dispatch owns the exact input`, async t => {
+    const item = { id: "queued", clientUserMessageId: `${provider}-dispatch-client`, provider,
+      threadId: "original-thread", streamId: "stream", conflictKind: "message-intake", input: "draft" };
+    const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+    const started = Promise.withResolvers(), finishDispatch = Promise.withResolvers();
+    const traces = [];
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs, isBlocked: async () => false,
+      commandTrace: { recordBestEffort: event => traces.push(event) },
+      persist: async () => {}, updateMessage: async () => {},
+      start: async candidate => {
+        assert.equal(candidate.clientUserMessageId, item.clientUserMessageId);
+        started.resolve();
+        await finishDispatch.promise;
+        return { id: "dispatched", turnId: "next-turn" };
+      },
+    });
+    t.after(() => finishDispatch.resolve());
+    const service = createService(item, {
+      pendingInputs, queuedInputs,
+      isProcessing: id => controller.isManualActionBlocked?.(id) ?? controller.isProcessing(id),
+      withManualAction: controller.withManualAction?.bind(controller),
+      steerActiveInput: () => assert.fail("A second provider effect must not start while the first dispatch owns the row"),
+    });
+    const dispatch = controller.process(item.id);
+    await started.promise;
+    const began = performance.now();
+    await assert.rejects(service.handle({ id: item.id, action: "steer", clientUserMessageId: item.clientUserMessageId }),
+      /уже отправляется/u);
+    const refusalMs = performance.now() - began;
+    assert.ok(traces.some(event => event.commandId === item.clientUserMessageId
+      && event.metadata.ownership === "dispatch-reserved"));
+    finishDispatch.resolve();
+    await dispatch;
+    assert.equal(queuedInputs.size, 0);
+    t.diagnostic(JSON.stringify({ provider, clientId: item.clientUserMessageId, refusalMs }));
+  });
+}
+
+test("moving a queued input during eligibility keeps its new order after the stale read", async t => {
+  const item = { id: "first", clientUserMessageId: "first-client", input: "draft", provider: "opencode",
+    threadId: "thread", streamId: "stream", queueOrder: 1 };
+  const next = { ...item, id: "second", clientUserMessageId: "second-client", queueOrder: 2 };
+  const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item], [next.id, next]]);
+  const reading = Promise.withResolvers(), release = Promise.withResolvers();
+  const launches = [];
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, persist: async () => {}, updateMessage: async () => {},
+    setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+    isBlocked: async () => { reading.resolve(); await release.promise; return false; },
+    start: async candidate => { launches.push(candidate.id); return { id: "ordinary-run" }; },
+  });
+  const service = createService(item, {
+    pendingInputs, queuedInputs, isProcessing: id => controller.isManualActionBlocked(id),
+    withManualAction: controller.withManualAction.bind(controller),
+  });
+  const probe = controller.process(item.id);
+  t.after(async () => { release.resolve(); await probe; });
+  await reading.promise;
+  assert.equal((await service.handle({ id: item.id, action: "move", direction: "down" })).accepted, true);
+  release.resolve();
+  await probe;
+  assert.ok(next.queueOrder < item.queueOrder);
+  assert.equal(queuedInputs.get(item.id), item);
+  assert.deepEqual(launches, []);
+});
+
+for (const rollback of [false, true]) {
+  test(`a neighboring move ${rollback ? "rolls back" : "commits"} before dispatch follows the new head`, async t => {
+    const first = { id: "first", clientUserMessageId: "first-client", input: "draft", provider: "codex",
+      threadId: "thread", streamId: "stream", queueOrder: 1 };
+    const second = { ...first, id: "second", clientUserMessageId: "second-client", queueOrder: 2 };
+    const pendingInputs = new Map(), queuedInputs = new Map([[first.id, first], [second.id, second]]);
+    const reading = Promise.withResolvers(), releaseRead = Promise.withResolvers();
+    const saving = Promise.withResolvers(), releaseSave = Promise.withResolvers();
+    const launches = [];
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs, persist: async () => {}, updateMessage: async () => {},
+      setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+      isBlocked: async () => { reading.resolve(); await releaseRead.promise; return false; },
+      start: async candidate => { launches.push(candidate.id); return { id: "ordinary-run" }; },
+    });
+    const service = createService(second, {
+      pendingInputs, queuedInputs, isProcessing: id => controller.isManualActionBlocked(id),
+      withManualAction: controller.withManualAction.bind(controller),
+      saveState: async () => {
+        saving.resolve();
+        await releaseSave.promise;
+        if (rollback) throw new Error("reorder save failed");
+      },
+    });
+    const probe = controller.process(first.id);
+    await reading.promise;
+    const moved = service.handle({ id: second.id, action: "move", direction: "up" });
+    const result = rollback ? assert.rejects(moved, /reorder save failed/u) : moved;
+    t.after(async () => { releaseSave.resolve(); releaseRead.resolve(); await Promise.allSettled([probe, result]); });
+    await saving.promise;
+    assert.ok(second.queueOrder < first.queueOrder);
+    if (rollback) {
+      releaseRead.resolve();
+      await probe;
+      assert.deepEqual(launches, [], "an uncommitted order cannot reserve dispatch");
+    }
+    releaseSave.resolve();
+    const ack = await result;
+    if (!rollback) assert.equal(ack.accepted, true);
+    releaseRead.resolve();
+    await probe;
+    assert.deepEqual(launches, [], "a stale former head cannot dispatch after the move");
+    const order = rollback ? [first.id, second.id] : [second.id, first.id];
+    for (const id of order) await controller.timers.get(id).callback();
+    assert.deepEqual(launches, order);
+  });
+}
+
+test("OpenCode move ownership begins at a checkpoint, after reversible reads", async t => {
+  for (const phase of ["missing destination", "before reservation", "before confirmation", "native move"]) {
+    await t.test(phase, async t => {
+      const dataDir = await mkdtemp(path.join(tmpdir(), "hub-move-eligibility-"));
+      t.after(() => rm(dataDir, { recursive: true, force: true }));
+      const repository = path.join(dataDir, "repo");
+      await mkdir(repository);
+      const checkout = path.join(dataDir, "task-worktrees", "original-task", taskRepositoryKey(repository));
+      const item = { id: "queued", clientUserMessageId: `opencode-${phase.replaceAll(" ", "-")}`, provider: "opencode",
+        threadId: "ses_original", streamId: "stream", projectRoot: checkout, input: "draft" };
+      const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+      const entered = Promise.withResolvers(), release = Promise.withResolvers();
+      const gate = async () => { entered.resolve(); await release.promise; };
+      const confirmedReadback = phase === "before confirmation";
+      const identity = { root: { ino: "101" }, admin: { ino: "102" } };
+      const move = { streamId: item.streamId, workspaceId: "workspace", threadId: item.threadId,
+        linkedAtMs: 1, checkout, from: checkout, to: repository, closeOperationId: "close", repositoryIdentity: identity };
+      const checkpoints = [], posts = [], traces = [];
+      let saved = confirmedReadback ? { ...move, state: "reserved" } : null;
+      let nativeDirectory = confirmedReadback ? repository : checkout;
+      let reads = 0;
+      const recovery = createOpenCodeWorktreeRecovery({
+        dataDir,
+        workspaceCatalog: {
+          openCodeWorktreeMove: () => saved,
+          activeThread: () => ({ ...item, linkedAtMs: 1 }),
+          stream: () => ({ id: item.streamId, workspaceId: move.workspaceId }),
+          workspace: () => ({ id: move.workspaceId, settings: { workingDirectory: repository } }),
+          checkpointOpenCodeWorktreeMove(next, state) {
+            assert.deepEqual(next, move);
+            checkpoints.push(state);
+            saved = { ...move, state };
+            return true;
+          },
+          ownsOpenCodeWorktreeMoveReservation: () => saved?.state === "reserved",
+        },
+        taskBoard: { closedWorktreeEvidence: () => ({
+          operationId: "close", completedAtMs: 2, repositories: [repository], removedWorktrees: [checkout],
+          repositoryIdentities: [{ repository, identity }],
+        }) },
+        taskGitWorkspaces: {
+          async closedWorktreeDestination() {
+            reads++;
+            if (phase === "missing destination" && reads === 1) { await gate(); return null; }
+            if (["before reservation", "before confirmation"].includes(phase) && reads === 2) await gate();
+            return identity;
+          },
+        },
+      });
+      const route = `/api/session/${item.threadId}`;
+      const connection = {
+        v2: true,
+        async request(endpoint, options) {
+          if (endpoint === route) return { data: { id: item.threadId, location: { directory: nativeDirectory } } };
+          if (endpoint === "/api/session/active") return { data: {} };
+          if (endpoint === `${route}/inbox`) return { data: [] };
+          assert.equal(endpoint, `${route}/move`);
+          posts.push(options.method);
+          await gate();
+          nativeDirectory = options.body.directory;
+        },
+      };
+      const provider = createOpenCodeProvider({
+        worktreeRecovery: recovery, creationTarget: () => ({}), saveState: async () => {}, reindexRun: () => {}, complete: async () => {},
+        server: {
+          assertDirectory: async value => {
+            if (value === checkout) throw Object.assign(new Error("Worktree removed"), { code: "ENOENT" });
+            return value;
+          },
+          connect: async () => connection, ownsConnection: value => value === connection,
+        },
+      });
+      const unexpected = () => assert.fail("Only deferred occupancy should call the coordinator");
+      const coordinator = new RunCoordinator({
+        taskRuns: { forTask: () => null }, providers: { call: unexpected }, externalActivity: provider.readTaskActivity,
+        repositoryConflict: unexpected, deferInput: unexpected, beginRun: unexpected,
+        rollbackAdmission: unexpected, launchTurn: unexpected,
+      });
+      const launches = [];
+      const controller = new DeferredInputController({
+        pendingInputs, queuedInputs, persist: async () => {}, updateMessage: async () => {},
+        setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+        commandTrace: { recordBestEffort: event => traces.push(event) },
+        isBlocked: async (candidate, trace, claim) => (await coordinator.deferredOccupancy(candidate, trace, claim)).occupied,
+        start: async candidate => {
+          launches.push(candidate.clientUserMessageId);
+          return { id: "ordinary-run" };
+        },
+      });
+      const service = createService(item, {
+        pendingInputs, queuedInputs, isProcessing: id => controller.isManualActionBlocked(id),
+        withManualAction: controller.withManualAction.bind(controller),
+      });
+      const probe = controller.process(item.id);
+      try {
+        await Promise.race([entered.promise, probe.then(() => assert.fail("did not reach the held recovery stage"))]);
+        assert.equal(item.dispatchingAt, undefined);
+        const began = performance.now();
+        const cancel = service.handle({ id: item.id, clientUserMessageId: item.clientUserMessageId, action: "cancel" });
+        if (phase === "native move") {
+          await assert.rejects(cancel, /уже отправляется/u);
+          assert.deepEqual(checkpoints, ["reserved"]);
+        } else {
+          assert.equal((await cancel).cancelled, true);
+        }
+        t.diagnostic(JSON.stringify({ phase, clientId: item.clientUserMessageId, actionMs: performance.now() - began }));
+      } finally {
+        release.resolve();
+        await probe;
+      }
+      assert.equal(queuedInputs.size, 0);
+      assert.deepEqual(posts, phase === "native move" ? ["POST"] : []);
+      assert.deepEqual(checkpoints, phase === "native move" ? ["reserved", "confirmed"] : []);
+      assert.deepEqual(launches, phase === "native move" ? [item.clientUserMessageId] : []);
+      assert.ok(traces.some(event => event.commandId === item.clientUserMessageId && event.metadata.ownership
+        === (phase === "native move" ? "worktree-recovery" : "read-superseded")));
+    });
+  }
 });
 
 test("a busy inbox evidence write cannot authorize a native DELETE before SQLite reopen", async t => {
@@ -1482,6 +1835,53 @@ test("Desktop deferred queue restores the exact order when durable reorder fails
   );
   assert.equal(first.queueOrder, 0);
   assert.equal(second.queueOrder, 1);
+});
+
+test("same-queue moves wait for rollback before reading order; another queue can move", async t => {
+  const first = { id: "first", clientUserMessageId: "first-client", streamId: "stream", queueOrder: 1 };
+  const second = { ...first, id: "second", clientUserMessageId: "second-client", queueOrder: 2 };
+  const third = { ...first, id: "third", clientUserMessageId: "third-client", queueOrder: 3 };
+  const otherFirst = { id: "other-first", streamId: "other", queueOrder: 1 };
+  const otherSecond = { ...otherFirst, id: "other-second", queueOrder: 2 };
+  const queuedInputs = new Map([first, second, third, otherFirst, otherSecond].map(item => [item.id, item]));
+  const currentOrder = streamId => [...queuedInputs.values()].filter(item => item.streamId === streamId)
+    .sort((left, right) => left.queueOrder - right.queueOrder).map(item => item.id);
+  const saving = Promise.withResolvers(), release = Promise.withResolvers(), waiting = Promise.withResolvers();
+  const saved = new Map();
+  const service = createService(first, {
+    pendingInputs: new Map(), queuedInputs,
+    commandTrace: {
+      measureBestEffort(trace, operation) {
+        if (trace.commandId === "move-third" && trace.stage === "deferred-move-order") waiting.resolve();
+        return operation();
+      },
+    },
+    saveState: async ({ commandId }) => {
+      if (commandId === "move-second") {
+        saving.resolve();
+        await release.promise;
+        throw new Error("first save failed");
+      }
+      saved.set(commandId, currentOrder(commandId === "move-other" ? "other" : "stream"));
+    },
+  });
+  const moveUp = (item, commandId) => service.handle(
+    { id: item.id, clientUserMessageId: item.clientUserMessageId, action: "move", direction: "up" },
+    null, { commandId, transport: "desktop-control" });
+  const failed = assert.rejects(moveUp(second, "move-second"), /first save failed/u);
+  t.after(async () => { release.resolve(); await failed; });
+  await saving.promise;
+  const moved = moveUp(third, "move-third");
+  await waiting.promise;
+  assert.equal((await moveUp(otherSecond, "move-other")).accepted, true);
+  assert.deepEqual(saved.get("move-other"), ["other-second", "other-first"]);
+  assert.equal(saved.has("move-third"), false);
+  assert.deepEqual(currentOrder("stream"), ["second", "first", "third"]);
+  release.resolve();
+  await failed;
+  assert.equal((await moved).accepted, true);
+  assert.deepEqual(saved.get("move-third"), ["first", "third", "second"]);
+  assert.deepEqual(currentOrder("stream"), saved.get("move-third"));
 });
 
 test("addressed composer reservation and cancellation survive stale snapshots and reopen", async t => {

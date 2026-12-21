@@ -24,6 +24,7 @@ const TRACED_ACTIONS = new Set([
 export class DesktopDeferredInputService {
   #d;
   #actions = new Map();
+  #reorders = new Map();
 
   constructor(dependencies = {}) {
     for (const name of [
@@ -60,33 +61,37 @@ export class DesktopDeferredInputService {
         commandId: trace.commandId, transport: trace.transport, stage: `deferred-${phase}`,
         metadata: { action: "deferred-input", subaction: TRACED_ACTIONS.has(action) ? action : "unknown",
           ...(trace.wireRequestId ? { wireRequestId: trace.wireRequestId } : {}),
-          ...((action === "steer" || action.startsWith("composer-"))
+          ...((action === "steer" || action === "move" || action.startsWith("composer-"))
             && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(targetClientUserMessageId)
             ? { targetClientUserMessageId } : {}) },
       }, operation)
       : (_phase, operation) => operation();
-    return measure("action", () => this.#withAction(id, actionKey,
-      () => measure("execute", () => this.#execute(id, action, params, context, measure, trace?.commandId))));
+    return measure("action", () => this.#withAction(id, actionKey, () => measure("execute", async () => {
+      await measure("composer-ready", () => this.#d.composerTransfers.ready());
+      const execute = () => this.#execute(id, action, params, context, measure, trace?.commandId);
+      return this.#d.withManualAction
+        ? this.#d.withManualAction(id, TRACED_ACTIONS.has(action) ? action : "unknown", execute)
+        : execute();
+    })));
   }
 
-  #withAction(id, action, operation) {
-    const existing = this.#actions.get(id);
+  #withAction(id, action, operation, actions = this.#actions) {
+    const existing = actions.get(id);
     if (existing) {
       if (existing.action === action) return existing.promise;
-      return existing.promise.catch(() => {}).then(() => this.#withAction(id, action, operation));
+      return existing.promise.catch(() => {}).then(() => this.#withAction(id, action, operation, actions));
     }
     const promise = Promise.resolve().then(operation);
     const entry = { action, promise };
-    this.#actions.set(id, entry);
+    actions.set(id, entry);
     return promise.finally(() => {
-      if (this.#actions.get(id) === entry) this.#actions.delete(id);
+      if (actions.get(id) === entry) actions.delete(id);
     });
   }
 
   async #execute(id, action, params, context, measure, commandId) {
     const d = this.#d;
     const save = () => measure("state-save", () => d.saveState(commandId ? { commandId } : undefined));
-    await measure("composer-ready", () => d.composerTransfers.ready());
     const projectedItem = d.pendingInputs.get(id) ?? d.queuedInputs.get(id);
     const item = projectedItem ?? (action === "cancel"
       ? await measure("durable-lookup", () => d.findDurableInput?.({
@@ -127,32 +132,13 @@ export class DesktopDeferredInputService {
       throw new Error("Изменение сообщения выполняется только через возврат в основной композер");
     }
     if (action === "move") {
-      if (!d.queuedInputs.has(id) || item.dispatchingAt || d.isProcessing(id)) {
-        throw new Error("Можно переставлять только ожидающие сообщения очереди");
-      }
       const direction = String(params.direction ?? "");
       if (!["up", "down"].includes(direction)) throw new Error("Неизвестное направление перемещения");
-      const siblings = [...d.queuedInputs.values()]
-        .filter((candidate) => this.#bindingKey(candidate) === this.#bindingKey(item))
-        .sort((left, right) => {
-          const leftOrder = Number.isFinite(Number(left.queueOrder)) ? Number(left.queueOrder) : Date.parse(left.createdAt || 0);
-          const rightOrder = Number.isFinite(Number(right.queueOrder)) ? Number(right.queueOrder) : Date.parse(right.createdAt || 0);
-          return leftOrder - rightOrder;
-        });
-      const index = siblings.findIndex((candidate) => candidate.id === id);
-      const nextIndex = direction === "up" ? index - 1 : index + 1;
-      if (index >= 0 && nextIndex >= 0 && nextIndex < siblings.length) {
-        const previous = siblings.map((candidate) => [candidate, this.#itemState(candidate)]);
-        [siblings[index], siblings[nextIndex]] = [siblings[nextIndex], siblings[index]];
-        siblings.forEach((candidate, order) => { candidate.queueOrder = order; });
-        try {
-          await save();
-        } catch (error) {
-          for (const [candidate, descriptors] of previous) this.#restoreItemState(candidate, descriptors);
-          throw error;
-        }
-      }
-      return { accepted: true, id, message: "Порядок очереди изменён" };
+      const queue = this.#bindingKey(item);
+      // The per-item owner protects the requested row. Same-queue moves also
+      // serialize the shared order read, change and save (including rollback).
+      return measure("move-order", () => this.#withAction(queue, id,
+        () => this.#moveQueued(item, queue, direction, save), this.#reorders));
     }
     if (action === "pause") {
       if (!d.queuedInputs.has(id)) throw new Error("Сообщение не находится в очереди");
@@ -610,6 +596,39 @@ export class DesktopDeferredInputService {
       threadId: item.threadId, turnId: item.steerTargetTurnId, runId: item.steerTargetRunId,
       message: item.waitReason === "provider-steer-scheduled" ? "Hub сохранил уточнение для текущего хода."
         : "OpenCode ещё не подтвердил доставку уточнения." };
+  }
+
+  async #moveQueued(item, queue, direction, save) {
+    const d = this.#d;
+    const { id } = item;
+    if (d.queuedInputs.get(id) !== item || this.#bindingKey(item) !== queue
+      || item.composerTransfer || item.manualOpenCodeSteer || item.dispatchingAt || d.isProcessing(id)) {
+      throw new Error("Можно переставлять только ожидающие сообщения очереди");
+    }
+    const siblings = [...d.queuedInputs.values()]
+      .filter(candidate => this.#bindingKey(candidate) === queue)
+      .sort((left, right) => {
+        const leftOrder = Number.isFinite(Number(left.queueOrder)) ? Number(left.queueOrder) : Date.parse(left.createdAt || 0);
+        const rightOrder = Number.isFinite(Number(right.queueOrder)) ? Number(right.queueOrder) : Date.parse(right.createdAt || 0);
+        return leftOrder - rightOrder;
+      });
+    const index = siblings.indexOf(item);
+    const nextIndex = direction === "up" ? index - 1 : index + 1;
+    if (nextIndex >= 0 && nextIndex < siblings.length) {
+      const previous = siblings.map(candidate => [candidate, Object.getOwnPropertyDescriptor(candidate, "queueOrder")]);
+      [siblings[index], siblings[nextIndex]] = [siblings[nextIndex], siblings[index]];
+      siblings.forEach((candidate, order) => { candidate.queueOrder = order; });
+      try {
+        await save();
+      } catch (error) {
+        for (const [candidate, order] of previous) {
+          if (order) Object.defineProperty(candidate, "queueOrder", order);
+          else delete candidate.queueOrder;
+        }
+        throw error;
+      }
+    }
+    return { accepted: true, id, message: "Порядок очереди изменён" };
   }
 
   #bindingKey(item) {

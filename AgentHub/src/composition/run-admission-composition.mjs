@@ -425,11 +425,11 @@ export function createRunAdmissionComposition({
         throw error;
       }
     },
-    isBlocked: async (item, trace) => {
+    isBlocked: async (item, trace, claimRecovery) => {
       const target = deferredTarget(item);
       const beforeRead = runCoordinator.admissionBarrier(target);
       if (beforeRead) { item.waitReason = beforeRead; return true; }
-      const occupancy = await runCoordinator.deferredOccupancy(target, trace);
+      const occupancy = await runCoordinator.deferredOccupancy(target, trace, claimRecovery);
       const barrier = runCoordinator.admissionBarrier(target);
       if (barrier) { item.waitReason = barrier; return true; }
       if (occupancy.occupied) {
@@ -440,7 +440,7 @@ export function createRunAdmissionComposition({
       delete item.waitReason;
       return false;
     },
-    occupancy: (item, trace) => runCoordinator.deferredOccupancy(deferredTarget(item), trace),
+    occupancy: (item, trace, claimRecovery) => runCoordinator.deferredOccupancy(deferredTarget(item), trace, claimRecovery),
     laneKey: (item) => {
       // Compare every eligible entry on the committed destination even when
       // SQLite has only rekeyed some of them. Dispatch still requires its rekey.

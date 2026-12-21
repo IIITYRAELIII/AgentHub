@@ -149,7 +149,7 @@ export class RunCoordinator {
     return this.maintenanceBarrier(target, options);
   }
 
-  async deferredOccupancy(target, admissionTrace = null) {
+  async deferredOccupancy(target, admissionTrace = null, claimRecovery = () => true) {
     const identity = taskOccupancyIdentity(target);
     const run = this.activeRun(target);
     if (run) {
@@ -180,9 +180,9 @@ export class RunCoordinator {
     }
     const external = await this.externalActivity(target, {
       admissionTrace,
-      mayRecoverWorktree: () => !this.admissionBarrier(target) && !this.activeRun(target),
+      mayRecoverWorktree: () => !this.admissionBarrier(target) && !this.activeRun(target) && claimRecovery(),
     });
-    if (this.activeRun(target)) return this.deferredOccupancy(target, admissionTrace);
+    if (this.activeRun(target)) return this.deferredOccupancy(target, admissionTrace, claimRecovery);
     return {
       key: identity.key,
       binding: identity.binding,
