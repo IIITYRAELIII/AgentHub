@@ -415,7 +415,7 @@
   }
 
   function markdownLinkToken(token) {
-    const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
+    const parts = token.match(/^!?\[([^\]\n]*)\]\(([^\n]+)\)$/u);
     if (!parts) return null;
     const destination = parts[2];
     const title = destination.endsWith('"')
@@ -543,7 +543,7 @@
   function inlineMarkdownTokens(value, end = Infinity) {
     const text = String(value ?? "");
     // Code delimiters must be whole backtick runs of the same length.
-    const pattern = /:codex-file-citation\{[^}\n]+\}|(?<!\x60)(\x60+)(?!\x60)[^\n]*?(?<!\x60)\1(?!\x60)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(<[^>\n]+>(?:[^\S\n]+"hub-result")?\)|\[[^\]\n]+\]\([^)\n]+\)/gu;
+    const pattern = /:codex-file-citation\{[^}\n]+\}|(?<!\x60)(\x60+)(?!\x60)[^\n]*?(?<!\x60)\1(?!\x60)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|(?:!\[[^\]\n]*|\[[^\]\n]+)\]\((?:<[^>\n]+>(?:[^\S\n]+"hub-result")?|[^)\n]+)\)/gu;
     if (end >= text.length) {
       return Array.from(text.matchAll(pattern), match => ({ index: match.index, token: match[0] }));
     }
@@ -552,7 +552,7 @@
     // the cutoff cannot turn the contents of an incomplete token into markup.
     const tokenAt = new RegExp(pattern.source, "uy");
     const tokens = [];
-    for (const { index } of text.slice(0, end).matchAll(/[:\x60*\[]/gu)) {
+    for (const { index } of text.slice(0, end).matchAll(/[:\x60*!\[]/gu)) {
       if (index < tokenAt.lastIndex) continue;
       tokenAt.lastIndex = index;
       const match = tokenAt.exec(text);
@@ -650,7 +650,7 @@
     // Preserve complete link-bearing lines before sentence splitting: a URL's
     // dots are not prose boundaries, and its label may itself contain a hash.
     const linkLines = new Set(source.split("\n").filter((line) =>
-      inlineMarkdownTokens(line).some(({ token }) => token.startsWith("["))));
+      inlineMarkdownTokens(line).some(({ token }) => token.startsWith("[") || token.startsWith("!["))));
     const tokenPattern = /runtime\s*(?:[:—–-]\s*)?(?:`([^`\r\n]+)`|(\d{12,}-[\p{L}\p{N}_-]+|[0-9a-f]{7,40}))/giu;
     const rows = [];
     const kept = [];

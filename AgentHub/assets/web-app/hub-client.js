@@ -8193,12 +8193,29 @@ async function loadAttachmentImage(attachment, index, generation) {
   }
 }
 
+function workspaceImageUrl(localPath) {
+  return `/api/workspace-file?path=${encodeURIComponent(localPath)}&preview=image`;
+}
+
+agentHub.on("resource:inline-image", async ({ localPath, render }) => {
+  try {
+    await localSessionReady;
+    if (vscode && !await window.__agentHubDirectTransport?.available()) return;
+    // Keep the inline image separate from the viewer's URL. Opening it must
+    // revalidate access even while this image is still painted in the chat.
+    const { blob } = await attachmentBlob({ url: workspaceImageUrl(localPath) }, commandTrace.newId());
+    if (blob.type.startsWith("image/")) render(blob);
+  } catch {
+    // The original link remains available. An explicit open reports viewer errors.
+  }
+});
+
 agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void (async () => {
   const index = 0;
   try {
     await localSessionReady;
     if (!attachmentViewerAuthority(generation, index)) return;
-    const url = `/api/workspace-file?path=${encodeURIComponent(localPath)}&preview=image`;
+    const url = workspaceImageUrl(localPath);
     if (vscode ? await window.__agentHubDirectTransport?.available() : localWorkspaceFilesAvailable) {
       await loadAttachmentImage({ url, name, workspaceImagePreview: true }, index, generation);
       return;
