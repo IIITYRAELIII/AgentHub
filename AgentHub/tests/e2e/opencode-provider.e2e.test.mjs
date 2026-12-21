@@ -1660,7 +1660,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         && item.messages.some(message => message.role === "agent" && /^msg_[A-Za-z0-9]+$/u.test(message.itemId));
       await control("update-stream-settings", { streamId, mergeSettings: true, settings: { mode: "default", autoApprove: true } });
       await control("board-task-start", {
-        id: stable.id, workspaceId, streamId, launchRequestId: "stable-start", message: "stable-start",
+        id: stable.id, workspaceId, streamId, launchRequestId: "stable-start", clientUserMessageId: "stable-start", message: "stable-start",
       });
       assert.deepEqual({ ...activeBinding() }, { threadId, projectRoot });
       const stableHistory = () => control("task-history", { ...ref, projectRoot, limit: 10 });
