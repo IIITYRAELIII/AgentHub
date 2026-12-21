@@ -948,7 +948,9 @@ original live turn with the message status "Ждёт применения", with
 acknowledgement toast or queue caption. The existing server queue row still
 owns reconciliation. Native application clears the waiting status on the
 same message, retaining its client and native IDs, text, annotations,
-attachments and submission order. Native proof can update the live message
+attachments and submission order. The inbox contains its own exact quote
+and source projection, even outside the client's recent-receipt window.
+Native proof can update the live message
 before durable queue settlement. An unconfirmed dispatch stays in the queue;
 when Stop or a proven refusal leaves the input for an explicit decision,
 the unapplied live projection disappears and the queue owns it again.

@@ -21,6 +21,30 @@ import { DesktopControlServer, callDesktopControl } from "../../../src/infrastru
 import { runInNewContext } from "node:vm";
 import { DeferredInputController } from "../../../src/application/deferred-input-controller.mjs";
 import { taskOccupancyIdentity } from "../../../src/domain/task-runs.mjs";
+import { deferredPendingInputSnapshot } from "../../../src/interfaces/desktop/desktop-snapshot.mjs";
+
+test("OpenCode inbox projects quote source from the retained input without a recent receipt", () => {
+  const source = { version: 1, provider: "opencode", threadId: "thread", turnId: "source-turn",
+    itemId: "source-item", role: "agent", messageKey: "provider\u001fopencode\u001fthread\u001fsource-turn\u001fsource-item\u001fagent",
+    surfaceKind: "message-body", surfaceIndex: 0, start: 0, end: 5,
+    contentHash: `sha256:${"a".repeat(64)}`, surfaceHash: `sha256:${"a".repeat(64)}`,
+    selectionHash: `sha256:${"a".repeat(64)}` };
+  const responseAnnotations = [{ text: "quote", annotation: "anchor", source }];
+  const item = { id: "input", clientUserMessageId: "client", provider: "opencode", threadId: "thread",
+    manualOpenCodeSteer: true, waitReason: "provider-steer-inbox", steerTargetRunId: "run",
+    steerTargetTurnId: "turn", nativeSteerMessageId: "native", dispatchingAt: "2026-12-21T12:00:00.000Z" };
+  const deferred = { inputPreview: input => input, hasDurableSteerInbox: () => true };
+  const expected = { runId: "run", turnId: "turn", nativeMessageId: "native", dispatchedAt: item.dispatchingAt,
+    responseAnnotations, responseAnnotationRequest: "actual request" };
+  for (const heading of ["## My request:", "## My request for Codex:"]) {
+    const input = `# Response annotations:\n<response-annotations>\n${JSON.stringify(responseAnnotations)}`
+      + `\n</response-annotations>\n\n${heading}\nactual request`;
+    assert.deepEqual(deferredPendingInputSnapshot({ ...item, input }, deferred, {}).steerInbox, expected);
+  }
+  const receipt = { result: { responseAnnotations, responseAnnotationRequest: "actual request" } };
+  assert.deepEqual(deferredPendingInputSnapshot({ ...item, input: "actual request" }, deferred,
+    { forMessage: () => receipt }).steerInbox, expected);
+});
 
 test("Desktop snapshot transports deferred Task presentation within the existing response bound", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-snapshot-presentation-"));

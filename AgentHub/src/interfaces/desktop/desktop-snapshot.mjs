@@ -26,7 +26,7 @@ import { claudeModelOptions } from "../../domain/agent-runtime-settings.mjs";
 import { presentContextUsageBreakdown } from "../../domain/context-usage-breakdown.mjs";
 import { restartUiProjection } from "../../domain/maintenance-operation.mjs";
 import { deferredLaunchWaitReason } from "../../application/deferred-input-controller.mjs";
-import { PROVIDER_STEER_UNSUPPORTED_ERROR_CODE } from "../../domain/deferred-input.mjs";
+import { deferredInputText, PROVIDER_STEER_UNSUPPORTED_ERROR_CODE } from "../../domain/deferred-input.mjs";
 import { createSnapshotCollectionDelta } from "./snapshot-collection-delta.mjs";
 import { deferredInputAttachments } from "./deferred-input-presentation-service.mjs";
 
@@ -51,19 +51,11 @@ function isConfirmedIntakeRejection(result) {
     : result.deliveryOutcome === "not-sent";
 }
 
-function deferredWaitProjection(item, deferred) {
+function deferredWaitProjection(item) {
   const waitReason = item.waitReason ?? deferredLaunchWaitReason(item.lastError);
   return {
     ...(waitReason ? { waitReason } : {}),
     ...(item.manualOpenCodeSteer ? { manualOpenCodeSteer: true } : {}),
-    ...(item.clientUserMessageId && deferred.hasDurableSteerInbox?.(item) ? {
-      steerInbox: {
-        runId: item.steerTargetRunId,
-        turnId: item.steerTargetTurnId,
-        nativeMessageId: item.nativeSteerMessageId,
-        dispatchedAt: item.dispatchingAt,
-      },
-    } : {}),
     lastError: waitReason ? null : item.lastError ?? null,
   };
 }
@@ -114,6 +106,17 @@ function isBoundOpenCodeHead(thread) {
 
 function deferredMessageProjection(item, deferred, receipts) {
   const receipt = receipts.forMessage?.(item);
+  // An accepted inbox can outlive the recent-receipt window. Carry the
+  // same annotation fields as native history on the exact inbox itself.
+  const inbox = item.clientUserMessageId && deferred.hasDurableSteerInbox?.(item) ? {
+    steerInbox: {
+      runId: item.steerTargetRunId,
+      turnId: item.steerTargetTurnId,
+      nativeMessageId: item.nativeSteerMessageId,
+      dispatchedAt: item.dispatchingAt,
+      ...responseAnnotationFields(item, deferredInputText(item.input), receipt?.result),
+    },
+  } : {};
   const display = receiptUserDisplay(receipt, item);
   const rawText = display?.text ?? deferred.editableText?.(item.input) ?? deferred.inputPreview(item.input);
   const rawPreview = display?.text ?? deferred.inputPreview(item.input);
@@ -124,6 +127,7 @@ function deferredMessageProjection(item, deferred, receipts) {
   if (display && receipt.result.displayTextKind === "interstream-body") {
     const origin = confirmedInterstreamOrigin("", identity);
     return {
+      ...inbox,
       text: rawText,
       preview: rawPreview,
       ...(sameInterstreamOrigin(origin, receiptUserOrigin(receipt, item))
@@ -136,6 +140,7 @@ function deferredMessageProjection(item, deferred, receipts) {
   const origin = confirmedInterstreamOrigin(rawText, identity)
     && confirmedInterstreamOrigin(rawPreview, identity);
   return {
+    ...inbox,
     text: displayUserPrompt(textInterstream?.text ?? rawText),
     preview: displayUserPrompt(previewInterstream?.text ?? rawPreview),
     ...(origin ? { author: interstreamOriginAuthor(origin), origin } : {}),
@@ -156,7 +161,7 @@ function liveReceiptBody(receipt, display, identity, observedOrigin, sourceText)
 }
 
 export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle = item?.taskTitle ?? null) {
-  const waitProjection = deferredWaitProjection(item, deferred);
+  const waitProjection = deferredWaitProjection(item);
   return {
     id: item.id,
     state: item.manualAction === "steer" || item.manualOpenCodeSteer ? "steering" : "pending",
@@ -1181,7 +1186,7 @@ export function createDesktopSnapshotFactory({
           manualPaused: item.manualPaused === true,
           conflictKind: item.conflictKind ?? null,
           ...(legacyIntakeHasBacklog(item) ? { waitReason: "queue-backlog" } : {}),
-          ...deferredWaitProjection(item, deferred),
+          ...deferredWaitProjection(item),
           attempts: Number(item.attempts) || 0,
           queueOrder: Number.isFinite(Number(item.queueOrder)) ? Number(item.queueOrder) : null,
           createdAt: item.createdAt ?? null,

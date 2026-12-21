@@ -1826,8 +1826,8 @@ function projectOpenCodeInboxSteers(snapshot, tasks) {
       text: item.text, author: item.author, origin: item.origin,
       ...(item.origin ? { kind: "interstream" } : {}),
       attachments: attachmentViews(item.attachments),
-      responseAnnotations: item.annotations,
-      ...(item.annotations?.length ? { responseAnnotationRequest: item.text } : {}),
+      responseAnnotations: proof.responseAnnotations,
+      responseAnnotationRequest: proof.responseAnnotationRequest,
     });
     byTask.set(id, entries);
     keys.add(queueMessageIdentity(item));

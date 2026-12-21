@@ -1852,8 +1852,39 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
           waitSaveReleaseAt: eligibilityReleaseAt, originalStatus: "aborted", inboxRemoved: true, nextTurnAnswered: true }));
         return;
       }
+      const sourceAddress = { provider, threadId, turnId: active.turnId, itemId: active.turnId, role: "user" };
+      const sourceHash = `sha256:${createHash("sha256").update(manualRoot).digest("hex")}`;
+      const secondAnnotations = [{ text: manualRoot, annotation: "Keep the link to the original input",
+        source: { ...sourceAddress, version: 1, messageKey: responseAnnotationSourceMessageKey(sourceAddress),
+          surfaceKind: "message-body", surfaceIndex: 0, start: 0, end: manualRoot.length,
+          contentHash: sourceHash, surfaceHash: sourceHash, selectionHash: sourceHash } }];
+      const secondText = `# Response annotations:\n<response-annotations>\n${JSON.stringify(secondAnnotations)}`
+        + `\n</response-annotations>\n\n## My request:\n${secondManualText}`;
+      let omittedSecondReceipt = false;
+      await page.route("**/api/control", async route => {
+        if (route.request().method() !== "POST"
+          || !["snapshot", "open-task"].includes(route.request().postDataJSON()?.action)) return route.continue();
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const json = await response.json();
+        const withoutSecond = rows => rows.filter(row => {
+          if (row.clientUserMessageId !== secondManualClient) return true;
+          omittedSecondReceipt = true;
+          return false;
+        });
+        for (const snapshot of [json.result, json.result?.snapshot]) {
+          if (Array.isArray(snapshot?.messageReceipts)) snapshot.messageReceipts = withoutSecond(snapshot.messageReceipts);
+          const delta = snapshot?.collectionDeltas?.messageReceipts;
+          if (Array.isArray(delta?.reset)) delta.reset = withoutSecond(delta.reset);
+          if (Array.isArray(delta?.upserts)) delta.upserts = withoutSecond(delta.upserts);
+          if (Array.isArray(delta?.order)) delta.order = delta.order.filter(key =>
+            key !== [provider, threadId, secondManualClient].join("\0"));
+        }
+        return route.fulfill({ response, json });
+      });
       const second = await control("send-message", { ...ref, clientUserMessageId: secondManualClient,
-        text: secondManualText, followUpMode: "queue" });
+        text: secondText, displayText: secondManualText, responseAnnotations: secondAnnotations,
+        responseAnnotationRequest: secondManualText, followUpMode: "queue" });
       assert.equal(second.queued, true);
       const secondRow = page.locator(`.queue-item[data-queue-id="${second.id}"]`);
       const secondAction = secondRow.getByRole("button", { name: "В текущий ход" });
@@ -1878,6 +1909,15 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const secondWaiting = waiting(secondNative.id);
       await secondWaiting.waitFor({ timeout: 5000 });
       const secondInboxPaintAt = Date.now();
+      assert.equal(omittedSecondReceipt, true, "the browser must render outside its recent receipt window");
+      const secondQuote = secondWaiting.locator("[data-response-annotation-source]");
+      assert.equal(await secondQuote.count(), 1, "the first waiting frame must contain the original quote link");
+      assert.equal(await secondQuote.locator(".msg-annotation-quote").textContent(), manualRoot);
+      assert.match(await secondWaiting.innerText(), /Also apply the second queued clarification/u);
+      const secondInbox = (await control("snapshot")).deferredInputs.find(item => item.id === second.id);
+      assert.deepEqual(secondInbox.steerInbox.responseAnnotations, secondAnnotations);
+      assert.equal(secondInbox.steerInbox.responseAnnotationRequest, secondManualText);
+      assert.deepEqual(secondInbox.attachments, []);
       await secondRow.waitFor({ state: "detached" });
       assert.equal(await firstWaiting.count(), 1);
       assert.equal(await secondWaiting.count(), 1);
@@ -1920,6 +1960,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.equal(await secondWaiting.count(), 0);
       assert.equal(await message.getAttribute("data-message-key"), firstMessageKey);
       assert.equal(await secondMessage.getAttribute("data-message-key"), secondMessageKey);
+      assert.equal(await secondMessage.locator("[data-response-annotation-source]").count(), 1);
       await secondRow.waitFor({ state: "detached" });
       assert.match(await message.innerText(), /Apply the queued clarification/u);
       assert.match(await secondMessage.innerText(), /Also apply the second queued clarification/u);
