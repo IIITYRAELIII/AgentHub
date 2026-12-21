@@ -367,16 +367,18 @@ test("interrupted history keeps the full ordered transcript on a direct link and
         target: { explicitBatch: true, batchScoped: true, clientUserMessageId: "follow-up" } }] },
     { role: "agent", itemId: "comment-a", phase: "commentary", text: "Last commentary" },
   ];
+  const reasoning = { id: "reasoning:native-reasoning", phase: "reasoning",
+    sourceItemId: "native-reasoning", reasoning: "Exact retained reasoning excerpt." };
   const item = { id: turnId, provider, threadId, active: false, completed: false,
     status: "unknown", localExecutionInterrupted: true, terminalRevision: null,
     startedAt: "2026-12-20T12:00:00Z", messages,
-    activityGroups: messages.filter(message => message.role === "agent").map(({ itemId, phase, text }) => ({
+    activityGroups: [reasoning, ...messages.filter(message => message.role === "agent").map(({ itemId, phase, text }) => ({
       id: itemId, sourceItemId: itemId, phase, reasoning: text,
-    })),
+    }))],
     activityCount: 2,
   };
   const secret = "h".repeat(43);
-  const calls = { open: 0, activity: 0, writes: [] };
+  const calls = { open: 0, activity: 0, trace: [], writes: [] };
   const newer = { id: "newer-turn", provider, threadId, completed: true,
     startedAt: "2026-12-20T12:06:00Z",
     messages: [{ itemId: "newer-root", role: "user", text: "Newer ordinary page" }],
@@ -404,6 +406,13 @@ test("interrupted history keeps the full ordered transcript on a direct link and
             } : {}),
             ...(addressed ? { messages: [addressed] } : {}) },
           ...(addressed ? { focusedMessage: { provider, threadId, turnId, itemId: addressed.itemId, role: addressed.role } } : {}) };
+      }
+      if (action === "task-history" && params.tracePage) {
+        calls.trace.push({
+          provider: params.provider, threadId: params.threadId, streamId: params.streamId,
+          turnId: params.tracePage.turnId, groupId: params.tracePage.groupId,
+        });
+        return { provider, threadId, tracePage: { turnId, groups: [reasoning] } };
       }
       if (action === "task-history" && params.activityPage) {
         assert.equal(params.activityPage.turnId, turnId);
@@ -458,6 +467,21 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     await chat.locator('[data-item-id="comment-a"] [data-turn-history] > summary').click();
     await chat.getByText("Read original files", { exact: true }).waitFor();
     assert.equal(calls.activity, 1);
+    assert.deepEqual(calls.trace, []);
+    const trace = card.locator(".turn-trace-reasoning").getByText(reasoning.reasoning, { exact: true });
+    const added = await trace.evaluate((node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+      return window.AgentHub.addSelectedAnnotation();
+    });
+    assert.equal(added, true);
+    assert.deepEqual(calls.trace, [{ provider, threadId, streamId, turnId, groupId: reasoning.id }]);
+    await page.locator("[data-annotations] .annotation-quote")
+      .getByText(reasoning.reasoning, { exact: true }).waitFor();
     await checkTranscript();
     await page.reload();
     await checkTranscript();

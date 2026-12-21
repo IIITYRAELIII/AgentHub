@@ -12812,11 +12812,13 @@ function sourceMessageForSelection(selection) {
     && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
     renderedRoot = renderedRoot.parentElement;
   }
-  // A nested article can carry a native key for its body or pins. The
-  // direct history child owns the complete message projection and its trace.
+  // The keyed child owns the message and its trace, including any diff
+  // wrapper. A retained transcript has one such child per original message.
   if (renderedRoot && chatLive.contains(renderedRoot)) renderedRoot = chatLive;
   else if (renderedRoot?.parentElement !== chatLog) {
-    renderedRoot = Array.from(chatLog.children).find(node => node.contains(renderedRoot));
+    const transcript = renderedRoot?.closest(".turn-transcript");
+    const history = transcript?.parentElement?.parentElement === chatLog ? transcript : chatLog;
+    renderedRoot = Array.from(history.children).find(node => node.contains(renderedRoot));
   }
   if (!renderedRoot?.contains(selection.surface)) return null;
   const renderedKey = String(renderedRoot.dataset.messageKey ?? "");
