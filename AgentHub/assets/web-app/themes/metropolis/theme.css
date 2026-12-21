@@ -69,11 +69,6 @@ html[data-theme="metropolis"] {
   --metropolis-image: url("./metropolis-night.jpg");
 }
 
-html[data-theme="stormglass"] .theme-atmosphere [data-metropolis-glass],
-html[data-theme="metropolis"] .theme-atmosphere [data-storm-glass] {
-  display: none;
-}
-
 html[data-theme="metropolis"] .theme-atmosphere {
   display: block;
 }

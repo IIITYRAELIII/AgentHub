@@ -833,7 +833,6 @@ test("theme motion is visible, distinct and keeps reduced-motion support", () =>
     ["nebula", "nebula-spectrum-breathe"],
     ["pulsar", "pulsar-beat"],
     ["blackhole", "blackhole-lensing"],
-    ["magma", "magma-glow"],
     ["meadow", "meadow-breathe"],
     ["lake", "lake-sun-path"],
   ]) {
@@ -843,11 +842,7 @@ test("theme motion is visible, distinct and keeps reduced-motion support", () =>
       `${theme} must keep its own motion`,
     );
   }
-  /* Дождь «Тайги» больше не плитка: три попытки сделать его через
-     background-repeat читались как текстура — палки, жалюзи, затем ровные
-     дорожки. Капли создаёт app.js, у каждой своя длина, толщина, яркость и
-     скорость, поэтому регулярности нет. Слой обязан лежать над фоном темы
-     (z-index 0) и под рабочей областью (z-index 2). */
+  /* Слой дождя лежит над фоном (z-index 0) и под рабочей областью (z-index 2). */
   assert.match(
     styles,
     /@keyframes rain-fall\s*\{[\s\S]*translate3d\(-1vw, -18vh, 0\)[\s\S]*translate3d\(3vw, 128vh, 0\)/u,
@@ -857,16 +852,11 @@ test("theme motion is visible, distinct and keeps reduced-motion support", () =>
   assert.match(styles, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*\.rain\s*\{[^}]*display:\s*none;/u);
   const client = fs.readFileSync(require.resolve("../assets/web-app/app.js"), "utf8");
   assert.match(client, /function buildRainDrop\(heavy = false\)/u);
-  /* «Storm» берёт тот же слой капель, но плотнее и быстрее: ливень, а не
-     дождь тайги. */
-  assert.equal(THEME_REGISTRY.themes.find((theme) => theme.id === "stormglass")
-    .backgrounds[0].particles, "downpour");
   assert.match(styles, /@keyframes downpour-fall/u);
   assert.match(client, /prefers-reduced-motion: reduce/u);
   for (const property of ["--x", "--len", "--thickness", "--alpha", "--dur", "--delay"]) {
     assert.ok(client.includes(`"${property}"`), `капля задаёт ${property}`);
   }
-  assert.match(styles, /@keyframes magma-glow\s*\{[\s\S]*opacity:\s*0\.34;[\s\S]*transform:\s*scale\(1\.035\);/u);
   /* Gothic остаётся тёплым: фон темы — склеп с горящим факелом. Пыль ушла из
      плитки в отдельные элементы, на фоновом слое остался только блик. */
   // Gothic pulse/filter-free rendering and reduced motion have an executable owner:
@@ -883,19 +873,12 @@ test("theme motion is visible, distinct and keeps reduced-motion support", () =>
   );
   /* Пошаговые анимации давали видимую дёрганость, поэтому в живых слоях их
      быть не должно: единственный резкий ритм — «Пульсар», и он linear. */
-  const motionBlocks = styles.match(/animation:\s*(?:gothic-fire|magma-glow|orbit-tracking-pass|nebula-spectrum-breathe|meadow-breathe|lake-sun-path|pulsar-beat|blackhole-lensing)[^;]*;/gu) ?? [];
-  assert.equal(motionBlocks.length, 8, "живой слой остаётся у восьми тем; «Rain», «Storm» и «Gothic» рисуют частицы");
+  const motionBlocks = styles.match(/animation:\s*(?:gothic-fire|orbit-tracking-pass|nebula-spectrum-breathe|meadow-breathe|lake-sun-path|pulsar-beat|blackhole-lensing)[^;]*;/gu) ?? [];
+  assert.equal(motionBlocks.length, 7);
   for (const block of motionBlocks) {
     assert.doesNotMatch(block, /steps\(/u, `движение должно быть плавным: ${block}`);
   }
   assert.match(styles, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*animation:\s*none !important;/u);
-});
-
-test("Rain keeps its stored key and is named consistently", () => {
-  const manifest = THEME_REGISTRY.themes.find((theme) => theme.id === "taiga");
-  const webview = fs.readFileSync(require.resolve("./webview.js"), "utf8");
-  assert.equal(manifest.name, "Rain");
-  assert.match(webview, /availableThemes\.map\(\(item\) => `<option value="\$\{item\.id\}">\$\{escapeHtml\(item\.name\)\}<\/option>`\)/u);
 });
 
 test("Windows file objects use an STA clipboard process without interpolating the path", async () => {
@@ -921,21 +904,6 @@ test("file object clipboard rejects unsupported operating systems", () => {
     () => copyWindowsFileObject("/tmp/file.txt", { platform: "linux" }),
     /поддерживается только в Windows/u,
   );
-});
-
-test("Magma packages three Obsidian Forge scenes without legacy lava textures", () => {
-  const theme = THEME_REGISTRY.themes.find((item) => item.id === "magma");
-  assert.deepEqual(
-    theme.backgrounds.map(({ id, name, asset }) => [id, name, asset]),
-    [
-      ["magma", "Лавовый колодец", "magma-lava-well.jpg"],
-      ["magma-fissure", "Центральный разлом", "magma-fissure.jpg"],
-      ["magma-forge-heart", "Сердце горна", "magma-forge-heart.jpg"],
-    ],
-  );
-  assert.equal(theme.backgrounds[0].preload, true);
-  assert.equal(theme.resources.some((resource) => resource.pathname.endsWith("/magma-crust.jpg")), false);
-  assert.equal(theme.resources.some((resource) => resource.pathname.endsWith("/magma-flow.jpg")), false);
 });
 
 test("general settings and current-dialog settings stay separate", async () => {
@@ -1034,38 +1002,6 @@ test("Metropolis uses a fogged-glass WebGL plane with refracted moving drops", (
   assert.doesNotMatch(glass, /for \(int index = 0; index < 32/u);
   assert.doesNotMatch(glass, /condensation|glassHighlight/u);
   assert.match(glass, /prefers-reduced-motion: reduce/u);
-});
-
-test("Storm keeps the photo backdrop and adds only lightning", () => {
-  const shader = themeFile("metropolis", "metropolis-glass.js");
-  const storm = themeFile("stormglass", "storm-glass.js");
-  const styles = themeFile("stormglass");
-  /* Стекло с каплями уместно там, где за ним огни: на ночном море оно
-     читалось мутью, поэтому «Storm» обходится фоном и грозой. */
-  assert.doesNotMatch(shader, /stormglass/u);
-  assert.match(styles, /html\[data-theme="stormglass"\] \.theme-atmosphere \[data-metropolis-glass\]/u);
-  assert.match(styles, /html\[data-theme="stormglass"\] body::after\s*\{[\s\S]*?var\(--stormglass-image\)/u);
-
-  /* Оживает сама сцена: вода дышит по маске горизонта, небо медленно плывёт,
-     а разряд подсвечивает кадр вторым снимком той же сцены. */
-  assert.match(styles, /--stormglass-flash: url\("\.\/storm-flash\.jpg"\)/u);
-  assert.match(storm, /uniform sampler2D uFlash/u);
-  assert.match(storm, /uniform float uHorizon/u);
-  assert.match(storm, /const HORIZON = 0\.6/u);
-  assert.match(storm, /mix\(calm, lit, clamp\(uStrike, 0\.0, 1\.0\)\)/u);
-  assert.match(storm, /float water = pow\(depth, 1\.35\)/u);
-  // канал молнии готовится в буфер один раз за удар и уходит текстурой
-  assert.match(storm, /function drawBolt\(\)/u);
-  assert.match(storm, /uniform sampler2D uBolt/u);
-  assert.match(storm, /nextLightningAt = now \+ random\(9_000,\s*24_000\)/u);
-  // канал гаснет вместе со вспышкой, иначе висит на экране до следующего удара
-  assert.match(storm, /bolt\.rgb \* bolt\.a \* clamp\(uStrike/u);
-  assert.doesNotMatch(storm, /spawnDrop|dropPath|trackTrail|function lens\(/u);
-  assert.doesNotMatch(styles, /stormglass-bolt|data-storm-strike/u);
-  assert.match(storm, /prefers-reduced-motion: reduce/u);
-  assert.match(storm, /webglcontextlost[\s\S]*context = null/u);
-  assert.match(storm, /webglcontextrestored[\s\S]*sync/u);
-  assert.match(storm, /window\.addEventListener\("focus", sync\)/u);
 });
 
 test("Gothic theme packages the Old Camp banner with its Sleeper-temple palette", () => {
@@ -1264,42 +1200,6 @@ test("Bespin keeps the three selected Cloud City scenes", () => {
   }
 });
 
-test("Kashyyyk packages forest scenes and its physical panel materials", () => {
-  const theme = THEME_REGISTRY.themes.find((item) => item.id === "kashyyyk");
-  const styles = themeFile("kashyyyk");
-  assert.deepEqual(
-    theme.backgrounds.map(({ id, name, asset }) => [id, name, asset]),
-    [
-      ["kashyyyk", "Древо Истока", "kashyyyk-origin-tree.jpg"],
-      ["kashyyyk-village", "Ночная деревня", "kashyyyk-canopy-village.jpg"],
-      ["kashyyyk-refinery", "Заброшенный завод", "kashyyyk-refinery.jpg"],
-    ],
-  );
-  assert.deepEqual(theme.backgrounds.map(({ preload }) => preload), [true, true, true]);
-  for (const background of theme.backgrounds) {
-    assert.ok(
-      theme.resources.some((resource) => resource.pathname.endsWith(`/${background.asset}`)),
-      background.asset,
-    );
-  }
-  for (const asset of [
-    "kashyyyk-dark-wood.webp",
-    "kashyyyk-panel-frame.webp",
-    "kashyyyk-side-rail.webp",
-    "kashyyyk-panel-moss.webp",
-  ]) {
-    assert.ok(
-      theme.resources.some((resource) => resource.pathname.endsWith(`/${asset}`)),
-      asset,
-    );
-  }
-  const settingsRules = [...styles.matchAll(/[^{}]*\.settings-panel[^{}]*\{([^{}]*)\}/gu)];
-  assert.ok(settingsRules.length > 0);
-  for (const [, declarations] of settingsRules) {
-    assert.doesNotMatch(declarations, /\b(?:overflow|position)\s*:/u);
-  }
-});
-
 test("Verdant keeps its signal sweep across three environment scenes", () => {
   const theme = THEME_REGISTRY.themes.find((item) => item.id === "verdant");
   const styles = themeFile("verdant");
@@ -1379,11 +1279,9 @@ test("select popups use the active theme instead of the operating-system menu", 
 test("VS Code resolves each self-contained theme resource without CSS overrides", () => {
   const shared = fs.readFileSync(require.resolve("./shared-webview.js"), "utf8");
   const app = fs.readFileSync(require.resolve("../assets/web-app/app.js"), "utf8");
-  const reliquary = themeFile("reliquary");
   assert.match(shared, /themeResourceUrls = new Map/u);
   assert.match(shared, /vscode\.Uri\.file\(item\.file\)/u);
   assert.doesNotMatch(shared, /assetOverrides/u);
-  assert.match(reliquary, /url\("\.\/forgotten-waypoint\.webp"\)/u);
   assert.match(app, /root\.style\.setProperty\(`--\$\{background\}-image`, cssBackgroundUrl\(url\)\)/u);
 });
 

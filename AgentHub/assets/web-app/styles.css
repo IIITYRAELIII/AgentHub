@@ -6396,10 +6396,6 @@ html[data-surface="mobile"]
 
 /* ======================================================= чат задачи === */
 
-.reliquary-panel-corner {
-  display: none;
-}
-
 .chat {
   display: flex;
   flex-direction: column;
