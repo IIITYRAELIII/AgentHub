@@ -42,6 +42,7 @@ export function createCodexLifecycleComposition({
       const { signal } = recoveryLifetime;
       const release = await readExactCodexRelease(version, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
       await provisionDirectCodexPackage({ root, release, signal, repair: true });
+      signal.throwIfAborted();
       return version;
     })().finally(() => { missingInstall = null; });
     return missingInstall;
@@ -162,9 +163,7 @@ export function createCodexLifecycleComposition({
   }
 
   async function stop() {
-    if (runtimeDependencies.isStopping()) recoveryLifetime.abort();
     await runtime.stop();
-    await missingInstall?.catch(() => {});
     await executableUpdates.releaseUnboundSelection();
     await executableUpdates.waitForCustodyRelease();
   }
@@ -223,7 +222,11 @@ export function createCodexLifecycleComposition({
     executableUpdates,
     operateExecutableUpdate: (method, ...args) => executableUpdate[method](...args),
     start,
-    stop,
+    async stop(...args) {
+      if (runtimeDependencies.isStopping()) recoveryLifetime.abort();
+      await stop(...args);
+      await missingInstall?.catch(() => {});
+    },
     restartAfterCrash,
     sendRpc,
     invalidateThreadRead,
