@@ -2040,7 +2040,7 @@ export class TaskLifecycleService {
           if (releaseWorkflow) {
             if (!targetRef) throw new Error("Surviving Task has no exact dev result");
             const { results } = this.taskBoard.taskDevHistory(target.id, targetRef.projectRoot);
-            composition = await this.taskGitWorkspaces.acceptDevResultOwned({
+            composition = await this.taskGitWorkspaces.verifyCombinedDevResultOwned({
               taskId: target.id, projectRoot: targetRef.projectRoot, reference: targetRef, results, lease: ownedLease,
             }, devAcceptance => ({ taskIds: [target.id], devAcceptance }));
           }

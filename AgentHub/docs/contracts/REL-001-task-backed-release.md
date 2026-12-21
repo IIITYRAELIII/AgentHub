@@ -66,9 +66,12 @@ Legacy repositories continue using their existing ownership until migration.
 ## Dev-based releases (ADR-HUB-751)
 
 The current release source is the exact integrated dev tree. An ordinary
-Accept authenticates the Task's committed Integrate and verifies its effect in
-the current dev tree. The owner records the tested result and dev identity
-with the Await CAS. Accept leaves Git refs and worktrees unchanged.
+Accept matches the Task result to its latest successful Integrate receipt and
+verifies that the recorded integration of that result is in current dev
+history. The owner records the tested result and dev identity with the Await
+CAS. Accept leaves Git refs and worktrees unchanged. The recorded dev tree ID
+identifies that observation. Content verification belongs to release pinning
+and combined Task closure. See [ADR-HUB-767](../decisions/ADR-HUB-767-accept-integrate-receipt.md).
 
 An ordinary Defer reverses the Task's unpublished Integrate effects in reverse
 order. Each effect is the change between the actual dev parent and integrated
@@ -92,8 +95,8 @@ Task correction. Reachability of the original Task commit does not prove its
 effect is present after a Defer.
 
 The release Task pins the complete dev commit and tree. The result list includes
-Test and Await Tasks whose current Integrate effects pass the same tree proof
-as Accept. A reachable commit with a missing effect refuses the pin. The native
+Test and Await Tasks whose current Integrate effects pass the release tree
+proof. A reachable commit with a missing effect refuses the pin. The native
 linked checklist identifies
 the included Tasks. A release preparation checkout starts at the pinned
 commit. Each build owns a separate detached checkout and retained ref at

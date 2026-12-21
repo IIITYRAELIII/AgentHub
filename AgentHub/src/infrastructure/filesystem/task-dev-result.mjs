@@ -228,6 +228,19 @@ async function retainsIntegratedPaths(git, tree, effects) {
   return true;
 }
 
+export async function verifyDevIntegrationReceipt(git, { head, resultCommit, results }) {
+  const receipt = results.at(-1);
+  const ancestor = async (before, after) => before === await git(
+    ["merge-base", before, after], { acceptableExitCodes: [1] },
+  );
+  if (!receipt?.operationId || receipt.resultCommit !== resultCommit || !oid.test(resultCommit) || !oid.test(receipt.devCommit)
+      || !await ancestor(receipt.devCommit, head) || !await ancestor(resultCommit, receipt.devCommit)) {
+    throw Object.assign(new Error("The current exact Integrate receipt is missing from dev history"),
+      { code: "TASK_DEV_RESULT_MISSING" });
+  }
+  return { resultCommit, integrationOperationId: receipt.operationId };
+}
+
 export async function verifyDevResult(git, { head, tree, resultCommit, results }) {
   const receipt = results.at(-1);
   if (receipt?.resultCommit !== resultCommit || await git(["merge-base", resultCommit, head]) !== resultCommit) {
