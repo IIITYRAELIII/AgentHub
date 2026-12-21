@@ -122,7 +122,7 @@ test("Windows shortcut and VS Code start against a desktop shell in a Job", {
             try { open(); } catch (error) { errors.push(["shortcut", error.message]); }
             assert.deepEqual(errors, []);
           } else {
-            const expected = {code:"AGENT_HUB_RUNTIME_START_REFUSED", message:/Cannot create independent RuntimeHost/u};
+            const expected = {code:"AGENT_HUB_RUNTIME_START_REFUSED", message:/Independent RuntimeHost creation failed/u};
             await assert.rejects(bridge.ensureRuntimeStarted(), expected);
             await assert.rejects(bridge.ensureRuntimeStarted(), expected);
             assert.throws(open, {status:1});
@@ -143,9 +143,9 @@ test("Windows shortcut and VS Code start against a desktop shell in a Job", {
         assert.ok(Number(await waitForFile(path.join(root, "node-ready"))) > 0);
         assert.ok(Number(await waitForFile(path.join(root, "panel-ready"))) > 0);
       } else {
-        assert.equal([...log.matchAll(/Cannot create independent RuntimeHost/gu)].length, 2);
+        assert.equal([...log.matchAll(/Independent RuntimeHost creation failed/gu)].length, 2);
         assert.match(await waitForFile(path.join(root, "shortcut-dialog")),
-          /Cannot create independent RuntimeHost[\s\S]*launcher-error\.log/u);
+          /Independent RuntimeHost creation failed[\s\S]*launcher-error\.log/u);
         await assert.rejects(readFile(path.join(root, "node-ready")), { code: "ENOENT" });
         await assert.rejects(readFile(path.join(root, "panel-ready")), { code: "ENOENT" });
       }

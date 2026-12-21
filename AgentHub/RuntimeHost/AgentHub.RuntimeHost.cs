@@ -291,7 +291,7 @@ namespace AgentHub.RuntimeHost
         private sealed class IndependentProcessCreationRefusedException : Win32Exception
         {
             public IndependentProcessCreationRefusedException(int error, bool shellInJob)
-                : base(error, "Cannot create independent RuntimeHost (Windows error "
+                : base(error, "Independent RuntimeHost creation failed (Windows error "
                     + error.ToString(CultureInfo.InvariantCulture) + ")."
                     + (shellInJob ? " The desktop shell is in a Windows Job." : "")) { }
         }
