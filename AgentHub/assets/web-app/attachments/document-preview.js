@@ -285,14 +285,20 @@
     source.style.setProperty("--source-block-padding", style.paddingBlockStart);
     if (wrapped) {
       const mark = source.querySelector("mark");
-      const highlight = mark.getBoundingClientRect();
+      // The bounding box drops zero-width fragments, including leading blank rows.
+      const fragments = mark.getClientRects();
+      let firstTop = fragments[0]?.top ?? mark.getBoundingClientRect().top;
+      let lastTop = firstTop;
+      for (let index = 1; index < fragments.length; index += 1) {
+        firstTop = Math.min(firstTop, fragments[index].top);
+        lastTop = Math.max(lastTop, fragments[index].top);
+      }
       const blockTop = source.getBoundingClientRect().top + source.clientTop + padding;
-      // Inline bounds follow the font's glyph box. Round back to visual rows,
-      // including the row of an empty mark on a linked blank line.
-      offset = Math.max(0, Math.round((highlight.top - blockTop) / lineHeight));
+      // Inline fragment coordinates follow the font; round to visual rows.
+      offset = Math.max(0, Math.round((firstTop - blockTop) / lineHeight));
       // The last newline has an inline fragment on the preceding row; the
       // selected blank row after it has no glyph box of its own.
-      const rows = Math.max(1, Math.round(highlight.height / lineHeight));
+      const rows = 1 + Math.round((lastTop - firstTop) / lineHeight);
       source.style.setProperty("--source-painted-line-count", rows + Number(mark.hasAttribute("data-trailing-blank-line")));
       source.style.setProperty("--source-painted-line-offset", offset);
     } else {

@@ -637,7 +637,7 @@ test("text preview changes wrap immediately and restores the shared choice in a 
   Object.assign(initial.tasks[0], { projectRoot: root, sessionCwd: root });
   const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
     items: [{ id: "file-wrap-turn", completed: true, status: "completed", terminalRevision: 1,
-      answer: "[Лог](REVIEW.log) · [Диапазон](source.log:57-58) · [Пустая строка](source.log:58) · [Markdown](notes.md)" }],
+      answer: "[Лог](REVIEW.log) · [Диапазон](source.log:57-58) · [Пустая строка](source.log:58) · [Диапазон с пустой первой строкой](source.log:58-59) · [Markdown](notes.md)" }],
     start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "file-wrap" };
   const firstWrite = Promise.withResolvers();
   const releaseWrite = Promise.withResolvers();
@@ -759,6 +759,28 @@ test("text preview changes wrap immediately and restores the shared choice in a 
     await close();
     await open("Пустая строка");
     await checkRange(true, true);
+    await close();
+    await open("Диапазон с пустой первой строкой");
+    const leadingBlank = panel().locator("pre > mark");
+    assert.equal(await leadingBlank.textContent(), sourceLines.slice(57, 59).join("\n"));
+    const layout = await leadingBlank.evaluate(node => {
+      const source = node.parentElement;
+      const view = source.parentElement;
+      const band = getComputedStyle(source, "::before");
+      const top = source.getBoundingClientRect().top + source.clientTop + parseFloat(band.top);
+      const height = parseFloat(band.blockSize);
+      const [blankRow, textRow] = node.getClientRects();
+      const lineHeight = parseFloat(getComputedStyle(source).lineHeight);
+      return { top, height, lineHeight, blankTop: blankRow.top, textBottom: textRow.bottom,
+        anchor: view.getBoundingClientRect().top + view.clientHeight / 3 };
+    });
+    assert.equal(layout.height, 2 * layout.lineHeight, JSON.stringify(layout));
+    assert.ok(layout.top <= layout.blankTop && layout.textBottom <= layout.top + layout.height, JSON.stringify(layout));
+    assert.ok(Math.abs(layout.top - layout.anchor) < 2, JSON.stringify(layout));
+    await checkCopy(source);
+    if (process.env.AGENT_HUB_WRAP_LEADING_BLANK_SCREENSHOT) {
+      await client.page.screenshot({ path: process.env.AGENT_HUB_WRAP_LEADING_BLANK_SCREENSHOT });
+    }
     await client.context.close();
 
     client = await openChat(460);
