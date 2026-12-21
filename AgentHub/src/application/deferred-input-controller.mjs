@@ -339,7 +339,8 @@ export class DeferredInputController {
       if (item?.clientUserMessageId && (owner || item.dispatchingAt)) this.commandTrace?.recordBestEffort?.({
         commandId: item.clientUserMessageId, stage: "deferred-manual-ownership", transport: "desktop-control",
         outcome: "started", metadata: { itemId: id, subaction: action, waitReason: item?.waitReason,
-          ownership: superseded ? "read-superseded" : item?.dispatchingAt ? "dispatch-reserved"
+          ownership: superseded ? owner.savingWaitReason ? "wait-save-superseded" : "read-superseded"
+            : item?.dispatchingAt ? "dispatch-reserved"
             : owner?.worktreeRecovery ? "worktree-recovery" : "queue-transition" },
       });
     } catch { /* Diagnostics cannot change queue ownership. */ }
@@ -613,9 +614,8 @@ export class DeferredInputController {
           return;
         }
         if (priorWaitReason !== item.waitReason) {
-          this.onStateChange(item, "queued");
-          await this.persist();
-          if (intentionallyPaused(item)) return;
+          await this.persistWaitReason(item, owner, trace);
+          if (this.processing.get(id) !== owner || intentionallyPaused(item)) return;
         }
         if (item.waitReason === "provider-thread-active") {
           await this.pauseForDeferredActivity(item);
@@ -749,6 +749,22 @@ export class DeferredInputController {
 
   admissionTrace(item) {
     return (stage, operation, metadata) => this.traceAdmissionStep(item, stage, operation, metadata);
+  }
+
+  async persistWaitReason(item, owner, trace) {
+    this.onStateChange(item, "queued");
+    // The runtime writer orders snapshots. A wait-only update cannot reserve
+    // dispatch; the next owner may act while that snapshot is saving.
+    owner.editable = !owner.worktreeRecovery && !item.dispatchingAt;
+    owner.savingWaitReason = true;
+    try {
+      await trace("deferred-wait-reason-persist", () => this.persist());
+    } catch (error) {
+      if (this.processing.get(item.id) === owner) throw error;
+    } finally {
+      owner.editable = false;
+      owner.savingWaitReason = false;
+    }
   }
 
   canReserveFifoDispatch(item, streamMessagesOnly = false) {

@@ -1327,6 +1327,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
     const entry = pathToFileURL(path.join(app, "agent-hub-server.mjs")).href;
     const historyStore = pathToFileURL(path.join(app, "src/infrastructure/persistence/task-sync-store.mjs")).href;
     const runCoordinator = pathToFileURL(path.join(app, "src/application/run-coordinator.mjs")).href;
+    const deferredController = pathToFileURL(path.join(app, "src/application/deferred-input-controller.mjs")).href;
     const mutationQueue = pathToFileURL(path.join(app, "src/infrastructure/persistence/async-sqlite-mutation-queue.mjs")).href;
     const journalService = pathToFileURL(path.join(app, "src/application/run-journal-service.mjs")).href;
     const modelsURL = `http://127.0.0.1:${upstream.address().port}`;
@@ -1486,6 +1487,20 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
             while (!await stat(${JSON.stringify(manualEligibilityRelease)}).catch(() => null)) await delay(20);
           }
           return result;
+        });
+      }
+      if (${cancelManualSteer}) {
+        const { DeferredInputController } = await import(${JSON.stringify(deferredController)});
+        const traceStep = DeferredInputController.prototype.traceAdmissionStep;
+        mock.method(DeferredInputController.prototype, "traceAdmissionStep", function (item, stage, operation, metadata) {
+          if (stage !== "deferred-wait-reason-persist" || item.clientUserMessageId !== ${JSON.stringify(manualClient)}) {
+            return traceStep.call(this, item, stage, operation, metadata);
+          }
+          return traceStep.call(this, item, stage, async () => {
+            await writeFile(${JSON.stringify(manualEligibilityStarted)}, String(Date.now()));
+            while (!await stat(${JSON.stringify(manualEligibilityRelease)}).catch(() => null)) await delay(20);
+            return operation();
+          }, metadata);
         });
       }
       const { LocalTaskSyncStore } = await import(${JSON.stringify(historyStore)});
@@ -1720,8 +1735,9 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       const row = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
       const action = row.getByRole("button", { name: "В текущий ход" });
       await action.waitFor();
-      const eligibilityHeldAt = cancelManualSteer ? null : Number(await waitFor(
-        () => readFile(manualEligibilityStarted, "utf8").catch(() => ""), "background eligibility still reading"));
+      const eligibilityHeldAt = Number(await waitFor(
+        () => readFile(manualEligibilityStarted, "utf8").catch(() => ""),
+        cancelManualSteer ? "saving the background wait reason" : "background eligibility still reading"));
       await page.evaluate(id => {
         const applyQueue = window.AgentHub.setQueue;
         window.AgentHub.setQueue = function (taskId, entries) {
@@ -1804,7 +1820,8 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
         assert.equal(declined.clientUserMessageId, manualClient);
         assert.deepEqual(errors, []);
         t.diagnostic(JSON.stringify({ clientId: manualClient, threadId, runId: active.id, turnId: active.turnId,
-          nativeId: native.id, originalStatus: "aborted", inboxRemoved: true, nextTurnAnswered: true }));
+          nativeId: native.id, waitSaveHeldAt: eligibilityHeldAt, clickedAt, ackAt, inboxPaintAt,
+          waitSaveReleaseAt: eligibilityReleaseAt, originalStatus: "aborted", inboxRemoved: true, nextTurnAnswered: true }));
         return;
       }
       const independentAt = Date.now();
