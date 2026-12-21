@@ -817,6 +817,52 @@ test("closing the store discards a queued recovery response and prevents replay"
   assert.deepEqual(replayed, []);
 });
 
+test("reopening during replay recovers the remaining history in the new page batch", async t => {
+  const first = legacyTurn("reload-first", "02");
+  const second = legacyTurn("reload-second", "01");
+  const { store, options } = await fixture(t, [], [first, second].map(turn => ({ turnId: turn.id, users: [] })));
+  const journal = new JournalDatabase(options.databaseFile);
+  try {
+    await journal.upsertRecords([first, second].map(turn => ({
+      ...task, turnId: turn.id, taskThreadId: task.threadId, status: "completed",
+      startedAt: turn.startedAt, completedAt: turn.startedAt, prompt: turn.prompt, body: turn.answer,
+    })));
+  } finally {
+    await journal.close();
+  }
+  const firstEntered = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const replayed = [];
+  const projection = createDesktopHistoryProjection({
+    taskSyncStore: store,
+    turnEndDelivery: { async restoreMissingHistoryTurn({ turnId }) {
+      replayed.push(turnId);
+      if (turnId === first.id) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+      }
+      const history = turnId === first.id ? [first] : [second, first];
+      await store.recordHistory(task, history);
+    } },
+  });
+  try {
+    assert.equal((await projection.readHistoryPage([task])).recoveryDeferred, true);
+    await firstEntered.promise;
+    await store.close();
+    await store.load();
+    assert.equal((await projection.readHistoryPage([task])).recoveryDeferred, true);
+    const pending = projection.waitForHistoryRecovery([task]);
+    releaseFirst.resolve();
+    assert.equal(await pending, false);
+    const readback = await projection.readHistoryPage([task], { recoveryReadback: true });
+    assert.deepEqual(replayed, [first.id, second.id]);
+    assert.deepEqual(readback.items.map(({ turn }) => turn.id), [second.id, first.id]);
+  } finally {
+    releaseFirst.resolve();
+    await projection.waitForHistoryRecovery([task]);
+  }
+});
+
 test("cold read returns before exact terminal identity recovery enters the writer", async (t) => {
   const turn = legacyTurn("unrepaired");
   const users = [{ itemId: "exact-user", role: "user", text: "Canonical question", clientUserMessageId: "exact-user" }];

@@ -409,20 +409,27 @@ export function createDesktopHistoryProjection({
   taskSyncStore, turnEndDelivery, readStateStore, readArchivedInputAttachments, warn = () => {},
 }) {
   const recovering = new Map();
-  const recoveringPages = new Map();
-  const checkingPages = new Map();
+  let pageRecovery;
+  const currentPageRecovery = () => {
+    const signal = taskSyncStore.historyRecoverySignal;
+    if (!pageRecovery || pageRecovery.signal !== signal) {
+      pageRecovery = { signal, checkingPages: new Map(), recoveringPages: new Map() };
+    }
+    return pageRecovery;
+  };
   const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
-  const recover = (identity, timing) => {
+  const recover = (identity, { timing, signal = taskSyncStore.historyRecoverySignal } = {}) => {
     const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId]);
-    if (recovering.has(key)) return recovering.get(key);
-    const recoverySignal = taskSyncStore.historyRecoverySignal;
-    const operation = Promise.resolve().then(() => {
-      if (!recoverySignal?.aborted) return turnEndDelivery.restoreMissingHistoryTurn(identity, { timing });
-    })
-      .catch(error => { warn("Cannot recover missing terminal history", error?.code ?? error?.name); })
-      .finally(() => recovering.delete(key));
-    recovering.set(key, operation);
-    return operation;
+    return Promise.resolve().then(() => {
+      if (signal?.aborted) return;
+      // Share a replay already handed to the writer, including across reloads.
+      if (recovering.has(key)) return recovering.get(key);
+      const operation = (async () => turnEndDelivery.restoreMissingHistoryTurn(identity, { timing }))()
+        .catch(error => { warn("Cannot recover missing terminal history", error?.code ?? error?.name); })
+        .finally(() => recovering.delete(key));
+      recovering.set(key, operation);
+      return operation;
+    });
   };
   return {
     async readCommittedCitation(identity) {
@@ -471,12 +478,13 @@ export function createDesktopHistoryProjection({
     },
     async waitForHistoryRecovery(references) {
       const key = pageKey(references);
+      const { signal, recoveringPages } = currentPageRecovery();
       const operation = recoveringPages.get(key);
-      if (!operation) return false;
+      if (!operation || signal?.aborted) return false;
       let timeout;
       try {
         await Promise.race([operation, new Promise(resolve => { timeout = setTimeout(resolve, 20_000); })]);
-        return recoveringPages.has(key);
+        return !signal?.aborted && recoveringPages.has(key);
       } finally {
         clearTimeout(timeout);
       }
@@ -487,11 +495,11 @@ export function createDesktopHistoryProjection({
         return taskSyncStore.readHistoryPage(references, options);
       }
       const key = pageKey(references);
-      const recoverySignal = taskSyncStore.historyRecoverySignal;
+      const { signal, checkingPages, recoveringPages } = currentPageRecovery();
       const page = await taskSyncStore.readHistoryPage(references, {
         ...options, deferRecovery: true, reportRecovery: true,
       });
-      recoverySignal?.throwIfAborted();
+      signal?.throwIfAborted();
       if (recoveringPages.has(key)) return { ...page, recoveryDeferred: true };
       if (recoveryReadback) {
         // The waiter observed completion. Do not retry failed or ineligible
@@ -513,16 +521,17 @@ export function createDesktopHistoryProjection({
       } finally {
         if (checkingPages.get(key) === checking) checkingPages.delete(key);
       }
-      recoverySignal?.throwIfAborted();
+      signal?.throwIfAborted();
       if (recoveringPages.has(key)) return { ...page, recoveryDeferred: true };
       if (!candidates.length && !page.recoveryDeferred) return page;
       const operation = Promise.resolve().then(async () => {
         for (const identity of candidates) {
-          if (recoverySignal?.aborted) return;
-          if (timing) await timing.measure("history-missing-turn-replay", () => recover(identity, timing));
-          else await recover(identity);
+          if (signal?.aborted) return;
+          const replay = () => recover(identity, { timing, signal });
+          if (timing) await timing.measure("history-missing-turn-replay", replay);
+          else await replay();
         }
-        if (!recoverySignal?.aborted) await taskSyncStore.readHistoryPage(references, options);
+        if (!signal?.aborted) await taskSyncStore.readHistoryPage(references, options);
       }).catch(error => warn("Cannot recover history page identities", error?.code ?? error?.name))
         .finally(() => recoveringPages.delete(key));
       recoveringPages.set(key, operation);
