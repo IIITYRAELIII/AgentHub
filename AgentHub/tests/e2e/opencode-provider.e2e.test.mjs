@@ -1719,13 +1719,22 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
       assert.equal((await readFile(manualSteerProof, "utf8")).trim().split("\n").length, 1);
       assert.equal(requests, 3, "one held shell step, one independent turn, and one continued step");
       const finishAt = Number(await readFile(shellFinished, "utf8"));
+      const database = new DatabaseSync(path.join(dataDir, "opencode", heldShellProfile, "data/opencode/opencode.db"),
+        { readOnly: true });
+      let nativeAt;
+      try {
+        const stored = database.prepare(`SELECT time_created, json_extract(data, '$.metadata.agentHubTurnId') AS turn
+          FROM session_message WHERE session_id=? AND id=? AND type='user'`).get(threadId, native.id);
+        assert.equal(stored.turn, active.turnId);
+        nativeAt = stored.time_created;
+      } finally { database.close(); }
       assert.ok(ackAt < releaseAt && native.receiptAt < releaseAt && independentPaintAt < releaseAt);
-      assert.ok(finishAt >= releaseAt && manualModelAt >= finishAt && historyAt >= manualModelAt);
+      assert.ok(finishAt >= releaseAt && nativeAt >= finishAt && manualModelAt >= nativeAt && historyAt >= manualModelAt);
       assert.deepEqual(errors, []);
       t.diagnostic(JSON.stringify({ wireTraceId: wire.postDataJSON().params.clientTraceId,
         clientId: manualClient, turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt,
         inboxAt: native.receiptAt, inboxPaintAt, independentAt, independentPaintAt, releaseAt, finishAt,
-        nextModelAt: manualModelAt, historyAt, paintAt }));
+        nativeAt, nextModelAt: manualModelAt, historyAt, paintAt }));
     }
     const ref = { provider, streamId, threadId };
     if (closeWorktree) {
@@ -2668,6 +2677,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, 
 
 const manualSteerTest = "OpenCode manual steer returns before a held native shell applies it";
 const heldShellExecutable = process.env.AGENT_HUB_TEST_OPENCODE_263_EXECUTABLE;
+const heldShellProfile = "v2-update-heldShell";
 test(manualSteerTest, {
   skip: !heldShellExecutable || process.platform !== "win32", timeout: 120_000,
 }, t => openCodeBrowserFixture(heldShellExecutable, true, t));
@@ -2675,17 +2685,16 @@ test(manualSteerTest, {
 async function installHeldShellOpenCode(root, executable) {
   const relative = "toolchains/opencode/2.6.3/opencode.exe";
   const binary = path.join(root, relative);
-  const profile = "v2-update-held-shell";
   const profileDirectory = path.join(root, "data", "opencode");
   const { copyFile } = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
   await mkdir(path.dirname(binary), { recursive: true });
-  await mkdir(path.join(profileDirectory, profile), { recursive: true });
+  await mkdir(path.join(profileDirectory, heldShellProfile), { recursive: true });
   await copyFile(executable, binary);
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(binary)) hash.update(chunk);
   await writeFile(path.join(profileDirectory, "managed-release.json"), JSON.stringify({
-    profile, version: "2.6.3", executableSha256: hash.digest("hex"),
+    profile: heldShellProfile, version: "2.6.3", executableSha256: hash.digest("hex"),
   }));
   return relative;
 }
