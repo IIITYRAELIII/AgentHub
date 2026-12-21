@@ -103,6 +103,7 @@ export function codexTurnSnapshot(turn, threadStatus = null) {
     active: turn?.status === "inProgress",
     status: turn?.status === "completed" ? "completed" : String(turn?.status ?? "stopped"),
     ...(exchange?.terminalFailureCode ? { terminalFailureCode: exchange.terminalFailureCode } : {}),
+    ...(exchange?.terminalFailureDetail ? { terminalFailureDetail: exchange.terminalFailureDetail } : {}),
     waitingOnApproval,
     stage: turn?.status === "inProgress"
       ? waitingOnApproval
@@ -329,11 +330,12 @@ export class CodexTaskSnapshotService {
       };
     }
     return { ...snapshot, completed: true, active: false, status: rolloutState.terminalStatus,
-      ...(rolloutState.terminalFailureCode ? { terminalFailureCode: rolloutState.terminalFailureCode } : {}) };
+      ...(rolloutState.terminalFailureCode ? { terminalFailureCode: rolloutState.terminalFailureCode } : {}),
+      ...(rolloutState.terminalFailureDetail ? { terminalFailureDetail: rolloutState.terminalFailureDetail } : {}) };
   }
 
   async completedAnswer(run, completedTurnId, eventTurn = null, {
-    measure = (_stage, operation) => operation(), onEmptyFinal, onFailureCode,
+    measure = (_stage, operation) => operation(), onEmptyFinal, onFailure,
   } = {}) {
     const turnId = String(completedTurnId ?? "").trim();
     if (!turnId) return "";
@@ -349,8 +351,8 @@ export class CodexTaskSnapshotService {
           && normalizeProviderRunTerminalStatus(eventStatus) === "aborted"
           ? await this.#d.readStoppedTurnRollout(run, turnId, rolloutPath)
           : await measure("codex-terminal-answer-rollout", () => this.#d.readRolloutActivity(rolloutPath));
-        const failureCode = activity?.terminalFailureCodesByTurnId?.[turnId];
-        if (eventStatus === "failed" && failureCode) onFailureCode?.(failureCode);
+        const failure = activity?.terminalFailuresByTurnId?.[turnId];
+        if (eventStatus === "failed" && failure) onFailure?.(failure);
         return String(
           activity?.finalMessages?.[turnId]
           || (includeLatest ? activity?.latestMessages?.[turnId] : "")
@@ -513,6 +515,7 @@ export class CodexTaskSnapshotService {
       ...(overrides.activityUnknown ? { activityUnknown: true } : {}),
       status: overrides.status,
       ...(overrides.status === "failed" && state.terminalFailureCode ? { terminalFailureCode: state.terminalFailureCode } : {}),
+      ...(overrides.status === "failed" && state.terminalFailureDetail ? { terminalFailureDetail: state.terminalFailureDetail } : {}),
       waitingOnApproval: false,
       stage: overrides.stage,
       turnId: state.turnId,

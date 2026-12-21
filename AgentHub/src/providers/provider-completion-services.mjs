@@ -1,5 +1,5 @@
 import { unlink } from "node:fs/promises";
-import { codexTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
+import { codexTerminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
 import { claudeFailureMessage, formatClaudeUsage } from "./claude/claude.mjs";
@@ -53,7 +53,7 @@ export class CodexCompletionService {
       answer,
       turnId: completedTurnId,
       status: snapshot?.status ?? "completed",
-      terminalFailureCode: codexTerminalFailureCode(snapshot),
+      ...codexTerminalFailureFields(snapshot),
       tracker: resolvedTracker,
       deliver,
       silent: run.displayRequested !== true,
@@ -69,7 +69,7 @@ export class CodexCompletionService {
     const answer = String(snapshot?.finalAnswer ?? "").trim()
       || String(snapshot?.answer ?? "").trim()
       || run.responseText.trim()
-      || "Ход завершён без текстового ответа.";
+      || (snapshot?.status === "failed" ? "" : "Ход завершён без текстового ответа.");
     this.#rememberTerminalAnswer(run, completedTurnId, answer, snapshot);
     const tracker = this.#d.consumeTracker(completedTurnId);
     const forceSpeechButton = await this.#releaseTurnResources(completedTurnId);
@@ -78,7 +78,7 @@ export class CodexCompletionService {
       answer,
       turnId: completedTurnId,
       status: snapshot?.status ?? "completed",
-      terminalFailureCode: codexTerminalFailureCode(snapshot),
+      ...codexTerminalFailureFields(snapshot),
       tracker,
       forceSpeechButton,
       description: "восстановленный финальный ответ Codex",
@@ -95,7 +95,7 @@ export class CodexCompletionService {
     rememberProviderRunTerminalStatus(run, eventTurn?.status ?? "completed");
     run.status = "finishing";
     const status = eventTurn?.status ?? "completed";
-    let terminalFailureCode = codexTerminalFailureCode(eventTurn, status);
+    let failure = codexTerminalFailureFields(eventTurn, status);
     let emptyFinal;
     const measure = (stage, operation) => measureCodexTerminalPhase(
       this.#d.commandTrace, run, completedTurnId, stage, operation,
@@ -104,10 +104,10 @@ export class CodexCompletionService {
       run, completedTurnId, eventTurn, {
         measure,
         onEmptyFinal: (proof) => { emptyFinal = proof; },
-        onFailureCode: (code) => { terminalFailureCode ??= code; },
+        onFailure: (reason) => { failure = { ...reason, ...failure }; },
       },
     )) || (status === "failed"
-      ? run.responseText?.trim() || "Ход завершился с ошибкой."
+      ? run.responseText?.trim() || ""
       : `Поток завершён: ${status}`);
     this.#rememberTerminalAnswer(run, completedTurnId, answer, eventTurn);
     const tracker = this.#d.consumeTracker(completedTurnId);
@@ -128,7 +128,7 @@ export class CodexCompletionService {
       answer,
       turnId: completedTurnId,
       status,
-      terminalFailureCode,
+      ...failure,
       tracker,
       forceSpeechButton,
       description: "финальный ответ Codex",
@@ -199,9 +199,8 @@ export class ClaudeCompletionService {
     try {
       if (spawnError) throw spawnError;
       if (!result) {
-        throw new Error(run.claudeFailureText || errorText || (exitCode === null
-          ? "Claude Code завершился, не вернув результат"
-          : `Claude Code завершился с кодом ${exitCode}`));
+        throw new Error(claudeFailureMessage(null, { streamFailureText: run.claudeFailureText, errorText, exitCode })
+          || "Claude Code завершился, не вернув результат");
       }
       if (result.session_id) {
         const previousThreadId = run.threadId;
@@ -220,25 +219,28 @@ export class ClaudeCompletionService {
       const answer = failed
         ? claudeFailureMessage(result, { streamFailureText: run.claudeFailureText, errorText, exitCode })
         : String(result.result ?? "").trim() || "Поток завершён.";
-      if (failed) this.#d.logError?.(`Claude turn ${run.turnId ?? "unknown"} failed: ${answer}`);
-      await this.#d.finishProgress(run, failed ? `Claude остановлен: ${answer}` : "Поток завершён.");
-      const response = failed ? `Ошибка Claude Code: ${answer}` : answer;
+      const response = failed && answer ? `Ошибка Claude Code: ${answer}` : answer;
+      if (failed) this.#d.logError?.(`Claude turn ${run.turnId ?? "unknown"} failed${answer ? `: ${answer}` : ""}`);
+      await this.#d.finishProgress(run, failed ? response || "Ошибка Claude Code" : "Поток завершён.");
       await this.#persistAndDeliver(run, {
         response,
         status: failed ? "failed" : "completed",
         result,
-        message: `${response}\n\n${formatClaudeUsage(result)}`,
+        message: `${response || "Ошибка Claude Code"}\n\n${formatClaudeUsage(result)}`,
         speechText: answer,
         forceSpeechButton,
         description: "финальный ответ Claude",
       });
     } catch (error) {
       rememberProviderRunTerminalStatus(run, "failed");
-      await this.#d.finishProgress(run, `Claude остановлен: ${error.message}`);
-      const answer = `Ошибка Claude Code: ${error.message}`;
+      const detail = claudeFailureMessage(null, { errorText: error.message, exitCode });
+      const answer = detail ? `Ошибка Claude Code: ${detail}` : "";
+      const message = answer || "Ошибка Claude Code";
+      await this.#d.finishProgress(run, message);
       await this.#persistAndDeliver(run, {
         response: answer,
         status: "failed",
+        message,
         description: "ошибка Claude",
       });
     }

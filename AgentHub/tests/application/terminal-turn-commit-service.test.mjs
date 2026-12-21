@@ -14,9 +14,49 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { ProviderRunTerminalStore } from "../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
 import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { readCodexTurnUsage } from "../../src/providers/codex/codex-turn-usage.mjs";
+import { openCodeTerminalFailureFields } from "../../src/providers/opencode/opencode-v2-session.mjs";
 import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { PersistentDeliveryOutbox } from "../../src/infrastructure/persistence/delivery-outbox.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
+
+test("provider diagnostics lose credentials and identifiers before SQLite commit and reopen", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-failure-diagnostics-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir }) });
+  const reopened = new ProviderTurnTerminalStore({ dataDir, readOnly: true });
+  const basic = Buffer.from("fixture-user:fixture-password").toString("base64");
+  const opaque = "demo-opaque-service-value-not-a-real-key";
+  const vendor = "AIza" + "Ab7Km9Yt0pQ2rV5WxC8DEfgH1jL6NsU3z";
+  const projectId = "3407b5bf-ec15-4f4c-9a7e-ccb13bdc9013";
+  const organizationId = "9DF79958-612E-4E31-B22F-4A2B00EDC6A9";
+  const privateValues = [basic, opaque, vendor, projectId, organizationId];
+  for (const [turnId, message, publicDetail, code = "invalid_credentials"] of [
+    ["basic", `Access denied. Author\u001b[31mization: Basic ${basic}`, "invalid_credentials"],
+    ["opaque", `Invalid API key "${opaque}" was supplied.`, "invalid_credentials"],
+    ["vendor", `Provider refused ${vendor}`, "invalid_credentials: Provider refused [данные скрыты]"],
+    ["dump", JSON.stringify([{ echoed: opaque }]), "invalid_credentials"],
+    ["project", `Project "${projectId}" was not found.`, 'resource_not_found: Project "[данные скрыты]" was not found.',
+      "resource_not_found"],
+    ["organization", `Organization ${organizationId} has been disabled.`,
+      "resource_not_found: Organization [данные скрыты] has been disabled.", "resource_not_found"],
+  ]) {
+    const identity = { provider: "opencode", threadId: "ses_fixture", turnId };
+    const fields = openCodeTerminalFailureFields({
+      response: { body: JSON.stringify({ error: { code, message } }) },
+    }, "failed");
+    assert.equal(fields.terminalFailureDetail, publicDetail);
+    const { terminal: committed, outbox } = await terminal.commit({ ...identity, ...fields,
+      status: "failed", completedAt: "2026-12-19T19:51:18.210Z", finalAnswer: "" });
+    const durable = await reopened.get(identity);
+    for (const value of [fields, committed, outbox, durable]) {
+      const text = JSON.stringify(value);
+      for (const privateValue of privateValues) assert.ok(!text.includes(privateValue), turnId);
+    }
+    assert.equal(durable.payload.completion.terminalFailureDetail, publicDetail);
+    assert.equal(durable.lastMessage.terminalFailureDetail, publicDetail);
+    assert.equal(durable.lastMessage.text, "");
+  }
+});
 
 test("terminal history and delivery read the acknowledged revision without reloading the terminal or writing the command again", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-revision-"));
@@ -889,13 +929,14 @@ test("a typed Codex task_complete reaches the canonical terminal, ready snapshot
   const thread = { provider: "codex", threadId: "synthetic-thread", projectRoot: dataDir };
   const startedAt = "2026-12-19T19:50:40.000Z";
   const completedAt = "2026-12-19T19:51:18.210Z";
-  const message = "synthetic-private-provider-detail";
+  const secret = "sk-fixture-private-provider-detail";
+  const message = `Unsupported model: ${secret}`;
   const rolloutPath = path.join(dataDir, "rollout.jsonl");
   const event = (timestamp, type, fields) => ({ timestamp, type: "event_msg", payload: { type, ...fields } });
   for (const [turnId, rawError, code] of [
     ["typed", { codex_error_info: "cyber_policy", message }, "cyber_policy"],
-    ["untyped", { codex_error_info: message, message }, undefined],
-    ["empty-failed", { message }, undefined],
+    ["untyped", { codex_error_info: "other", message }, undefined],
+    ["empty-failed", {}, undefined],
     ["success", undefined, undefined],
   ]) {
     const identity = { ...thread, turnId };
@@ -905,21 +946,26 @@ test("a typed Codex task_complete reaches the canonical terminal, ready snapshot
     ];
     await writeFile(rolloutPath, events.map(value => JSON.stringify(value)).join("\n") + "\n");
     const activity = await readCodexRolloutActivity(rolloutPath, { fresh: true });
-    assert.equal(activity.terminalFailureCodesByTurnId?.[turnId], code);
+    const detail = turnId === "untyped" ? "Unsupported model: [данные скрыты]" : undefined;
+    assert.equal(activity.terminalFailuresByTurnId?.[turnId]?.terminalFailureCode, code);
+    assert.equal(activity.terminalFailuresByTurnId?.[turnId]?.terminalFailureDetail, detail);
     const completion = await readCodexTurnUsage(rolloutPath, turnId);
     assert.equal(completion.status, rawError ? "failed" : "completed");
     const answer = turnId === "empty-failed" ? "" : "Полученный текст";
     const run = { ...identity, promptPreview: "Пользовательский запрос", responseText: answer,
       responseItemId: "commentary", startedAt };
     const committed = await terminal.commit({ ...identity, status: completion.status,
-      terminalFailureCode: completion.terminalFailureCode, finalAnswer: answer, startedAt, completedAt }, { run });
+      terminalFailureCode: completion.terminalFailureCode, terminalFailureDetail: completion.terminalFailureDetail,
+      finalAnswer: answer, startedAt, completedAt }, { run });
     assert.equal(committed.terminal.payload.completion.terminalFailureCode, code);
-    assert.equal(JSON.stringify(committed.terminal).includes(message), false);
-    if (code) {
+    assert.equal(committed.terminal.payload.completion.terminalFailureDetail, detail);
+    assert.equal(JSON.stringify(committed.terminal).includes(secret), false);
+    if (code || detail) {
       const sparse = await terminal.commit({ ...identity, status: completion.status,
         finalAnswer: answer, startedAt, completedAt }, { run });
       assert.equal(sparse.created, false);
       assert.equal(sparse.terminal.payload.completion.terminalFailureCode, code);
+      assert.equal(sparse.terminal.payload.completion.terminalFailureDetail, detail);
     }
     assert.equal((await delivery.deliverOutbox(committed.outbox, { projectionOnly: true })).projection, true);
   }
@@ -935,7 +981,8 @@ test("a typed Codex task_complete reaches the canonical terminal, ready snapshot
       const turn = reopened.historyTurn({ ...thread, turnId });
       assert.equal(turn.status, status);
       assert.equal(turn.terminalFailureCode, code);
-      assert.equal(turn.answer, turnId === "empty-failed" ? "Ход завершился с ошибкой." : "Полученный текст");
+      assert.equal(turn.terminalFailureDetail, turnId === "untyped" ? "Unsupported model: [данные скрыты]" : undefined);
+      assert.equal(turn.answer, turnId === "empty-failed" ? "" : "Полученный текст");
     }
     await read.initialize();
     const ready = read.readyAnswers(thread.provider, thread.threadId);

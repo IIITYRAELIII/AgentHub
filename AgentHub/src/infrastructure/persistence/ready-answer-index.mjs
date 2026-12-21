@@ -270,10 +270,12 @@ export function readyAnswerIsInterstream(key, payload, lookupOrigin) {
 export function readyAnswerFields(database, key, lastMessage, payload, lookupOrigin) {
   const history = payload.history ?? {};
   const completion = payload.completion ?? {};
-  const time = lastMessage?.updatedAt || (lastMessage?.text && completion.completedAt == null && key.terminalRevision > 1
+  const hasAnswer = Boolean(lastMessage?.text)
+    || (lastMessage?.text === "" && completion.status === "failed");
+  const time = lastMessage?.updatedAt || (hasAnswer && completion.completedAt == null && key.terminalRevision > 1
     ? selectPrecedingProjectionCompletedAt(database, key, key.terminalRevision, completion.startedAt) : null);
   const completed = Date.parse(time);
-  if (!lastMessage?.text || !Number.isFinite(completed)
+  if (!hasAnswer || !Number.isFinite(completed)
     || (history.operationKind ?? completion.operationKind ?? "user-turn") !== "user-turn"
     || completion.aggregateOnly || completion.serviceUsageKind) {
     return null;

@@ -25,7 +25,7 @@ import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mj
 import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
-import { normalizeTerminalFailureCode, retainedTerminalFailureCode, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
+import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureFields, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
 import {
   interstreamOriginAuthor,
@@ -243,7 +243,6 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         || cleanText(item?.promptAuthor, 1_000);
       const sourceMessages = Array.isArray(item?.messages) ? item.messages : [];
       const messagesTruncated = sourceMessages.length > 100;
-      const terminalFailureCode = normalizeTerminalFailureCode(item?.terminalFailureCode, item?.status);
       return {
         id: cleanText(item?.id, 100),
         ...(item?.operationKind ? { operationKind: cleanText(item.operationKind, 40) } : {}),
@@ -254,7 +253,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         status: cleanText(item?.status, 40),
         active: item?.active === true,
         completed: item?.completed === true,
-        ...(terminalFailureCode ? { terminalFailureCode } : {}),
+        ...terminalFailureFields(item),
         ...(item?.userMessageAuthority === "terminal-ledger"
           ? { userMessageAuthority: "terminal-ledger" }
           : {}),
@@ -607,11 +606,7 @@ function preserveDurableChronology(existingHistory, incomingHistory) {
         return itemId && role ? [[`${role}\0${itemId}`, message]] : [];
       }));
     const next = { ...turn };
-    const failureCode = normalizeTerminalFailureCode(
-      turn.terminalFailureCode ?? retainedTerminalFailureCode(existingTurn, terminalFailureRevision(turn)), turn.status,
-    );
-    if (failureCode) next.terminalFailureCode = failureCode;
-    else delete next.terminalFailureCode;
+    applyTerminalFailureFields(next, turn, turn.status, retainedTerminalFailure(existingTurn, terminalFailureRevision(turn)));
     if (!turn?.startedAt && existingTurn?.startedAt) next.startedAt = existingTurn.startedAt;
     if (existingTurn.completedAtRevision > (turn.completedAtRevision ?? 0)) {
       next.completedAt = existingTurn.completedAt;
@@ -1064,6 +1059,7 @@ function configure(database) {
       active INTEGER NOT NULL CHECK (active IN (0, 1)),
       completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
       terminal_failure_code TEXT NOT NULL DEFAULT '',
+      terminal_failure_detail TEXT NOT NULL DEFAULT '',
       started_at TEXT,
       completed_at TEXT,
       prompt_author TEXT NOT NULL DEFAULT '',
@@ -1185,6 +1181,9 @@ function configure(database) {
   ).all().map((column) => String(column.name)));
   if (!turnColumns.has("terminal_failure_code")) {
     database.exec("ALTER TABLE task_read_model_turns ADD COLUMN terminal_failure_code TEXT NOT NULL DEFAULT ''");
+  }
+  if (!turnColumns.has("terminal_failure_detail")) {
+    database.exec("ALTER TABLE task_read_model_turns ADD COLUMN terminal_failure_detail TEXT NOT NULL DEFAULT ''");
   }
   if (!turnColumns.has("prompt_annotations_json")) {
     database.exec("ALTER TABLE task_read_model_turns ADD COLUMN prompt_annotations_json TEXT NOT NULL DEFAULT '[]'");
@@ -1873,6 +1872,7 @@ export class LocalTaskSyncStore {
         active: Number(row.active) === 1,
         completed: Number(row.completed) === 1,
         ...(row.terminal_failure_code ? { terminalFailureCode: row.terminal_failure_code } : {}),
+        ...(row.terminal_failure_detail ? { terminalFailureDetail: row.terminal_failure_detail } : {}),
         ...(row.completed_at_revision > 0 ? { completedAtRevision: Number(row.completed_at_revision) } : {}),
         ...(row.user_message_authority === "terminal-ledger"
           ? { userMessageAuthority: "terminal-ledger" }
@@ -2381,11 +2381,11 @@ export class LocalTaskSyncStore {
     const insertTurn = this.#database.prepare(`
       INSERT INTO task_read_model_turns (
         provider, thread_id, position, id, prompt, answer, status, active,
-        completed, terminal_failure_code, started_at, completed_at, prompt_author, prompt_origin_json,
+        completed, terminal_failure_code, terminal_failure_detail, started_at, completed_at, prompt_author, prompt_origin_json,
         prompt_annotations_json, prompt_request,
         attachments_json, activities_json, activity_groups_json, user_message_authority,
         user_message_snapshot_authority, user_message_recovery_version, completed_at_revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertMessage = this.#database.prepare(`
       INSERT INTO task_read_model_messages (
@@ -2410,6 +2410,7 @@ export class LocalTaskSyncStore {
         turn.active ? 1 : 0,
         turn.completed ? 1 : 0,
         turn.terminalFailureCode ?? "",
+        turn.terminalFailureDetail ?? "",
         turn.startedAt ?? null,
         turn.completedAt ?? null,
         turn.promptAuthor ?? "",

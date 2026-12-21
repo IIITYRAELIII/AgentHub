@@ -1863,7 +1863,8 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       operationKind: "user-turn",
       projectionAuthority: "terminal",
       projectionState: replacement.status ?? "completed",
-      ...(replacement.status === "failed" ? { terminalFailureCode: replacement.terminalFailureCode } : {}),
+      ...(replacement.status === "failed" ? { terminalFailureCode: replacement.terminalFailureCode,
+        terminalFailureDetail: replacement.terminalFailureDetail } : {}),
       terminalRevision: replacement.revision || 1,
       ...(selected?.latestFinal?.migrationGuard
         ? { terminalRevisionMigrationGuard: String(selected.latestFinal.migrationGuard) }

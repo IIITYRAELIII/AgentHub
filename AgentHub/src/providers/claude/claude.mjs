@@ -1,5 +1,6 @@
 import path from "node:path";
 import { CLAUDE_PERMISSION_MODES } from "../../domain/agent-runtime-settings.mjs";
+import { normalizeTerminalFailureDetail } from "../../domain/provider-terminal-failure.mjs";
 import { creditsFromUsd, formatCredits } from "../../domain/token-usage.mjs";
 
 export { CLAUDE_PERMISSION_MODES } from "../../domain/agent-runtime-settings.mjs";
@@ -119,17 +120,17 @@ export function claudeFailureMessage(result, {
     errorText,
   ];
   for (const candidate of candidates) {
-    const text = String(candidate ?? "").trim();
+    const text = normalizeTerminalFailureDetail(candidate, "failed");
     if (text) return text;
   }
   const subtype = String(result?.subtype ?? "").trim();
-  if (subtype && subtype !== "success") {
+  if (/^error_[a-z_]+$/u.test(subtype)) {
     return `Claude Code завершился с ошибкой ${subtype}.`;
   }
   if (Number.isInteger(exitCode) && exitCode !== 0) {
     return `Claude Code завершился с кодом ${exitCode}.`;
   }
-  return "Claude Code завершил поток с ошибкой.";
+  return "";
 }
 
 export function parseClaudeStreamEvent(line) {

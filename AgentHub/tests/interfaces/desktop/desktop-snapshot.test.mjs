@@ -805,6 +805,30 @@ test("full snapshot keeps the journal body revision while a newer terminal outbo
   const [caughtUp] = (await setup.desktopSnapshot()).tasks;
   assert.equal(caughtUp.lastAnswerRevision, 2);
   assert.equal(client.AgentHubMessageLifecycle.snapshotCompletionCandidate(caughtUp).answer, "Current body");
+
+  const empty = await terminal.commit({ ...common, finalAnswer: "" });
+  assert.equal(empty.terminal.terminalRevision, 3);
+  assert.equal(empty.terminal.finalAnswer, "");
+  assert.equal(empty.terminal.lastMessage.text, "");
+  const { TurnEndDeliveryService } = await import("../../../src/application/turn-end-delivery-service.mjs");
+  const delivery = new TurnEndDeliveryService({
+    terminalCommits: terminal, rememberLastMessage: (...args) => journal.rememberLastMessage(...args),
+    rememberSeenTurn() {},
+  });
+  delivery.rememberCompletion({ ...empty.terminal.payload.completion, terminalRevision: 3 },
+    "Ход завершился с ошибкой.");
+  assert.equal(journal.lastMessageRecord(identity).text, "");
+  setup.state.revision = "empty-failed-terminal";
+  const [emptyFull] = (await setup.desktopSnapshot()).tasks;
+  const [emptyCompact] = (await setup.desktopSnapshot({ snapshotProtocol: 4, compactSnapshot: true }))
+    .collectionDeltas.conversations.reset;
+  for (const snapshot of [emptyFull, emptyCompact]) {
+    assert.equal(snapshot.latestFinal?.revision, 3);
+    const candidate = client.AgentHubMessageLifecycle.snapshotCompletionCandidate(snapshot);
+    assert.equal(candidate.status, "failed");
+    assert.equal(candidate.answer, "");
+    assert.equal(candidate.terminalFailureDetail, undefined);
+  }
 });
 
 test("protocol 4 full and compact rebuilds reuse their unchanged cards", async () => {

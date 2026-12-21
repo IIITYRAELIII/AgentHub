@@ -197,14 +197,14 @@
     const turn = providerTurnIdentity(winner);
     if (!turn || turn !== providerTurnIdentity(other) || winner.role !== "agent" || other.role !== "agent"
       || winner.kind === "subagent" || other.kind === "subagent" || projectionState(winner) !== "failed") return winner;
-    const reason = winner.terminalFailureCode ?? (sameRevision && projectionState(other) === "failed"
-      && !winner.terminalRevisionMigrationGuard && !other.terminalRevisionMigrationGuard
-      ? other.terminalFailureCode : undefined);
+    const retained = sameRevision && projectionState(other) === "failed"
+      && !winner.terminalRevisionMigrationGuard && !other.terminalRevisionMigrationGuard ? other : null;
     const retainedText = !text(winner.text) && (projectionState(other) === "failed" || other.phase === "commentary")
       ? other.text : "";
     return {
       ...winner,
-      terminalFailureCode: reason,
+      terminalFailureCode: winner.terminalFailureCode ?? retained?.terminalFailureCode,
+      terminalFailureDetail: winner.terminalFailureDetail ?? retained?.terminalFailureDetail,
       ...(retainedText ? { text: retainedText, phase: other.phase, traceOnly: other.traceOnly } : {}),
     };
   }
@@ -235,11 +235,14 @@
       }
     }
     const merged = { ...current, ...incoming };
-    if (current.terminalFailureCode || incoming.terminalFailureCode || projectionState(incoming) === "failed") {
+    if (current.terminalFailureCode || incoming.terminalFailureCode
+      || current.terminalFailureDetail || incoming.terminalFailureDetail || projectionState(incoming) === "failed") {
       delete merged.terminalFailureCode;
+      delete merged.terminalFailureDetail;
       const currentRevision = terminalRevision(current);
       const winner = mergeFailedTurnDetails(incoming, current, currentRevision > 0 && currentRevision === terminalRevision(incoming));
       if (winner.terminalFailureCode) merged.terminalFailureCode = winner.terminalFailureCode;
+      if (winner.terminalFailureDetail) merged.terminalFailureDetail = winner.terminalFailureDetail;
       if (winner.text !== incoming.text) {
         merged.text = winner.text;
         merged.phase = winner.phase;

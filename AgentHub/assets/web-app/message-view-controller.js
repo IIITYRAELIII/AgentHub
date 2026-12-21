@@ -791,21 +791,22 @@
       reason?.remove();
       return;
     }
+    let detail = message.terminalFailureDetail;
+    if (message.terminalFailureCode === "cyber_policy") {
+      detail = "Codex отклонил запрос по правилам кибербезопасности.";
+    } else if (message.terminalFailureCode === "api_key_spend_limit_exceeded") {
+      detail = "Достигнут лимит расходов API-ключа (api_key_spend_limit_exceeded)";
+    }
+    if (!detail) {
+      reason?.remove();
+      return;
+    }
     if (!reason) {
       reason = head.ownerDocument.createElement("span");
       reason.className = "msg-turn-failure-reason";
       head.append(reason);
     }
-    switch (message.terminalFailureCode) {
-      case "cyber_policy":
-        reason.textContent = "Codex отклонил запрос по правилам кибербезопасности.";
-        break;
-      case "api_key_spend_limit_exceeded":
-        reason.textContent = "Достигнут лимит расходов API-ключа (api_key_spend_limit_exceeded)";
-        break;
-      default:
-        reason.textContent = "Провайдер завершил ход с ошибкой без подробностей.";
-    }
+    reason.textContent = detail;
   }
 
   function sameRenderedMessage(left, right) {
@@ -826,6 +827,7 @@
       "localExecutionInterrupted",
       "projectionState",
       "terminalFailureCode",
+      "terminalFailureDetail",
       "model",
       "agentThreadId",
     ].every((field) => left?.[field] === right?.[field]);

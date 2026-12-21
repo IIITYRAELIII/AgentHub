@@ -556,7 +556,7 @@ test("Codex completion sends the recognized failure code through the runtime fac
         speechButtons: new Map(),
       });
       const terminal = { id: value.turnId, finalAnswer: answer, status: "failed",
-        error: { codexErrorInfo: providerCode, message: "Raw provider diagnostic" } };
+        error: { codexErrorInfo: providerCode, message: "Unsupported model: sk-private-fixture" } };
       if (source === "observed snapshot") {
         await completion.completeObserved(value, { snapshot: terminal, answer, completedTurnId: value.turnId });
       } else {
@@ -565,8 +565,10 @@ test("Codex completion sends the recognized failure code through the runtime fac
       const [, committed] = state.events.find(([name]) => name === "commit");
       assert.equal(committed.status, "failed", source);
       assert.equal(committed.terminalFailureCode ?? null, expected, source);
+      assert.equal(committed.terminalFailureDetail ?? null,
+        expected ? null : "Unsupported model: [данные скрыты]", source);
       assert.equal(committed.finalAnswer, answer, source);
-      assert.doesNotMatch(JSON.stringify(committed), /Raw provider diagnostic/u, source);
+      assert.doesNotMatch(JSON.stringify(committed), /sk-private-fixture/u, source);
     }
   }
 });

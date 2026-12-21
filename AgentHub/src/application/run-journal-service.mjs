@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { normalizeTerminalFailureCode, retainedTerminalFailureCode } from "../domain/provider-terminal-failure.mjs";
+import { retainedTerminalFailure, terminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 import { stat } from "node:fs/promises";
@@ -74,6 +74,7 @@ export class RunJournalService {
   rememberLastMessage(run, text, {
     updatedAt = null, terminalRevision = null, removeTurnId = false, responseAnnotationReferences: terminalReferences,
     terminalFailureCode = null,
+    terminalFailureDetail = null,
   } = {}) {
     const value = String(text ?? "").trim();
     if (!run?.threadId) return false;
@@ -86,12 +87,12 @@ export class RunJournalService {
       this.#revision += 1;
       return true;
     }
-    if (!value) return false;
-    const authoritativeUpdatedAt = normalizedIsoTimestamp(updatedAt);
-    const startedAt = normalizedIsoTimestamp(run.startedAt);
     const sameTurn = Boolean(turnId) && current?.turnId === turnId;
     const terminalStatus = normalizeProviderRunTerminalStatus(run.providerTerminalStatus ?? run.status)
       ?? (sameTurn ? normalizeProviderRunTerminalStatus(current?.status) : null);
+    if (!value && !(terminalStatus === "failed" && turnId && Number(terminalRevision) > 0)) return false;
+    const authoritativeUpdatedAt = normalizedIsoTimestamp(updatedAt);
+    const startedAt = normalizedIsoTimestamp(run.startedAt);
     if (sameTurn && Number(terminalRevision) > 0
       && Number(current.terminalRevision) > Number(terminalRevision)) return false;
     const currentStartedAt = normalizedIsoTimestamp(current?.startedAt);
@@ -111,13 +112,13 @@ export class RunJournalService {
       && (!Number(terminalRevision) || Number(terminalRevision) === Number(current.terminalRevision));
     const responseAnnotationReferences = references.length ? references
       : sameAnswer ? current.responseAnnotationReferences : null;
-    const failureCode = normalizeTerminalFailureCode(
-      terminalFailureCode ?? (sameTurn ? retainedTerminalFailureCode(current, Number(terminalRevision)) : null),
-      terminalStatus,
-    );
+    const retainedFailure = sameTurn ? retainedTerminalFailure(current, Number(terminalRevision)) : null;
     const next = {
       text: value,
-      ...(failureCode ? { terminalFailureCode: failureCode } : {}),
+      ...terminalFailureFields({
+        terminalFailureCode: terminalFailureCode ?? retainedFailure?.terminalFailureCode,
+        terminalFailureDetail: terminalFailureDetail ?? retainedFailure?.terminalFailureDetail,
+      }, terminalStatus),
       ...(responseAnnotationReferences?.length ? { responseAnnotationReferences } : {}),
       ...(isInterstreamOnlyTurn(run)
         || (sameTurn && !run.messageOrigin && !run.userMessages && current?.interstreamOnly)
@@ -152,6 +153,7 @@ export class RunJournalService {
       && current.text === next.text
       && current.status === next.status
       && current.terminalFailureCode === next.terminalFailureCode
+      && current.terminalFailureDetail === next.terminalFailureDetail
       && current.provider === next.provider
       && current.threadId === next.threadId
       && current.updatedAt === next.updatedAt

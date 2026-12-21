@@ -185,6 +185,7 @@ export class CodexTerminalReconciliationService {
           completedAt: resolvedCompletedAt,
           finalAnswer: usageResult.finalAnswer,
           ...(usageResult.terminalFailureCode ? { terminalFailureCode: usageResult.terminalFailureCode } : {}),
+          ...(usageResult.terminalFailureDetail ? { terminalFailureDetail: usageResult.terminalFailureDetail } : {}),
         });
       }
       // The terminal outbox, not the notification flag, owns a committed turn.
@@ -316,6 +317,7 @@ export class CodexTerminalReconciliationService {
         chatId: this.defaultChatId(),
         status: resolvedStatus,
         ...(usageResult.terminalFailureCode ? { terminalFailureCode: usageResult.terminalFailureCode } : {}),
+        ...(usageResult.terminalFailureDetail ? { terminalFailureDetail: usageResult.terminalFailureDetail } : {}),
         provisional,
         usage: usageResult.usage,
         usageReported: usageResult.reported === true,
