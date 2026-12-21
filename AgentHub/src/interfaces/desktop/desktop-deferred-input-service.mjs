@@ -65,8 +65,12 @@ export class DesktopDeferredInputService {
             ? { targetClientUserMessageId } : {}) },
       }, operation)
       : (_phase, operation) => operation();
-    return measure("action", () => this.#withAction(id, actionKey,
-      () => measure("execute", () => this.#execute(id, action, params, context, measure, trace?.commandId))));
+    return measure("action", () => this.#withAction(id, actionKey, () => {
+      const execute = () => measure("execute", () => this.#execute(id, action, params, context, measure, trace?.commandId));
+      return this.#d.withManualAction
+        ? this.#d.withManualAction(id, TRACED_ACTIONS.has(action) ? action : "unknown", execute)
+        : execute();
+    }));
   }
 
   #withAction(id, action, operation) {

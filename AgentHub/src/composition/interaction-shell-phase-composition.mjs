@@ -226,6 +226,7 @@ export function createInteractionShellPhase({
       taskExternalActivity: api.taskExternalActivity,
       scheduleQueuedInput: api.scheduleQueuedInput,
       isDeferredInputProcessing: api.isDeferredInputProcessing,
+      withDeferredInputAction: api.withDeferredInputAction,
       cancelDeferredInputSchedule: api.cancelDeferredInputSchedule,
       cleanupDeferredFiles: api.cleanupDeferredFiles,
       updateDeferredDesktopReceipt: api.updateDeferredDesktopReceipt,

@@ -678,6 +678,99 @@ test("a definite refusal of a manual OpenCode steer waits for an explicit queue 
   assert.equal(item.conflictKind, "message-intake");
 });
 
+for (const provider of ["codex", "opencode"]) {
+  test(`${provider} manual steer supersedes a reversible eligibility read`, async t => {
+    const item = { id: "queued", clientUserMessageId: `${provider}-queued-client`, provider,
+      threadId: "original-thread", streamId: "stream", conflictKind: "message-intake", input: "draft" };
+    const run = { id: "original-run", turnId: "original-turn", provider, threadId: item.threadId };
+    const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+    const reads = Promise.withResolvers(), finishRead = Promise.withResolvers();
+    const sends = [], traces = [];
+    const commandTrace = { recordBestEffort: event => traces.push(event) };
+    const send = async clientUserMessageId => {
+      sends.push({ clientUserMessageId, turnId: run.turnId });
+      return { steered: true, runId: run.id, turnId: run.turnId };
+    };
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs, commandTrace, persist: async () => {}, updateMessage: async () => {},
+      setTimeoutImpl: callback => ({ callback }), clearTimeoutImpl() {},
+      isBlocked: async candidate => {
+        reads.resolve();
+        await finishRead.promise;
+        candidate.waitReason = "obsolete-background-observation";
+        return false;
+      },
+      steer: candidate => send(candidate.clientUserMessageId),
+      start: async () => assert.fail("The superseded read cannot launch the message as a new turn"),
+    });
+    t.after(() => finishRead.resolve());
+    const service = createService(item, {
+      pendingInputs, queuedInputs, runForTask: () => run,
+      isProcessing: id => controller.isManualActionBlocked?.(id) ?? controller.isProcessing(id),
+      withManualAction: controller.withManualAction?.bind(controller),
+      cancelSchedule: id => controller.cancelSchedule(id), scheduleQueued: (...args) => controller.schedule(...args),
+      reserveSteer: async () => true, steerActiveInput: input => send(input.clientUserMessageId),
+    });
+
+    const probe = controller.process(item.id);
+    await reads.promise;
+    const began = performance.now();
+    const ack = await service.handle({ id: item.id, clientUserMessageId: item.clientUserMessageId, action: "steer" });
+    const ackMs = performance.now() - began;
+    assert.equal(ack.accepted, true);
+    if (provider === "opencode") {
+      assert.equal(ack.steerPending, true);
+      await controller.timers.get(item.id).callback();
+    }
+    assert.deepEqual(sends, [{ clientUserMessageId: item.clientUserMessageId, turnId: run.turnId }]);
+    finishRead.resolve();
+    await probe;
+    assert.equal(queuedInputs.size, 0);
+    assert.notEqual(item.waitReason, "obsolete-background-observation");
+    assert.ok(traces.some(event => event.commandId === item.clientUserMessageId
+      && event.metadata.ownership === "read-superseded"));
+    t.diagnostic(JSON.stringify({ provider, clientId: item.clientUserMessageId, ackMs, sends: sends.length }));
+  });
+
+  test(`${provider} manual steer refuses after dispatch owns the exact input`, async t => {
+    const item = { id: "queued", clientUserMessageId: `${provider}-dispatch-client`, provider,
+      threadId: "original-thread", streamId: "stream", conflictKind: "message-intake", input: "draft" };
+    const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+    const started = Promise.withResolvers(), finishDispatch = Promise.withResolvers();
+    const traces = [];
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs, isBlocked: async () => false,
+      commandTrace: { recordBestEffort: event => traces.push(event) },
+      persist: async () => {}, updateMessage: async () => {},
+      start: async candidate => {
+        assert.equal(candidate.clientUserMessageId, item.clientUserMessageId);
+        started.resolve();
+        await finishDispatch.promise;
+        return { id: "dispatched", turnId: "next-turn" };
+      },
+    });
+    t.after(() => finishDispatch.resolve());
+    const service = createService(item, {
+      pendingInputs, queuedInputs,
+      isProcessing: id => controller.isManualActionBlocked?.(id) ?? controller.isProcessing(id),
+      withManualAction: controller.withManualAction?.bind(controller),
+      steerActiveInput: () => assert.fail("A second provider effect must not start while the first dispatch owns the row"),
+    });
+    const dispatch = controller.process(item.id);
+    await started.promise;
+    const began = performance.now();
+    await assert.rejects(service.handle({ id: item.id, action: "steer", clientUserMessageId: item.clientUserMessageId }),
+      /уже отправляется/u);
+    const refusalMs = performance.now() - began;
+    assert.ok(traces.some(event => event.commandId === item.clientUserMessageId
+      && event.metadata.ownership === "dispatch-reserved"));
+    finishDispatch.resolve();
+    await dispatch;
+    assert.equal(queuedInputs.size, 0);
+    t.diagnostic(JSON.stringify({ provider, clientId: item.clientUserMessageId, refusalMs }));
+  });
+}
+
 test("a busy inbox evidence write cannot authorize a native DELETE before SQLite reopen", async t => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "hub-opencode-inbox-busy-"));
   let store = new RuntimeStateStore({ dataDir });
