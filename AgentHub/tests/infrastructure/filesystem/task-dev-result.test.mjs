@@ -100,10 +100,11 @@ for (const multipleEdits of [false, true]) {
       ] });
     }
 
-    const shifted = ["intervening preface", ...firstText];
-    const changedOtherCopy = ["intervening preface", ...block("context", "later change to original copy"),
+    const preface = lines("intervening preface", multipleEdits ? 2 : 1);
+    const shifted = preface.map((_, index) => [...preface.slice(0, index + 1), ...firstText]);
+    const changedOtherCopy = [...preface, ...block("context", "later change to original copy"),
       ...separator, ...block("destination", accepted), ...tail];
-    assert.equal((await verifyAfterInterveningChanges([shifted], changedOtherCopy)).resultCommit, resultCommit);
+    assert.equal((await verifyAfterInterveningChanges(shifted, changedOtherCopy)).resultCommit, resultCommit);
     const replacedContext = block("context", "previous occurrence retired");
     const edits = multipleEdits ? [
       [...replacedContext, ...separator, ...block("destination", accepted), ...tail],
