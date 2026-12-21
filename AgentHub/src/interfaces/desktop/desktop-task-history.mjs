@@ -1,6 +1,6 @@
 import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureFields, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
+import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { isDeepStrictEqual } from "node:util";
 import {
   displayUserPrompt,
@@ -1649,10 +1649,11 @@ export function createDesktopTaskHistoryFactory({
           promptRequest: String(item.promptRequest ?? ""),
           answer: answer.slice(0, maxAnswerChars),
           status: String(item.status ?? ""),
-          ...terminalFailureFields(item),
+          ...(item.status === "failed" && item.terminalFailureCode ? { terminalFailureCode: item.terminalFailureCode } : {}),
           active: item.active === true,
           completed: item.completed === true,
           terminalRevision: Number.isSafeInteger(terminalRevision) && terminalRevision > 0 ? terminalRevision : null,
+          ...(item.status === "failed" && item.terminalFailureDetail ? { terminalFailureDetail: item.terminalFailureDetail } : {}),
           operationKind: String(item.operationKind ?? "user-turn"),
           ...(!item.operationKind ? { operationKindMigrationGuard: "legacy-history-user-turn" } : {}),
           startedAt: item.startedAt ?? null,
