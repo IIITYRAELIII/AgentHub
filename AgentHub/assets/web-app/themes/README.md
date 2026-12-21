@@ -85,7 +85,7 @@ VS Code webview преобразует те же пути в разрешённ�
 Если встроенного слоя недостаточно, добавьте собственные `scripts` и `markup`.
 Скрипт должен сам проверять активный `document.documentElement.dataset.theme`,
 учитывать `prefers-reduced-motion` и останавливать дорогую работу при скрытии
-страницы. Примеры с canvas находятся в `metropolis` и `stormglass`.
+страницы. Пример с canvas находится в `metropolis`.
 
 ## Ресурсы и ограничения
 

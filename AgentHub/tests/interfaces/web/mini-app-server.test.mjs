@@ -1151,6 +1151,29 @@ test("Telegram Mini App initData is signed, fresh and allowlisted", () => {
   }), /expired/u);
 });
 
+test("Mini App no longer serves assets of retired themes", async () => {
+  const server = new MiniAppServer({
+    port: 0, journalDatabase: { subscribe: () => () => {} }, telegramRuntime: false,
+  });
+  try {
+    const { url } = await server.start();
+    for (const pathname of [
+      "taiga/rainforest-night.jpg", "stormglass/storm-glass.js", "magma/magma-lava-well.jpg",
+      "senpo/theme.css", "horadrim/theme.css", "reliquary/forgotten-waypoint.webp",
+      "kashyyyk/kashyyyk-origin-tree.jpg",
+    ]) {
+      const response = await fetch(`${url}themes/${pathname}`);
+      assert.equal(response.status, 404, pathname);
+      await response.body?.cancel();
+    }
+    const retained = await fetch(`${url}themes/metropolis/metropolis-glass.js`);
+    assert.equal(retained.status, 200);
+    await retained.body?.cancel();
+  } finally {
+    await server.close();
+  }
+});
+
 test("Mini App serves the SQLite journal and announces revision changes", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-mini-app-"));
   const journalDatabase = memoryJournal(DAY_HTML);
@@ -1278,7 +1301,6 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
       "usage-burn-rate.js",
       "app.js",
       "themes/metropolis/metropolis-glass.js",
-      "themes/stormglass/storm-glass.js",
       "themes/metropolis/theme.css",
       "messages/lifecycle.js",
       "messages/projection.js",
@@ -1386,87 +1408,18 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
     assert.equal(verdantStyles.status, 200);
     assert.match(verdantStyles.headers.get("content-type"), /text\/css/u);
     assert.match(await verdantStyles.text(), /\[data-background="verdant-sanctum"\]/u);
-    const storm = await fetch(`${address.url}themes/stormglass/storm-sea.jpg`);
-    assert.equal(storm.status, 200);
-    assert.equal(storm.headers.get("content-type"), "image/jpeg");
-    assert.match(storm.headers.get("cache-control"), /immutable/u);
-    assert.ok((await storm.arrayBuffer()).byteLength > 100_000);
-    const magma = await fetch(`${address.url}themes/magma/magma-lava-well.jpg`);
-    assert.equal(magma.status, 200);
-    assert.equal(magma.headers.get("content-type"), "image/jpeg");
-    assert.match(magma.headers.get("cache-control"), /immutable/u);
-    assert.ok((await magma.arrayBuffer()).byteLength > 100_000);
-    for (const asset of [
-      "kashyyyk-origin-tree.jpg",
-      "kashyyyk-canopy-village.jpg",
-      "kashyyyk-refinery.jpg",
-    ]) {
-      const kashyyyk = await fetch(`${address.url}themes/kashyyyk/${asset}`);
-      assert.equal(kashyyyk.status, 200, asset);
-      assert.equal(kashyyyk.headers.get("content-type"), "image/jpeg", asset);
-      assert.match(kashyyyk.headers.get("cache-control"), /immutable/u, asset);
-      assert.ok((await kashyyyk.arrayBuffer()).byteLength > 100_000, asset);
-    }
-    for (const [asset, minimumBytes] of [
-      ["kashyyyk-dark-wood.webp", 100_000],
-      ["kashyyyk-panel-frame.webp", 30_000],
-      ["kashyyyk-side-rail.webp", 100_000],
-      ["kashyyyk-panel-moss.webp", 100_000],
-    ]) {
-      const kashyyykMaterial = await fetch(`${address.url}themes/kashyyyk/${asset}`);
-      assert.equal(kashyyykMaterial.status, 200, asset);
-      assert.equal(kashyyykMaterial.headers.get("content-type"), "image/webp", asset);
-      assert.match(kashyyykMaterial.headers.get("cache-control"), /immutable/u, asset);
-      assert.ok((await kashyyykMaterial.arrayBuffer()).byteLength > minimumBytes, asset);
-    }
-    const magmaFrame = await fetch(`${address.url}themes/magma/magma-forged-frame.png`);
-    assert.equal(magmaFrame.status, 200);
-    assert.equal(magmaFrame.headers.get("content-type"), "image/png");
-    assert.match(magmaFrame.headers.get("cache-control"), /immutable/u);
-    assert.ok((await magmaFrame.arrayBuffer()).byteLength > 100_000);
-    const magmaStylesResponse = await fetch(`${address.url}themes/magma/theme.css`);
-    assert.equal(magmaStylesResponse.status, 200);
-    assert.match(magmaStylesResponse.headers.get("content-type"), /text\/css/u);
-    const magmaStyles = await magmaStylesResponse.text();
-    assert.match(magmaStyles, /url\("\.\/magma-lava-well\.jpg"\)/u);
-    assert.match(magmaStyles, /url\("\.\/magma-forged-frame\.png"\)/u);
-    assert.match(magmaStyles, /url\("\.\/magma-chat-frame\.png"\)/u);
-    assert.match(magmaStyles, /url\("\.\/magma-side-rail\.png"\)/u);
-    for (const asset of ["magma-chat-frame.png", "magma-side-rail.png"]) {
-      const magmaOrnament = await fetch(`${address.url}themes/magma/${asset}`);
-      assert.equal(magmaOrnament.status, 200);
-      assert.equal(magmaOrnament.headers.get("content-type"), "image/png");
-      assert.match(magmaOrnament.headers.get("cache-control"), /immutable/u);
-      assert.ok((await magmaOrnament.arrayBuffer()).byteLength > 80_000);
-    }
     const pulsar = await fetch(`${address.url}themes/pulsar/pulsar-aurora.png`);
     assert.equal(pulsar.status, 200);
     assert.equal(pulsar.headers.get("content-type"), "image/png");
     assert.match(pulsar.headers.get("cache-control"), /immutable/u);
-    const taiga = await fetch(`${address.url}themes/taiga/rainforest-night.jpg`);
-    assert.equal(taiga.status, 200);
-    assert.equal(taiga.headers.get("content-type"), "image/jpeg");
-    assert.match(taiga.headers.get("cache-control"), /immutable/u);
     const metropolis = await fetch(`${address.url}themes/metropolis/metropolis-night.jpg`);
     assert.equal(metropolis.status, 200);
     assert.equal(metropolis.headers.get("content-type"), "image/jpeg");
     assert.match(metropolis.headers.get("cache-control"), /immutable/u);
     assert.ok((await metropolis.arrayBuffer()).byteLength > 100_000);
-    const stormGlass = await fetch(`${address.url}themes/stormglass/storm-sea.jpg`);
-    assert.equal(stormGlass.status, 200);
-    assert.equal(stormGlass.headers.get("content-type"), "image/jpeg");
-    assert.match(stormGlass.headers.get("cache-control"), /immutable/u);
-    assert.ok((await stormGlass.arrayBuffer()).byteLength > 100_000);
-    const reliquary = await fetch(`${address.url}themes/reliquary/forgotten-waypoint.webp`);
-    assert.equal(reliquary.status, 200);
-    assert.equal(reliquary.headers.get("content-type"), "image/webp");
-    assert.match(reliquary.headers.get("cache-control"), /immutable/u);
-    assert.ok((await reliquary.arrayBuffer()).byteLength > 100_000);
     assert.ok((await blackHole.arrayBuffer()).byteLength > 100_000);
-    assert.ok((await taiga.arrayBuffer()).byteLength > 100_000);
     assert.ok((await pulsar.arrayBuffer()).byteLength > 100_000);
     const page = await (await fetch(address.url)).text();
-    assert.match(page, /<option value="taiga">Rain<\/option>/u);
     assert.match(page, /data-panel-open="settings"/u);
     assert.match(page, /data-view-button="statistics"/u);
     assert.match(page, /data-comparison-chart/u);
@@ -1481,11 +1434,7 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
     assert.match(page, /<option value="metropolis">Мегаполис<\/option>/u);
     assert.match(page, /data-metropolis-glass/u);
     assert.match(page, /\/themes\/metropolis\/theme\.css/u);
-    assert.match(page, /\/themes\/stormglass\/storm-glass\.js/u);
     assert.match(page, /data-theme-catalog/u);
-    assert.match(page, /<option value="magma">Магма<\/option>/u);
-    assert.match(page, /<option value="kashyyyk">Kashyyyk<\/option>/u);
-    assert.match(page, /<option value="stormglass">Storm<\/option>/u);
     assert.match(page, /<option value="meadow">Луг<\/option>/u);
     assert.match(page, /<option value="lake">Озеро<\/option>/u);
     assert.match(page, /data-surface="desktop"/u);
@@ -1498,7 +1447,6 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
     assert.match(page, /data-connection-quality/u);
     assert.doesNotMatch(page, /Автообновление/u);
     assert.match(page, /<option value="graphite">Графит<\/option>/u);
-    assert.match(page, /<option value="reliquary">Diablo<\/option>/u);
     assert.match(page, /data-journal-grouping="stream"/u);
     assert.match(page, /data-journal-grouping="workspace"/u);
     assert.match(page, /data-journal-grouping="month"/u);
@@ -1633,8 +1581,8 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
     assert.match(script, /data-lazy-day/u);
     assert.match(script, /data-lazy-turn-id/u);
     const themeIds = [
-      "orbit", "nebula", "pulsar", "gothic", "blackhole", "taiga", "metropolis",
-      "stormglass", "magma", "meadow", "lake", "graphite", "reliquary",
+      "orbit", "nebula", "pulsar", "gothic", "blackhole", "metropolis",
+      "meadow", "lake", "graphite",
     ];
     const styles = [
       await (await fetch(`${address.url}styles.css`)).text(),
@@ -1647,21 +1595,13 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
     assert.match(styles, /html\[data-theme="pulsar"\]/u);
     assert.match(styles, /html\[data-theme="gothic"\]/u);
     assert.match(styles, /url\("\/blackhole-blue\.jpg"\)/u);
-    assert.match(styles, /html\[data-theme="taiga"\]/u);
     assert.match(styles, /html\[data-theme="metropolis"\] body::after/u);
     assert.match(styles, /url\("\/metropolis-night\.jpg"\)/u);
-    assert.match(styles, /url\("\/storm-sea\.jpg"\)/u);
-    assert.match(styles, /html\[data-theme="stormglass"\]/u);
     const glass = await (await fetch(`${address.url}themes/metropolis/metropolis-glass.js`)).text();
     assert.match(glass, /vec4 rainLayer/u);
     assert.match(glass, /uniform sampler2D uFogImage/u);
     assert.match(glass, /function createFogTexture/u);
     assert.match(styles, /url\("\/pulsar-aurora\.png"\)/u);
-    assert.match(styles, /url\("\/magma-lava-well\.jpg"\)/u);
-    assert.match(styles, /url\("\/magma-forged-frame\.png"\)/u);
-    assert.match(styles, /url\("\/magma-chat-frame\.png"\)/u);
-    assert.match(styles, /url\("\/magma-side-rail\.png"\)/u);
-    assert.match(styles, /html\[data-theme="magma"\]/u);
     assert.match(styles, /url\("\/meadow-sun\.jpg"\)/u);
     assert.match(styles, /html\[data-theme="meadow"\]/u);
     assert.match(styles, /url\("\/lake-after-rain\.jpg"\)/u);
@@ -1671,15 +1611,12 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
     assert.match(styles, /url\("\/orbit-cartography\.jpg"\)/u);
     assert.match(styles, /url\("\/orbit-mark\.png"\)/u);
     assert.match(styles, /html\[data-theme="graphite"\]/u);
-    assert.match(styles, /html\[data-theme="reliquary"\]/u);
     assert.match(styles, /\.server-config-primary\s*\{[\s\S]*?grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/u);
     assert.match(styles, /\.server-config-column\s*\{[\s\S]*?grid-template-rows: subgrid/u);
     assert.match(styles, /\.server-config-inline-value\s*\{[\s\S]*?padding-left: 2\.97rem/u);
     assert.match(styles, /\.server-config-advanced-grid\s*\{[\s\S]*?grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/u);
     assert.match(styles, /html\[data-surface="mobile"\] \.server-config-primary\s*\{[\s\S]*?display: flex/u);
     assert.match(styles, /html\[data-surface="mobile"\] \.server-config-advanced-grid\s*\{[\s\S]*?grid-template-columns: minmax\(0, 1fr\)/u);
-    assert.match(styles, /url\("\/forgotten-waypoint\.webp"\)/u);
-    assert.match(styles, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?html\[data-theme="reliquary"\] body::before/u);
     assert.match(styles, /--ph-mask-caret-right:/u);
     assert.match(styles, /--ph-mask-caret-double-up:/u);
     assert.match(

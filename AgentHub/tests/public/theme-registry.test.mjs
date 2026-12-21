@@ -106,40 +106,17 @@ test("theme registry rejects a manifest that escapes its package", async () => {
   }
 });
 
-test("Diablo exposes every scene and stable WebView asset token", () => {
+test("retired theme packages are absent from the production catalog and resources", () => {
   const root = path.resolve(import.meta.dirname, "../..", "assets", "web-app");
-  const theme = loadThemeRegistry(root).themes.find((item) => item.id === "reliquary");
-
-  assert.equal(theme.name, "Diablo");
-  assert.deepEqual(
-    theme.backgrounds.map(({ id, name, asset }) => [id, name, asset]),
-    [
-      ["reliquary", "Diablo", "diablo-lord-of-terror.png"],
-      ["reliquary-forgotten-waypoint", "Забытый портал", "forgotten-waypoint.webp"],
-      ["reliquary-reliquary", "Чёрный реликварий", "cinder-reliquary.webp"],
-      ["reliquary-cathedral", "Кровавый собор", "blood-cathedral.webp"],
-      ["reliquary-archive", "Пепельный архив", "ashen-reliquary.jpg"],
-      ["reliquary-seal", "Ледяная печать", "frozen-seal.webp"],
-    ],
-  );
-  assert.deepEqual(
-    Object.fromEntries(theme.assets.map(({ id, file }) => [id, file])),
-    {
-      "basalt-texture": "basalt-texture.webp",
-      "iron-texture": "forged-iron-texture.webp",
-      "panel-frame": "waypoint-panel-frame.webp",
-      "panel-frame-2k": "waypoint-panel-frame-symmetric.png",
-      "card-frame": "waypoint-card-frame.webp",
-      "message-flourish": "message-flourish.webp",
-      "message-star": "message-star.png",
-      "stream-divider": "stream-divider.webp",
-      "panel-corner-tl": "panel-corner-tl.webp",
-      "panel-corner-tr": "panel-corner-tr.webp",
-      "panel-corner-bl": "panel-corner-bl.webp",
-      "panel-corner-br": "panel-corner-br.webp",
-      "panel-corners-triangle": "panel-corners-triangle.png",
-    },
-  );
+  const { themes, resources } = loadThemeRegistry(root);
+  const retired = new Set(["taiga", "stormglass", "magma", "senpo", "horadrim", "reliquary", "kashyyyk"]);
+  for (const { id, aliases } of themes) {
+    assert.equal(retired.has(id), false, id);
+    for (const alias of aliases) assert.equal(retired.has(alias), false, alias);
+  }
+  for (const pathname of resources.keys()) {
+    assert.equal(retired.has(pathname.split("/")[2]), false, pathname);
+  }
 });
 
 test("theme registry rejects root-relative stylesheet assets", async () => {

@@ -16,7 +16,7 @@ html[data-background-override="true"] body::after {
 }
 
 /* Атмосферный блик относится к выбранной теме, но с чужой сценой конфликтует.
-   Погода Rain/Storm выбирается app.js по data-background. */
+   Слой частиц выбирается app.js по data-background. */
 html[data-background-override="true"] body::before { content: none !important; }
 
 html[data-background-motion="off"] body::before,
