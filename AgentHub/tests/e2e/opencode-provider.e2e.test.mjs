@@ -1011,14 +1011,9 @@ test("OpenCode retains queued input and history after ordinary Close and restart
   skip: !v2Executable || process.platform !== "win32", timeout: 180_000,
 }, (t) => openCodeBrowserFixture(v2Executable, true, t, { closeWorktree: true }));
 
-test("OpenCode manual steer returns before a held native shell applies it", {
-  skip: !v2Executable || process.platform !== "win32", timeout: 120_000,
-}, t => openCodeBrowserFixture(v2Executable, true, t, { manualSteer: true }));
-
-async function openCodeBrowserFixture(executable, v2, t, {
-  catalogOnly = false, closeWorktree = false, manualSteer = false,
-} = {}) {
+async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false, closeWorktree = false } = {}) {
   const app = path.resolve(import.meta.dirname, "../..");
+  const manualSteer = t.name === manualSteerTest;
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
   const externalDirectory = path.join(root, "Внешняя папка без Git");
@@ -1168,8 +1163,8 @@ async function openCodeBrowserFixture(executable, v2, t, {
         summaryRequests += 1;
         return textResponse(res, "compact-summary", "## Objective\n- Retain the fixture context.");
       }
-      const id = ++requests;
       if (manualSteer) {
+        const id = ++requests;
         const user = JSON.stringify(input.input.filter(item => item.role === "user"));
         if (user.includes(independentPrompt)) return textResponse(res, id, independentAnswer);
         assert.ok(user.includes(manualRoot));
@@ -1185,6 +1180,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
         assert.ok(user.includes("fixture quoted excerpt"));
         return textResponse(res, id, manualAnswer);
       }
+      const id = ++requests;
       if (closeWorktree) {
         const current = JSON.stringify(input.input.findLast(item => item.role === "user"));
         closePrompts.push({ current, context: JSON.stringify(input.input) });
@@ -1640,8 +1636,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
     const { provider, streamId, threadId } = tasks.createdTask;
     assert.equal(provider, "opencode");
     assert.ok(streamId && threadId);
-    const ref = { provider, streamId, threadId };
-    if (manualSteer) {
+    const verifyManualSteer = async (ref) => {
       const other = (await control("new-task", { provider, workspaceId })).createdTask;
       const otherRef = { provider, streamId: other.streamId, threadId: other.threadId };
       await control("send-message", { ...ref, clientUserMessageId: "manual-steer-original", text: manualRoot });
@@ -1718,8 +1713,8 @@ async function openCodeBrowserFixture(executable, v2, t, {
         clientId: manualClient, turnId: active.turnId, nativeId: native.id, heldAt, clickedAt, ackAt,
         inboxAt: native.receiptAt, inboxPaintAt, independentAt, independentPaintAt, releaseAt, finishAt,
         nextModelAt: manualModelAt, historyAt, paintAt }));
-      return;
-    }
+    };
+    const ref = { provider, streamId, threadId };
     if (closeWorktree) {
       const settledOperation = async ({ taskOperation }) => waitFor(async () => {
         const { operation } = await control("board-task-read", {
@@ -2032,6 +2027,7 @@ async function openCodeBrowserFixture(executable, v2, t, {
       const snapshot = await control("snapshot");
       return (snapshot.tasks ?? snapshot.conversations).find(task => task.threadId === threadId);
     };
+    if (manualSteer) return await verifyManualSteer(ref);
     if (v2) {
       const clientUserMessageId = "opencode-v2-full-first";
       const sent = await control("send-message", { ...ref, clientUserMessageId, text: "desktop first prompt" });
@@ -2657,6 +2653,11 @@ async function openCodeBrowserFixture(executable, v2, t, {
     await cleanupE2eTemporaryRoot(root);
   }
 }
+
+const manualSteerTest = "OpenCode manual steer returns before a held native shell applies it";
+test(manualSteerTest, {
+  skip: !v2Executable || process.platform !== "win32", timeout: 120_000,
+}, t => openCodeBrowserFixture(v2Executable, true, t));
 
 for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {
   test(`native Hub catalog and durable tools work from two managed OpenCode ${generation} Streams in the same directory`, {
