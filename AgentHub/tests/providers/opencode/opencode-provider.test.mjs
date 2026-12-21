@@ -656,6 +656,36 @@ test("V2 reconciles a late original after losing the prompt response without a s
   assert.equal(fixture.posts.length, 1);
 });
 
+test("OpenCode proves an exact lost steer receipt from its running turn inbox", async t => {
+  const fixture = v2DeliveryFixture();
+  const connection = fixture.server.connect();
+  const request = connection.request;
+  const inbox = [];
+  connection.request = async (endpoint, options) => {
+    if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
+      inbox.push({ id: options.body.id, sessionID: fixture.target.threadId });
+      throw new Error("Native inbox receipt was lost");
+    }
+    if (endpoint.endsWith("/inbox")) return { data: inbox };
+    return request(endpoint, options);
+  };
+  const provider = fixture.makeProvider();
+  const subject = { ...run("original", fixture.target.threadId), ...fixture.target };
+  t.after(() => fixture.publishTerminal());
+  await provider.launchTurn(subject, "Original");
+  const target = { ...fixture.target, manualOpenCodeSteer: true,
+    steerTargetRunId: subject.id, steerTargetTurnId: subject.turnId };
+  const sent = await provider.steerTurn({ run: subject, target, input: "Follow-up", clientUserMessageId: "original-steer" });
+  assert.equal(sent.steerPending, true);
+  assert.equal(sent.providerInboxAccepted, false);
+  assert.equal(await provider.findTurnByClientMessage(target, "foreign-steer"), null);
+  assert.deepEqual(await provider.findTurnByClientMessage(target, "original-steer"), {
+    steerPending: true, providerInboxAccepted: true, nativeMessageId: sent.nativeMessageId,
+  });
+  assert.deepEqual(inbox.map(item => item.id), [sent.nativeMessageId],
+    "readback must not submit the clarification again");
+});
+
 test("definitely refused V2 attachment steer retains its input outside reconciliation", async t => {
   const { DeferredInputController } = await import("../../../src/application/deferred-input-controller.mjs");
   const fixture = v2DeliveryFixture();

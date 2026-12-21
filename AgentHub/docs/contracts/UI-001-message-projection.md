@@ -978,7 +978,10 @@ it waits for OpenCode or is in its inbox, without an acknowledgement toast or
 an additional status caption in either ordinary waiting state. Unconfirmed
 delivery and actual errors retain their feedback. Only the exact native user
 occurrence in the original turn retires the queue row and projects the
-clarification into that turn.
+clarification into that turn. An authoritative live occurrence can do this
+in the same snapshot that first carries it, while durable reconciliation of
+the queue receipt is still completing. The later receipt merges by the same
+client and native IDs.
 The request does not wait for an executing tool or model step. A restart
 after the dispatch checkpoint resumes exact readback without sending again.
 Ordinary Stream input instead follows MSG-001's current-or-queue transition;

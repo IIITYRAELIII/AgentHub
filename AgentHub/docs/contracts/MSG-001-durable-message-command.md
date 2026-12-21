@@ -228,6 +228,13 @@ OpenCode worktree recovery takes effect ownership at its first durable move
 checkpoint, after read-only destination and native activity checks. A
 superseded read cannot reserve or confirm a move.
 
+An exact manual OpenCode clarification transfers its place in the send order
+to the provider when its native inbox receipt is durable. Later manual
+clarifications for the same exact run and turn may then enter OpenCode's own
+inbox in order, while the earlier one still reconciles by its original native
+ID. A missing or unsaved receipt cannot release that place. This exception
+does not unblock an ordinary next-turn launch or a steer to a different turn.
+
 One queue-to-run orchestrator derives occupancy from exact nonterminal managed
 runs and authoritative provider activity. Completed, failed or cancelled runs do
 not block admission while terminal delivery or projections are repaired. A

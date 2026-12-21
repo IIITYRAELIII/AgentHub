@@ -105,6 +105,77 @@ test("DeferredInputController starts a free queued item exactly once", async () 
   assert.match(state.updates[0][1], /отправлено/);
 });
 
+test("OpenCode steers share an inbox only after the preceding receipt is durable", async t => {
+  const startedSaving = Promise.withResolvers();
+  const allowSave = Promise.withResolvers();
+  const sent = [];
+  const first = { id: "first-steer", clientUserMessageId: "first-client", queueOrder: 1,
+    provider: "opencode", streamId: "stream", threadId: "ses_original", conflictKind: "message-steer",
+    manualOpenCodeSteer: true, steerTargetRunId: "run", steerTargetTurnId: "turn",
+    waitReason: "provider-steer-scheduled" };
+  const second = { ...first, id: "second-steer", clientUserMessageId: "second-client", queueOrder: 2 };
+  const nextTurn = { id: "next-turn", provider: first.provider, streamId: first.streamId,
+    threadId: first.threadId, queueOrder: 3 };
+  const differentTurn = { ...first, id: "different-turn", clientUserMessageId: "different-client", queueOrder: 4,
+    steerTargetRunId: "different-run", steerTargetTurnId: "different-turn" };
+  const state = fixture({
+    persistDispatch: async () => {},
+    persist: async () => {
+      if (first.waitReason !== "provider-steer-inbox") return;
+      startedSaving.resolve();
+      await allowSave.promise;
+    },
+    steer: async item => {
+      sent.push(item.id);
+      return { steerPending: true, providerInboxAccepted: true, nativeMessageId: `native-${item.id}` };
+    },
+    start: () => assert.fail("An ordinary new turn cannot bypass the in-flight clarification"),
+  });
+  for (const item of [first, second, nextTurn, differentTurn]) state.queuedInputs.set(item.id, item);
+  const processing = state.controller.process(first.id);
+  t.after(async () => { allowSave.resolve(); await processing; });
+  await startedSaving.promise;
+  await state.controller.process(second.id);
+  assert.deepEqual(sent, [first.id], "an in-memory receipt is not enough");
+  allowSave.resolve();
+  await processing;
+  const wake = state.timers[state.controller.timers.get(second.id) - 1];
+  assert.equal(wake.delay, 0);
+  await wake.callback();
+  await state.controller.process(nextTurn.id);
+  await state.controller.process(differentTurn.id);
+  assert.deepEqual(sent, [first.id, second.id]);
+  assert.equal(first.waitReason, "provider-steer-inbox");
+  assert.equal(second.waitReason, "provider-steer-inbox");
+  assert.equal(state.queuedInputs.size, 4, "both inbox messages remain under exact reconciliation");
+});
+
+test("an unknown OpenCode receipt blocks a later steer until exact inbox readback", async () => {
+  const first = { id: "first", clientUserMessageId: "first-client", queueOrder: 1,
+    provider: "opencode", streamId: "stream", threadId: "ses_original", conflictKind: "message-steer",
+    manualOpenCodeSteer: true, steerTargetRunId: "run", steerTargetTurnId: "turn",
+    waitReason: "provider-steer-scheduled" };
+  const second = { ...first, id: "second", clientUserMessageId: "second-client", queueOrder: 2 };
+  const sent = [];
+  let inboxObserved = false;
+  const state = fixture({
+    steer: async item => {
+      sent.push(item.id);
+      return { steerPending: true, providerInboxAccepted: item === second, nativeMessageId: `native-${item.id}` };
+    },
+    findSteered: async item => item === first && inboxObserved
+      ? { steerPending: true, providerInboxAccepted: true, nativeMessageId: "native-first" } : null,
+  });
+  for (const item of [first, second]) state.queuedInputs.set(item.id, item);
+  await state.controller.process(first.id);
+  await state.controller.process(second.id);
+  assert.deepEqual(sent, [first.id], "an uncertain provider effect cannot release its place in FIFO");
+  inboxObserved = true;
+  await state.controller.process(first.id);
+  await state.timers[state.controller.timers.get(second.id) - 1].callback();
+  assert.deepEqual(sent, [first.id, second.id]);
+});
+
 test("a failed rotation rekey leaves the input queued and retries before reserving dispatch", async () => {
   const item = { id: "original", threadId: "source", clientUserMessageId: "original-message" };
   const effects = [];

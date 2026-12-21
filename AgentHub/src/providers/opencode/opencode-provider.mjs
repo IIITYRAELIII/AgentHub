@@ -754,6 +754,11 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           .filter(message => message && !messages.includes(message));
         run.userMessages = [...previous, ...addedMessages];
         progress(run);
+        for (const message of addedMessages) {
+          traceSteer({ clientUserMessageId: message.clientUserMessageId, runId: run.id, threadId: run.threadId,
+            turnId: run.turnId, nativeMessageId: message.itemId,
+            nativeAcceptedAtMs: view.steers.get(message.itemId)?.time?.created }, "succeeded", "opencode-steer-projected");
+        }
       }
     }
     const inputs = [original, ...Array.from(view.steers.keys(), id => steersById.get(id))].map(message =>
@@ -809,7 +814,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         const view = await readV2Turn(state, watcher.signal).catch(() => null);
         if (watcher.signal.aborted) break;
         updateV2Progress(state, view);
-        await delay(750, undefined, { signal: watcher.signal }).catch(() => {});
+        const awaitingSteer = pendingManualSteers(state.run).some(item => item.waitReason === "provider-steer-inbox"
+          && !view?.steers.has(item.nativeSteerMessageId));
+        await delay(awaitingSteer ? 350 : 750, undefined, { signal: watcher.signal }).catch(() => {});
       }
     })();
     try {
@@ -1206,22 +1213,27 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const { request } = connection;
     const readMessage = () => readOpenCodeV2Message(request, route, directory, id);
     const readTurn = () => readOpenCodeV2Turn(request, route, directory, expected);
+    const readInbox = async () => {
+      const { data } = await request(`${route}/inbox`, { directory });
+      if (!Array.isArray(data)) throw new Error("Invalid OpenCode V2 inbox");
+      return data.some(item => item.id === id);
+    };
+    const observeInbox = async () => await readInbox() && server.ownsConnection(connection)
+      ? { steerPending: true, providerInboxAccepted: true, nativeMessageId: id } : null;
     const message = await readMessage();
-    if (!message && (!target.manualOpenCodeSteer
-      || (state?.turnId === expected && !state.confirmedTerminal))) return null;
+    if (!message && !target.manualOpenCodeSteer) return null;
+    if (!message && state?.turnId === expected && !state.confirmedTerminal) {
+      // A lost prompt response can still be resolved by its exact inbox item
+      // while the original turn is running. An empty inbox proves nothing.
+      return target.nativeSteerInboxAccepted ? null : observeInbox();
+    }
     let view = await readTurn();
     const evidence = { clientUserMessageId, threadId, runId, turnId: expected, nativeMessageId: id };
     if (!message && !view?.steers.has(id) && openCodeV2Final(view)) {
-      const readInbox = async () => {
-        const { data } = await request(`${route}/inbox`, { directory });
-        if (!Array.isArray(data)) throw new Error("Invalid OpenCode V2 inbox");
-        return data.some(item => item.id === id);
-      };
       if (!target.nativeSteerInboxAccepted) {
         // Record positive inbox evidence durably before attempting cancellation.
         // An empty inbox cannot resolve a prompt whose reply was lost.
-        return await readInbox() && server.ownsConnection(connection)
-          ? { steerPending: true, providerInboxAccepted: true, nativeMessageId: id } : null;
+        return observeInbox();
       }
       if (!server.ownsConnection(connection)) return null;
       // Cancellation is a no-op for an input already transferred to history.
