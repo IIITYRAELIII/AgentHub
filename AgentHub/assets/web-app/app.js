@@ -96,6 +96,7 @@ const updatedAt = document.querySelector("[data-updated-at]");
 const refreshButton = document.querySelector("[data-refresh]");
 const collapseAllButton = document.querySelector("[data-collapse-all]");
 const themeSelect = document.querySelector("[data-theme-select]");
+const themeVariantSelect = document.querySelector("[data-theme-variant-select]");
 const backgroundSelect = document.querySelector("[data-background-select]");
 const backgroundMotionToggle = document.querySelector("[data-background-motion-toggle]");
 const chatBackgroundToggle = document.querySelector("[data-chat-background-toggle]");
@@ -743,6 +744,7 @@ const deferredBackgroundAssets = new Set(themeCatalog.flatMap((theme) => (
 const backgroundAssetLoads = new Map();
 const backgroundObjectUrls = new Map();
 const sessionBackgrounds = new Map();
+const sessionThemeVariants = new Map();
 const LEGACY_BACKGROUND_STORAGE_KEY = "agent-hub-background";
 const ACTIVITY_RAIL_COLLAPSED_KEY = "agent-hub:activity-rail-collapsed:v1";
 const ACTIVITY_STREAM_DETAILED_CARDS_KEY = "agent-hub:activity-stream-detailed-cards:v1";
@@ -990,10 +992,34 @@ function applyBackgroundMotion(value, { persist = false } = {}) {
   if (persist) backgroundMotionPreference.persist(localStorage, selected);
 }
 
+function applyThemeVariant(theme, choice) {
+  const variants = themeCatalog.find(item => item.id === theme)?.variants ?? [];
+  themeVariantSelect.disabled = !variants.length;
+  if (!variants.length) {
+    delete root.dataset.themeVariant;
+    themeVariantSelect.replaceChildren(new Option("<Default>", ""));
+    return;
+  }
+  const key = "agent-hub-theme-variant:" + theme;
+  let selected = choice ?? sessionThemeVariants.get(theme);
+  if (!selected) {
+    try { selected = localStorage.getItem(key); } catch { /* Session only. */ }
+  }
+  if (!variants.includes(selected)) selected = variants[0];
+  if (choice == null) themeVariantSelect.replaceChildren(...variants.map(name => new Option(name, name)));
+  themeVariantSelect.value = selected;
+  root.dataset.themeVariant = selected;
+  sessionThemeVariants.set(theme, selected);
+  if (choice != null) {
+    try { localStorage.setItem(key, selected); } catch { /* Keep the session choice. */ }
+  }
+}
+
 function applyTheme(theme, { persist = false } = {}) {
   const candidate = themeAliases[theme] ?? theme;
   const selected = Object.hasOwn(themes, candidate) ? candidate : defaultTheme;
   document.documentElement.dataset.theme = selected;
+  applyThemeVariant(selected);
   if (selected === "gothic") {
     for (const background of Object.keys(deferredBackgroundAssets)) {
       void preloadBackgroundAsset(background);
@@ -1211,6 +1237,9 @@ selectGrouping(savedGrouping());
 themeSelect.addEventListener("change", () => {
   applyTheme(themeSelect.value, { persist: true });
   window.__agentHubVscode?.postMessage({ type: "theme", theme: themeSelect.value });
+});
+themeVariantSelect.addEventListener("change", () => {
+  applyThemeVariant(root.dataset.theme, themeVariantSelect.value);
 });
 backgroundSelect?.addEventListener("change", () => {
   applyBackground(backgroundSelect.value, { persist: true });
@@ -8347,8 +8376,9 @@ function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPre
   };
 }
 
-function createRenderedMessage(spec) {
+function createRenderedMessage(spec, previous) {
   const rendered = renderMessage(spec.message, { transcriptEntry: spec.transcriptEntry });
+  if (previous) restoreMarkdownImages(rendered, collectMarkdownImages(previous));
   if (!spec.withDiff) return rendered;
   return el("div", { class: "message-with-diff" }, [
     rendered,
@@ -8580,7 +8610,7 @@ function renderMessagesContent({
       chatLog,
       prefixSpecs,
       expectedExistingKeys,
-      createRenderedMessage,
+      spec => createRenderedMessage(spec),
     );
   }
   if (prependedNodes == null) {
@@ -8595,9 +8625,9 @@ function renderMessagesContent({
       ? specs.filter((spec, index) => index >= previousMessageKeys.size
         && !previousMessageKeys.has(String(spec?.key ?? ""))).length
       : 0;
-    MessageView.reconcileKeyedChildren(chatLog, specs, spec => spec.entries
+    MessageView.reconcileKeyedChildren(chatLog, specs, (spec, index, previous) => spec.entries
       ? renderMessage(retainedTurnCardMessage(spec), { retainedTranscript: spec })
-      : createRenderedMessage(spec), (node, spec) => {
+      : createRenderedMessage(spec, previous), (node, spec) => {
       if (!spec.entries) return patchRenderedMessage(node, spec.message);
       const message = retainedTurnCardMessage(spec);
       const article = node.firstElementChild;
@@ -9006,7 +9036,32 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
+// Carry decoded images and pending reads only across redraws of the same
+// message. A new destination, an ordinary link or a different owner starts fresh.
+function collectMarkdownImages(rootNode) {
+  const links = rootNode.querySelectorAll("a[data-markdown-image]");
+  if (!links.length) return null;
+  const images = new Map();
+  for (const link of links) {
+    const key = link.dataset.markdownImage;
+    if (!images.has(key)) images.set(key, []);
+    images.get(key).push(link);
+  }
+  return images;
+}
+
+function restoreMarkdownImages(rootNode, images) {
+  if (!images) return;
+  for (const link of rootNode.querySelectorAll("a[data-markdown-image]")) {
+    const previous = images.get(link.dataset.markdownImage)?.shift();
+    if (!previous || previous === link) continue;
+    attachmentThumbnailObserver?.unobserve(link);
+    link.replaceWith(previous);
+  }
+}
+
 function observeMarkdownImage(link, preview, label) {
+  link.dataset.markdownImage = JSON.stringify([preview.localPath, link.href, label, link.title, link.hasAttribute("data-hub-result")]);
   // Keep the usable link until the image actually decodes, including on failure.
   loadVisibleAttachmentThumbnail(link, () => {
     if (!link.isConnected) return;
@@ -9019,8 +9074,12 @@ function observeMarkdownImage(link, preview, label) {
         if (transient) URL.revokeObjectURL(url);
         image.onload = image.onerror = null;
         if (event.type === "load" && link.isConnected) {
+          const scroll = link.closest("[data-chat-scroll]");
+          const above = scroll && link.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top;
+          const previousOffset = above ? scroll.scrollHeight - scroll.scrollTop : 0;
           link.classList.add("inline-image-link");
           link.replaceChildren(image);
+          if (above) scroll.scrollTop = scroll.scrollHeight - previousOffset;
         }
       };
       image.src = url;
@@ -9815,9 +9874,9 @@ function patchSavedTranscript(details, spec, task) {
   const omission = traceOmissionNode(history.groups, owner);
   if (omission) entries.unshift({ key: "omission", signature: JSON.stringify(history.groups), omission });
   if (actionOptions) entries.push({ key: "turn-actions", signature: actionOptions.scope, actions: true });
-  MessageView.reconcileKeyedChildren(content, entries, entry => {
+  MessageView.reconcileKeyedChildren(content, entries, (entry, index, previous) => {
     if (entry.message) {
-      const node = createRenderedMessage(entry);
+      const node = createRenderedMessage(entry, previous);
       return entry.message.role === "user" ? turnHistoryUserNode(entry.message, node) : node;
     }
     if (entry.actions) return el("div", { class: "activity-list" });
@@ -10977,6 +11036,8 @@ function liveCardHasContent(live) {
   ));
 }
 
+const liveImageOwners = new WeakMap();
+
 function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask(), history) {
   if (!node || !liveCardHasContent(live)) return false;
   const visibleText = liveTextAfterMessages(live);
@@ -11086,6 +11147,9 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   liveTrace.hidden = history ? !liveTrace.firstElementChild : groups.length === 0 && !live.activityTimeline?.length;
   const body = node.querySelector("[data-live-body]");
   liveCardRenderController.reconcile(node, "body", renderParts.body, () => {
+    const owner = JSON.stringify([task?.id, ...traceOwner, liveMessage.itemId, liveMessage.responsePhase]);
+    const images = liveMessage.turnId && liveImageOwners.get(body) === owner && collectMarkdownImages(body);
+    liveImageOwners.set(body, owner);
     if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
     else visualizationResponseOwners.delete(body);
     if (liveMessage.responseCitationPresentations.length) {
@@ -11099,6 +11163,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       if (!scope) liveMarkdownPrefixes.delete(body);
       renderMarkdown(body, visibleText, fileContext, "agent", 0, scope);
     }
+    restoreMarkdownImages(body, images);
   });
   body.hidden = !visibleText && liveMessage.responseCitationPresentations.length === 0;
   const attachmentStrip = node.querySelector("[data-live-attachments]");

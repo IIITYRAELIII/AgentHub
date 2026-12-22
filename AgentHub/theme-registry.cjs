@@ -121,6 +121,7 @@ function loadThemeRegistry(assetsDirectory) {
       fail(id, "shellLayout must be shared or custom");
     }
     const styles = fileList(id, manifest.styles ?? "theme.css", "style", ".css");
+    const variants = (manifest.variants ?? []).map(String);
     const scripts = fileList(id, manifest.scripts, "script", ".js");
     const markup = fileList(id, manifest.markup, "markup", ".html");
     const assets = Object.entries(manifest.assets ?? {}).map(([assetId, value]) => {
@@ -183,7 +184,7 @@ function loadThemeRegistry(assetsDirectory) {
       resources.set(pathname, resource);
       themeResources.push(resource);
     }
-    themes.push({ id, name, color: color.toLowerCase(), order, shellLayout, aliases, assets, backgrounds, styles, scripts, markup, directory, resources: themeResources });
+    themes.push({ id, name, color: color.toLowerCase(), order, shellLayout, aliases, assets, backgrounds, variants, styles, scripts, markup, directory, resources: themeResources });
   }
 
   themes.sort((left, right) => left.order - right.order || left.id.localeCompare(right.id));
@@ -207,6 +208,7 @@ function publicThemeCatalog(registry, resourceUrl = (pathname) => pathname) {
     name: theme.name,
     color: theme.color,
     aliases: [...theme.aliases],
+    variants: theme.variants,
     assets: Object.fromEntries(theme.assets.map((asset) => [
       asset.id,
       resourceUrl(`/themes/${theme.id}/${asset.file}`),

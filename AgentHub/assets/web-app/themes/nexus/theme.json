@@ -3,7 +3,8 @@
   "name": "Nexus",
   "color": "#070b18",
   "order": 0,
-  "styles": "theme.css",
+  "styles": ["theme.css", "variants.css"],
+  "variants": ["Sapphire", "Graphite", "Aurora"],
   "scripts": "motion.js",
   "backgrounds": [
     { "id": "nexus", "name": "Переплетение", "asset": "interweave.png", "preload": true },
