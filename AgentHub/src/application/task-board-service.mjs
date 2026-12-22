@@ -142,6 +142,7 @@ export class TaskBoardService {
       "recordTaskTurn", "adoptLegacyGitReference", "releaseTasks",
     ]) requiredMethod(store, name);
     if (typeof workspaceCatalog?.hierarchy !== "function") throw new TypeError("workspaceCatalog is required");
+    this.searchDatabaseFile = desktopDatabaseFile ?? ("databaseFile" in store ? store.databaseFile : null);
     this.store = typeof store.runMutation === "function" ? createTaskBoardMutationOwner(store) : store;
     this.workspaceCatalog = workspaceCatalog;
     this.desktopCardReader = desktopDatabaseFile ? createTaskBoardCardReader(desktopDatabaseFile) : null;

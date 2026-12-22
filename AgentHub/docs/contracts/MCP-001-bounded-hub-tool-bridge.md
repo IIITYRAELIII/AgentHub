@@ -37,6 +37,18 @@ cards. Search results contain compact previews with live Task links; the
 point read preserves the full card. Page offsets are positions in current
 results, so a concurrent update can change later search pages.
 
+Both search tools accept explicit `mode: "regex"` with case-insensitive RE2
+syntax. Supply the pattern itself, without slash delimiters. Inline RE2 flags
+can change case or line handling; backreferences and lookaround are unsupported.
+Message regex matches saved message bodies from the existing index documents
+even when the pattern contains no token. Task regex matches each selected
+number, title or description individually, including legacy presentations.
+Both modes preserve the corresponding scope, ordering, pagination and exact
+links; snippets are centered near the first match. An invalid pattern returns a
+tool error without logging the pattern. Regex queries can scan the selected
+scope in a read-only worker, outside the Hub event loop and mutation queue.
+The worker stops when the caller disconnects or the MCP request deadline expires.
+
 MCP read diagnostics use one request identity through receipt, work,
 response serialization and HTTP write completion. Journal preparation
 queue/lock and query timings remain distinct. Diagnostics record counts,

@@ -18,19 +18,25 @@ function requestTimeoutMessage(timeoutMs) {
   return `Agent Hub MCP request timed out after ${duration}; outcome is unknown. Reuse the same request_id when retrying a mutation.`;
 }
 
-async function withRequestTimeout(operation, timeoutMs) {
+async function withRequestTimeout(operation, timeoutMs, response = null) {
+  const controller = new AbortController();
+  const disconnect = () => controller.abort(new Error("MCP client disconnected"));
+  response?.once("close", disconnect);
   let timeout;
   const deadline = new Promise((_, reject) => {
     timeout = setTimeout(() => {
-      reject(Object.assign(new Error(requestTimeoutMessage(timeoutMs)), {
+      const error = Object.assign(new Error(requestTimeoutMessage(timeoutMs)), {
         code: REQUEST_TIMEOUT_ERROR_CODE,
-      }));
+      });
+      reject(error);
+      controller.abort(error);
     }, timeoutMs);
     timeout.unref?.();
   });
   try {
-    return await Promise.race([operation, deadline]);
+    return await Promise.race([operation(controller.signal), deadline]);
   } finally {
+    response?.off("close", disconnect);
     clearTimeout(timeout);
   }
 }
@@ -236,8 +242,8 @@ export class HubMcpServer {
     trace?.record("mcp-read-receive", received, "succeeded");
     try {
       const result = await withRequestTimeout(
-        this.#dispatch(message.method, message.params ?? {}, { rpcRequestId: message.id, trace }),
-        this.requestTimeoutMs,
+        signal => this.#dispatch(message.method, message.params ?? {}, { rpcRequestId: message.id, trace, signal }),
+        this.requestTimeoutMs, response,
       );
       writeJson(response, 200, jsonRpcResult(message.id, result), trace, result.isError ? "failed" : "succeeded");
     } catch (error) {
@@ -252,7 +258,7 @@ export class HubMcpServer {
     const started = performance.now();
     try {
       return await withRequestTimeout(
-        this.#dispatch("tools/call", { name, arguments: args }, { rpcRequestId, trace }),
+        signal => this.#dispatch("tools/call", { name, arguments: args }, { rpcRequestId, trace, signal }),
         this.requestTimeoutMs,
       );
     } catch (error) {
@@ -261,7 +267,7 @@ export class HubMcpServer {
     }
   }
 
-  async #dispatch(method, params, { rpcRequestId = null, trace = null } = {}) {
+  async #dispatch(method, params, { rpcRequestId = null, trace = null, signal = null } = {}) {
     if (method === "initialize") {
       const requested = String(params?.protocolVersion ?? "");
       return {
@@ -290,12 +296,14 @@ export class HubMcpServer {
         rpcRequestId: String(rpcRequestId ?? "") || null,
       });
       const readTiming = trace ? {} : null;
+      const regexSearch = toolArguments.mode === "regex" && ["hub_messages_search", "hub_tasks_search"].includes(toolName);
+      const readOptions = regexSearch ? { readTiming, signal } : readTiming ? { readTiming } : null;
       const workStarted = performance.now();
       let projectStarted = null;
       try {
         const structuredContent = this.service.taskOperationCanSubmit?.(toolName)
           ? await this.service.submitTaskOperation(toolName, toolArguments)
-          : await this.service.call(toolName, toolArguments, ...(readTiming ? [{ readTiming }] : []));
+          : await this.service.call(toolName, toolArguments, ...(readOptions ? [readOptions] : []));
         trace?.record("mcp-read-work", workStarted, "succeeded", readTiming);
         this.mcpAdmissionCoordinator?.observeOperation("tool-call-completed", {
           serverName: "agent_hub", requestId, toolName, rpcRequestId: String(rpcRequestId ?? "") || null,

@@ -127,16 +127,20 @@ function blockedByJson(value) {
   return value?.taskId ? JSON.stringify(value) : null;
 }
 
-function configure(database) {
-  database.exec("PRAGMA busy_timeout = 0");
-  database.exec("PRAGMA journal_mode = WAL");
-  database.exec("PRAGMA foreign_keys = ON");
+function configureTaskSearch(database) {
   database.function("hub_task_search_fold", { deterministic: true },
     value => String(value ?? "").normalize("NFKC").toLowerCase());
   database.function("hub_task_legacy_search_field", { deterministic: true }, (text, field) => {
     const { title, description } = taskPresentation(text);
     return field === "title" ? title : description;
   });
+}
+
+function configure(database) {
+  database.exec("PRAGMA busy_timeout = 0");
+  database.exec("PRAGMA journal_mode = WAL");
+  database.exec("PRAGMA foreign_keys = ON");
+  configureTaskSearch(database);
   database.exec(`
     CREATE TABLE IF NOT EXISTS hub_board_tasks (
       id TEXT PRIMARY KEY,
@@ -991,6 +995,7 @@ export class TaskBoardStore {
       if (readOnly) {
         this.#database.exec("PRAGMA busy_timeout = 0; PRAGMA foreign_keys = ON; PRAGMA query_only = ON");
         this.#assertReleaseReadSchema();
+        configureTaskSearch(this.#database);
       } else {
         configure(this.#database);
         this.#migrateLegacyReleaseRegistry();
@@ -1854,8 +1859,9 @@ export class TaskBoardStore {
     });
   }
 
-  searchText({ query, workspaceId, streamId, includeDone, field, offset, limit }) {
-    const term = String(query).normalize("NFKC").toLowerCase();
+  searchText({ query, workspaceId, streamId, includeDone, field, offset, limit }, regex = null) {
+    const bindings = { titleWhitespace: TASK_TITLE_WHITESPACE };
+    if (!regex) bindings.term = String(query).normalize("NFKC").toLowerCase();
     const conditions = [];
     const params = [];
     if (workspaceId) { conditions.push("workspace_id = ?"); params.push(workspaceId); }
@@ -1874,22 +1880,25 @@ export class TaskBoardStore {
       const column = fields[key];
       const text = key === "number" ? column : `CASE WHEN ${blankTitle}
         THEN hub_task_legacy_search_field(COALESCE(corrected_text, raw_text), '${key}') ELSE ${column} END`;
-      return `instr(hub_task_search_fold(${text}), $term) > 0`;
+      return regex ? `hub_task_search_regex(${text})` : `instr(hub_task_search_fold(${text}), $term) > 0`;
     });
     conditions.push(`(${matches.join(" OR ")})`);
-    return this.#withDatabase(database => database.prepare(`
-      SELECT id, task_number, title, description, status, workflow_status, manual_workflow_status,
-        workspace_id, stream_id, bucket, updated_at_ms,
-        CASE WHEN ${blankTitle} THEN COALESCE(corrected_text, raw_text) END AS legacy_text
-      FROM hub_board_tasks WHERE ${conditions.join(" AND ")}
-      ORDER BY updated_at_ms DESC, id LIMIT ? OFFSET ?
-    `).all({ titleWhitespace: TASK_TITLE_WHITESPACE, term }, ...params, limit, offset).map(row => ({
-      id: row.id, taskNumber: row.task_number,
-      ...(row.legacy_text == null ? { title: row.title, description: row.description } : taskPresentation(row.legacy_text)),
-      status: row.status, workflowStatus: row.manual_workflow_status ?? row.workflow_status,
-      workspaceId: row.workspace_id, streamId: row.stream_id, bucket: row.bucket,
-      updatedAt: new Date(row.updated_at_ms).toISOString(),
-    })));
+    return this.#withDatabase(database => {
+      if (regex) database.function("hub_task_search_regex", { deterministic: true }, regex.test);
+      return database.prepare(`
+        SELECT id, task_number, title, description, status, workflow_status, manual_workflow_status,
+          workspace_id, stream_id, bucket, updated_at_ms,
+          CASE WHEN ${blankTitle} THEN COALESCE(corrected_text, raw_text) END AS legacy_text
+        FROM hub_board_tasks WHERE ${conditions.join(" AND ")}
+        ORDER BY updated_at_ms DESC, id LIMIT ? OFFSET ?
+      `).all(bindings, ...params, limit, offset).map(row => ({
+        id: row.id, taskNumber: row.task_number,
+        ...(row.legacy_text == null ? { title: row.title, description: row.description } : taskPresentation(row.legacy_text)),
+        status: row.status, workflowStatus: row.manual_workflow_status ?? row.workflow_status,
+        workspaceId: row.workspace_id, streamId: row.stream_id, bucket: row.bucket,
+        updatedAt: new Date(row.updated_at_ms).toISOString(),
+      }));
+    });
   }
 
   manualDeliveryReleaseReference({ taskId, reference }) {
