@@ -47,6 +47,8 @@ test("the addressed rollout worker proves only one completed native final", asyn
   assert.equal(await read([meta, started, answer(), event("task_complete", { last_agent_message: "Changed." })]), null);
   assert.equal(await read([meta, started, answer(), completed, started, answer(), completed]), null);
   assert.equal(await read([meta, started, answer(), answer({ id: "msg_another" }), completed]), null);
+  assert.equal(await read([meta, started, answer({ id: "call_async", delivery: "async" }), answer(), completed]),
+    "Exact \nЦитата 1\nfinal.");
   assert.equal(await read([meta, started, answer(), completed, answer()]), null);
   assert.equal(await read([meta, started, answer(), answer({ content: large.payload.message }), completed]), null);
   assert.equal(await read([meta, started, answer(), event("turn_aborted"), completed]), null);

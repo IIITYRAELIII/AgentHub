@@ -100,6 +100,9 @@ during rotation, including retry of the same request.
 Persist the canonical final and make journal, usage and view delivery resumable by
 the existing owner. Keep commentary distinct from final and retain interrupted
 partial output. Verify phase, body and item ID after history handoff and reload.
+Codex can label a message with `delivery: async` as `final_answer` while the
+turn remains open. Check its position before a later user input on both live
+and reloaded history, and verify that the real terminal keeps its own item.
 Exercise terminal before final body, reconnect and SQLite contention with recovery.
 Expect one derived record for the original turn.
 Release admission on the saved terminal outcome while optional attachment and

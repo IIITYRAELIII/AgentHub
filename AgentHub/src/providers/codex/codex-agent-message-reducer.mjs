@@ -1,4 +1,5 @@
 import { bindResponseAnnotationTarget, codexAssistantResponseProjection, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../../domain/codex-response-annotation.mjs";
+import { codexAgentMessagePhase } from "../../domain/codex-agent-message-phase.mjs";
 
 const MAX_AGENT_MESSAGES = 64;
 const PROVIDER_TEXT = Symbol("codex-provider-text");
@@ -71,8 +72,7 @@ function setProviderText(item, value, knownProjection = null) {
 }
 
 function agentMessagePhase(item) {
-  if (item?.type === "plan") return "final_answer";
-  return String(item?.phase ?? "").trim() || null;
+  return codexAgentMessagePhase(item) || null;
 }
 
 export function retainCodexTerminalItemPhases(run, turn) {

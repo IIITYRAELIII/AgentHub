@@ -252,7 +252,7 @@ test("adjacent Codex steer records keep one bubble at the partial rollout snapsh
   }
 });
 
-test("one Codex steer survives an interleaved command in live history and reload", { timeout: 30_000 }, async () => {
+test("Codex keeps an async reply before a later steer in live history and reload", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-interleaved-steer-"));
   const rollout = path.join(directory, "rollout.jsonl");
   const filePath = path.join(directory, "tasks.json");
@@ -261,6 +261,8 @@ test("one Codex steer survives an interleaved command in live history and reload
   const rootId = "root-command";
   const steerId = "steer-command";
   const nativeSteerId = "native-steer-echo";
+  const asyncReplyId = "call_async_reply";
+  const asyncReplyText = "I checked the setting and will continue.";
   const annotation = { text: "Selected source", annotation: "Correct this setting." };
   const steer = `# Response annotations:\n<response-annotations>\n${JSON.stringify([annotation])}\n</response-annotations>`;
   const png = { id: "00000000-0000-4000-8000-000000000044.png", name: "check.png", type: "image/png" };
@@ -282,12 +284,23 @@ test("one Codex steer survives an interleaved command in live history and reload
   });
   const historyDTO = (items, version) => ({ ...binding, items, start: 0, end: 1, total: 1, version });
   const htmlUser = (page, id) => page.locator(`[data-item-id="${id}"] .msg-user-bubble`).filter({ visible: true });
+  const assertAsyncBeforeSteer = async (card) => {
+    const reply = card.locator(`[data-turn-history-item="${asyncReplyId}"] .turn-trace-reasoning`);
+    await reply.filter({ hasText: asyncReplyText }).waitFor();
+    assert.equal(await reply.count(), 1);
+    assert.equal(await reply.evaluate((node, id) => {
+      const steer = node.closest("[data-turn-history]")?.querySelector(`[data-item-id="${id}"]`);
+      return Boolean(steer && node.compareDocumentPosition(steer) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }, steerId), true);
+  };
   let store;
   let browser;
   try {
     await writeFile(rollout, record("session_meta", { id: binding.threadId })
       + record("event_msg", { type: "task_started", turn_id: turnId })
       + user("native-root", "Check the setting.") + userCompleted(rootId, "Check the setting.")
+      + completed({ type: "AgentMessage", id: asyncReplyId, phase: "final_answer", delivery: "async",
+        content: [{ type: "Text", text: asyncReplyText }] })
       + user(nativeSteerId, steer)
       + completed({ type: "CommandExecution", id: "exec-in-flight", status: "completed" }));
     const first = await service.read(binding);
@@ -331,6 +344,7 @@ test("one Codex steer survives an interleaved command in live history and reload
     await page.evaluate((value) => { window.__agentHubFixture.history = value; }, active);
     await applyFixtureSnapshot(page, liveAfter);
     await htmlUser(page, steerId).waitFor();
+    await assertAsyncBeforeSteer(page.locator("[data-chat-live]"));
     assert.equal(await htmlUser(page, steerId).count(), 1);
     assert.equal(await htmlUser(page, nativeSteerId).count(), 0);
     assert.deepEqual(run.userMessages.map((user) => user.clientUserMessageId), [rootId, steerId]);
@@ -368,6 +382,7 @@ test("one Codex steer survives an interleaved command in live history and reload
       const history = answer.locator("details[data-turn-history]");
       if (!await history.evaluate(node => node.open)) await history.locator("summary").click();
       await htmlUser(view, steerId).waitFor();
+      await assertAsyncBeforeSteer(answer);
       assert.equal(await htmlUser(view, steerId).count(), 1);
       assert.equal(await htmlUser(view, nativeSteerId).count(), 0);
       await answer.locator("[data-response-citation-index='1']").click();

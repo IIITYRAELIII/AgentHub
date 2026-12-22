@@ -16,6 +16,7 @@ import {
   retainCodexTerminalItemPhases,
   startCodexAgentMessage,
 } from "./codex-agent-message-reducer.mjs";
+import { codexAgentMessagePhase } from "../../domain/codex-agent-message-phase.mjs";
 import {
   CODEX_ACCEPTED_WAITING,
   CODEX_WAITING_FOR_UPDATE,
@@ -290,7 +291,7 @@ export class CodexEventService {
       let generatedImages = false;
       for (const item of completedItems) {
         if (method === "turn/completed" && item?.type === "agentMessage") {
-          observeProviderText(d, run, eventTurnId, receivedAt, item.text, item.phase, replay);
+          observeProviderText(d, run, eventTurnId, receivedAt, item.text, codexAgentMessagePhase(item), replay);
         }
         if (item?.type === "imageGeneration" && run.status === "running") {
           generatedImages = true;

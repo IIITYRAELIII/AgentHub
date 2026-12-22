@@ -5,11 +5,53 @@ import path from "node:path";
 import test from "node:test";
 import { createObservedTaskRun } from "../../../src/domain/task-runs.mjs";
 import { TaskObservationService } from "../../../src/application/task-observation-service.mjs";
+import { codexThreadHistory } from "../../../src/application/task-history.mjs";
 import { completeCodexAgentMessage } from "../../../src/providers/codex/codex-agent-message-reducer.mjs";
 import { codexRolloutTurnState, parseCodexRolloutActivity,
   readCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexRolloutHistory } from "../../../src/interfaces/telegram/task-view-controller.mjs";
 import { message, observer, row, start, turnId } from "./codex-rollout-answer.fixture.mjs";
+
+test("Codex async delivery stays at its original exchange through terminal history", async () => {
+  const input = (id, value) => row("event_msg", { type: "item_completed", turn_id: turnId,
+    item: { type: "UserMessage", client_id: id, content: [{ type: "Text", text: value }] } });
+  const asyncReply = { id: "call_async_reply", phase: "final_answer", delivery: "async" };
+  const output = "Intermediate reply";
+  const nativeItem = row("event_msg", { type: "item_completed", turn_id: turnId,
+    item: { ...asyncReply, type: "AgentMessage", content: [{ type: "Text", text: output }] } });
+  const active = start() + input("prompt", "Question") + nativeItem + input("steer", "Next question");
+  const binding = { provider: "codex", threadId: "thread-one", turnId,
+    observer: true, exactTurnObserver: true };
+  const snapshot = await observer(async () => parseCodexRolloutActivity(active)).read(binding);
+  assert.equal(snapshot.active, true);
+  assert.equal(snapshot.answer, "");
+  const trace = (groups) => groups.map(({ sourceItemId, phase, reasoning, exchangeAfterUser }) =>
+    [sourceItemId, phase, reasoning, exchangeAfterUser?.clientUserMessageId]);
+  const expected = [[asyncReply.id, "partial_answer", output, "prompt"]];
+  assert.deepEqual(trace(snapshot.activityGroups), expected);
+
+  const final = "Final reply";
+  const terminal = active + message("comment", "commentary", "Still working")
+    + message("final", "final_answer", final)
+    + row("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: final });
+  const [history] = codexRolloutHistory(parseCodexRolloutActivity(terminal));
+  assert.equal(history.answer, final);
+  assert.deepEqual(trace(history.activityGroups), [...expected, ["comment", "commentary", "Still working", "steer"]]);
+  assert.deepEqual(history.messages.filter((entry) => entry.role === "agent").map((entry) => entry.itemId), ["final"]);
+
+  const agentItem = { ...asyncReply, type: "agentMessage", text: output };
+  const run = createObservedTaskRun(binding, snapshot);
+  const reply = completeCodexAgentMessage(run, { turnId, item: agentItem });
+  assert.equal(reply.phase, "partial_answer");
+  assert.equal(run.responseText, "");
+  const [appServerHistory] = codexThreadHistory([{ id: turnId, status: "completed", items: [
+    { type: "userMessage", id: "native-prompt", clientId: "prompt", content: [{ type: "text", text: "Question" }] },
+    agentItem,
+    { type: "agentMessage", id: "final", phase: "final_answer", text: final },
+  ] }]);
+  assert.equal(appServerHistory.answer, final);
+  assert.deepEqual(trace(appServerHistory.activityGroups), expected);
+});
 
 test("rollout commentary is trace-owned and exact final items survive observer refresh", async () => {
   let activity = parseCodexRolloutActivity(start()
@@ -56,7 +98,7 @@ test("rollout commentary is trace-owned and exact final items survive observer r
 
 test("typed questions and exact failed terminals retain their separate authorities", async () => {
   const activity = parseCodexRolloutActivity(start() + row("response_item", {
-    type: "message", role: "assistant", id: "question", phase: "final_answer",
+    type: "message", role: "assistant", id: "question", phase: "final_answer", delivery: "async",
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
     content: [{ type: "output_text", text: "Choose a profile" }],
     questions: [{ title: "Profile?", options: ["A", "B"] }],
