@@ -46,6 +46,7 @@ const inside = (root, child) => {
 // custody lost at capacity. Age and a release directory alone cannot.
 export class RuntimeReleaseRetention {
   id = "runtime-release";
+  backgroundWhileBusy = true;
 
   constructor({ runtimeRoot, pythonExe = "", isStopping = () => false, retire = retireSealedRuntimeRelease, readOperation } = {}) {
     if (!runtimeRoot) throw new TypeError("Runtime root required");
@@ -110,6 +111,7 @@ export class RuntimeReleaseRetention {
       if (this.isStopping()) return readRuntimePointer(this.runtimeRoot);
       if (retired.length > originalLength) {
         await lease.assertOwned();
+        if (this.isStopping()) return readRuntimePointer(this.runtimeRoot);
         await writeRuntimePointer(this.runtimeRoot, pointer);
       }
       return pointer;
@@ -250,7 +252,8 @@ export class RuntimeReleaseRetention {
 
   async #effectOwned({ candidate, binding, context, operationId }, reconcile, lease) {
     const selected = await this.#select(candidate, context, binding, operationId);
-    if (selected.reason) return { status: reconcile ? "unknown" : "retained", reason: selected.reason };
+    if (selected.reason) return { status: reconcile || selected.reason === "runtime-owner-stopping" ? "unknown" : "retained",
+      reason: selected.reason };
     const { pointer, record, root, orphanedOperationId } = selected;
     if (!root) {
       if (!orphanedOperationId && (!reconcile || record.operationId !== operationId || record.phase !== "pruning")) {
@@ -262,6 +265,7 @@ export class RuntimeReleaseRetention {
         record.operationId = operationId;
         record.phase = "pruning";
         await lease.assertOwned();
+        if (this.isStopping()) return { status: "unknown", reason: "runtime-owner-stopping" };
         await writeRuntimePointer(this.runtimeRoot, pointer); // Original intent BEFORE first native effect.
       }
       if (record.phase !== "pruning") return { status: "unknown", reason: "runtime-original-phase-unknown" };
@@ -275,6 +279,7 @@ export class RuntimeReleaseRetention {
         await writeRuntimePointer(this.runtimeRoot, pointer); // Exact directory custody BEFORE cache unlink.
       }
       await lease.assertOwned();
+      if (this.isStopping()) return { status: "unknown", reason: "runtime-owner-stopping" };
       const result = await this.retire(root, binding, { allowPartial: Boolean(orphanedOperationId) || (reconcile && wasPruning), verifiedCache });
       const info = await statfs(this.runtimeRoot, { bigint: true });
       const after = info.bavail * info.bsize;
@@ -290,6 +295,7 @@ export class RuntimeReleaseRetention {
         observedFreeBefore: String(before), observedFreeAfter: String(after), observedFreeDelta: String(after - before) };
     }
     await lease.assertOwned();
+    if (!root && this.isStopping()) return { status: "unknown", reason: "runtime-owner-stopping" };
     pointer.runtimeRetention.retired = pointer.runtimeRetention.retired.filter(item => key(item) !== candidate.id);
     await writeRuntimePointer(this.runtimeRoot, pointer);
     return { status: root ? "removed" : "already-removed", ...selected.observation };

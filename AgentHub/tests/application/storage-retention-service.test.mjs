@@ -325,7 +325,7 @@ test("productive backups resume promptly even while another owner is blocked by 
     await t.test(result.status, async t => {
       const f = await setup(t);
       const timers = [], spans = [];
-      const backup = { ...f.owner, id: "fixture-backup", backgroundWhileBusy: true,
+      const backup = { ...f.owner, id: "runtime-update-backup", backgroundWhileBusy: true,
         list: async () => ({ items: [{ id: "one", cursor: "one" }], done: true }),
         prune: async () => result };
       const other = { ...f.owner, id: "fixture-other",
@@ -353,6 +353,38 @@ test("productive backups resume promptly even while another owner is blocked by 
       t.diagnostic(JSON.stringify({ result: result.status, nextDelay: timers.at(-1).delay, child: child.operationId }));
     });
   }
+});
+
+test("busy discovery checkpoints a later owner and resumes the blocked cursor after restart", async t => {
+  const f = await setup(t);
+  const gitCursors = [], runtimeCursors = [];
+  const git = { ...f.owner, id: "native-merge-transport", list: async ({ after }) => {
+    gitCursors.push(after);
+    return after ? { items: [], done: true } : { items: [{ id: "git", cursor: "git" }], done: false };
+  } };
+  const runtime = { ...f.owner, id: "runtime-release", backgroundWhileBusy: true, list: async ({ after }) => {
+    runtimeCursors.push(after);
+    const id = after ? "runtime-b" : "runtime-a";
+    return { items: [{ id, cursor: id }], done: Boolean(after) };
+  } };
+  const make = () => f.make({ owners: [git, runtime], maxUnits: 1 });
+  let service = make();
+  await service.runOnce();
+  f.context.busy = true;
+  assert.equal((await service.runOnce()).removed, 2);
+  await service.close();
+  service = make();
+  assert.equal((await service.runOnce()).removed, 3);
+  assert.equal((await service.runOnce()).reason, "active-turns");
+  assert.deepEqual(runtimeCursors, [null, "runtime-a"]);
+  assert.deepEqual(gitCursors, [null]);
+  const parent = f.store.get("storage-retention:v1");
+  assert.equal(parent.metadata.ownerIndex, 0);
+  assert.equal(parent.metadata.cursor, "git");
+  f.context.busy = false;
+  assert.equal((await service.runOnce()).more, false);
+  assert.deepEqual(gitCursors, [null, "git"]);
+  assert.deepEqual(runtimeCursors, [null, "runtime-a"]);
 });
 
 test("approved cleanup refuses stale previews and preserves readiness and budget checks", async t => {

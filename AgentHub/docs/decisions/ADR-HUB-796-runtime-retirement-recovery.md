@@ -29,3 +29,11 @@ unavailable remain outside automatic recovery. The legacy recovery path can
 be removed when those historical installs and missing maintenance rows are
 no longer supported. The existing queue format, capacity, native batch
 limits and storage cadence apply.
+
+Automatic runtime-package retirement can proceed during ordinary turns.
+The retention pass keeps the paused owner's cursor and checkpoints discovery
+for permitted owners further in the order. The same pass budget and original
+operation ledger apply. The actual runtime owner uses the existing package
+pins, Local Window and installation leases, and the fresh stop and installer
+cutover fence before admitting a native batch. Shutdown joins a batch that
+has already started.

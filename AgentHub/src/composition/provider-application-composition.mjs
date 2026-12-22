@@ -204,7 +204,9 @@ export async function createProviderApplicationComposition({
     taskBoard: infrastructure.taskBoard, taskGitWorkspaces: infrastructure.taskGitWorkspaces,
     releaseGitWorkspaces: infrastructure.releaseGitWorkspaces,
     timers: runtimeTimers, readReady: () => agentHubRuntimeHealth.snapshot().ready,
-    readBusy: () => runtimeData.taskRuns.size > 0, isStopping: () => hostState.stopping,
+    readBusy: () => runtimeData.taskRuns.size > 0,
+    isStopping: () => hostState.stopping || installerAdmissionClosed(
+      installerCutoverOperation(maintenanceOperations, config.dataDir), agentHubRuntimeHealth.snapshot().ready),
     health: agentHubRuntimeHealth, trace: commandTraceService });
   agentHubRuntimeHealth.setDiagnosticSource("restart", () => {
     const stoppingId = hostState.stopping && hostState.restartRequest?.operationId;

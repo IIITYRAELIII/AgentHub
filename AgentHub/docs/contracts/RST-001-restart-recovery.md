@@ -401,7 +401,8 @@ reconciles that same original transport and never starts a second delete.
 Normal installed startup schedules versioned storage maintenance after actual
 ready, then periodically; update installation itself does not launch the runtime.
 Test/recording/acceptance isolation and development do not construct production
-cleanup owners. Active user work defers admission. Storage maintenance reuses the
+cleanup owners. During ordinary active turns, only the automatic runtime-package
+and update-backup owners can admit work. Storage maintenance reuses the
 existing maintenance-operation store in its own runtime scope; it is neither a
 user turn, a dispatch reservation nor a restart UI marker.
 
@@ -1014,9 +1015,11 @@ source checkouts and sibling scratch files are never cleanup candidates.
 
 Policy v4 adds the update-backup owner first while preserving the exact prior
 v1/v2/v3 owner identities and pending children. Ordinary active turns permit
-automatic work by the update-backup owner: its sealed copies and disposed
-installer artifacts have their own ownership checks. Other owners and explicit
-approved passes retain their busy gate. Readiness, stopping, lease, timer and
+automatic work by the update-backup and runtime-package owners. Their sealed
+artifacts are checked by their respective owners. Other owners and explicit
+approved passes retain their busy gate. A paused owner keeps its discovery
+cursor while later permitted owners checkpoint progress in the same cycle.
+Readiness, stopping, installer cutover, lease, timer and
 cooperative batch limits still apply. The normal restart admission and shutdown
 drain continue to join or refuse an in-flight pass. See
 ADR-HUB-650-active-turn-backup-retention. One canonical retention child

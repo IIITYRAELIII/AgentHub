@@ -304,7 +304,10 @@ export class StorageRetentionService {
       return this.#last = { state: "deferred", reason: "retention-policy-incompatible" };
     }
     let state = bounded(parent.metadata);
-    if (knownUpgrade) Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
+    if (knownUpgrade) {
+      Object.assign(state, { ownerIds, ownerIndex: 0, cursor: null });
+      delete state.discoveryAhead;
+    }
     if (selectedAppend && !historicalUpgrade) {
       Object.assign(state, { ownerIndex: parent.metadata.ownerIndex, cursor: parent.metadata.cursor });
     }
@@ -316,7 +319,10 @@ export class StorageRetentionService {
     const canContinue = record => !retained.has(record.operationId) && (!installedSubset || ownerIds.includes(record.owner));
     state.policyVersion = STORAGE_RETENTION_POLICY_VERSION;
     const cycle = `${context.releaseId}:${Math.floor(this.now().getTime() / this.intervalMs)}`;
-    if (!approved && state.cycle !== cycle) Object.assign(state, { cycle, ownerIndex: 0, cursor: null, summary: summary() });
+    if (!approved && state.cycle !== cycle) {
+      Object.assign(state, { cycle, ownerIndex: 0, cursor: null, summary: summary() });
+      delete state.discoveryAhead;
+    }
     const save = async () => {
       await lease.assertOwned();
       parent = await this.#update(parent, { status: running(parent), phase: "background", metadata: bounded(state) }, lease);
@@ -421,7 +427,7 @@ export class StorageRetentionService {
         }
       }
       account(result);
-      if (step.child && allowsActiveTurns(owner)) {
+      if (step.child && !approved && owner.id === "runtime-update-backup") {
         const { operationId } = step.child;
         if (result.status === "partial" && result.logicalBytes > 0) productiveBackups.add(operationId);
         else productiveBackups.delete(operationId);
@@ -435,7 +441,9 @@ export class StorageRetentionService {
     const nextPending = approved ? -1 : state.pending.findIndex(record => canContinue(record)
       && (!context.busy || this.owners.some(owner => owner.id === record.owner && allowsActiveTurns(owner))));
     const discoveryOwner = this.owners[state.ownerIndex];
-    if (!approved && context.busy && nextPending < 0 && discoveryOwner && !allowsActiveTurns(discoveryOwner)) {
+    if (!approved && context.busy && nextPending < 0 && discoveryOwner
+        && !this.owners.slice(state.ownerIndex).some(owner =>
+          allowsActiveTurns(owner) && !state.discoveryAhead?.[owner.id]?.done)) {
       return deferForActiveTurns();
     }
     await save();
@@ -460,32 +468,71 @@ export class StorageRetentionService {
           && !await settle(owner, record.candidate, record)) return this.#last = { state: "deferred", more: true };
       await save();
     }
-    let deferred = false, retry = false;
-    while (state.ownerIndex < this.owners.length && used < this.maxUnits
+    let deferred = false, retry = false, blockedByActiveTurns = false;
+    let index = state.ownerIndex;
+    while (index < this.owners.length && used < this.maxUnits
         && this.clock() - started < this.budgetMs && !(this.#closed || this.isStopping())) {
-      const owner = this.owners[state.ownerIndex];
+      const owner = this.owners[index];
+      const atFront = index === state.ownerIndex;
+      const ahead = state.discoveryAhead?.[owner.id];
+      if (ahead?.done) {
+        if (atFront) {
+          state.ownerIndex += 1;
+          state.cursor = null;
+          delete state.discoveryAhead[owner.id];
+          retry ||= ahead.retry === true;
+          await save();
+        }
+        index += 1;
+        continue;
+      }
       const discovery = await this.#during("context", () => this.readContext(), { owner: owner.id });
       if (!runtimeAvailable(discovery)) break;
-      if (discovery.busy && !allowsActiveTurns(owner)) return deferForActiveTurns();
+      if (discovery.busy && !allowsActiveTurns(owner)) {
+        blockedByActiveTurns = true;
+        index += 1;
+        continue;
+      }
+      // Checkpoint work ahead of a busy owner without moving the durable
+      // front cursor. Its owner's scan can resume after the turn or a restart.
+      let cursor = ahead?.cursor ?? (atFront ? state.cursor : null);
+      if (atFront && ahead) {
+        state.cursor = cursor;
+        delete state.discoveryAhead[owner.id];
+        retry ||= ahead.retry === true;
+      }
+      const checkpoint = async (done, retryPage) => {
+        if (atFront) {
+          state.cursor = done ? null : cursor;
+          if (done) state.ownerIndex += 1;
+        } else {
+          state.discoveryAhead ??= {};
+          const wasRetrying = state.discoveryAhead[owner.id]?.retry === true;
+          state.discoveryAhead[owner.id] = { cursor, done, retry: wasRetrying || retryPage === true };
+        }
+        await save();
+      };
       const page = await this.#during("list", () => owner.list({
-        after: state.cursor, limit: this.maxUnits - used, context: discovery,
+        after: cursor, limit: this.maxUnits - used, context: discovery,
       }),
         { owner: owner.id });
-      retry ||= page.retry === true;
+      if (atFront) retry ||= page.retry === true;
       if (!Array.isArray(page?.items) || page.items.length > this.maxUnits - used || typeof page.done !== "boolean") throw new Error("retention-discovery-budget");
       if (!page.items.length && !page.done) throw new Error("retention-discovery-no-progress");
       for (const candidate of page.items) {
         if (typeof candidate?.id !== "string" || !candidate.id || typeof candidate.cursor !== "string"
-            || candidate.cursor === state.cursor) throw new Error("retention-candidate-identity");
+            || candidate.cursor === cursor) throw new Error("retention-candidate-identity");
         if (!await settle(owner, bounded(candidate, 4096))) { deferred = true; break; }
-        state.cursor = candidate.cursor;
-        await save();
+        cursor = candidate.cursor;
+        await checkpoint(false, page.retry);
         if (used >= this.maxUnits || this.clock() - started >= this.budgetMs || (this.#closed || this.isStopping())) break;
       }
-      if (page.done && (!page.items.length || state.cursor === page.items.at(-1).cursor)) {
-        state.ownerIndex += 1; state.cursor = null; await save();
+      if (page.done && (!page.items.length || cursor === page.items.at(-1).cursor)) {
+        await checkpoint(true, page.retry);
+        index += 1;
       } else if ((this.#closed || this.isStopping()) || deferred) break;
     }
+    if (blockedByActiveTurns && index >= this.owners.length) return deferForActiveTurns();
     const more = state.ownerIndex < this.owners.length;
     if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
