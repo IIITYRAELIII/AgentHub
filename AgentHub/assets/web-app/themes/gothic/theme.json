@@ -19,7 +19,8 @@
       "id": "gothic",
       "name": "Гавань Хориниса",
       "asset": "gothic-khorinis-harbor.jpg",
-      "particles": "rain"
+      "particles": "rain",
+      "preload": true
     },
     {
       "id": "gothic-old-camp",

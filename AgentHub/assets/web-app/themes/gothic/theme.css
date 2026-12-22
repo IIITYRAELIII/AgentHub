@@ -144,13 +144,19 @@ html[data-theme="gothic"] {
   --shell-stream-card-border-image: var(--gothic-iron-frame) 5% / 6px stretch;
 }
 
+/* Only a committed harbor can activate its CSS image. This also keeps a
+   failed preloader request from being repeated by the native theme. */
+html[data-theme="gothic"]:not([data-background="gothic"]) {
+  --gothic-scene-image: none;
+}
+
 html[data-theme="gothic"] body::after {
   background-color: #070909;
   background-image:
     linear-gradient(90deg, rgb(4 5 5 / 28%), transparent 32% 72%, rgb(4 4 4 / 8%)),
     linear-gradient(180deg, rgb(4 5 5 / 8%) 42%, rgb(2 3 3 / 56%)),
     radial-gradient(120% 94% at 50% 44%, transparent 34%, rgb(0 0 0 / 48%) 100%),
-    var(--gothic-image);
+    var(--gothic-scene-image, var(--gothic-image));
   background-position: center, center, center, 50% 50%;
   background-repeat: no-repeat;
   background-size: cover;
