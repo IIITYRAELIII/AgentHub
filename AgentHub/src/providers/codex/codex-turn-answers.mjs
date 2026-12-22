@@ -1,4 +1,5 @@
 import { codexExplicitFinalTurnAnswer, codexFinalTurnAnswer } from "../../application/task-history.mjs";
+import { codexAgentMessagePhase } from "../../domain/codex-agent-message-phase.mjs";
 
 export function codexTurnAnswerItems(turn) {
   const items = turn?.items ?? [];
@@ -7,7 +8,7 @@ export function codexTurnAnswerItems(turn) {
   return items
     .filter((item) => ["agentMessage", "plan"].includes(item?.type) && String(item.text ?? "").trim())
     .filter((item) => !(Array.isArray(item.questions) && item.questions.length))
-    .filter((item) => !["analysis", "commentary", "reasoning", "partial_answer"].includes(String(item.phase ?? "").trim()));
+    .filter((item) => !["analysis", "commentary", "reasoning", "partial_answer"].includes(codexAgentMessagePhase(item)));
 }
 
 export function codexTurnAnswer(turn) {

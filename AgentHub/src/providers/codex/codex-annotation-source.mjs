@@ -1,4 +1,5 @@
 import { open, stat } from "node:fs/promises";
+import { codexAgentMessagePhase } from "../../domain/codex-agent-message-phase.mjs";
 import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
 import { IgnoredTraceRecord, isIgnoredTraceRecord } from "./codex-trace-record.mjs";
 
@@ -101,7 +102,7 @@ export async function readCodexAnnotationSource(rolloutPath, { threadId, turnId,
         started = true;
       } else if (payload.type === "turn_aborted") return null;
       else if (payload.type === "item_completed" && payload.item?.type === "AgentMessage"
-        && payload.item.phase === "final_answer") {
+        && codexAgentMessagePhase(payload.item) === "final_answer") {
         if (!started || final || completed || payload.thread_id !== threadId || payload.item.id !== itemId) return null;
         final = finalText(payload.item.content);
         if (!final) return null;

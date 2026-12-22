@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { codexAgentMessagePhase } from "../domain/codex-agent-message-phase.mjs";
 import { boundedTraceId } from "../domain/codex-trace-budget.mjs";
 import { applyTerminalFailureFields, codexTerminalFailureFields, retainedTerminalFailure, terminalFailureRevision } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
@@ -344,7 +345,7 @@ function codexVisibleReasoning(item) {
     return codexReasoningText(item.summary) || codexReasoningText(item.content);
   }
   if (item?.type !== "agentMessage") return "";
-  const phase = String(item.phase ?? "").trim();
+  const phase = codexAgentMessagePhase(item);
   if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return "";
   return String(item.text ?? "").trim();
 }
@@ -352,10 +353,6 @@ function codexVisibleReasoning(item) {
 function isCodexAnswerItem(item) {
   return (item?.type === "agentMessage" || item?.type === "plan")
     && !(Array.isArray(item.questions) && item.questions.length);
-}
-
-function codexAnswerPhase(item) {
-  return item?.type === "plan" ? "final_answer" : String(item?.phase ?? "");
 }
 
 export function codexTurnActivityGroups(turn) {
@@ -378,7 +375,7 @@ export function codexTurnActivityGroups(turn) {
     const reasoning = codexVisibleReasoning(item);
     if (reasoning) {
       const target = responseAnnotationTargetForMessages(annotationMessages);
-      const phase = item?.type === "agentMessage" ? codexAnswerPhase(item).trim() : "";
+      const phase = item?.type === "agentMessage" ? codexAgentMessagePhase(item) : "";
       current = {
         id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
         ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
@@ -489,7 +486,7 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
           : {}),
       }] : [];
     }
-    if (isCodexAnswerItem(item) && codexAnswerPhase(item) !== "partial_answer" && String(item.text ?? "").trim()) {
+    if (isCodexAnswerItem(item) && codexAgentMessagePhase(item) !== "partial_answer" && String(item.text ?? "").trim()) {
       const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(item.text),
         responseAnnotationTargetForMessages(annotationMessages));
       return [{
@@ -499,7 +496,7 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
         ...(projection.responseAnnotationReferences.length
           ? { responseAnnotationReferences: projection.responseAnnotationReferences }
           : {}),
-        phase: codexAnswerPhase(item),
+        phase: codexAgentMessagePhase(item),
         ...(normalizedTimestamp(item.createdAt ?? turn?.completedAt ?? turn?.updatedAt)
           ? { time: normalizedTimestamp(item.createdAt ?? turn?.completedAt ?? turn?.updatedAt) }
           : {}),
@@ -590,7 +587,7 @@ export function codexExplicitFinalTurnAnswer(turn) {
   const explicitFinal = (turn?.items ?? [])
     .filter((item) => isCodexAnswerItem(item) && String(item.text ?? "").trim());
   return codexAssistantResponseProjection(explicitFinal.findLast((item) => (
-    ["final", "final_answer", "finalAnswer"].includes(codexAnswerPhase(item))
+    ["final", "final_answer", "finalAnswer"].includes(codexAgentMessagePhase(item))
   ))?.text ?? "").text.trim();
 }
 
@@ -599,7 +596,7 @@ export function codexFinalTurnAnswer(turn) {
   if (explicitFinal) return explicitFinal;
   const messages = (turn?.items ?? [])
     .filter((item) => isCodexAnswerItem(item) && String(item.text ?? "").trim()
-      && !codexAnswerPhase(item).trim());
+       && !codexAgentMessagePhase(item));
   return codexAssistantResponseProjection(messages.at(-1)?.text ?? "").text.trim();
 }
 

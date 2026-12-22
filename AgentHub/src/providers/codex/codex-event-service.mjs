@@ -16,6 +16,7 @@ import {
   retainCodexTerminalItemPhases,
   startCodexAgentMessage,
 } from "./codex-agent-message-reducer.mjs";
+import { codexAgentMessagePhase, isCodexAsyncReply } from "../../domain/codex-agent-message-phase.mjs";
 import {
   CODEX_ACCEPTED_WAITING,
   CODEX_WAITING_FOR_UPDATE,
@@ -187,7 +188,11 @@ export class CodexEventService {
       const earlierItem = run.responseItems?.some(item => item.id === id && item.turnId === turnId)
         || run.activities?.some(item => item.id === `item:${id}`)
         || run.activityGroups?.some(group => group.sourceItemId === id);
-      const predecessor = method === "item/completed" || earlierItem ? undefined : order.latestUser?.target;
+      // App Server emits async replies as a complete item at delivery. An
+      // ordinary completion can arrive long after the item began.
+      const delivery = params.item?.type === "agentMessage" && isCodexAsyncReply(params.item);
+      const firstOccurrence = method !== "item/completed" || delivery;
+      const predecessor = firstOccurrence && !earlierItem ? order.latestUser?.target : undefined;
       if (predecessor) {
         order.sequence ??= randomUUID();
         order.items.set(id, {
@@ -290,7 +295,7 @@ export class CodexEventService {
       let generatedImages = false;
       for (const item of completedItems) {
         if (method === "turn/completed" && item?.type === "agentMessage") {
-          observeProviderText(d, run, eventTurnId, receivedAt, item.text, item.phase, replay);
+          observeProviderText(d, run, eventTurnId, receivedAt, item.text, codexAgentMessagePhase(item), replay);
         }
         if (item?.type === "imageGeneration" && run.status === "running") {
           generatedImages = true;

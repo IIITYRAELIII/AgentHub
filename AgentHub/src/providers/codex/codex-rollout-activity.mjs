@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import path from "node:path";
 import { open, stat } from "node:fs/promises";
+import { codexAgentMessagePhase } from "../../domain/codex-agent-message-phase.mjs";
 import { codexTerminalFailureFields } from "../../domain/provider-terminal-failure.mjs";
 import { normalizedResponseAnnotationItemId } from "../../domain/response-annotation-source.mjs";
 import {
@@ -465,7 +466,7 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
   const value = projection.text.replace(/\r\n?/gu, "\n").trim();
   if (!turnId || !value) return;
   if (item) {
-    const phase = String(item.phase ?? "").trim();
+    const phase = codexAgentMessagePhase(item);
     if (phase) {
       const previous = metadata.latestAgentMessages.get(turnId);
       if (phase === "partial_answer" && ["final", "final_answer", "finalAnswer"].includes(previous?.phase)) return;
@@ -810,7 +811,7 @@ function completePendingViewImageCall(metadata, turnId, entry) {
 
 function rolloutResponseText(payload) {
   return (Array.isArray(payload?.content) ? payload.content : [])
-    .filter((item) => ["output_text", "text"].includes(String(item?.type ?? "")))
+    .filter((item) => ["output_text", "text"].includes(String(item?.type ?? "").toLowerCase()))
     .map((item) => String(item?.text ?? "").trim())
     .filter(Boolean)
     .join("\n\n");
@@ -874,11 +875,14 @@ function codexActivityIndex(index, group) {
 }
 
 export function codexTraceEntry(entry, sequence = 0) {
-  if (entry?.type !== "response_item") return null;
-  const payload = entry.payload ?? {};
-  const phase = String(payload.phase ?? "").trim();
-  const reasoning = payload.type === "message"
-    && payload.role === "assistant"
+  const completed = entry?.type === "event_msg" && entry.payload?.type === "item_completed"
+    ? entry.payload.item : null;
+  const asyncDelivery = completed?.type === "AgentMessage" && completed.delivery === "async";
+  if (entry?.type !== "response_item" && !asyncDelivery) return null;
+  const payload = asyncDelivery ? completed : entry.payload ?? {};
+  const agentMessage = asyncDelivery || (payload.type === "message" && payload.role === "assistant");
+  const phase = agentMessage ? codexAgentMessagePhase(payload) : "";
+  const reasoning = agentMessage
     && ["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)
     ? rolloutResponseText(payload)
     : payload.type === "reasoning"
@@ -887,8 +891,8 @@ export function codexTraceEntry(entry, sequence = 0) {
   const activity = reasoning ? null : rolloutToolActivity(entry);
   if (!reasoning && !activity) return null;
   return reasoning ? {
-    id: `${phase === "partial_answer" ? phase : payload.type === "message" ? "commentary" : "reasoning"}:${boundedTraceId(payload.id ?? sequence)}`,
-    ...(payload.type === "message" && ["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
+    id: `${phase === "partial_answer" ? phase : agentMessage ? "commentary" : "reasoning"}:${boundedTraceId(payload.id ?? sequence)}`,
+    ...(agentMessage && ["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
     ...(normalizedResponseAnnotationItemId(payload.id) ? { sourceItemId: normalizedResponseAnnotationItemId(payload.id) } : {}),
     reasoning, activities: [],
   } : { id: `activity:${activity.id}`, reasoning: "", activities: [activity] };
@@ -1463,7 +1467,7 @@ export function parseCodexRolloutRunning(text) {
 function completedCodexFinalItem(entry) {
   const payload = entry?.type === "event_msg" ? entry.payload : null;
   const item = payload?.type === "item_completed" ? payload.item : null;
-  return item?.type === "AgentMessage" && item.phase === "final_answer" ? item : null;
+  return item?.type === "AgentMessage" && codexAgentMessagePhase(item) === "final_answer" ? item : null;
 }
 
 function isEmptyCodexTextItem(content, type) {
@@ -1509,7 +1513,7 @@ function codexEmptyFinalProof(lines, terminalIndex, threadId, turnId, maximumLin
       if (payload?.type === "agent_message" && codexAssistantResponseProjection(payload.message).text.trim()
         && !["commentary", "partial_answer"].includes(payload.phase)) return null;
     } else if (entry?.type === "response_item" && payload?.type === "message"
-      && payload.role === "assistant" && payload.phase === "final_answer"
+      && payload.role === "assistant" && codexAgentMessagePhase(payload) === "final_answer"
       && !isEmptyCodexTextItem(payload.content, "output_text")) return null;
     mayHaveAttachments ||= codexRecordMayGenerateAttachments(entry);
   }
@@ -1566,7 +1570,7 @@ export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId
         const owner = codexEntryTurnId(entry);
         if (owner === turnId) {
           sawLaterFinal ||= Boolean(completedCodexFinalItem(entry))
-            || (entry.payload?.phase === "final_answer" && Boolean(codexResponseItemMessage(entry, "assistant")));
+            || (codexAgentMessagePhase(entry.payload) === "final_answer" && Boolean(codexResponseItemMessage(entry, "assistant")));
           sawLaterAttachment ||= codexRecordMayGenerateAttachments(entry);
         } else if (!owner) {
           sawUnscopedLaterAttachment ||= codexRecordMayGenerateAttachments(entry);
