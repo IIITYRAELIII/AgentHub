@@ -329,7 +329,7 @@ test("release pins Test and Await results and builds their exact dev tree after 
   assert.deepEqual(published.devReleaseSource.tasks, pinned.source.tasks);
 });
 
-test("release pin rejects an Accept result reachable from dev whose effect was removed", async t => {
+test("release pin records the exact later dev tree and its Integrate receipt", async t => {
   const f = await fixture(t, { maintenance: true });
   const task = await f.testedTask("Removed effect", "removed.txt", "tested bytes\n");
   const result = f.store.task(task.id).gitReferences[0].resultCommit;
@@ -346,11 +346,40 @@ test("release pin rejects an Accept result reachable from dev whose effect was r
   assert.deepEqual(await hub.call("hub_task_status_update", args), JSON.parse(JSON.stringify(accepted)));
   assert.equal(await git(f.primary, "show-ref"), refs);
   const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
-  await assert.rejects(runtimeMaintenance("dev-release-pin", {
+  const pinned = await runtimeMaintenance("dev-release-pin", {
     runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id,
-  }), /Pinned dev does not verify the current result.*no longer represented/u);
-  assert.equal(await git(f.primary, "for-each-ref", "refs/agent-hub/dev-releases"), "");
+  });
+  assert.equal(pinned.source.commit, await git(f.primary, "rev-parse", "dev"));
+  assert.equal(pinned.source.tree, await git(f.primary, "rev-parse", "dev^{tree}"));
+  assert.equal(await git(pinned.releaseRoot, "ls-tree", "HEAD", "removed.txt"), "");
+  assert.deepEqual(pinned.source.tasks.map(item => [item.taskId, item.resultCommit, item.integrationOperationId]),
+    [[task.id, result, f.store.taskDevHistory(task.id, f.primary).results.at(-1).operationId]]);
   assert.equal(f.store.task(task.id).workflowStatus, "awaiting_implementation");
+});
+
+test("release pin uses the successful Integrate receipt after conflicting edits on dev", async t => {
+  const f = await fixture(t, { maintenance: true, notes: "original\n" });
+  const task = f.store.create({ text: "Effect", bucket: "workspace", workspaceId: f.workspace.id });
+  const { projectRoot: source } = await f.taskGitWorkspaces.prepare({
+    taskId: task.id, taskNumber: task.taskNumber, projectRoot: f.primary,
+  });
+  await writeFile(path.join(source, "notes.txt"), "effect\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "testing", operationId: "integrate-effect" });
+  await f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "awaiting_implementation", operationId: "accept-effect" });
+  const { results: [integrate] } = f.store.taskDevHistory(task.id, f.primary);
+  const dev = (await f.taskGitWorkspaces.readDev(f.primary)).projectRoot;
+  await writeFile(path.join(dev, "notes.txt"), "effect plus later work\n");
+  await commit(dev, "preserve the effect in a later implementation");
+  const preserved = await git(dev, "rev-parse", "HEAD");
+  const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
+  const command = { runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id };
+  const pinned = await runtimeMaintenance("dev-release-pin", command);
+  assert.equal(pinned.source.commit, preserved);
+  assert.equal(pinned.source.tree, await git(dev, "rev-parse", "HEAD^{tree}"));
+  assert.equal(await git(pinned.releaseRoot, "show", "HEAD:notes.txt"), "effect plus later work");
+  assert.deepEqual(pinned.source.tasks.map(item => [item.taskId, item.resultCommit, item.integrationOperationId]),
+    [[task.id, integrate.resultCommit, integrate.operationId]]);
+  assert.deepEqual(await runtimeMaintenance("dev-release-pin", command), pinned);
 });
 
 test("legacy ref retirement preserves Await, historical objects and unique legacy work", async t => {
