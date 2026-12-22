@@ -173,7 +173,7 @@ test("a branch build failure preserves the live runtime and allows retry with an
   const controller = new LocalWindowControl({ runtimeRoot, observe: async () => state,
     build: async (_, __, id) => {
       if (id === original) throw new Error("build failed");
-      return { releaseId: "exact", commit };
+      return { releaseId: "exact", commit, sourceCleanupWarning: "Could not remove the prepared source checkout" };
     },
     install: async ({ releaseId }) => {
       effects.push("install");
@@ -189,12 +189,18 @@ test("a branch build failure preserves the live runtime and allows retry with an
     },
   });
   const branch = { repository: runtimeRoot, ref: "refs/heads/feature", commit };
-  assert.equal((await controller.request({ action: "launch-branch", id: original, branch })).operation.phase, "failed");
+  const failed = (await controller.request({ action: "launch-branch", id: original, branch })).operation;
+  assert.equal(failed.phase, "failed");
+  assert.equal(failed.error, "build failed");
+  assert.equal(failed.sourceCleanupWarning, undefined);
   assert.equal(state.release, "old");
   assert.deepEqual(effects, []);
   const result = await controller.request({ action: "launch-branch", id: next, branch });
   assert.equal(result.operation.phase, "ready");
   assert.equal(result.operation.commit, commit);
+  assert.equal(result.operation.sourceCleanupWarning, "Could not remove the prepared source checkout");
+  const replay = await controller.request({ action: "launch-branch", id: next, branch });
+  assert.deepEqual(replay.operation, result.operation);
   assert.deepEqual(effects, ["--local-window-retire", "install", "--local-window-launch", "--local-window-parent"]);
 });
 

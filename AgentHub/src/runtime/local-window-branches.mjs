@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
@@ -148,15 +148,19 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     return { releaseId, commit: subject.commit };
   }
   if (previous) throw new Error("Существующая сборка не соответствует выбранному коммиту");
-  const scratch = path.join(runtimeRoot, "local-window-builds", operationId);
-  await mkdir(path.dirname(scratch), { recursive: true });
+  if (!/^[a-z0-9-]+$/u.test(operationId)) throw new TypeError("Invalid local branch build operation ID");
+  const buildsRoot = path.join(await realpath(runtimeRoot), "local-window-builds");
+  const scratch = path.join(buildsRoot, operationId);
+  await mkdir(buildsRoot, { recursive: true });
+  await mkdir(scratch);
+  const scratchIdentity = await lstat(scratch, { bigint: true });
+  const remoteMain = subject.ref === upstreamMain;
   // Remote main can be ahead of all local refs. Fetch it into the build
   // checkout. Local branches use the objects in their existing repository.
-  if (subject.ref === upstreamMain) {
+  if (remoteMain) {
     const configured = await git(subject.repository, "remote", "get-url", "origin");
     const remote = path.isAbsolute(configured) || /^[^:/\\]+:/u.test(configured)
       ? configured : path.resolve(subject.repository, configured);
-    await mkdir(scratch);
     await git(scratch, "init", "--quiet", "--object-format=" + (subject.commit.length === 64 ? "sha256" : "sha1"));
     await git(scratch, "-c", "protocol.file.allow=always", "fetch", "--depth=1", "--no-tags",
       "--no-auto-gc", "--", remote, "refs/heads/main");
@@ -213,7 +217,25 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   await verifyRuntimeManifest(releaseRoot, releaseId);
   await assertLaunchSource(releaseRoot);
   await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: actual.manifest });
-  return { releaseId, commit: subject.commit };
+  const prepared = { releaseId, commit: subject.commit };
+  try {
+    const current = await lstat(scratch, { bigint: true });
+    if (!scratchIdentity.isDirectory() || !current.isDirectory() || current.dev !== scratchIdentity.dev
+        || current.ino !== scratchIdentity.ino || current.birthtimeNs !== scratchIdentity.birthtimeNs
+        || path.relative(scratch, await realpath(scratch)) !== "") {
+      throw new Error("Build checkout no longer matches the created directory");
+    }
+    if (remoteMain) {
+      await rm(scratch, { recursive: true });
+    } else {
+      // Git removes both the directory (including ignored build output) and its registration.
+      await sourceGit(["worktree", "remove", "--force", "--", scratch]);
+    }
+  } catch (error) {
+    const detail = String(error.stderr || error.message).trim().slice(0, 1000);
+    return { ...prepared, sourceCleanupWarning: `Could not remove the prepared source checkout: ${detail}` };
+  }
+  return prepared;
 
   async function assertLaunchSource(directory) {
     const expected = JSON.stringify(sourceProof) + "\n";

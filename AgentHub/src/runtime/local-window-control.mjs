@@ -212,8 +212,9 @@ export class LocalWindowControl {
         await update("checking");
         if (isLocalBranchLaunch(action)) {
           await update("building", { commit: branch?.commit ?? null });
-          const output = await this.build(branch, id);
-          await update("prepared", { release: output.releaseId, commit: output.commit });
+          const { releaseId, commit, sourceCleanupWarning } = await this.build(branch, id);
+          await update("prepared", { release: releaseId, commit,
+            ...(sourceCleanupWarning ? { sourceCleanupWarning } : {}) });
         }
         let fresh = await this.observe();
         if (fresh.release !== before.release || fresh.instanceToken !== before.instanceToken
