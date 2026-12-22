@@ -468,6 +468,7 @@ export function createExecutionBootstrapPhase({
     hasPendingRestart: () => Boolean(selection.hostState.restartRequest),
     finalizeRestart: api.finalizeRestartMessage,
     markReady: () => infrastructure.instanceGuard.markReady(),
+    markNotReady: () => infrastructure.instanceGuard.markNotReady(),
     readyMessage: () => (
       `Agent Hub ready; components: ${Object.entries(config.components).filter(([, enabled]) => enabled).map(([name]) => name).join(", ") || "core"}; provider: ${selection.providerTitle()}; project: ${selection.selectedProjectRoot()}`
     ),

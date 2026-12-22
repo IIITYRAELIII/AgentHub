@@ -53,12 +53,16 @@ export class RuntimeResourceRegistry {
     timeoutMs = this.phaseTimeoutMs,
     reason = "shutdown",
     measure,
+    retry = false,
   } = {}) {
     if (!PHASES.includes(phase)) throw new Error(`unsupported runtime resource phase: ${phase}`);
     const entries = phase === "close" && reason === "restart"
       ? this.phases[phase].filter((entry) => !entry.preserveOnRestart)
       : this.phases[phase];
-    return this.settle(measure ? entries.map(entry => ({ ...entry, run: () => entry.run(measure) })) : entries, {
+    const operations = measure || retry
+      ? entries.map(entry => ({ ...entry, run: () => entry.run(measure, { retry }) }))
+      : entries;
+    return this.settle(operations, {
       logError: (name, error) => {
         this.logger.error(`${label} (${name}):`, error.message);
         try {
