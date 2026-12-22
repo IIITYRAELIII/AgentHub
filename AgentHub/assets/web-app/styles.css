@@ -5103,7 +5103,9 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 
 .task-card-modal h2 {
   font-size: 1rem;
+  line-height: 1.45;
   margin-top: 0.2rem;
+  overflow-wrap: anywhere;
 }
 
 .task-card-content {
@@ -5130,31 +5132,6 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   display: grid;
   font-size: var(--card-label-size);
   gap: 0.35rem;
-}
-
-.task-card-title-control {
-  align-items: center;
-  display: flex;
-  gap: 0.5rem;
-  min-width: 0;
-}
-
-.task-card-number {
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-line);
-  border-radius: var(--radius-sm);
-  color: var(--accent);
-  flex: 0 0 auto;
-  font-family: var(--font-mono);
-  font-size: 0.62rem;
-  font-weight: 700;
-  line-height: 1;
-  padding: 0.32rem 0.4rem;
-  white-space: nowrap;
-}
-
-.task-card-number[hidden] {
-  display: none;
 }
 
 .task-card-status-field[hidden],
@@ -5281,7 +5258,6 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 }
 
 .task-card-editor [data-task-card-title] {
-  flex: 1 1 auto;
   font-size: 0.92rem;
   font-weight: 650;
   min-height: 0;

@@ -1176,9 +1176,7 @@
   const activityTaskHeading = document.querySelector("[data-activity-task-heading]");
   const taskCardModal = document.querySelector("[data-task-card-modal]");
   const taskCardHome = taskCardModal?.parentElement;
-  const taskCardSource = document.querySelector("[data-task-card-source]");
   const taskCardEditor = document.querySelector("[data-task-card-editor]");
-  const taskCardNumber = document.querySelector("[data-task-card-number]");
   const taskCardTitle = document.querySelector("[data-task-card-title]");
   const taskCardDescription = document.querySelector("[data-task-card-description]");
   const taskCardTitleSizer = createAutoGrowTextarea({ textarea: taskCardTitle });
@@ -2261,10 +2259,12 @@
     }
     const detail = openTaskDetails.get(task.id);
     if (task.detailsDeferred && detail?.revision === task.detailsRevision && detail.task) task = detail.task;
-    taskCardSource.textContent = task.source === "telegram" ? "Telegram" : "Hub";
     const previewNumber = document.querySelector("[data-task-preview-number]");
     const previewTitle = document.querySelector("[data-task-preview-title]");
-    if (previewNumber) previewNumber.textContent = task.taskNumber || "";
+    if (previewNumber) {
+      previewNumber.textContent = String(task.taskNumber ?? "").trim();
+      previewNumber.hidden = !previewNumber.textContent;
+    }
     if (previewTitle) previewTitle.textContent = task.title || task.text;
     if (taskPreviewDescription) {
       const description = task.presentationDeferred
@@ -2277,9 +2277,6 @@
       pending: state.savingStatusTaskId === task.id,
     });
     if (state.editingTaskId !== task.id || !state.editDirty) {
-      const taskNumber = String(task.taskNumber ?? "").trim();
-      taskCardNumber.textContent = taskNumber;
-      taskCardNumber.hidden = !taskNumber;
       taskCardTitle.value = task.title || task.text;
       taskCardDescription.value = String(task.description ?? "").trim();
       state.editingTaskId = task.id;
