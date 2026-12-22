@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { isDeepStrictEqual } from "node:util";
 import {
+  dashboardStartPrompt,
   displayUserPrompt,
   exactTurnReceiptBindings,
   isEmptyTurnCompletionPlaceholder,
@@ -562,7 +563,7 @@ function historyTerminalRevision(turn) {
 
 // One presentation owner for both the ordinary history frame and exact source
 // proof. Raw retained/provider text is transport data, never the visible body.
-function historyMessagePresentation(message, identity, receipt, { auditedOrigin = null, attachments = [] } = {}) {
+function historyMessagePresentation(message, identity, receipt, { auditedOrigin = null, attachments = [], assignment = null } = {}) {
   const user = message.role === "user";
   const sourceText = String(message.text ?? "");
   const displayText = user ? receiptUserDisplay(receipt, identity)?.text
@@ -574,8 +575,8 @@ function historyMessagePresentation(message, identity, receipt, { auditedOrigin 
   }) ?? (!durableOrigin && auditedOrigin ? trustedAuditedInterstreamBodyDetails(displayText, {
     origin: auditedOrigin, clientUserMessageId,
   }) : null) : null;
-  const origin = interstream?.origin ?? durableOrigin;
-  const text = user ? displayUserPrompt(interstream?.text ?? displayText) : sourceText;
+  const origin = assignment?.origin ?? interstream?.origin ?? durableOrigin;
+  const text = assignment?.text ?? (user ? displayUserPrompt(interstream?.text ?? displayText) : sourceText);
   const taskReferencesOnly = attachments.length > 0 && attachments.every(attachment => attachment?.kind === "task");
   const visibleText = text || (taskReferencesOnly ? "" : attachments.some(attachment =>
     String(attachment?.type ?? "").toLowerCase().startsWith("image/")) ? "Изображение" : "Вложение");
@@ -1677,9 +1678,15 @@ export function createDesktopTaskHistoryFactory({
           && itemProvider === binding.provider && itemThreadId === binding.threadId
           && String(item.id ?? "") === String(running.turnId ?? running.id ?? "")
           ? String(running.clientUserMessageId ?? "").trim() : "";
-        const rootClientUserMessageId = String(item.clientUserMessageId ?? "").trim()
+        const explicitRootId = String(item.clientUserMessageId ?? "").trim()
           || activeRootClientUserMessageId || promptClientUserMessageId;
-        const promptOrigin = durablePromptOrigin ?? auditedPromptIdentity?.origin ?? null;
+        const promptAssignment = dashboardStartPrompt(item.prompt, {
+          provider: itemProvider, threadId: itemThreadId, turnId: item.id,
+          clientUserMessageId: explicitRootId,
+          messageOrigin: durablePromptOrigin ?? auditedPromptIdentity?.origin,
+        }, identity => receipts.forMessage?.(identity) ?? receipts.forCommand?.(identity.clientUserMessageId));
+        const rootClientUserMessageId = explicitRootId || promptAssignment?.clientUserMessageId || "";
+        const promptOrigin = promptAssignment?.origin ?? durablePromptOrigin ?? auditedPromptIdentity?.origin ?? null;
         const promptInterstream = auditedPromptIdentity?.details ?? trustedInterstreamMessageDetails(item.prompt, {
           origin: promptOrigin,
           clientUserMessageId: promptClientUserMessageId,
@@ -1696,7 +1703,7 @@ export function createDesktopTaskHistoryFactory({
           // infer it from the current response envelope.
           provider: itemProvider,
           threadId: itemThreadId,
-          prompt: displayUserPrompt(promptInterstream?.text ?? item.prompt),
+          prompt: promptAssignment?.text ?? displayUserPrompt(promptInterstream?.text ?? item.prompt),
           ...(promptAuthor ? { promptAuthor } : {}),
           ...(promptOrigin ? { promptOrigin } : {}),
           promptAnnotations: normalizedResponseAnnotations(item.promptAnnotations),
@@ -1763,7 +1770,7 @@ export function createDesktopTaskHistoryFactory({
               ? turnReceiptsValue
               : turnReceiptsValue ? [turnReceiptsValue] : [];
             const turnReceiptBindings = exactTurnReceiptBindings(sourceMessages, turnReceipts);
-            return sourceMessages.flatMap((message, messageIndex) => {
+            const messages = sourceMessages.flatMap((message, messageIndex) => {
               const role = String(message?.role ?? "");
               const turnReceipt = turnReceiptBindings.get(messageIndex) ?? null;
               const cachedCitationReceipt = itemProvider === binding.provider && itemThreadId === binding.threadId
@@ -1803,19 +1810,30 @@ export function createDesktopTaskHistoryFactory({
                 : [messageAttachments, receiptAttachments, itemAttachments]
                   .find((source) => Array.isArray(source) && source.length) ?? [];
               const sourceText = String(message?.text ?? "");
+              const displayIdentity = { provider: itemProvider, threadId: itemThreadId, clientUserMessageId };
+              const assignment = role === "user" && clientUserMessageId && message.turnUserSlot !== "steer"
+                ? dashboardStartPrompt(sourceText, {
+                  ...displayIdentity, turnId: item.id,
+                  messageOrigin: message.origin ?? message.messageOrigin
+                    ?? (ownsRootAttachments ? promptAssignment?.origin : null),
+                }, () => receipt ?? receipts.forCommand?.(clientUserMessageId))
+                : null;
               const promptTaskReferences = role === "user" && !Array.isArray(acceptedAttachments)
                 ? userTaskReferencePromptDetails(sourceText)?.references ?? []
                 : [];
-              const attachments = projectUserMessageAttachments(
+              const projectedAttachments = projectUserMessageAttachments(
                 acceptedAttachments,
                 primaryAttachments,
                 itemAttachments, promptTaskReferences,
               );
+              const attachments = assignment
+                ? projectUserMessageAttachments(undefined, projectedAttachments, assignment.references)
+                : projectedAttachments;
               const auditedOrigin = role === "user" && identityClientUserMessageId
                 ? auditedOriginForClientMessage(identityClientUserMessageId)
                 : null;
-              const { text, visibleText, annotationFields, origin, author, messageKind } = historyMessagePresentation(message,
-                { provider: itemProvider, threadId: itemThreadId, clientUserMessageId }, receipt, { attachments, auditedOrigin });
+              const { text, visibleText, annotationFields, origin, author, messageKind } = historyMessagePresentation(
+                message, displayIdentity, receipt, { attachments, auditedOrigin, assignment });
               if (!["user", "agent"].includes(role) || (!text && !attachments.length)) return [];
               const userSubmittedAt = role === "user"
                 ? message.submittedAt ?? receipt?.createdAt ?? message.time
@@ -1869,6 +1887,21 @@ export function createDesktopTaskHistoryFactory({
                 attachments,
               }];
             });
+            if (promptAssignment && rootUserIndex < 0) {
+              messages.unshift({
+                itemId: `${item.id}:prompt`,
+                clientUserMessageId: promptAssignment.clientUserMessageId,
+                role: "user",
+                turnUserSlot: "root",
+                kind: "interstream",
+                origin: promptAssignment.origin,
+                author: promptAuthor,
+                text: promptAssignment.text,
+                time: item.startedAt ?? null,
+                attachments: projectUserMessageAttachments(undefined, item.attachments ?? [], promptAssignment.references),
+              });
+            }
+            return messages;
           })(),
         };
         return withDurableMessageMetadata(projectedTurn, {

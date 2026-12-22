@@ -12368,6 +12368,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
       })[reference.workflowStatus] ?? "New";
       const card = el(readOnly ? "button" : "div", {
         class: "attachment attachment-task-reference",
+        "data-task-start-reference": reference.intent === "start" ? "" : null,
         title: reference.title,
         ...(readOnly ? { type: "button" } : {}),
       }, [el("span", { class: "attachment-task-card" }, [

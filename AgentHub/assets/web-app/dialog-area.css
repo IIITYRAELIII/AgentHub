@@ -1296,9 +1296,14 @@ html[data-view="chat"][data-surface][data-theme] {
   content: none;
 }
 
-.msg-user-bubble[data-interstream-collapsed] > .attachment-strip,
+.msg-user-bubble[data-interstream-collapsed] > .attachment-strip:not(:has(> [data-task-start-reference])),
+.msg-user-bubble[data-interstream-collapsed] > .attachment-strip > :not([data-task-start-reference]),
 .msg-stack:has(> .msg-interstream > [data-interstream-collapsed]) > .msg-actions {
   display: none;
+}
+
+.msg-user-bubble[data-interstream-collapsed] > .attachment-strip {
+  grid-column: 1 / -1;
 }
 
 .msg-agent .msg-body,

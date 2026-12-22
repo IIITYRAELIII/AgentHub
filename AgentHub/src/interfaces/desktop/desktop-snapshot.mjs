@@ -6,6 +6,7 @@ import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "../../providers/opencode
 import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
 import {
+  dashboardStartPrompt,
   displayUserPrompt,
   exactTurnReceiptBindings,
   userTaskReferencePromptDetails,
@@ -482,7 +483,7 @@ export function createDesktopSnapshotFactory({
 
   function desktopRunSnapshot(run, { operationKind = "" } = {}) {
     if (!run) return null;
-    const rootClientUserMessageId = String(run.clientUserMessageId ?? "").trim();
+    const explicitRootId = String(run.clientUserMessageId ?? "").trim();
     const runUserMessages = Array.isArray(run.userMessages) ? run.userMessages : [];
     const turnReceiptsValue = receipts.forTurn?.({
       provider: run.provider,
@@ -492,8 +493,13 @@ export function createDesktopSnapshotFactory({
     const turnReceipts = Array.isArray(turnReceiptsValue) ? turnReceiptsValue
       : turnReceiptsValue ? [turnReceiptsValue] : [];
     const turnReceiptBindings = exactTurnReceiptBindings(runUserMessages, turnReceipts);
-    const promptReceipt = rootClientUserMessageId ? receipts.forMessage?.(run)
-      ?? turnReceipts.find((receipt) => receipt?.clientUserMessageId === rootClientUserMessageId) : null;
+    const findReceipt = (identity) => receipts.forMessage?.(identity)
+      ?? turnReceipts.find((receipt) => receipt?.clientUserMessageId === identity.clientUserMessageId);
+    const promptReceipt = explicitRootId ? findReceipt(run) : null;
+    const assignment = dashboardStartPrompt(run.rawPrompt || run.promptPreview, run, (identity) => (
+      (explicitRootId ? promptReceipt : findReceipt(identity)) ?? receipts.forCommand?.(identity.clientUserMessageId)
+    ));
+    const rootClientUserMessageId = explicitRootId || assignment?.clientUserMessageId || "";
     const promptDisplay = receiptUserDisplay(promptReceipt, run);
     const promptBody = liveReceiptBody(promptReceipt, promptDisplay, run, run.messageOrigin, run.promptPreview);
     const promptText = promptDisplay?.text ?? run.promptPreview;
@@ -502,14 +508,18 @@ export function createDesktopSnapshotFactory({
       clientUserMessageId: run.clientUserMessageId,
     };
     const acceptedPromptAttachments = promptReceipt?.result?.attachments;
-    const promptAttachments = projectUserMessageAttachments(
+    const projectedPromptAttachments = projectUserMessageAttachments(
       acceptedPromptAttachments,
       Array.isArray(acceptedPromptAttachments) ? acceptedPromptAttachments
         : Array.isArray(run.messageAttachments) ? run.messageAttachments : [],
       Array.isArray(acceptedPromptAttachments) ? [] : userTaskReferencePromptDetails(run.promptPreview)?.references ?? [],
     );
-    const promptOrigin = promptBody ? promptBody.origin : confirmedInterstreamOrigin(promptText, promptIdentity);
-    const prompt = promptBody?.text ?? displayUserPrompt(
+    const promptAttachments = assignment
+      ? projectUserMessageAttachments(undefined, projectedPromptAttachments, assignment.references)
+      : projectedPromptAttachments;
+    const promptOrigin = assignment?.origin
+      ?? (promptBody ? promptBody.origin : confirmedInterstreamOrigin(promptText, promptIdentity));
+    const prompt = assignment?.text ?? promptBody?.text ?? displayUserPrompt(
       trustedInterstreamMessageDetails(promptText, promptIdentity)?.text ?? promptText,
     );
     const responseItems = (Array.isArray(run.responseItems) ? run.responseItems : [])
@@ -568,6 +578,13 @@ export function createDesktopSnapshotFactory({
         const observedOrigin = message?.origin ?? message?.messageOrigin;
         const rootUserMessage = role === "user"
           && clientUserMessageId === rootClientUserMessageId;
+        const ownsRootAttachments = rootUserMessage && clientUserMessageId && message.turnUserSlot !== "steer";
+        const rootAssignment = ownsRootAttachments
+          ? dashboardStartPrompt(rawText, { ...displayIdentity, turnId: run.turnId,
+            messageOrigin: observedOrigin ?? assignment?.origin }, () => receipt)
+            ?? (assignment && (!observedOrigin || sameInterstreamOrigin(observedOrigin, assignment.origin))
+              && (!rawText || rawText === assignment.text) ? assignment : null)
+          : null;
         const directOrigin = observedOrigin ?? receiptUserOrigin(receipt, displayIdentity)
           ?? (rootUserMessage && clientUserMessageId ? promptOrigin : null);
         const display = receiptUserDisplay(receipt, displayIdentity);
@@ -578,14 +595,13 @@ export function createDesktopSnapshotFactory({
         const interstream = role === "user" && !body
           ? trustedInterstreamMessageDetails(displayText, { origin: directOrigin, clientUserMessageId })
           : null;
-        const origin = role === "user"
+        const origin = rootAssignment?.origin ?? (role === "user"
           ? body ? body.origin : confirmedInterstreamOrigin(displayText, { origin: directOrigin, clientUserMessageId })
-          : normalizeInterstreamOrigin(directOrigin);
-        const text = role === "user"
+          : normalizeInterstreamOrigin(directOrigin));
+        const text = rootAssignment?.text ?? (role === "user"
           ? body?.text ?? displayUserPrompt(interstream?.text ?? displayText)
-          : rawText.trim();
+          : rawText.trim());
 
-        const ownsRootAttachments = rootUserMessage && clientUserMessageId && message.turnUserSlot !== "steer";
         const rootAttachments = ownsRootAttachments ? promptAttachments : [];
         const messageAttachments = role === "user" && Array.isArray(message.attachments) ? message.attachments : [];
         const receiptAttachments = receipt?.result?.attachments;
@@ -593,12 +609,15 @@ export function createDesktopSnapshotFactory({
           : ownsRootAttachments ? acceptedPromptAttachments : undefined;
         const messageTaskReferences = role === "user" && !Array.isArray(acceptedAttachments)
           ? userTaskReferencePromptDetails(rawText)?.references ?? [] : [];
-        const attachments = projectUserMessageAttachments(
+        const projectedAttachments = projectUserMessageAttachments(
           acceptedAttachments,
           Array.isArray(acceptedAttachments) ? acceptedAttachments
             : rootAttachments.length ? rootAttachments : messageAttachments,
           messageAttachments, messageTaskReferences,
         );
+        const attachments = rootAssignment
+          ? projectUserMessageAttachments(undefined, projectedAttachments, rootAssignment.references)
+          : projectedAttachments;
         if (!text && !attachments.length) return [];
         return [{
           itemId: String(message.itemId ?? ""),
@@ -650,7 +669,7 @@ export function createDesktopSnapshotFactory({
         && responseItem.status === "completed" && responseItem.textComplete !== false
         && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase)
         && responseProjection.text.trim() ? { responseFinalItemCompleted: true } : {}),
-      clientUserMessageId: run.clientUserMessageId ?? null,
+      clientUserMessageId: rootClientUserMessageId || null,
       submittedAt: run.submittedAt ?? runUserMessages[0]?.submittedAt ?? runUserMessages[0]?.time ?? run.startedAt ?? null,
       responseItemId: run.responseItemId ?? null,
       startedAt: run.startedAt ?? null,
