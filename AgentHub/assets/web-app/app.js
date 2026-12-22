@@ -4124,15 +4124,26 @@ function applyBackground(background, { persist = false } = {}) {
     return;
   }
   root.dataset.backgroundLoading = "true";
-  void preloadBackgroundAsset(selected).then((loaded) => {
+  void preloadBackgroundAsset(selected).then(async (loaded) => {
     if (requestId !== backgroundRequestId) return;
     if (loaded) { commitBackground(selected, persist); return; }
     if (root.dataset.theme === "gothic" && !backgroundsForTheme("gothic").includes(root.dataset.background)) {
-      commitBackground("gothic", false);
-      return;
+      if (selected !== "gothic") {
+        const fallbackLoaded = await preloadBackgroundAsset("gothic");
+        if (requestId !== backgroundRequestId) return;
+        if (fallbackLoaded) { commitBackground("gothic", false); return; }
+      }
+      // Both paths leave the saved choice intact. A previous theme's
+      // override must not stand in for a Gothic scene that never loaded.
+      root.style.removeProperty("--hub-background-image");
+      delete root.dataset.background;
+      delete root.dataset.backgroundOverride;
+      syncParticleLayer();
     }
     delete root.dataset.backgroundLoading;
-    if (backgroundSelect) backgroundSelect.value = root.dataset.background;
+    if (backgroundSelect) {
+      backgroundSelect.value = root.dataset.background ?? (root.dataset.theme === "gothic" ? selected : "");
+    }
   });
 }
 

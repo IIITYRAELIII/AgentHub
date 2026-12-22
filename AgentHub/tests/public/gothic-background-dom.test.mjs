@@ -48,7 +48,7 @@ function start(page, storage, conditions = new Map()) {
         const condition = conditions.get(entry.file);
         condition?.started?.resolve();
         await condition?.gate?.promise;
-        const response = condition?.fail ? { status: 404 } : {
+        const response = condition?.fail ? { status: 404, headers: { "cache-control": "no-store" } } : {
           status: 200,
           contentType: entry.file.endsWith(".jpg") ? "image/jpeg" : "image/png",
           body: await readFile(new URL(`.${pathname}`, webApp)),
@@ -91,24 +91,86 @@ for (const [scene, file] of [["gothic", harbor], ["gothic-old-camp", oldCamp]]) 
   });
 }
 
-test("Gothic opens on the harbor when its saved scene fails to load", { timeout: 30000 }, async () => {
+test("Gothic commits the fallback only after the harbor has loaded", { timeout: 30000 }, async () => {
   const browser = await launchBrowser();
+  const gate = Promise.withResolvers();
   try {
     const page = await browser.newPage({ viewport: { width: 480, height: 900 } });
-    const fallback = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/${harbor}`));
+    const requested = page.waitForRequest(request => new URL(request.url()).pathname.endsWith(`/${harbor}`));
     const { load, requests } = start(page, {
       "agent-hub-theme": "gothic",
       "agent-hub-background:gothic": "gothic-old-camp",
-    }, new Map([[oldCamp, { fail: true }]]));
-    await Promise.all([load, fallback]);
-    await page.waitForFunction(() => !document.documentElement.dataset.backgroundLoading);
+    }, new Map([[oldCamp, { fail: true }], [harbor, { gate }]]));
+    let pending;
+    try {
+      await requested;
+      pending = await activeBackground(page);
+    } finally {
+      gate.resolve();
+      await load;
+    }
+    await shown(page, "gothic");
     const active = await activeBackground(page);
-    assert.equal(active.scene, "gothic");
+    assert.equal(pending.loading, true);
+    assert.equal(pending.scene, null);
+    assert.ok(!pending.image.includes(harbor));
     assert.equal(await page.locator("[data-background-select]").inputValue(), "gothic");
     assert.ok(active.image.includes(harbor));
     assert.deepEqual(requests.map(({ file }) => file), [oldCamp, harbor]);
     assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic")), "gothic-old-camp");
   } finally {
+    await browser.close();
+  }
+});
+
+test("a failed harbor request leaves Gothic on its placeholder without a CSS retry", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    for (const scene of ["gothic", "gothic-old-camp"]) {
+      const page = await browser.newPage();
+      const failed = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/${harbor}`));
+      const { load, requests } = start(page, {
+        "agent-hub-theme": "gothic",
+        "agent-hub-background:gothic": scene,
+      }, new Map([[oldCamp, { fail: true }], [harbor, { fail: true }]]));
+      await Promise.all([load, failed]);
+      await page.waitForFunction(() => !document.documentElement.dataset.backgroundLoading);
+      await page.waitForLoadState("networkidle");
+      const active = await activeBackground(page);
+      assert.deepEqual(requests.map(({ file }) => file), scene === "gothic" ? [harbor] : [oldCamp, harbor]);
+      assert.equal(active.scene, null);
+      assert.ok(!active.image.includes(harbor));
+      assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic")), scene);
+      await page.context().close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test("a late fallback cannot replace a newer Gothic selection", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  const held = { started: Promise.withResolvers(), gate: Promise.withResolvers(), completed: Promise.withResolvers() };
+  try {
+    const page = await browser.newPage();
+    const { load, requests } = start(page, {
+      "agent-hub-theme": "gothic",
+      "agent-hub-background:gothic": "gothic-old-camp",
+    }, new Map([[oldCamp, { fail: true }], [harbor, held]]));
+    await held.started.promise;
+    await page.locator("[data-background-select]").selectOption("gothic-new-camp", { force: true });
+    await shown(page, "gothic-new-camp");
+    held.gate.resolve();
+    await held.completed.promise;
+    await load;
+    await page.waitForLoadState("networkidle");
+    const active = await activeBackground(page);
+    assert.equal(active.scene, "gothic-new-camp");
+    assert.ok(active.image.includes(newCamp));
+    assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic")), "gothic-new-camp");
+    assert.deepEqual(requests.map(({ file }) => file), [oldCamp, harbor, newCamp]);
+  } finally {
+    held.gate.resolve();
     await browser.close();
   }
 });

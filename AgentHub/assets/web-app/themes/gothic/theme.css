@@ -144,9 +144,9 @@ html[data-theme="gothic"] {
   --shell-stream-card-border-image: var(--gothic-iron-frame) 5% / 6px stretch;
 }
 
-/* Keep the placeholder while the selected scene loads on entry. If the harbor
-   is already committed, leave it visible while another scene loads. */
-html[data-theme="gothic"][data-background-loading="true"]:not([data-background="gothic"]) {
+/* Only a committed harbor can activate its CSS image. This also keeps a
+   failed preloader request from being repeated by the native theme. */
+html[data-theme="gothic"]:not([data-background="gothic"]) {
   --gothic-scene-image: none;
 }
 
