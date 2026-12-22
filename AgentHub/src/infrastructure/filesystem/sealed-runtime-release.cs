@@ -32,6 +32,7 @@ public static class AgentHubSealedRuntimeRelease {
   private sealed class Asset { public string Relative, Hash; public long Bytes; public Info Snapshot; }
   private const uint Read = 0x80000000, Delete = 0x10000, Attr = 0x80, Reparse = 0x400, DirectoryBit = 0x10;
   private const int MaxFiles = 20000, MaxMetadataBytes = 4 * 1024 * 1024;
+  private const int StandardBatchFiles = 64, LargeBatchFiles = 1024;
   private const long MaxFileBytes = 256L * 1024 * 1024;
   private static readonly StringComparer Case = StringComparer.OrdinalIgnoreCase;
 
@@ -61,10 +62,14 @@ public static class AgentHubSealedRuntimeRelease {
     } finally { Marshal.FreeHGlobal(buffer); }
   }
   private static SafeFileHandle Open(string p, bool directory, bool payload) {
+    Info info;
+    return OpenWithInfo(p, directory, payload, out info);
+  }
+  private static SafeFileHandle OpenWithInfo(string p, bool directory, bool payload, out Info i) {
     SafeFileHandle h = CreateFileW(p, Delete | Attr | (payload ? Read : 0), 1, IntPtr.Zero, 3,
       0x200000 | (directory ? 0x2000000u : 0), IntPtr.Zero);
     try {
-      Info i = Information(h);
+      i = Information(h);
       if (((i.Attributes & DirectoryBit) != 0) != directory || (!directory && i.Links != 1)) throw new IOException("runtime-entry-type-or-links");
       Streams(h, directory);
       return h;
@@ -102,28 +107,30 @@ public static class AgentHubSealedRuntimeRelease {
   private static bool Empty(string path) {
     using (IEnumerator<string> entries = System.IO.Directory.EnumerateFileSystemEntries(path).GetEnumerator()) return !entries.MoveNext();
   }
-  private static void CheckFile(SafeFileHandle h, Asset expected) {
+  private static Info CheckFile(SafeFileHandle h, Asset expected) {
     Info i = Information(h);
     if ((i.Attributes & DirectoryBit) != 0 || i.Links != 1 || Number(i.SizeHigh, i.SizeLow) != (ulong)expected.Bytes)
       throw new IOException("runtime-asset-changed");
     Streams(h, false);
+    return i;
   }
   private static void CheckSnapshot(SafeFileHandle h, Asset asset) {
-    CheckFile(h, asset);
-    Info i = Information(h), old = asset.Snapshot;
+    Info i = CheckFile(h, asset), old = asset.Snapshot;
     if (i.Volume != old.Volume || Number(i.IndexHigh, i.IndexLow) != Number(old.IndexHigh, old.IndexLow)
         || Number(i.Creation.High, i.Creation.Low) != Number(old.Creation.High, old.Creation.Low)
         || Number(i.Write.High, i.Write.Low) != Number(old.Write.High, old.Write.Low)
         || i.Attributes != old.Attributes) throw new IOException("runtime-asset-identity-changed");
   }
-  private static string Outcome(string state, int files, long bytes) {
+  private static string Outcome(string state, int files, long bytes, long manifestMs, long inventoryMs, long deleteMs, long directoryMs) {
     return new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
       {"status", state}, {"files", files}, {"logicalBytes", bytes},
+      {"manifestMs", manifestMs}, {"inventoryMs", inventoryMs}, {"deleteMs", deleteMs}, {"directoryMs", directoryMs},
     });
   }
 
   public static string Retire(string selectedRoot, string volume, string index, string birth,
-    string manifestHash, string releaseId, bool allowPartial, string generatedCache) {
+    string manifestHash, string releaseId, bool allowPartial, string generatedCache, bool background) {
+    Stopwatch clock = Stopwatch.StartNew();
     AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
     AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
     string fullRoot = Path.GetFullPath(selectedRoot);
@@ -157,13 +164,13 @@ public static class AgentHubSealedRuntimeRelease {
       if (manifestHandle.IsInvalid) {
         int error = Marshal.GetLastWin32Error();
         if (error != 2 || !allowPartial || !Empty(root)) throw new IOException("runtime-manifest-unavailable:" + error);
+        long preflightMs = clock.ElapsedMilliseconds;
         Streams(rootHandle, true); DisposeEntry(rootHandle);
-        return Outcome("complete", 0, 0);
+        return Outcome("complete", 0, 0, preflightMs, 0, 0, clock.ElapsedMilliseconds - preflightMs);
       }
       using (FileStream manifest = new FileStream(manifestHandle, FileAccess.Read)) {
         Asset manifestAsset = new Asset { Bytes = manifest.Length };
-        CheckFile(manifestHandle, manifestAsset);
-        manifestAsset.Snapshot = Information(manifestHandle);
+        manifestAsset.Snapshot = CheckFile(manifestHandle, manifestAsset);
         if (manifest.Length > MaxMetadataBytes || Hash(manifest) != manifestHash) throw new IOException("runtime-manifest-changed");
         manifest.Position = 0;
         string json;
@@ -221,6 +228,7 @@ public static class AgentHubSealedRuntimeRelease {
         foreach (string directory in expectedDirectories) if (files.ContainsKey(directory)) throw new IOException("runtime-path-type-conflict");
         if (expectedDirectories.Count > MaxFiles) throw new IOException("runtime-directory-budget");
         HashSet<string> foundFiles = new HashSet<string>(Case), foundDirectories = new HashSet<string>(Case);
+        long manifestMs = clock.ElapsedMilliseconds;
         // Whole bounded metadata preflight, not a full body hash on every batch.
         // Exact bytes are hashed on EACH same held deletion handle below.
         for (int n = 0; n < directories.Count; n++) {
@@ -237,8 +245,9 @@ public static class AgentHubSealedRuntimeRelease {
               if (Case.Equals(relative, "runtime-manifest.json")) continue;
               Asset asset;
               if (!files.TryGetValue(relative, out asset)) throw new IOException("runtime-unexpected-file");
-              using (SafeFileHandle h = Open(child, false, true)) {
-                CheckFile(h, asset); asset.Snapshot = Information(h);
+              using (SafeFileHandle h = OpenWithInfo(child, false, true, out asset.Snapshot)) {
+                if (Number(asset.Snapshot.SizeHigh, asset.Snapshot.SizeLow) != (ulong)asset.Bytes)
+                  throw new IOException("runtime-asset-changed");
               }
               foundFiles.Add(relative);
             }
@@ -262,9 +271,11 @@ public static class AgentHubSealedRuntimeRelease {
               || Number(cacheAsset.Snapshot.Creation.High, cacheAsset.Snapshot.Creation.Low).ToString(CultureInfo.InvariantCulture) != (string)cacheProof["birthFileTime"]))
             throw new IOException("runtime-generated-cache-custody-changed");
         }
+        long inventoryMs = clock.ElapsedMilliseconds - manifestMs;
         int plannedFiles = ordered.Count;
+        int batchFiles = background && entries.Length >= LargeBatchFiles ? LargeBatchFiles : StandardBatchFiles;
         int removed = 0; long deletedBytes = 0;
-        Stopwatch clock = Stopwatch.StartNew();
+        clock.Restart();
         if (cacheProof != null) {
           using (SafeFileHandle sourceHandle = Open(Child(root, cacheSource.Relative), false, true))
           using (FileStream sourceStream = new FileStream(sourceHandle, FileAccess.Read)) {
@@ -287,7 +298,7 @@ public static class AgentHubSealedRuntimeRelease {
         }
         foreach (string relative in ordered) {
           Asset asset = files[relative];
-          if (removed >= 64 || (removed > 0 && (deletedBytes + asset.Bytes > MaxFileBytes || clock.ElapsedMilliseconds >= 10000))) break;
+          if (removed >= batchFiles || (removed > 0 && (deletedBytes + asset.Bytes > MaxFileBytes || clock.ElapsedMilliseconds >= 10000))) break;
           using (SafeFileHandle h = Open(Child(root, relative), false, true))
           using (FileStream stream = new FileStream(h, FileAccess.Read)) {
             CheckSnapshot(h, asset);
@@ -296,6 +307,7 @@ public static class AgentHubSealedRuntimeRelease {
           }
           removed++; deletedBytes += asset.Bytes;
         }
+        long deleteMs = clock.ElapsedMilliseconds;
         for (int i = directories.Count - 1; i > 0; i--) {
           Dir directory = directories[i];
           if (!directory.Deleted && Empty(directory.Path)) {
@@ -310,7 +322,8 @@ public static class AgentHubSealedRuntimeRelease {
           Streams(rootHandle, true); CheckSnapshot(manifestHandle, manifestAsset);
           DisposeEntry(manifestHandle); manifest.Dispose(); manifestHandle.Dispose(); DisposeEntry(rootHandle);
         }
-        return Outcome(complete ? "complete" : "partial", removed, deletedBytes);
+        return Outcome(complete ? "complete" : "partial", removed, deletedBytes, manifestMs, inventoryMs, deleteMs,
+          clock.ElapsedMilliseconds - deleteMs);
       }
       }
     } finally {

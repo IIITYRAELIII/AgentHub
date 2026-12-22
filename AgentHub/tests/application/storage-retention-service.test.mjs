@@ -387,6 +387,88 @@ test("busy discovery checkpoints a later owner and resumes the blocked cursor af
   assert.deepEqual(runtimeCursors, [null, "runtime-a"]);
 });
 
+test("runtime continuation finishes the same productive package without blocking another owner", async t => {
+  const f = await setup(t);
+  const expected = [];
+  let packageBatches = 0, backupBatches = 0, laterDiscovery = 0;
+  const backup = { ...f.owner, id: "runtime-update-backup", backgroundWhileBusy: true,
+    list: () => ({ items: [], done: true }), prune: () => ({ status: "unknown" }),
+    reconcile: () => { backupBatches++; return { status: "unknown" }; } };
+  const git = { ...f.owner, id: "native-merge-transport", list: () => assert.fail("busy Git discovery") };
+  const runtime = { ...f.owner, id: "runtime-release", backgroundWhileBusy: true,
+    list: () => assert.fail("discovery cannot start another package while a partial one is progressing"),
+    prune: () => ({ status: "partial", files: 64, logicalBytes: 64 }),
+    reconcile: ({ operationId }) => {
+      expected.push(operationId);
+      return ++packageBatches === 2 ? { status: "removed", logicalBytes: 10 }
+        : { status: "partial", files: 8, logicalBytes: 8 };
+    } };
+  const later = { ...f.owner, id: "later", backgroundWhileBusy: true,
+    list: () => { laterDiscovery++; return { items: [], done: true }; } };
+  const make = () => f.make({ owners: [backup, git, runtime, later] });
+  const approve = (owner, id) => ({ ownerId: owner.id, candidate: { id, cursor: id }, binding: { id } });
+  await make().runApproved([approve(backup, "backup"), approve(runtime, "a"), approve(runtime, "b")]);
+  const originals = f.store.get("storage-retention:v1").metadata.pending;
+  const a = originals.find(record => record.candidate.id === "a").operationId;
+  const b = originals.find(record => record.candidate.id === "b").operationId;
+  f.context.busy = true;
+  assert.equal((await make().runOnce()).runtimeReleaseProgress, true);
+  assert.equal(f.store.get("storage-retention:v1").metadata.runtimeReleaseContinuation, a);
+  assert.equal((await make().runOnce()).removed, 1);
+  assert.deepEqual(expected, [a, a]);
+  assert.equal(backupBatches, 2);
+  assert.equal(laterDiscovery, 1);
+  assert.equal(f.store.get(a).status, "succeeded");
+  assert.equal(f.store.get(b).status, "reconciling");
+  await make().runOnce();
+  assert.deepEqual(expected, [a, a, b]);
+});
+
+test("a stalled runtime package yields durable priority without losing its original", async t => {
+  for (const stall of [{ status: "unknown" }, { status: "partial", files: 0, logicalBytes: 0 }]) {
+    await t.test(stall.status, async t => {
+      const f = await setup(t);
+      const runtimeCalls = [];
+      let backupCalls = 0;
+      const productive = { status: "partial", files: 1, logicalBytes: 0 };
+      const backup = { ...f.owner, id: "runtime-update-backup", backgroundWhileBusy: true,
+        list: () => ({ items: [], done: true }), prune: () => ({ status: "unknown" }),
+        reconcile: () => { backupCalls++; return { status: "unknown" }; } };
+      const git = { ...f.owner, id: "native-merge-transport", list: () => assert.fail("busy Git discovery") };
+      const runtime = { ...f.owner, id: "runtime-release", backgroundWhileBusy: true,
+        list: () => ({ items: [], done: true }), prune: () => productive,
+        reconcile: ({ operationId }) => {
+          runtimeCalls.push(operationId);
+          return runtimeCalls.length === 2 ? stall : productive;
+        } };
+      const make = store => f.make({ store, owners: [backup, git, runtime] });
+      const approve = (owner, id) => ({ ownerId: owner.id, candidate: { id, cursor: id }, binding: { id } });
+      await make(f.store).runApproved([approve(backup, "backup"), approve(runtime, "a"), approve(runtime, "b")]);
+      const parentId = "storage-retention:v1";
+      const pending = f.store.get(parentId).metadata.pending;
+      const a = pending.find(record => record.candidate.id === "a").operationId;
+      const b = pending.find(record => record.candidate.id === "b").operationId;
+      f.context.busy = true;
+      const service = make(f.store);
+      assert.equal((await service.runOnce()).runtimeReleaseProgress, true);
+      assert.equal(f.store.get(parentId).metadata.runtimeReleaseContinuation, a);
+      assert.equal((await service.runOnce()).runtimeReleaseProgress, false);
+      await service.close();
+
+      const reopened = new MaintenanceOperationStore({ dataDir: f.root });
+      assert.equal(reopened.get(parentId).metadata.runtimeReleaseContinuation, null);
+      assert.deepEqual(reopened.get(a).metadata.lastObservation, stall);
+      assert.equal(reopened.get(a).status, "reconciling");
+      assert.equal(reopened.get(b).phase, "partial");
+      await make(reopened).runOnce();
+      assert.deepEqual(runtimeCalls, [a, a, b]);
+      assert.equal(backupCalls, 3);
+      assert.equal(reopened.get(parentId).metadata.runtimeReleaseContinuation, b);
+      assert.ok(reopened.get(parentId).metadata.pending.some(record => record.operationId === a));
+    });
+  }
+});
+
 test("approved cleanup refuses stale previews and preserves readiness and budget checks", async t => {
   const f = await setup(t, { maxUnits: 1 });
   f.owner.backgroundWhileBusy = true;

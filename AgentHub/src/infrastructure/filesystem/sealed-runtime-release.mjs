@@ -11,24 +11,30 @@ function decimal(value, maximum, minimum = 0n) {
     && BigInt(value) >= minimum && BigInt(value) <= maximum;
 }
 
-function nativeResult(stdout) {
+function nativeResult(stdout, { background, onTiming }, producer) {
   try {
     const result = JSON.parse(stdout);
     if (!result || !["complete", "partial"].includes(result.status)
-        || Object.keys(result).sort().join(",") !== "files,logicalBytes,status"
-        || !Number.isInteger(result.files) || result.files < 0 || result.files > 64
+        || Object.keys(result).sort().join(",") !== "deleteMs,directoryMs,files,inventoryMs,logicalBytes,manifestMs,status"
+        || !Number.isInteger(result.files) || result.files < 0 || result.files > (background ? 1024 : 64)
         || !Number.isInteger(result.logicalBytes) || result.logicalBytes < 0
         || result.logicalBytes > 256 * 1024 * 1024) throw new Error("Invalid native result");
-    return result;
+    const { status, files, logicalBytes, ...timing } = result;
+    if (Object.values(timing).some(ms => !Number.isSafeInteger(ms) || ms < 0)) throw new Error("Invalid native timing");
+    try { onTiming?.({ ...timing, producerStarts: producer.producerStarts, producerStartupMs: producer.producerStartupMs,
+      roundTripMs: producer.roundTripMs }); } catch { /* Diagnostics do not own the result. */ }
+    return { status, files, logicalBytes };
   } catch { throw new Error("sealed-runtime-outcome-unknown:invalid-result"); }
 }
 
 /** Caller owns fresh runtime pins, the lease and original pruning admission. */
-export function retireSealedRuntimeRelease(target, binding, { allowPartial = false, verifiedCache = null, dispatch } = {}) {
+export function retireSealedRuntimeRelease(target, binding, {
+  allowPartial = false, verifiedCache = null, dispatch, background = false, onTiming,
+} = {}) {
   if (typeof target !== "string" || target.includes("\0") || !path.win32.isAbsolute(target)
       || /^[\\/]{2}[?.][\\/]/u.test(target)
       || path.win32.dirname(path.win32.normalize(target)) === path.win32.normalize(target)
-      || typeof allowPartial !== "boolean"
+      || typeof allowPartial !== "boolean" || typeof background !== "boolean"
       || !/^[A-Za-z0-9._-]{1,160}$/u.test(binding?.releaseId ?? "")
       || [".", ".."].includes(binding?.releaseId)
       || !/^[a-f0-9]{64}$/u.test(binding?.manifestSha256 ?? "")
@@ -49,9 +55,11 @@ export function retireSealedRuntimeRelease(target, binding, { allowPartial = fal
     }),
     AGENT_HUB_RUNTIME_RETIRE_PARTIAL: String(allowPartial),
     AGENT_HUB_RUNTIME_RETIRE_CACHE: JSON.stringify(cache),
+    AGENT_HUB_RUNTIME_RETIRE_BACKGROUND: String(background),
   }).filter(([, value]) => value !== undefined));
   const executable = trustedWindowsPowerShellPath(process.env);
   // Unscoped callers get a joined one-batch lifetime. The actual installation
   // and foreground maintenance leases share a producer across admitted batches.
-  return withSealedRuntimeExecutor(() => executeScopedRuntimeRetirement(source, executable, environment, nativeResult, dispatch));
+  return withSealedRuntimeExecutor(() => executeScopedRuntimeRetirement(source, executable, environment,
+    (frame, producer) => nativeResult(frame, { background, onTiming }, producer), dispatch));
 }

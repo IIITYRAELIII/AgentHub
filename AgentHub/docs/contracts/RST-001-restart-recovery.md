@@ -457,6 +457,11 @@ that disposal, without admitting the runtime body for retirement or changing
 current/rollback custody. See ADR-HUB-685-prepared-source-proof.
 No whole-body rehash is added before each batch; installed custody, bounded
 manifest reads and the existing native per-batch content guards remain owners.
+Automatic cleanup favors completing one productive runtime package under its
+original operation. A partial batch checkpoints progress and keeps the next
+pass short. Other owners retain their pending and discovery order within the
+shared budget. A pinned or unconfirmed package yields priority without
+settling its original or losing its existing custody.
 For a pruning record whose original is absent from the maintenance store, the
 same owner verifies pointer custody and protects present replacements.
 It can settle an absent name or continue the exact remaining body through a new

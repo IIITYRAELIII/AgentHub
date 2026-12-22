@@ -39,7 +39,7 @@ const script = [
   "      $reply.native='deleted'",
   "    } else {",
   "      $b=ConvertFrom-Json ([string]$r.binding)",
-  "      $reply.native=[AgentHubSealedRuntimeRelease]::Retire([string]$r.root,[string]$b.root.dev,[string]$b.root.ino,[string]$b.root.birthFileTime,[string]$b.manifestSha256,[string]$b.releaseId,[bool]::Parse([string]$r.partial),[string]$r.cache)",
+  "      $reply.native=[AgentHubSealedRuntimeRelease]::Retire([string]$r.root,[string]$b.root.dev,[string]$b.root.ino,[string]$b.root.birthFileTime,[string]$b.manifestSha256,[string]$b.releaseId,[bool]::Parse([string]$r.partial),[string]$r.cache,[bool]$r.background)",
   "    }",
   "    [Console]::Out.WriteLine((ConvertTo-Json -Compress $reply));[Console]::Out.Flush()",
   "  } catch {",
@@ -115,7 +115,8 @@ class RuntimeExecutor {
             fail(error); continue;
           }
           if (frame.kind !== "result" || keys !== (kind === "capture" ? "kind,native,nonce,sequence,timings" : "kind,native,nonce,sequence") || typeof frame.native !== "string" || stderr.trim()) throw Error("Invalid native frame");
-          const result = this.pending.validate(frame.native), pending = this.pending;
+          const pending = this.pending;
+          const result = pending.validate(frame.native, kind === "runtime" ? this.telemetry(null) : undefined);
           if (kind === "capture") result.nativeTelemetry = this.telemetry(captureTimings(frame.timings));
           this.pending = null; pending.resolve(result);
         } catch { fail(Error("sealed-runtime-outcome-unknown:invalid-result")); }
@@ -164,6 +165,7 @@ class RuntimeExecutor {
     this.child.stdin.write(JSON.stringify({ nonce: this.nonce, sequence,
       root: environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, binding: environment.AGENT_HUB_RUNTIME_RETIRE_BINDING,
       partial: environment.AGENT_HUB_RUNTIME_RETIRE_PARTIAL, cache: environment.AGENT_HUB_RUNTIME_RETIRE_CACHE,
+      background: environment.AGENT_HUB_RUNTIME_RETIRE_BACKGROUND === "true",
       ...(this.kind === "capture" ? { capture: environment.AGENT_HUB_CAPTURE_INPUT } : {}),
       ...(this.kind === "backup" ? { backup: backup.entry } : {}) }) + "\n");
     return result;

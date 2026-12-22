@@ -86,7 +86,8 @@ Before native work the pointer binds that same child and pruning phase. Native
 custody holds the exact root/creation, physical ancestors and manifest; complete
 membership preflight refuses unknown names, streams, links and reparse entries.
 Each removed asset is size/hash/link checked through its own retained deletion
-handle. At most 64 files/256 MiB are removed per cooperative ten-second batch
+handle. The original limit was 64 files per batch. Automatic cleanup of large
+runtime packages is now covered by ADR-HUB-796. At most 256 MiB are removed per cooperative ten-second batch
 after bounded metadata preflight; there is no abandoned destructive timeout or
 recursive fallback. Changed later assets remain with the original partial
 operation even if earlier exact reproducible assets were already removed.
