@@ -198,7 +198,9 @@ export class ManualLockControl {
     if (action === "recover-git-guard") {
       if (!await physicalDirectory(this.dataDir)) throw new Error("Runtime data directory is unavailable");
       if (isRepositoryGitGuardSelection(original) && !await stoppedTaskOwner(this.dataDir).catch(() => false)) {
-        return this.desktop("recover-git-guard", { original }, options);
+        const result = await this.desktop("recover-git-guard", { original }, options);
+        if (result?.state === "git-guard-recovery-refused") throw new Error(result.error);
+        return result;
       }
       return recoverStoppedGitGuard({ dataDir: this.dataDir, original });
     }

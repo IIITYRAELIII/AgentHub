@@ -8752,8 +8752,13 @@ if (repositoryGitLocks) {
   const status = repositoryGitLocks.querySelector("[data-git-lock-status]");
   const list = repositoryGitLocks.querySelector("[data-git-lock-list]");
   let busy = false;
+  const pendingRecoveries = new Map();
   async function loadLocks() {
     const { locks } = await control("repository-git-guards");
+    const selections = new Set(locks.map(lock => lock.selection));
+    for (const selection of pendingRecoveries.keys()) {
+      if (!selections.has(selection)) pendingRecoveries.delete(selection);
+    }
     list.replaceChildren(...locks.map(original => {
       const row = document.createElement("div");
       row.className = "server-component repository-git-lock";
@@ -8765,12 +8770,16 @@ if (repositoryGitLocks) {
       recover.type = "button";
       recover.className = "chip-button";
       recover.textContent = "Восстановить";
-      const commandId = commandTrace.newId();
       recover.addEventListener("click", () => update(async () => {
+        const commandId = pendingRecoveries.get(original.selection) ?? commandTrace.newId();
+        pendingRecoveries.set(original.selection, commandId);
         const result = await control("recover-git-guard", { original, clientTraceId: commandId });
-        if (result?.state !== "git-guard-released" || result.guardId !== original.guardId) {
+        if (result?.guardId !== original.guardId
+          || !["git-guard-released", "git-guard-recovery-refused"].includes(result.state)) {
           throw new Error("Снятие выбранной блокировки не подтверждено");
         }
+        pendingRecoveries.delete(original.selection);
+        if (result.state === "git-guard-recovery-refused") throw new Error(result.error);
         row.remove();
         return `Блокировка ${original.guardId} снята`;
       }));

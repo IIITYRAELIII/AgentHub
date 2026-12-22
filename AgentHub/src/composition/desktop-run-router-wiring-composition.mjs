@@ -346,9 +346,15 @@ export function createDesktopRunRouterWiring({
       cancelDesktopPreparedStart: params => services.hubMcpService.cancelDesktopPreparedStart(params),
       cancelDesktopDependencyWait: params => services.taskLifecycle.cancelDependencyWait(params),
       repositoryGitGuards,
-      recoverGitGuard: ({ original }) => {
+      recoverGitGuard: async ({ original }) => {
         if (!isRepositoryGitGuardSelection(original)) throw new TypeError("Выбери точную Git-блокировку репозитория");
-        return services.taskGitWorkspaces.recoverSelectedRepositoryGitGuard(original, { idleOnly: true });
+        try {
+          return await services.taskGitWorkspaces.recoverSelectedRepositoryGitGuard(original, { idleOnly: true });
+        } catch (error) {
+          if (error.code !== "INTERPROCESS_LOCK_ADMISSION_TIMEOUT" && error.code !== "TASK_GIT_WINDOWS_JOB_ACTIVE"
+            && error.name !== "TimeoutError") throw error;
+          return { state: "git-guard-recovery-refused", guardId: original.guardId, error: error.message };
+        }
       },
       manualLockInventory: async () => {
         const { locks } = manualLockInventory({
@@ -390,6 +396,9 @@ export function createDesktopRunRouterWiring({
     receiptOptions: {
       legacyFile: path.join(config.dataDir, "desktop-control-receipts.json"),
     },
+    readGitGuardRecovery: (original) => isRepositoryGitGuardSelection(original)
+      ? services.taskGitWorkspaces.recoverSelectedRepositoryGitGuard(original, { readbackOnly: true })
+      : null,
     commandTrace: services.commandTrace,
   });
 

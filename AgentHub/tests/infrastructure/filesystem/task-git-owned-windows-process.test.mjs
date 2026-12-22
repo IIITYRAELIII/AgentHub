@@ -157,6 +157,7 @@ test("offline repository guard fences a Windows Job without a Task or a result a
     const next = command(await selected());
     const service = new TaskGitWorkspaceService({ dataDir });
     const recoverOnline = (original = next.original) => service.recoverSelectedRepositoryGitGuard(original, { idleOnly: true });
+    const readRecovery = (original = next.original) => service.recoverSelectedRepositoryGitGuard(original, { readbackOnly: true });
     await withInterprocessLocks([path.join(dataDir, "locks", "native-repository-" + key)], async () => {
       await assert.rejects(controls().command(next), /lock|timeout/iu);
       await assert.rejects(recoverOnline(), /lock|timeout/iu);
@@ -175,13 +176,22 @@ test("offline repository guard fences a Windows Job without a Task or a result a
     } });
     await assert.rejects(crashAfterReceipt.recoverProcessTreeGuard(null, next.original), /interrupted after saving recovery/);
     assert.ok(await optionalFile(guardFile));
+    assert.equal(await readRecovery(), null, "receipt alone does not confirm removal");
+    assert.ok(await optionalFile(guardFile));
     assert.deepEqual(await controls().command(next), {
       state: "git-guard-released", operationId: null, guardId, retirement: "windows-owned-job-retired-without-result", reused: true,
     });
     await closed;
     assert.equal(await optionalFile(guardFile), null);
+    assert.equal((await readRecovery()).reused, true);
+    assert.equal(await readRecovery({ ...next.original, selection: "1".repeat(64) }), null);
     assert.equal((await controls().command(next)).reused, true);
-    await writeFile(guardFile, JSON.stringify({ ...record, guardId: randomUUID() }));
+    const successor = JSON.stringify({ ...record, guardId: randomUUID() });
+    await writeFile(guardFile, successor);
+    await withInterprocessLocks([path.join(dataDir, "locks", "native-repository-" + key)], async () => {
+      assert.equal((await readRecovery()).reused, true);
+      assert.equal(await optionalFile(guardFile), successor);
+    });
     assert.equal((await controls().command(next)).reused, true);
     assert.notEqual(JSON.parse(await readFile(guardFile, "utf8")).guardId, guardId);
     await rm(guardFile);

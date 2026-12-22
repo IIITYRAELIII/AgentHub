@@ -1,4 +1,3 @@
-import { commandClientContext } from "../application/application-command-service.mjs";
 import { createDesktopApplicationRouter } from "../interfaces/desktop/desktop-application-router.mjs";
 
 export function createDesktopRouterComposition({
@@ -7,6 +6,7 @@ export function createDesktopRouterComposition({
   receiptFile,
   receiptOptions = {},
   commandTrace = null,
+  readGitGuardRecovery = null,
   canonicalizeRequest = (request) => request,
 }) {
   const {
@@ -17,7 +17,11 @@ export function createDesktopRouterComposition({
     commands,
     receiptFile,
     receiptOptions,
-    reconcileMutation: async ({ action, params, context }) => {
+    reconcileMutation: async ({ action, params }) => {
+      if (action === "recover-git-guard" && readGitGuardRecovery) {
+        const result = await readGitGuardRecovery(params.original);
+        if (result) return { resolved: true, result };
+      }
       return { resolved: false, terminal: true,
         error: `Outcome of interrupted ${action} command is unknown; it was not repeated` };
     },
