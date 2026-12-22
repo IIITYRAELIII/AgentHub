@@ -1,6 +1,16 @@
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { repositoryGitGuardOwner } from "../../domain/task-git-reference.mjs";
+
+export function isRepositoryGitGuardSelection(row) {
+  return row?.taskId == null && Boolean(
+    (row?.guardVersion === 2 || (row?.guardVersion === 1 && row.operationId == null))
+    && /^[a-f0-9]{64}$/u.test(row.selection ?? "")
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(row.guardId ?? "")
+    && repositoryGitGuardOwner(row.guardOwner, row.repositoryRoot),
+  );
+}
 
 async function children(directory) {
   try {

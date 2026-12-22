@@ -144,8 +144,9 @@ test("offline repository guard fences a Windows Job without a Task or a result a
     await writeFile(guardFile, JSON.stringify({ ...record, jobProtocol: NAMED_WINDOWS_TASK_JOB }));
     const running = path.join(root, "running");
     const late = path.join(root, "late");
+    const release = path.join(root, "release");
     const launch = await prepareOwnedWindowsTaskProcess({ guardId, recordBase, protocol: NAMED_WINDOWS_TASK_JOB },
-      process.execPath, [worker, "git-and-descendant", repositoryRoot, running, late, target], { timeoutMs: 30_000 });
+      process.execPath, [worker, "git-and-descendant", repositoryRoot, running, late, target, release], { timeoutMs: 30_000 });
     const child = spawn(launch.executable, launch.args, { cwd: repositoryRoot, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const closed = once(child, "close");
     t.after(async () => { if (child.exitCode == null && child.signalCode == null) child.kill(); await closed; });
@@ -155,11 +156,18 @@ test("offline repository guard fences a Windows Job without a Task or a result a
     await assert.rejects(controls().command(legacy), /selection changed/);
     const next = command(await selected());
     const service = new TaskGitWorkspaceService({ dataDir });
+    const recoverOnline = (original = next.original) => service.recoverSelectedRepositoryGitGuard(original, { idleOnly: true });
     await withInterprocessLocks([path.join(dataDir, "locks", "native-repository-" + key)], async () => {
       await assert.rejects(controls().command(next), /lock|timeout/iu);
+      await assert.rejects(recoverOnline(), /lock|timeout/iu);
       assert.equal(child.exitCode, null);
       assert.ok(await optionalFile(guardFile));
     });
+    await assert.rejects(recoverOnline(), { code: "TASK_GIT_WINDOWS_JOB_ACTIVE" });
+    assert.equal(child.exitCode, null);
+    assert.ok(await optionalFile(guardFile));
+    await assert.rejects(recoverOnline({ ...next.original, repositoryRoot: sourceRoot }), /exact guarded scope owner/u);
+    await assert.rejects(recoverOnline(legacy.original), /selection changed/u);
     await assert.rejects(service.withNativeRepositoryOwner({ sourceRoot, repositoryRoot }, () => assert.fail()),
       /unresolved process-tree guard/);
     const crashAfterReceipt = new TaskGitWorkspaceService({ dataDir, removeProcessGuard: async () => {

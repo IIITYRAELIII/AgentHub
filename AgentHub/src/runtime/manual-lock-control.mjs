@@ -6,7 +6,7 @@ import { cancelInstallerWaitingAdmission, installerCutoverOperation } from "../a
 import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
 import { TaskOperationInterruption } from "../application/task-operation-interruption.mjs";
 import { runtimeLayout } from "../infrastructure/filesystem/runtime-layout.mjs";
-import { inspectOperationalGitLocks } from "../infrastructure/filesystem/operational-git-lock-inventory.mjs";
+import { inspectOperationalGitLocks, isRepositoryGitGuardSelection } from "../infrastructure/filesystem/operational-git-lock-inventory.mjs";
 import { TaskGitWorkspaceService } from "../infrastructure/filesystem/task-git-workspace.mjs";
 import { DurableCommandReceipts, commandFingerprint } from "../infrastructure/persistence/durable-command-receipts.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
@@ -18,7 +18,6 @@ import { inspectManualInterprocessLock, retireManualInterprocessLock, withInterp
 import { publicationLockTarget } from "../infrastructure/process/publication-lock.mjs";
 import { runtimeCommandReceiptFile } from "../infrastructure/process/runtime-command.mjs";
 import { cancelStoppedTaskOperation, recoverStoppedGitGuard, stoppedTaskOwner } from "./manual-lock-task-owner.mjs";
-import { repositoryGitGuardOwner } from "../domain/task-git-reference.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 const digest = /^[a-f0-9]{64}$/u;
@@ -129,8 +128,7 @@ export class ManualLockControl {
       const stopped = await stoppedTaskOwner(this.dataDir).catch(() => false);
       for (const row of git) rows.push({ ...row, actions: stopped && (row.taskId
         ? row.guardVersion === 2 && row.operationId
-        : (row.guardVersion === 2 || (row.guardVersion === 1 && row.operationId == null))
-          && row.selection && repositoryGitGuardOwner(row.guardOwner, row.repositoryRoot))
+        : isRepositoryGitGuardSelection(row))
         ? ["recover-git-guard"] : row.actions ?? [] });
     }
     return { locks: rows };
@@ -141,7 +139,10 @@ export class ManualLockControl {
       this.list(),
       this.desktop("manual-lock-inventory", {}, { runtimeRoot: this.root, timeoutMs: 750 }).catch(() => null),
     ]);
-    if (live) return { locks: [...offline.locks, ...live.locks], desktopStatus: "observed" };
+    if (live) {
+      const observed = new Set(live.locks.map(row => row.lockPath).filter(Boolean));
+      return { locks: [...offline.locks.filter(row => !observed.has(row.lockPath)), ...live.locks], desktopStatus: "observed" };
+    }
     const retained = await this.#readTaskLocks().catch(() => null);
     return { locks: [...offline.locks, ...(retained ?? [])], desktopStatus: "unknown",
       journalStatus: retained ? "observed" : "unknown" };
@@ -196,6 +197,9 @@ export class ManualLockControl {
     }
     if (action === "recover-git-guard") {
       if (!await physicalDirectory(this.dataDir)) throw new Error("Runtime data directory is unavailable");
+      if (isRepositoryGitGuardSelection(original) && !await stoppedTaskOwner(this.dataDir).catch(() => false)) {
+        return this.desktop("recover-git-guard", { original }, options);
+      }
       return recoverStoppedGitGuard({ dataDir: this.dataDir, original });
     }
     if (action === "recheck-git-index" && path.isAbsolute(original?.repositoryRoot ?? "")) {

@@ -103,11 +103,7 @@ export async function recoverStoppedGitGuard({ dataDir, original }) {
       await lease.assertOwned();
       if (!await stoppedTaskOwner(dataDir)) throw new Error("The runtime owner changed during admission");
       const taskGit = new TaskGitWorkspaceService({ dataDir });
-      const result = await taskGit.recoverProcessTreeGuard(null, {
-        repositoryRoot, guardId, guardOwner, operationId: operationId ?? null, selection,
-      });
-      return { state: "git-guard-released", operationId: operationId ?? null, guardId,
-        retirement: result.proof.kind, reused: result.reused };
+      return taskGit.recoverSelectedRepositoryGitGuard(original);
     }, { timeoutMs: 0, localWaitTimeoutMs: 0 });
   }
   const catalog = new WorkspaceCatalogStore({ databaseFile: path.join(dataDir, "journal.sqlite"), readOnly: true });

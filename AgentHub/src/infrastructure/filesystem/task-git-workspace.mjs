@@ -2175,9 +2175,18 @@ export class TaskGitWorkspaceService {
     });
   }
 
+  async recoverSelectedRepositoryGitGuard(original, { idleOnly = false } = {}) {
+    const { taskId, repositoryRoot, guardId, guardOwner, operationId = null, selection } = original ?? {};
+    if (taskId != null) throw new TypeError("Select a repository Git guard without a Task");
+    const result = await this.recoverProcessTreeGuard(null, {
+      repositoryRoot, guardId, guardOwner, operationId, selection, idleOnly,
+    });
+    return { state: "git-guard-released", operationId, guardId, retirement: result.proof.kind, reused: result.reused };
+  }
+
   async recoverProcessTreeGuard(taskId, {
     repositoryRoot: root, guardId, proof, operationId = null, guardOwner = normalizedTaskId(taskId), lease = null,
-    selection = null,
+    selection = null, idleOnly = false,
   } = {}) {
     const repositoryOnly = taskId === null;
     if (repositoryOnly && (!path.isAbsolute(root ?? "") || !/^[a-f0-9]{64}$/u.test(selection ?? ""))) {
@@ -2303,8 +2312,10 @@ export class TaskGitWorkspaceService {
         let completion = await readOwnedWindowsTaskProcessProof(job);
         await combined.assertOwned();
         const permit = completion ? null : await fenceOwnedWindowsTaskLaunch(job);
-        if (!completion && !permit) completion = await stopLegacyWindowsTaskJob(job, () => combined.assertOwned());
-        const retirement = completion || permit ? null : await retireNamedWindowsTaskJob(job);
+        if (!completion && !permit && !idleOnly) {
+          completion = await stopLegacyWindowsTaskJob(job, () => combined.assertOwned());
+        }
+        const retirement = completion || permit ? null : await retireNamedWindowsTaskJob(job, { idleOnly });
         if (completion || permit || retirement) {
           const recovery = { version: 2, taskId: guard.taskId, guardId, repositoryRoot, guard,
             ...(repositoryOnly ? { selection } : {}),

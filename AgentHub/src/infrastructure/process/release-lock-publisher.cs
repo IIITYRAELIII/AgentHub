@@ -375,8 +375,9 @@ public static class AgentHubReleaseLockPublisher {
         private static int RetireOwnedTaskJob(string[] args)
         {
             Guid guard;
-            if (args.Length != 2 || !Guid.TryParseExact(args[1], "D", out guard)) return 1;
-            IntPtr job = OpenJobObjectW(0x000c, false, TaskJobName(guard)); // QUERY | TERMINATE
+            bool idleOnly = args.Length == 3 && args[2] == "--idle-only";
+            if ((args.Length != 2 && !idleOnly) || !Guid.TryParseExact(args[1], "D", out guard)) return 1;
+            IntPtr job = OpenJobObjectW(idleOnly ? 0x0004u : 0x000cu, false, TaskJobName(guard)); // QUERY or QUERY | TERMINATE
             try
             {
                 string state = "drained";
@@ -389,6 +390,7 @@ public static class AgentHubReleaseLockPublisher {
                 }
                 else if (ActiveTaskJobProcesses(job) != 0)
                 {
+                    if (idleOnly) return 3;
                     if (!TerminateJobObject(job, 1)) return 1;
                     var drain = Stopwatch.StartNew();
                     while (ActiveTaskJobProcesses(job) != 0)
