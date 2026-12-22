@@ -259,6 +259,10 @@ export class WorkLogUsageRepository {
     return this.#database.getRecord(identity);
   }
 
+  hasPendingProjection() {
+    return this.#database.hasPendingProjection();
+  }
+
   turnProjectionStatus(identity) {
     return this.#database.turnProjectionStatus(identity);
   }

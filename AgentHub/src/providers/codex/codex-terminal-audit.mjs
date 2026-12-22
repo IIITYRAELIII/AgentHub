@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
 import { scanCodexHistoricalRollout } from "./codex-turn-usage.mjs";
@@ -269,11 +269,14 @@ function restoredHistoricalSubagentBackfill(value) {
       }) : [],
     });
   }
-  if (restored.initialized && !restored.queue.length) restored.pending = false;
   return restored;
 }
 
 export class CodexTerminalAudit {
+  #historicalIdentityDelta = [];
+  #replaceHistoricalIdentities = true;
+  #historicalCheckpointPending = false;
+
   constructor({
     listPage,
     readThread,
@@ -288,6 +291,7 @@ export class CodexTerminalAudit {
     scanHistoricalChunk = scanCodexHistoricalRollout,
     shouldRunHistoricalBackfill = () => true,
     prepareHistoricalBackfill = async () => null,
+    hasPendingHistoricalProjection = async () => false,
     flushHistoricalProjection = async () => {},
     statFile = stat,
     scanFile = scanCodexHistoricalRollout,
@@ -311,6 +315,7 @@ export class CodexTerminalAudit {
     auditTimeMs = DEFAULT_AUDIT_TIME_MS,
     shouldRunAudit = () => true,
     persistProgress = null,
+    commandTrace = null,
     maxPositions = 5_000,
   }) {
     this.listPage = listPage;
@@ -326,6 +331,7 @@ export class CodexTerminalAudit {
     this.scanHistoricalChunk = scanHistoricalChunk;
     this.shouldRunHistoricalBackfill = shouldRunHistoricalBackfill;
     this.prepareHistoricalBackfill = prepareHistoricalBackfill;
+    this.hasPendingHistoricalProjection = hasPendingHistoricalProjection;
     this.flushHistoricalProjection = flushHistoricalProjection;
     this.statFile = statFile;
     this.scanFile = scanFile;
@@ -375,6 +381,7 @@ export class CodexTerminalAudit {
     this.shouldRunAudit = shouldRunAudit;
     this.persistProgress = typeof persistProgress === "function" ? persistProgress : null;
     this.persistsProgress = Boolean(this.persistProgress);
+    this.commandTrace = commandTrace;
     this.maxPositions = Math.max(100, Number(maxPositions) || 5_000);
     this.completedThroughMs = 0;
     this.positions = new Map();
@@ -414,6 +421,10 @@ export class CodexTerminalAudit {
           .filter(Boolean)
         : [],
     );
+    this.#replaceHistoricalIdentities = !compatibleHistoricalBackfill
+      || snapshot?.historicalSubagentBackfill?.identitiesStoredSeparately !== true;
+    this.#historicalIdentityDelta = this.#replaceHistoricalIdentities ? [...this.historicalTurnIdentities] : [];
+    this.#historicalCheckpointPending = false;
     this.liveProjectionPending = compatibleSnapshot
       && snapshot?.liveProjectionPending === true;
     this.lastRun = snapshotVersion === SNAPSHOT_VERSION && snapshot?.lastRun
@@ -433,14 +444,36 @@ export class CodexTerminalAudit {
     }
   }
 
-  snapshot() {
+  snapshot({ forRuntimeStore = false } = {}) {
+    const backfill = { ...this.historicalSubagentBackfill };
+    const delta = this.#historicalIdentityDelta;
+    let historicalIdentityWrite;
+    if (forRuntimeStore) {
+      // Only the head is editable. The cursor and its identity delta must
+      // describe the same point even if the store is waiting for its writer.
+      backfill.queue = backfill.queue.slice();
+      if (backfill.queue.length) backfill.queue[0] = { ...backfill.queue[0] };
+      backfill.identitiesStoredSeparately = true;
+      if (delta.length || this.#replaceHistoricalIdentities) {
+        const identities = delta.slice();
+        historicalIdentityWrite = {
+          identities,
+          replace: this.#replaceHistoricalIdentities,
+          committed: () => {
+            if (this.#historicalIdentityDelta !== delta) return;
+            this.#historicalIdentityDelta = delta.slice(identities.length);
+            this.#replaceHistoricalIdentities = false;
+          },
+        };
+      }
+    } else {
+      backfill.processedTurnIdentities = [...this.historicalTurnIdentities];
+    }
     return {
       version: SNAPSHOT_VERSION,
       subagentBackfillPending: this.subagentBackfillPending,
-      historicalSubagentBackfill: {
-        ...this.historicalSubagentBackfill,
-        processedTurnIdentities: [...this.historicalTurnIdentities],
-      },
+      historicalSubagentBackfill: backfill,
+      ...(historicalIdentityWrite ? { historicalIdentityWrite } : {}),
       liveProjectionPending: this.liveProjectionPending,
       lastRun: this.lastRun,
       nextThreadId: this.nextThreadId,
@@ -466,7 +499,15 @@ export class CodexTerminalAudit {
   }
 
   hasPendingHistoricalMaintenance() {
-    return this.historicalSubagentBackfill.pending === true;
+    return this.historicalSubagentBackfill.pending
+      || this.historicalSubagentBackfill.projectionPending
+      || this.#historicalCheckpointPending;
+  }
+
+  #rememberHistoricalTurn(identity) {
+    this.historicalTurnIdentities.add(identity);
+    this.#historicalIdentityDelta.push(identity);
+    this.historicalSubagentBackfill.processedTurns += 1;
   }
 
   #setPosition(threadId, position) {
@@ -825,8 +866,9 @@ export class CodexTerminalAudit {
     backfill.completedFiles = 0;
     backfill.processedTurns = 0;
     this.historicalTurnIdentities.clear();
+    this.#historicalIdentityDelta = [];
+    this.#replaceHistoricalIdentities = true;
     backfill.initialized = true;
-    if (!queue.length) backfill.pending = false;
     return true;
   }
 
@@ -839,10 +881,7 @@ export class CodexTerminalAudit {
     let handledTurns = 0;
     let changed = await this.#initializeHistoricalSubagentBackfill();
     const item = backfill.queue[0];
-    if (!item) {
-      backfill.pending = false;
-      return true;
-    }
+    if (!item) return true;
     const project = await this.#projectFor(item.thread);
     if (!project) {
       backfill.queue.shift();
@@ -884,11 +923,10 @@ export class CodexTerminalAudit {
             usageResult: turn,
           }, { localOnlyAccounting });
           if (handled === false) return changed;
-          this.historicalTurnIdentities.add(identity);
-          backfill.processedTurns += 1;
-          changed = true;
+          this.#rememberHistoricalTurn(identity);
         }
         item.terminalTurnIndex += 1;
+        changed = true;
         handledTurns += 1;
         if (handledTurns >= this.historicalTurnsPerRun) return changed;
       }
@@ -896,7 +934,6 @@ export class CodexTerminalAudit {
       this.historicalScanCache.delete(cacheKey);
       backfill.queue.shift();
       backfill.completedFiles += 1;
-      if (!backfill.queue.length) backfill.pending = false;
       return true;
     }
     if (useBoundedHistoricalScan && typeof this.scanHistoricalFile === "function") {
@@ -929,8 +966,7 @@ export class CodexTerminalAudit {
           usageResult: turn,
         }, { localOnlyAccounting });
         if (handled === false) return changed;
-        this.historicalTurnIdentities.add(identity);
-        backfill.processedTurns += 1;
+        this.#rememberHistoricalTurn(identity);
         changed = true;
         handledTurns += 1;
         if (handledTurns >= this.historicalTurnsPerRun) return changed;
@@ -980,7 +1016,6 @@ export class CodexTerminalAudit {
       this.historicalScanCache.delete(cacheKey);
       backfill.queue.shift();
       backfill.completedFiles += 1;
-      if (!backfill.queue.length) backfill.pending = false;
       return true;
     }
     const result = normalizedLiveScanResult(await this.scanFile(item.thread.path, {
@@ -999,8 +1034,8 @@ export class CodexTerminalAudit {
       }, { localOnlyAccounting }) === false) {
         allHandled = false;
       } else {
-        this.historicalTurnIdentities.add(identity);
-        backfill.processedTurns += 1;
+        this.#rememberHistoricalTurn(identity);
+        changed = true;
         handledTurns += 1;
         if (handledTurns >= this.historicalTurnsPerRun) return changed;
       }
@@ -1018,44 +1053,88 @@ export class CodexTerminalAudit {
     if (item.offset >= info.size) {
       backfill.queue.shift();
       backfill.completedFiles += 1;
-      if (!backfill.queue.length) backfill.pending = false;
     }
     return changed;
   }
 
-  async #flushCompletedHistoricalProjection() {
+  async #flushCompletedHistoricalProjection(commandId) {
     if (this.historicalSubagentBackfill.pending
       || !this.historicalSubagentBackfill.projectionPending
       || !this.shouldRunAudit()) return false;
-    await this.flushHistoricalProjection();
+    await this.flushHistoricalProjection({ commandId });
     this.historicalSubagentBackfill.projectionPending = false;
     return true;
   }
 
+  async #checkpointHistoricalPass(changed, commandId) {
+    if (changed || this.#historicalCheckpointPending) {
+      this.#historicalCheckpointPending = Boolean(this.persistProgress);
+      if (this.persistProgress) {
+        await this.persistProgress({ commandId });
+        this.#historicalCheckpointPending = false;
+      }
+      changed = true;
+    }
+    if (await this.#flushCompletedHistoricalProjection(commandId)) {
+      if (this.persistProgress) {
+        this.#historicalCheckpointPending = true;
+        await this.persistProgress({ commandId });
+        this.#historicalCheckpointPending = false;
+      }
+      return true;
+    }
+    return changed;
+  }
+
+  async #runHistoricalPass({ localOnlyAccounting = false, maintenanceOnly = false } = {}) {
+    const commandId = `codex-historical-audit:${randomUUID()}`;
+    const startedAtMs = this.now();
+    const backfill = this.historicalSubagentBackfill;
+    const initialTurns = backfill.processedTurns;
+    const span = this.commandTrace?.startBestEffortSpan?.({
+      commandId, stage: "codex-historical-audit", transport: "runtime",
+      metadata: { maintenanceOnly, localOnlyAccounting },
+    });
+    let outcome = "failed";
+    try {
+      const changed = await this.#runHistoricalSubagentBackfill({ localOnlyAccounting });
+      if (changed && backfill.pending && !backfill.queue.length) {
+        // Replay can reuse an identical journal record with a pending projection.
+        // Until the readback settles, an unrelated save must keep the empty
+        // queue pending so a restart repeats the readback without rescanning files.
+        backfill.projectionPending ||= await this.hasPendingHistoricalProjection();
+        backfill.pending = false;
+      }
+      const reconcileElapsedMs = Math.max(0, this.now() - startedAtMs);
+      if (maintenanceOnly) {
+        this.lastRun = {
+          completedAt: new Date(this.now()).toISOString(),
+          elapsedMs: reconcileElapsedMs,
+          bytes: 0,
+          threads: 0,
+          turns: 0,
+          cycleComplete: !backfill.pending,
+          yielded: backfill.pending ? "historical-maintenance" : "",
+          maintenanceOnly: true,
+        };
+      }
+      const progressed = await this.#checkpointHistoricalPass(changed, commandId);
+      outcome = "succeeded";
+      return progressed;
+    } finally {
+      span?.finish?.({ outcome, metadata: {
+        processedTurns: Math.max(0, backfill.processedTurns - initialTurns),
+        pending: backfill.pending, projectionPending: backfill.projectionPending,
+      } });
+    }
+  }
 
   async runHistoricalMaintenance({ localOnlyAccounting = false } = {}) {
     if (this.running || !this.hasPendingHistoricalMaintenance()) return false;
     this.running = true;
-    const startedAtMs = this.now();
     try {
       if (!this.shouldRunAudit() || !this.shouldRunHistoricalBackfill()) return false;
-      let changed = await this.#runHistoricalSubagentBackfill({ localOnlyAccounting });
-      this.lastRun = {
-        completedAt: new Date(this.now()).toISOString(),
-        elapsedMs: Math.max(0, this.now() - startedAtMs),
-        bytes: 0,
-        threads: 0,
-        turns: 0,
-        cycleComplete: !this.historicalSubagentBackfill.pending,
-        yielded: this.historicalSubagentBackfill.pending ? "historical-maintenance" : "",
-        maintenanceOnly: true,
-      };
-      if (changed && this.persistProgress) await this.persistProgress();
-      if (await this.#flushCompletedHistoricalProjection()) {
-        changed = true;
-        if (this.persistProgress) await this.persistProgress();
-      }
-      return changed;
+      return await this.#runHistoricalPass({ localOnlyAccounting, maintenanceOnly: true });
     } finally {
       this.running = false;
     }
@@ -1084,13 +1163,8 @@ export class CodexTerminalAudit {
       // A versioned historical repair is a bounded local migration. Give it
       // one owned pass and persist its checkpoint before live reconciliation:
       // a slow or stalled live rollout must not starve an already-known repair.
-      if (this.hasPendingHistoricalMaintenance()) {
-        madeProgress = await this.#runHistoricalSubagentBackfill() || madeProgress;
-        if (madeProgress && this.persistProgress) await this.persistProgress();
-        if (await this.#flushCompletedHistoricalProjection()) {
-          madeProgress = true;
-          if (this.persistProgress) await this.persistProgress();
-        }
+      if (this.historicalSubagentBackfill.pending || this.#historicalCheckpointPending) {
+        madeProgress = await this.#runHistoricalPass();
       }
       if (typeof this.discoverSupplementalThreads === "function"
         && startedAtMs - this.lastSupplementalDiscoveryMs >= this.supplementalDiscoveryIntervalMs) {

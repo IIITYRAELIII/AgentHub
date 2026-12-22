@@ -285,6 +285,7 @@ export function createCodexObservabilityComposition({
     auditBytesPerRun: 8 * 1024 * 1024,
     shouldRunHistoricalBackfill: isHistoricalBackfillIdle,
     persistProgress: saveState,
+    commandTrace,
     prepareHistoricalBackfill: async () => {
       const result = await backupCodexHistoricalReconciliation({
         databaseFile: path.join(config.dataDir, "journal.sqlite"),
@@ -294,9 +295,11 @@ export function createCodexObservabilityComposition({
       }
       return result;
     },
-    flushHistoricalProjection: () => workLogUsageStore.project(null, {
+    hasPendingHistoricalProjection: () => workLogUsageStore.hasPendingProjection(),
+    flushHistoricalProjection: ({ commandId } = {}) => workLogUsageStore.project(null, {
       projectRoot: config.projectRoot,
       projectionProjectRoots: globalWorkLogProjectRoots,
+      traceCommandId: commandId,
     }),
   });
 

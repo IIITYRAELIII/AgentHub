@@ -24,6 +24,10 @@ const writeTaskSelection = database.prepare(`
   ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
 `);
 const deleteTaskSelection = database.prepare("DELETE FROM runtime_state WHERE key = ?");
+const clearCodexAuditIdentities = database.prepare("DELETE FROM runtime_codex_audit_identity_batches");
+const appendCodexAuditIdentities = database.prepare(`
+  INSERT INTO runtime_codex_audit_identity_batches (identities_json) VALUES (?)
+`);
 let committedSnapshot;
 
 function snapshotPadding(content) {
@@ -54,7 +58,7 @@ function inTransaction(operation) {
   }
 }
 
-async function saveState(content, timing) {
+async function saveState({ content, codexAuditIdentities }, timing) {
   const matchesPrevious = committedSnapshot !== undefined && committedSnapshot.content === content;
   const padding = matchesPrevious ? committedSnapshot.padding : snapshotPadding(content);
   const result = await mutations.run(() => inTransaction(() => {
@@ -62,6 +66,10 @@ async function saveState(content, timing) {
     // including an older runtime, invalidates the last successful commit.
     const dataVersion = readDataVersion.get().data_version;
     deleteTaskSelection.run(TASK_SELECTION_STATE_KEY);
+    // The new IDs and the cursor are one checkpoint. A failed write must
+    // leave both at the previous committed position.
+    if (codexAuditIdentities?.replace) clearCodexAuditIdentities.run();
+    if (codexAuditIdentities?.content) appendCodexAuditIdentities.run(codexAuditIdentities.content);
     if (matchesPrevious && committedSnapshot.dataVersion === dataVersion) {
       return { dataVersion, written: false };
     }
@@ -79,11 +87,12 @@ async function saveState(content, timing) {
   if (timing) {
     timing.writtenCodeUnits = result.written ? content.length + padding : 0;
     timing.sqlitePaddingCodeUnits = result.written ? padding : 0;
+    if (codexAuditIdentities) timing.codexAuditIdentityBatchCodeUnits = codexAuditIdentities.content.length;
   }
 }
 
 async function handle(message, timing) {
-  if (message.type === "save-state") return saveState(message.payload.content, timing);
+  if (message.type === "save-state") return saveState(message.payload, timing);
   if (message.type === "save-task-selection") {
     return mutations.run(() => {
       writeTaskSelection.run(TASK_SELECTION_STATE_KEY, message.payload.content, new Date().toISOString());
