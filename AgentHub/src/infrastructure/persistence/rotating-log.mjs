@@ -1,9 +1,13 @@
-import { appendFile, rename, stat, unlink } from "node:fs/promises";
+import { appendFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { format } from "node:util";
 
 import { redactSecrets } from "../diagnostics/secret-redaction.mjs";
+import { withLocalProcessChannel } from "../process/instance-lock.mjs";
+import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
+import { taskOperationExecutionStorage } from "../../ports/task-operation-execution-context.mjs";
+import { withoutTaskOperationTiming } from "../process/task-operation-timing.mjs";
 
 const pending = new Map();
 
@@ -33,51 +37,99 @@ async function rotateLogFile(filePath, maxFiles) {
   await rename(filePath, backupPath(filePath, 1));
 }
 
-export function appendRotatingLog(filePath, text, {
-  maxBytes,
-  maxFiles,
-  onSettled,
-} = {}) {
+function observeWrite(write, result) {
+  try { write.onSettled?.(result); } catch { /* Diagnostics never affect the next append. */ }
+}
+
+async function withLogLease(filePath, write) {
+  const directory = await realpath(path.dirname(filePath));
+  const key = logKey(path.join(directory, path.basename(filePath)));
+  if (process.platform === "win32" || process.platform === "linux") {
+    return withLocalProcessChannel(`rotating-log:${key}`, write);
+  }
+  return withInterprocessLocks([key], ({ signal }) => write(signal), {
+    onReleaseError: failures => {
+      for (const { error } of failures) process.stderr.write(`Cannot release rotating log lock: ${error.message}\n`);
+    },
+  });
+}
+
+async function writeLine(filePath, write) {
+  const started = performance.now();
+  let ioStarted;
+  let result = { ok: true };
+  try {
+    // A timing footer can read the cost of earlier writes to this file.
+    const value = write.render ? redactSecrets(write.render()) : write.redacted;
+    const valueBytes = Buffer.byteLength(value, "utf8");
+    ioStarted = performance.now();
+    const currentBytes = (await absentIsFine(stat(filePath)))?.size ?? 0;
+    if (currentBytes > 0 && currentBytes + valueBytes > write.maxBytes) {
+      await rotateLogFile(filePath, write.maxFiles);
+    }
+    await appendFile(filePath, value, "utf8");
+  } catch (error) { result = { ok: false, error }; }
+  observeWrite(write, {
+    queueMs: started - write.queuedAt,
+    ioMs: ioStarted == null ? 0 : performance.now() - ioStarted,
+    outcome: result.ok ? "ok" : "error",
+  });
+  return result;
+}
+
+async function writePending(key, filePath, owner) {
+  try {
+    while (owner.queue.length) {
+      const writes = owner.queue.splice(0);
+      const results = [];
+      let lockError;
+      try {
+        // The log directory belongs to the runtime. The lease arbitrates
+        // writers sharing the path, including a retiring Hub and its replacement.
+        await withLogLease(filePath, async signal => {
+          for (const write of writes) {
+            signal?.throwIfAborted();
+            results.push(await writeLine(filePath, write));
+          }
+        });
+      } catch (error) { lockError = error; }
+      for (const [index, write] of writes.entries()) {
+        const result = results[index];
+        if (!result) observeWrite(write, { queueMs: performance.now() - write.queuedAt, ioMs: 0, outcome: "error" });
+        if (result?.ok) write.resolve();
+        else write.reject(result?.error ?? lockError);
+      }
+    }
+  } finally {
+    pending.delete(key);
+  }
+}
+
+export function appendRotatingLog(filePath, text, { maxBytes, maxFiles, onSettled } = {}) {
   const absolute = path.resolve(filePath);
   const key = logKey(absolute);
   const render = typeof text === "function" ? text : null;
   const redacted = render ? null : redactSecrets(text);
-  const queuedAt = performance.now();
-  const write = (pending.get(key) ?? Promise.resolve()).then(async () => {
-    const started = performance.now();
-    let ioStarted;
-    let outcome = "error";
-    try {
-      // A timing footer can read the cost of earlier writes to this file.
-      const value = render ? redactSecrets(render()) : redacted;
-      const valueBytes = Buffer.byteLength(value, "utf8");
-      ioStarted = performance.now();
-      const currentBytes = (await absentIsFine(stat(absolute)))?.size ?? 0;
-      if (currentBytes > 0 && currentBytes + valueBytes > maxBytes) {
-        await rotateLogFile(absolute, maxFiles);
-      }
-      await appendFile(absolute, value, "utf8");
-      outcome = "ok";
-    } finally {
-      try {
-        onSettled?.({ queueMs: started - queuedAt, ioMs: ioStarted == null ? 0 : performance.now() - ioStarted, outcome });
-      } catch { /* Diagnostics never affect the next append. */ }
-    }
-  });
-  const tail = write.then(settled, settled);
-  pending.set(key, tail);
-  function settled() {
-    if (pending.get(key) === tail) pending.delete(key);
+  let owner = pending.get(key);
+  if (!owner) {
+    owner = { queue: [] };
+    pending.set(key, owner);
+    // A log write is not a Task effect. Its lease must neither generate more
+    // Task timing rows nor inherit cancellation from the producer that logged.
+    owner.done = withoutTaskOperationTiming(() => taskOperationExecutionStorage.exit(() =>
+      Promise.resolve().then(() => writePending(key, absolute, owner))));
   }
-  return write;
+  return new Promise((resolve, reject) => owner.queue.push({
+    render, redacted, maxBytes, maxFiles, onSettled, resolve, reject, queuedAt: performance.now(),
+  }));
 }
 
 export async function drainRotatingLogs(filePath) {
   if (filePath) {
     const key = logKey(filePath);
-    while (pending.has(key)) await pending.get(key);
+    while (pending.has(key)) await pending.get(key).done;
   } else {
-    while (pending.size) await Promise.all(pending.values());
+    while (pending.size) await Promise.all([...pending.values()].map(owner => owner.done));
   }
 }
 

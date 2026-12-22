@@ -135,10 +135,7 @@ export function createRuntimeRestartComposition({
       { name: "Agent Hub MCP", run: () => hubMcpServer.close() },
     ],
     releaseLock: [
-      { name: "instance lock", run: async () => {
-        await flushRuntimeLogs();
-        return instanceGuard.release();
-      } },
+      { name: "instance lock", run: () => instanceGuard.release() },
     ],
     recover: [
       { name: "GitHub account", run: () => githubAccount?.resume?.() },
@@ -158,6 +155,7 @@ export function createRuntimeRestartComposition({
       { name: "Desktop Task Board reader", run: () => closeDesktopBoardReader?.() },
       { name: "command trace", run: () => commandTrace?.close?.() },
       { name: "runtime state store", run: () => runtimeStateStore.close() },
+      { name: "runtime logs", run: () => flushRuntimeLogs() },
     ],
   });
 

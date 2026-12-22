@@ -2,6 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
 const context = new AsyncLocalStorage();
+export function withoutTaskOperationTiming(operation) {
+  return context.exit(operation);
+}
 const MAX_DETAIL_SPANS = 512;
 // Fixed diagnostic classes only; no argv, paths or caller-provided stage labels.
 const AGGREGATE_AWAITS = new Set(["lock-owner-readdir-await", "lock-owner-read-await", "native:object-alias-owner",

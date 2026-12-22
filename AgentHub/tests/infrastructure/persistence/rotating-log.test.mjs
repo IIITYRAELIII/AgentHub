@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import fs, { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import fs, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -134,3 +136,58 @@ test("a failed timing append preserves the operation error and records sink fail
     syncBuiltinESMExports();
   }
 });
+
+test("the retiring Hub and its ready replacement rotate the shared file in append order",
+  { skip: !["win32", "linux"].includes(process.platform), timeout: 15_000 }, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "hub-log-replacement-"));
+    const fixture = new URL("../../fixtures/rotating-log-replacement.mjs", import.meta.url);
+    const old = "retiring", next = "replacement";
+    const children = [];
+    t.after(async () => {
+      for (const { child, closed } of children) {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await closed;
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+    function start(role) {
+      const child = fork(fixture, [root, role], { windowsHide: true, execArgv: [] });
+      const closed = once(child, "close");
+      children.push({ child, closed });
+      const messages = [];
+      child.on("message", message => messages.push(message));
+      return {
+        send: action => child.send(action),
+        async waitFor(...phases) {
+          for (;;) {
+            const message = messages.find(item => phases.includes(item.phase) || item.phase === "error");
+            if (message) {
+              assert.notEqual(message.phase, "error", message.message);
+              return message.phase;
+            }
+            await once(child, "message");
+          }
+        },
+        closed,
+      };
+    }
+    await writeFile(path.join(root, "agent-hub.log"), "seed\n");
+    const retiring = start(old);
+    await retiring.waitFor("ready");
+    retiring.send("handoff");
+    await retiring.waitFor("released");
+    const replacement = start(next);
+    await replacement.waitFor("ready");
+    retiring.send("write");
+    await retiring.waitFor("append-start");
+    replacement.send("write");
+    assert.equal(await replacement.waitFor("shared-writer-busy", "append-start"), "shared-writer-busy");
+    retiring.send("resume-append");
+    await Promise.all([retiring.waitFor("written"), replacement.waitFor("written")]);
+    retiring.send("finish");
+    replacement.send("finish");
+    assert.deepEqual(await retiring.closed, [0, null]);
+    assert.deepEqual(await replacement.closed, [0, null]);
+    assert.equal(await readFile(path.join(root, "agent-hub.1.log"), "utf8"), "seed\nolder\n");
+    assert.equal(await readFile(path.join(root, "agent-hub.log"), "utf8"), "newer\n");
+  });
