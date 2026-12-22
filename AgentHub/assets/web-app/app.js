@@ -8281,7 +8281,7 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
   const head = article.querySelector(":scope > .msg-head");
   syncMessageUploadActions(head, message);
   if (!transcriptEntry) MessageView.syncTurnStatus(head, message);
-  const authorNode = head?.querySelector(".msg-author:not([data-phase])");
+  const authorNode = head?.querySelector(".msg-author");
   if (authorNode) authorNode.textContent = author;
   let time = head?.querySelector(".msg-time");
   if (message.time) {
@@ -9641,18 +9641,11 @@ function traceReasoningNode(group, identity = null) {
   return node;
 }
 
-function partialAnswerLabel() {
-  return el("span", { class: "msg-author", "data-phase": "partial_answer", text: "Промежуточный ответ" });
-}
-
 function traceOutputNodes(group, identity) {
   const body = traceReasoningNode(group, identity);
   if (group.phase !== "partial_answer") return [body];
   body.classList.add("msg-body");
-  return [el("article", { class: "msg msg-agent", "data-phase": group.phase }, [
-    el("div", { class: "msg-head" }, [partialAnswerLabel()]),
-    body,
-  ])];
+  return [el("article", { class: "msg msg-agent", "data-phase": group.phase }, [body])];
 }
 
 function turnExchangeKey(message) {
@@ -10190,7 +10183,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
           ),
         ])
       : null,
-    partialAnswer ? partialAnswerLabel() : el("span", { class: "msg-author", text: author }),
+    partialAnswer ? null : el("span", { class: "msg-author", text: author }),
     subagent
       ? el("span", { class: "msg-subagent-title", text: subagentTitle, title: subagentTitle })
       : null,

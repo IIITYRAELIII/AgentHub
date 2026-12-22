@@ -524,7 +524,8 @@ test("interrupted history keeps the full ordered transcript on a direct link and
       const reply = disclosure.locator(".msg-agent");
       assert.equal(await reply.count(), 1);
       assert.equal(await reply.getAttribute("data-item-id"), "partial");
-      assert.equal(await reply.getByText("Промежуточный ответ", { exact: true }).count(), 1);
+      assert.equal(await reply.getByText("Промежуточный ответ", { exact: true }).count(), 0);
+      assert.equal(await reply.locator(":scope > .msg-head:empty:visible").count(), 0);
       assert.deepEqual(await card.locator("[data-item-id]").evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
          messages.map(message => message.itemId));
       for (const { text } of messages) if (text !== quote) assert.equal(await card.getByText(text, { exact: true }).count(), 1, text);
