@@ -12,6 +12,7 @@ export function createDesktopRouterComposition({
   const {
     handleDesktopControl: dispatchDesktopControl,
     forgetDesktopControl,
+    pruneDesktopControlReceipts,
   } = createDesktopApplicationRouter({
     handlers,
     commands,
@@ -38,6 +39,7 @@ export function createDesktopRouterComposition({
   return {
     handleDesktopControl: (request) => dispatchDesktopControl(canonicalizeRequest(request)),
     forgetDesktopControl,
+    pruneDesktopControlReceipts,
     reconcileRemoteDesktopControl,
   };
 }

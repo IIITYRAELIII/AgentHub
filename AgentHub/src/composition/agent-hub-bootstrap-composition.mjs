@@ -9,6 +9,7 @@ export function createAgentHubBootstrapComposition({
   runtimeCommandRoot,
   handleDesktopControl,
   forgetDesktopControl,
+  pruneDesktopControlReceipts = async () => {},
   runtimeCommandServer,
   hubMcpServer,
   stopRuntimeTimers,
@@ -45,6 +46,12 @@ export function createAgentHubBootstrapComposition({
   retireLegacyUpdater = retireLegacyCodexUpdater,
 }) {
   let desktopControlServer = null;
+  let desktopReceiptsReady;
+  const prepareDesktopReceipts = () => desktopReceiptsReady ??= Promise.resolve()
+    .then(pruneDesktopControlReceipts)
+    .catch(error => {
+      console.warn("Cannot remove interrupted Desktop command receipts:", error.message);
+    });
   const migrationLifetime = new AbortController();
   const lifecycle = createRuntimeLifecycleComposition({
     telegramEnabled: config.telegramEnabled,
@@ -64,6 +71,7 @@ export function createAgentHubBootstrapComposition({
     // Control endpoints are intentionally available before provider recovery,
     // so clients can show cached state while providers are still reconnecting.
     startDesktopControl: async (measurePhase) => {
+      await prepareDesktopReceipts();
       desktopControlServer = createDesktopControlServer({
         runtimeRoot: runtimeCommandRoot,
         handler: handleDesktopControl,
@@ -77,7 +85,10 @@ export function createAgentHubBootstrapComposition({
     },
     startRuntimeCommand: () => runtimeCommandServer.start(),
     startHubMcp: () => hubMcpServer.start(),
-    startMiniApp: () => miniAppLifecycle.startLocal(),
+    startMiniApp: async () => {
+      await prepareDesktopReceipts();
+      return miniAppLifecycle.startLocal();
+    },
     startMiniAppTransports: () => miniAppLifecycle.startTransports(),
     sanitizeRollouts,
     initializeProvider,

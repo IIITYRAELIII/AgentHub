@@ -24,6 +24,16 @@ function defaultProcessAlive(pid) {
   }
 }
 
+function processHasExited(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === "ESRCH";
+  }
+}
+
 function parseJson(value, fallback = null) {
   if (typeof value !== "string" || !value) return fallback;
   try {
@@ -298,6 +308,20 @@ export class SqliteDurableCommandReceipts {
       database.prepare("DELETE FROM durable_command_receipts WHERE id = ? AND action IS NOT ?")
         .run(commandId, this.#retainedAction?.action ?? null).changes > 0
     ));
+  }
+
+  pruneInterrupted() {
+    return this.#transaction((database) => {
+      const interrupted = database.prepare(`
+        SELECT id, effect_owner_json FROM durable_command_receipts
+        WHERE phase IN ('prepared', 'effect-started') AND action IS NOT ?
+      `).all(this.#retainedAction?.action ?? null);
+      const remove = database.prepare("DELETE FROM durable_command_receipts WHERE id = ?");
+      for (const row of interrupted) {
+        // Unlike retry reconciliation, age alone cannot prove the owner exited.
+        if (processHasExited(parseJson(row.effect_owner_json)?.pid)) remove.run(row.id);
+      }
+    });
   }
 
   async forgetPrefix(prefix) {

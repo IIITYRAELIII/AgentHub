@@ -7,7 +7,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   let bootstrapInput;
   let runtimeInput;
   let telegramInput;
-  const resources = { id: "one-resource-registry" };
+  const resources = { id: "one-resource-registry", register() {} };
   const runs = new Map();
   const turnEndDelivery = { startProjectionRecovery() {}, stopProjectionRecovery() {} };
   const sends = [];
@@ -50,7 +50,8 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
       codexProviderTasks: { discoverTasks: async () => { events.push(["discover"]); return ["thread-exact"]; } },
       backgroundJobs: { restore: () => events.push(["restore"]) } },
     clients: { codexTransport: { running: false } },
-    interaction: { dispatchApplicationCommand: async () => ({}), telegramTaskActions: {}, runCoordinator: {
+    interaction: { dispatchApplicationCommand: async () => ({}), telegramTaskActions: {},
+      pruneDesktopControlReceipts: async () => {}, runCoordinator: {
       startDeferred: (item) => events.push(["deferred", item]),
     } },
     deferred: { ports: { bootstrap }, api: {
@@ -63,6 +64,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   assert.equal(result.start(), "ready");
   assert.equal(bootstrap.value.start(), "ready");
   assert.equal(bootstrapInput.runtimeResources, resources);
+  assert.equal(bootstrapInput.pruneDesktopControlReceipts, input.interaction.pruneDesktopControlReceipts);
   assert.equal(bootstrapInput.taskRuns, runs);
   assert.equal(runtimeInput.runtime.taskRuns, runs);
   assert.equal(runtimeInput.runtime.turnEndDelivery, turnEndDelivery);

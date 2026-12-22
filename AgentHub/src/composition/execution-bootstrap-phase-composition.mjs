@@ -375,6 +375,7 @@ export function createExecutionBootstrapPhase({
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,
+    pruneDesktopControlReceipts: interaction.pruneDesktopControlReceipts,
     handleDesktopControl: async (request) => {
       // This handler is installed only on the authenticated Desktop socket.
       // The browser, Telegram and ordinary user send do not reach this port.
