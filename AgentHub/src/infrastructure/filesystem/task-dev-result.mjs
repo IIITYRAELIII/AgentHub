@@ -228,17 +228,55 @@ async function retainsIntegratedPaths(git, tree, effects) {
   return true;
 }
 
+async function isDevAncestor(git, before, after) {
+  return before === await git(["merge-base", before, after], { acceptableExitCodes: [1] });
+}
+
 export async function verifyDevIntegrationReceipt(git, { head, resultCommit, results }) {
   const receipt = results.at(-1);
-  const ancestor = async (before, after) => before === await git(
-    ["merge-base", before, after], { acceptableExitCodes: [1] },
-  );
   if (!receipt?.operationId || receipt.resultCommit !== resultCommit || !oid.test(resultCommit) || !oid.test(receipt.devCommit)
-      || !await ancestor(receipt.devCommit, head) || !await ancestor(resultCommit, receipt.devCommit)) {
+      || !await isDevAncestor(git, receipt.devCommit, head) || !await isDevAncestor(git, resultCommit, receipt.devCommit)) {
     throw Object.assign(new Error("The current exact Integrate receipt is missing from dev history"),
       { code: "TASK_DEV_RESULT_MISSING" });
   }
   return { resultCommit, integrationOperationId: receipt.operationId };
+}
+
+async function devLogRecords(git, args) {
+  const log = String(await git(["log", "-z", "--format=%H%x00%s%x00%b", ...args]));
+  const fields = log.split("\0").slice(0, -1);
+  const records = [];
+  for (let index = 0; index < fields.length; index += 3) {
+    const [commit, subject, body] = fields.slice(index, index + 3);
+    records.push({ commit, subject, body });
+  }
+  return records;
+}
+
+export async function devReleaseReverts(git, head) {
+  const commits = await devLogRecords(git, ["--grep=^This reverts commit ", head, "--"]);
+  return commits.flatMap(({ commit, subject, body }) => {
+    const target = /^This reverts commit ([a-f0-9]{40})(?:\.|, reversing\nchanges made to [a-f0-9]{40}\.)$/mu.exec(body)?.[1];
+    return target ? [{ commit, subject, target }] : [];
+  });
+}
+
+export async function devReleaseTaskChanges(git, { branch, resultCommit, results, reverts }) {
+  const branchHead = branch ? await git(["rev-parse", "--revs-only", `refs/heads/${branch}`]) : "";
+  const newCommits = branchHead && branchHead !== resultCommit && await isDevAncestor(git, resultCommit, branchHead)
+    ? (await devLogRecords(git, ["--reverse", "--topo-order", `${resultCommit}..${branchHead}`, "--"]))
+      .map(({ commit, subject }) => ({ commit, subject }))
+    : [];
+  const integrations = results.filter(result => result.resultCommit === resultCommit && !result.alreadyIntegrated);
+  // A no-op Integrate only observes dev; it does not supersede an explicit
+  // revert of the result. Use the last receipt that actually integrated it.
+  const since = integrations.at(-1)?.devCommit ?? resultCommit;
+  const targets = new Set([resultCommit, ...integrations.map(result => result.devCommit)]);
+  const devReverts = [];
+  for (const revert of reverts) {
+    if (targets.has(revert.target) && !await isDevAncestor(git, revert.commit, since)) devReverts.push(revert);
+  }
+  return { branch, branchHead: branchHead || null, newCommits, devReverts };
 }
 
 export async function verifyDevResult(git, { head, tree, resultCommit, results }) {

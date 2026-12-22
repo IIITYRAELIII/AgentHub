@@ -382,6 +382,88 @@ test("release pin uses the successful Integrate receipt after conflicting edits 
   assert.deepEqual(await runtimeMaintenance("dev-release-pin", command), pinned);
 });
 
+test("release pin asks about newer commits on the Task branch, not neighboring Integrates", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const task = await f.testedTask("Task under review", "own.txt", "integrated\n");
+  const original = f.store.task(task.id).gitReferences[0];
+  const source = (await f.taskGitWorkspaces.describe(task.id))[0].projectRoot;
+  const commits = [];
+  for (const subject of ["first late commit", "second late commit"]) {
+    await writeFile(path.join(source, "own.txt"), `${subject}\n`);
+    await commit(source, subject);
+    commits.push({ commit: await git(source, "rev-parse", "HEAD"), subject });
+  }
+  const neighbor = await f.testedTask("Neighbor", "other.txt", "neighbor\n");
+  const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
+  const pin = () => runtimeMaintenance("dev-release-pin", {
+    runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id,
+  });
+  const refs = await git(f.primary, "show-ref");
+  const decision = await pin();
+  assert.equal(decision.decisionRequired, true);
+  assert.equal(decision.commit, await git(f.primary, "rev-parse", "dev"));
+  assert.equal(decision.tree, await git(f.primary, "rev-parse", "dev^{tree}"));
+  assert.deepEqual(decision.choices, ["integrate", "defer"]);
+  assert.deepEqual(decision.tasks.map(({ taskId, branch, resultCommit, branchHead, newCommits, devReverts }) =>
+    ({ taskId, branch, resultCommit, branchHead, newCommits, devReverts })), [{
+    taskId: task.id, branch: original.branch, resultCommit: original.resultCommit,
+    branchHead: commits.at(-1).commit, newCommits: commits, devReverts: [],
+  }]);
+  assert.equal(await git(f.primary, "show-ref"), refs);
+  assert.equal(f.store.task(task.id).gitReferences[0].resultCommit, original.resultCommit);
+
+  await f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "testing", operationId: "integrate-late" });
+  const pinned = await pin();
+  assert.deepEqual(new Set(pinned.source.tasks.map(item => item.taskId)), new Set([task.id, neighbor.id]));
+  assert.equal(pinned.source.tasks.find(item => item.taskId === task.id).resultCommit, commits.at(-1).commit);
+
+  await writeFile(path.join(source, "own.txt"), "after pin\n");
+  await commit(source, "new work after pin");
+  assert.deepEqual(await pin(), pinned);
+});
+
+test("release pin reports explicit Git reverts of a result or its Integrate by exact SHA", async t => {
+  const f = await fixture(t, { maintenance: true });
+  const resultTask = await f.testedTask("Result reverted", "result.txt", "result\n");
+  const mergeTask = await f.testedTask("Integrate reverted", "merged.txt", "merged\n");
+  const stableTask = await f.testedTask("Neighbor not reverted", "stable.txt", "stable\n");
+  await f.lifecycle.updateWorkflowStatus({ taskId: mergeTask.id, status: "awaiting_implementation", operationId: "accept-merge" });
+  const resultCommit = f.store.task(resultTask.id).gitReferences[0].resultCommit;
+  const mergeCommit = f.store.taskDevHistory(mergeTask.id, f.primary).results.at(-1).devCommit;
+  const dev = (await f.taskGitWorkspaces.readDev(f.primary)).projectRoot;
+  async function revert(target, ...options) {
+    await git(dev, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "revert", "--no-edit", ...options, target);
+    return { commit: await git(dev, "rev-parse", "HEAD"), subject: await git(dev, "log", "-1", "--format=%s"), target };
+  }
+  const resultRevert = await revert(resultCommit);
+  const mergeRevert = await revert(mergeCommit, "-m", "1");
+  await writeFile(path.join(dev, "remark.txt"), "ordinary later work\n");
+  await commit(dev, `note about reverting ${f.store.task(stableTask.id).gitReferences[0].resultCommit}`);
+
+  const release = f.store.create({ text: "Release", bucket: "workspace", workspaceId: f.workspace.id });
+  const pin = () => runtimeMaintenance("dev-release-pin", {
+    runtimeRoot: f.root, projectRoot: f.primary, workspaceId: f.workspace.id, releaseTaskId: release.id,
+  });
+  const refs = await git(f.primary, "show-ref");
+  const decision = await pin();
+  assert.equal(decision.decisionRequired, true);
+  assert.deepEqual(new Map(decision.tasks.map(item => [item.taskId, [item.newCommits, item.devReverts]])), new Map([
+    [resultTask.id, [[], [resultRevert]]],
+    [mergeTask.id, [[], [mergeRevert]]],
+  ]));
+  assert.equal(await git(f.primary, "show-ref"), refs);
+  assert.equal(f.store.task(mergeTask.id).workflowStatus, "awaiting_implementation");
+
+  await f.lifecycle.updateWorkflowStatus({ taskId: resultTask.id, status: "testing", operationId: "no-op-integrate" });
+  assert.equal(f.store.taskDevHistory(resultTask.id, f.primary).results.at(-1).alreadyIntegrated, true);
+  assert.deepEqual((await pin()).tasks.find(item => item.taskId === resultTask.id).devReverts, [resultRevert]);
+
+  for (const task of [resultTask, mergeTask]) {
+    await f.lifecycle.updateWorkflowStatus({ taskId: task.id, status: "blocked", operationId: `defer-${task.id}` });
+  }
+  assert.deepEqual((await pin()).source.tasks.map(item => item.taskId), [stableTask.id]);
+});
+
 test("legacy ref retirement preserves Await, historical objects and unique legacy work", async t => {
   const f = await fixture(t);
   const scope = { projectRoot: f.primary, workspaceId: f.workspace.id,

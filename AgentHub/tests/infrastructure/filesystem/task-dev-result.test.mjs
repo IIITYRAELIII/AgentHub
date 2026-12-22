@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  composeDevTrees, devCommit, devTree, verifyDevIntegrationReceipt, verifyDevResult,
+  composeDevTrees, devCommit, devReleaseReverts, devReleaseTaskChanges, devTree, verifyDevIntegrationReceipt, verifyDevResult,
 } from "../../../src/infrastructure/filesystem/task-dev-result.mjs";
 
 async function bareRepository(t) {
@@ -52,6 +52,27 @@ test("Accept binds the latest Integrate receipt to its result and current dev an
   await assert.rejects(verify(advanced, [...receipts, { ...receipts[1], resultCommit: base }]), missing);
   await assert.rejects(verify(otherDev), missing);
   await assert.rejects(verify(advanced, [...receipts, { ...receipts[1], devCommit: base }]), missing);
+});
+
+test("a receipt that only observed dev cannot attribute a neighbor or hide an explicit revert", async t => {
+  const { git, tree, file } = await bareRepository(t);
+  const empty = tree();
+  const sourceTree = tree(file("result", "effect\n"));
+  const base = await devCommit(git, empty, [], "main");
+  const resultCommit = await devCommit(git, sourceTree, [base], "Task result");
+  const neighbor = await devCommit(git, sourceTree, [resultCommit], "Neighbor");
+  const reverted = await devCommit(git, empty, [neighbor], `Undo Task\n\nThis reverts commit ${resultCommit}.`);
+  const head = await devCommit(git, empty, [reverted], `Undo neighbor\n\nThis reverts commit ${neighbor}.`);
+  git(["update-ref", "refs/heads/task", resultCommit]);
+  const reverts = await devReleaseReverts(git, head);
+  const changes = await devReleaseTaskChanges(git, {
+    branch: "task", resultCommit, reverts, results: [
+      { resultCommit, devCommit: neighbor, alreadyIntegrated: true },
+      { resultCommit, devCommit: head, alreadyIntegrated: true },
+    ],
+  });
+  assert.deepEqual(changes.newCommits, []);
+  assert.deepEqual(changes.devReverts, [{ commit: reverted, subject: "Undo Task", target: resultCommit }]);
 });
 
 for (const emptied of [false, true]) {
