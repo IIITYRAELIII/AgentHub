@@ -79,6 +79,18 @@ for (const width of [1600, 390]) test(`status filter shows one full-width column
       await choose(page, '[data-task-board-status-filter]', 'all');
       assert.equal(await headings.count(), grouped ? 5 : 6, 'all statuses restores the board');
       assert.equal(await board.locator('.task-board-column.is-backlog').count(), 1);
+      const band = await board.evaluate(root => {
+        const toolbar = root.querySelector('.task-board-toolbar').getBoundingClientRect();
+        const headers = Array.from(root.querySelectorAll('.task-board-column-head'), node => node.getBoundingClientRect());
+        return {
+          left: headers[0].left - toolbar.left,
+          top: headers[0].top - toolbar.bottom,
+          offsets: headers.slice(1).map((rect, i) => [rect.left - headers[i].right, rect.top - headers[0].top]),
+        };
+      });
+      assert.equal(band.left, 0);
+      assert.equal(band.top, 0);
+      assert.deepEqual(band.offsets, Array.from({ length: 5 }, () => [0, 0]));
     }
     assert.deepEqual(diagnostics, []);
   } finally {
