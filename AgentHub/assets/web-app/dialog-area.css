@@ -1081,6 +1081,10 @@ html[data-view="chat"][data-surface][data-theme] {
   gap: 28px;
 }
 
+&[data-surface="mobile"] .chat-log {
+  gap: 10px;
+}
+
 .msg-stack,
 .message-with-diff {
   align-self: stretch;
@@ -1397,6 +1401,16 @@ html[data-view="chat"][data-surface][data-theme] {
 .msg-action:disabled {
   cursor: wait;
   opacity: 0.55;
+}
+
+&[data-surface="mobile"] .chat-log .msg-actions {
+  gap: 0;
+  margin-block-start: 0;
+}
+
+&[data-surface="mobile"] .chat-log .msg-action-icon {
+  height: 18px;
+  width: 18px;
 }
 
 &[data-surface="mobile"] .msg-actions > .msg-action {
