@@ -29,6 +29,17 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
       assert.match(fill, /linear-gradient\(115deg.*47%.*47\.4%/);
     }
     assert.equal(await railHeader.evaluate(readBackground), tabsBackground);
+    const sections = await page.locator(".activity-section-head, .workspace-task-section > header")
+      .evaluateAll(rows => rows.map(row => {
+        const { backgroundColor, backgroundImage } = getComputedStyle(row);
+        return [backgroundColor, backgroundImage, getComputedStyle(row.querySelector("strong")).color];
+      }));
+    assert.equal(sections.length, 4);
+    for (const [color, image, label] of sections) {
+      assert.equal(color, "rgb(255, 255, 255)");
+      assert.equal(image, "none");
+      assert.equal(label, sections[0][2]);
+    }
     for (const [scene, filename] of [["nexus-sky", "interweave"], ["nexus-sky-refraction", "refraction"], ["nexus-sky-field", "field"]]) {
       await background.selectOption(scene, { force: true });
       await page.waitForFunction(id => document.documentElement.dataset.background === id, scene);
