@@ -52,6 +52,37 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
   } finally { await browser.close(); }
 });
 
+test("Nexus Sky recent streams keep their backing from the first frame of each hover", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 840 } });
+    const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../assets/web-app/", import.meta.url)));
+    const fixtureSnapshot = snapshot();
+    fixtureSnapshot.tasks[1].lastAnswerAt = new Date().toISOString();
+    await openFixture(page, { themeRegistry, fixtureSnapshot });
+    await page.locator("[data-theme-select]").selectOption("nexus-sky", { force: true });
+    const card = page.locator(".activity-recent-streams .activity-stream-item:not([data-current])").first();
+    await card.waitFor({ state: "visible" });
+    const { x, y, width, height } = await card.boundingBox();
+    await card.evaluate(node => {
+      window.hoverFills = [];
+      node.addEventListener("pointerenter", () => {
+        const style = getComputedStyle(node);
+        window.hoverFills.push([style.backgroundImage, style.backgroundColor]);
+      });
+    });
+    for (let i = 0; i < 3; i++) {
+      await page.mouse.move(0, 0);
+      await page.mouse.move(x + width / 2, y + height / 2);
+    }
+    const fills = await page.evaluate(() => window.hoverFills);
+    assert.equal(fills.length, 3);
+    for (const [image, color] of fills) {
+      assert.ok(image !== "none" || color.startsWith("rgb("), `Missing stream backing on entry: ${image} ${color}`);
+    }
+  } finally { await browser.close(); }
+});
+
 test("Nexus Sky distinguishes chat Task links from file and web links without shifting text on hover", async () => {
   const browser = await launchBrowser();
   try {

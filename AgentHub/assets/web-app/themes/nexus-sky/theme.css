@@ -276,6 +276,8 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     }
     .composer:focus-within { border-color: var(--accent-line); box-shadow: var(--accent-glow); }
     .activity-stream-item {
+      /* Swap the gradient and hover fill together, without fading in from transparent. */
+      transition-property: border-color, color;
       --shell-stream-tab-background: var(--sky-facet);
       --shell-stream-tab-active-background: var(--dialog-tab-active-background);
       --shell-stream-tab-border: 1px solid var(--sky-edge);
