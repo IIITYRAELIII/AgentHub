@@ -56,28 +56,8 @@
   resize: none;
 }
 
-.task-card-preview {
-  display: grid;
-  gap: 0.5rem;
-  min-width: 0;
-}
-
-.task-card-preview-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
-.task-card-preview-meta strong {
-  font: 0.75rem var(--font-mono);
-}
-
-.task-card-preview h3 {
-  margin: 0;
-  font-size: 1rem;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
+.task-card-edit-toggle {
+  justify-self: end;
 }
 
 .task-card-metadata {
@@ -118,7 +98,7 @@
   justify-self: end;
 }
 
-.task-card-modal.is-editing :is(.task-card-preview, .task-card-preview-description),
+.task-card-modal.is-editing :is(.task-card-edit-toggle, .task-card-preview-description),
 .task-card-modal:not(.is-editing) :is(.task-card-edit-field, .task-card-editor > button[type="submit"]) {
   display: none;
 }

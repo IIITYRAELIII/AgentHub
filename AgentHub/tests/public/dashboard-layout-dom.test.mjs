@@ -607,10 +607,11 @@ test("Task details keep a compact scrollable description and expand it within th
       page.on("pageerror", error => errors.push(error.message));
       await openFixture(page);
       const full = task("1", {
-        streamId: "stream", workflowStatus: "testing",
-        description: Array.from({ length: 100 }, (_, index) => `Paragraph ${index + 1}: full description.`).join("\n"),
+        title: "Full task title", streamId: "stream", workflowStatus: "testing",
+        description: ["Full task title", ...Array.from({ length: 100 }, (_, index) =>
+          `Paragraph ${index + 1}: full description.`)].join("\n"),
       });
-      const short = { ...full, id: "2", title: "Short task", description: "Short description.", streamId: null };
+      const short = task("2", { title: "Short task", description: "Short description.", workflowStatus: "testing" });
       await page.evaluate(({ full, short, workspaces }) => {
         document.documentElement.dataset.view = "dashboard";
         window.AgentHubTaskBoard.setSnapshot({ tasks: [full, short], workspaces });
@@ -618,7 +619,8 @@ test("Task details keep a compact scrollable description and expand it within th
       }, { full, short, workspaces });
       await page.locator('[data-task-board-columns] [data-board-task-id="1"]').click();
       const card = page.locator("[data-task-card-modal]");
-      const title = card.locator("[data-task-preview-title]");
+      const header = card.locator(":scope > header");
+      const title = header.getByRole("heading", { name: full.title, exact: true });
       const executor = card.getByRole("button", { name: /Nova/u });
       const status = card.getByRole("button", { name: "Статус задачи", exact: true });
       const text = card.getByRole("region", { name: "Описание" });
@@ -638,6 +640,10 @@ test("Task details keep a compact scrollable description and expand it within th
         };
       });
       await page.waitForFunction(() => document.querySelector("[data-task-card-modal]").open);
+      assert.equal(await title.isVisible(), true);
+      assert.equal(await header.getByText(full.taskNumber, { exact: true }).isVisible(), true);
+      assert.equal(await card.getByText(full.title, { exact: true }).count(), 1);
+      assert.equal(await card.getByText(full.taskNumber, { exact: true }).count(), 1);
       assert.equal(await editor.isVisible(), false);
       const [titleBox, executorBox, statusBox] = await Promise.all([title.boundingBox(), executor.boundingBox(), status.boundingBox()]);
       assert.ok(titleBox.y + titleBox.height <= executorBox.y && titleBox.y + titleBox.height <= statusBox.y);

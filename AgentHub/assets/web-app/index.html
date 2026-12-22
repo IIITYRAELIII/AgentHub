@@ -983,11 +983,11 @@
     </section>
   </dialog>
 
-  <dialog class="task-card-modal" data-task-card-modal>
+  <dialog class="task-card-modal" data-task-card-modal aria-labelledby="task-card-heading">
     <header>
       <div>
-        <p class="eyebrow" data-task-card-source>Задача</p>
-        <h2>Карточка задачи</h2>
+        <p class="eyebrow" data-task-preview-number hidden></p>
+        <h2 id="task-card-heading" data-task-preview-title></h2>
       </div>
       <button type="button" class="icon-button" data-task-card-close aria-label="Закрыть">
         <svg data-phosphor-icon="x" viewBox="0 0 256 256" aria-hidden="true">
@@ -1000,19 +1000,10 @@
     </header>
     <section class="task-card-content">
       <form class="task-card-editor" data-task-card-editor>
-        <div class="task-card-preview">
-          <div class="task-card-preview-meta">
-            <strong data-task-preview-number></strong>
-            <button type="button" class="board-task-quiet" data-task-card-edit-toggle>Изменить</button>
-          </div>
-          <h3 data-task-preview-title></h3>
-        </div>
+        <button type="button" class="board-task-quiet task-card-edit-toggle" data-task-card-edit-toggle>Изменить</button>
         <label class="task-card-edit-field">
           <span>Заголовок</span>
-          <span class="task-card-title-control">
-            <output class="task-card-number" data-task-card-number aria-label="Номер задачи" hidden></output>
-            <textarea rows="1" maxlength="160" required data-task-card-title></textarea>
-          </span>
+          <textarea rows="1" maxlength="160" required data-task-card-title></textarea>
         </label>
         <div class="task-card-metadata">
           <div class="task-card-detail-row">

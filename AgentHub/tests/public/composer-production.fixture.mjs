@@ -775,7 +775,7 @@ async function selectMessageText(page, text = "Alpha source text") {
       id: "source-message",
       itemId: "source-item",
       turnId: "source-turn",
-      role: "assistant",
+      role: "agent",
       provider: "codex",
       threadId: "thread-a",
       text: sourceText,

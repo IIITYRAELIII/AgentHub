@@ -2,6 +2,93 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { launchBrowser, openFixture, selectMessageText } from "./composer-production.fixture.mjs";
 
+async function clickQuote(page, text) {
+  const source = "First source text. Second source text. Delayed source text.";
+  await selectMessageText(page, source);
+  const body = page.locator(".msg-body").filter({ hasText: source });
+  await body.scrollIntoViewIfNeeded();
+  const point = await body.evaluate((element, quote) => {
+    const start = element.textContent.indexOf(quote);
+    const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(element, start, start + quote.length);
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const rect = range.getClientRects()[0];
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  }, text);
+  await page.mouse.click(point.x, point.y, { button: "right" });
+  await page.getByRole("menuitem", { name: "Цитировать выделение" }).click();
+}
+
+test("quote menu puts keyboard input in the newest comment", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    page.setDefaultTimeout(5000);
+    const diagnostics = await openFixture(page, { localWeb: true, surface: "browser" });
+    const comments = page.getByPlaceholder("Комментарий к этой цитате…");
+
+    await clickQuote(page, "First source text");
+    await comments.first().waitFor();
+    await page.keyboard.type("First comment");
+    assert.equal(await comments.first().inputValue(), "First comment");
+
+    await page.evaluate(() => {
+      const files = window.AgentHubComposerFiles;
+      window.AgentHubComposerFiles = { ...files, prepare: (...args) => new Promise(resolve => {
+        window.finishAttachment = () => resolve(files.prepare(...args));
+      }) };
+    });
+    await page.locator("[data-file-input]").setInputFiles({
+      name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes"),
+    });
+    await page.waitForFunction(() => window.finishAttachment);
+    await clickQuote(page, "Second source text");
+    await comments.nth(1).waitFor();
+    await page.keyboard.type("Second");
+
+    await page.evaluate(() => window.finishAttachment());
+    await page.locator("[data-attachments] [data-attachment-index]").waitFor();
+    await page.keyboard.type(" comment");
+    assert.deepEqual(await comments.evaluateAll(nodes => nodes.map(node => node.value)),
+      ["First comment", "Second comment"]);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
+test("a delayed quote keeps the caret in the field chosen during verification", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    page.setDefaultTimeout(5000);
+    const diagnostics = await openFixture(page, { localWeb: true, surface: "browser" });
+    const composer = page.locator("[data-composer-input]");
+    await composer.fill("Existing draft");
+    await page.evaluate(() => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      window.quoteHashesStarted = 0;
+      const gate = new Promise(resolve => { window.releaseQuoteHashes = resolve; });
+      crypto.subtle.digest = async (...args) => {
+        window.quoteHashesStarted++;
+        await gate;
+        return digest(...args);
+      };
+    });
+
+    await clickQuote(page, "Delayed source text");
+    await page.waitForFunction(() => window.quoteHashesStarted === 3);
+    await composer.click();
+    await page.keyboard.press("Home");
+    await page.evaluate(() => window.releaseQuoteHashes());
+    const comment = page.getByPlaceholder("Комментарий к этой цитате…");
+    await comment.waitFor();
+    await page.keyboard.type("Keep ");
+    assert.equal(await composer.inputValue(), "Keep Existing draft");
+    assert.equal(await comment.inputValue(), "");
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
 test("annotation menu escapes clipped themes and stays inside the chat edge", async () => {
   const browser = await launchBrowser();
   try {

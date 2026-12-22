@@ -12632,11 +12632,11 @@ async function readAttachmentFiles(files) {
         bytes += item.size;
       }
       if (additions.length > 0) {
-        composerDraftReconciliation.save(operation.taskId, {
+        const draft = composerDraftReconciliation.save(operation.taskId, {
           ...current,
           attachments: [...current.attachments, ...additions],
         }, { userEdited: true });
-        if (state.selectedId === operation.taskId) restoreDraft();
+        if (state.selectedId === operation.taskId) attachments = draft.attachments;
       }
       if (additions.length < canonical.length && !oversized) showToast(`Можно приложить не больше ${limit} файлов.`);
       window.AgentHubComposerFiles.settle(loaded);
@@ -13252,6 +13252,7 @@ function duplicateResponseAnnotation(left, right) {
 function clearPendingAnnotation(taskId) {
   const operation = pendingAnnotationOperations.get(taskId);
   pendingAnnotationOperations.delete(taskId);
+  operation?.focusWatch.abort();
   operation?.dismiss?.();
   if (operation?.preview) {
     operation.preview.remove();
@@ -13305,6 +13306,18 @@ async function addAnnotation(selection) {
   const isSelectedOperation = () => state.selectedId === taskId
     && composerTaskOperationCurrent(operation, { allowDraftEdits: true });
   const captured = selection.traceSource ?? captureCodexTraceSelection(selection);
+  const focusWatch = new AbortController();
+  operation.focusWatch = focusWatch;
+  let focusRequested = true;
+  const releaseFocus = () => {
+    focusRequested = false;
+    focusWatch.abort();
+  };
+  // Closing the context menu can blur its button. Only a new focus or input
+  // during source verification supersedes the request to focus the comment.
+  const focusOptions = { capture: true, signal: focusWatch.signal };
+  document.addEventListener("focusin", releaseFocus, focusOptions);
+  document.addEventListener("input", releaseFocus, focusOptions);
   pendingAnnotationOperations.set(taskId, operation);
   const isPending = () => pendingAnnotationOperations.get(taskId) === operation;
   if (captured?.taskId === taskId) {
@@ -13359,17 +13372,15 @@ async function addAnnotation(selection) {
       { decision: "already-added" }, Date.now(), "cancelled");
     return false;
   }
-  const draftUnedited = composerTaskOperationCurrent(operation);
   const nextAnnotations = [...current.annotations, next];
   composerDraftReconciliation.save(taskId, { ...current, annotations: nextAnnotations }, { userEdited: true });
   trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId);
 
-  // Keep the active input and caret intact if the user edited while waiting.
   annotations = nextAnnotations;
   annotationsBox.hidden = false;
   const card = appendAnnotation(next, nextAnnotations.length - 1);
   updateSendState();
-  if (draftUnedited) {
+  if (focusRequested) {
     lastAnnotationSelection = null;
     window.getSelection()?.removeAllRanges();
     card.querySelector(".annotation-comment")?.focus();
