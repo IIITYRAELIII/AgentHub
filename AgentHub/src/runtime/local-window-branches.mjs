@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,7 @@ import { readRuntimeManifest } from "../infrastructure/filesystem/runtime-instal
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
 import { materializeTaskPackageVersions, taskSourceVersionOwner } from "../infrastructure/filesystem/task-source-projection.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
+import { retireLocalWindowSource } from "../infrastructure/filesystem/local-window-source-retirement.mjs";
 import { prepareRequiredRuntimeDependencies } from "./required-python-dependencies.mjs";
 
 const execute = promisify(execFile);
@@ -148,15 +149,19 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     return { releaseId, commit: subject.commit };
   }
   if (previous) throw new Error("Существующая сборка не соответствует выбранному коммиту");
-  const scratch = path.join(runtimeRoot, "local-window-builds", operationId);
-  await mkdir(path.dirname(scratch), { recursive: true });
+  if (!/^[a-z0-9-]+$/u.test(operationId)) throw new TypeError("Invalid local branch build operation ID");
+  const buildsRoot = path.join(await realpath(runtimeRoot), "local-window-builds");
+  const scratch = path.join(buildsRoot, operationId);
+  await mkdir(buildsRoot, { recursive: true });
+  await mkdir(scratch);
+  const scratchIdentity = await lstat(scratch, { bigint: true });
+  const remoteMain = subject.ref === upstreamMain;
   // Remote main can be ahead of all local refs. Fetch it into the build
   // checkout. Local branches use the objects in their existing repository.
-  if (subject.ref === upstreamMain) {
+  if (remoteMain) {
     const configured = await git(subject.repository, "remote", "get-url", "origin");
     const remote = path.isAbsolute(configured) || /^[^:/\\]+:/u.test(configured)
       ? configured : path.resolve(subject.repository, configured);
-    await mkdir(scratch);
     await git(scratch, "init", "--quiet", "--object-format=" + (subject.commit.length === 64 ? "sha256" : "sha1"));
     await git(scratch, "-c", "protocol.file.allow=always", "fetch", "--depth=1", "--no-tags",
       "--no-auto-gc", "--", remote, "refs/heads/main");
@@ -168,6 +173,7 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     await git(subject.repository, "--no-replace-objects", "-c", "core.hooksPath=NUL",
       "worktree", "add", "--detach", scratch, subject.commit);
   }
+  const worktreeAdmin = remoteMain ? null : await git(scratch, "rev-parse", "--absolute-git-dir");
   const assertSource = async () => {
     if (await git(scratch, "rev-parse", "HEAD") !== subject.commit
         || await git(scratch, "status", "--porcelain=v1", "--untracked-files=all")) {
@@ -213,7 +219,16 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   await verifyRuntimeManifest(releaseRoot, releaseId);
   await assertLaunchSource(releaseRoot);
   await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: actual.manifest });
-  return { releaseId, commit: subject.commit };
+  const prepared = { releaseId, commit: subject.commit };
+  try {
+    await retireLocalWindowSource(scratch, scratchIdentity, {
+      repository: subject.repository, gitAdmin: worktreeAdmin, env: gitEnvironment(),
+    });
+  } catch (error) {
+    const detail = String(error.stderr || error.message).trim().slice(0, 1000);
+    return { ...prepared, sourceCleanupWarning: `Could not remove the prepared source checkout at ${scratch}: ${detail}` };
+  }
+  return prepared;
 
   async function assertLaunchSource(directory) {
     const expected = JSON.stringify(sourceProof) + "\n";

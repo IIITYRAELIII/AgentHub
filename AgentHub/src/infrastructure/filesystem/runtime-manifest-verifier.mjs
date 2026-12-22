@@ -10,6 +10,7 @@ import { runtimeManifestMatchesPackage } from "../../domain/runtime-package-iden
 
 export const LOCK_PUBLISHER_RUNTIME_ASSET = "src/infrastructure/process/release-lock-publisher.cs";
 export const NATIVE_CAPTURE_RUNTIME_ASSET = "src/infrastructure/filesystem/sealed-native-capture.cs";
+const LOCAL_WINDOW_RETIREMENT_ASSET = "assets/local-window/local-window-source-retirement.cs";
 
 const MODULE_FILE_PATTERN = /\.(?:cjs|mjs)$/iu;
 
@@ -87,6 +88,10 @@ export async function verifyRuntimeImportClosure(releaseRoot, files, {
   const captureModule = "src/infrastructure/filesystem/sealed-native-capture.mjs";
   if (included.has(captureModule) && !included.has(NATIVE_CAPTURE_RUNTIME_ASSET)) {
     missing.push({ importer: captureModule, specifier: "./sealed-native-capture.cs", target: NATIVE_CAPTURE_RUNTIME_ASSET });
+  }
+  const localWindowRetirement = "src/infrastructure/filesystem/local-window-source-retirement.mjs";
+  if (included.has(localWindowRetirement) && !included.has(LOCAL_WINDOW_RETIREMENT_ASSET)) {
+    missing.push({ importer: localWindowRetirement, specifier: LOCAL_WINDOW_RETIREMENT_ASSET, target: LOCAL_WINDOW_RETIREMENT_ASSET });
   }
   // npm's locked package tree is verified by npm ci and the runtime manifest.
   // Its modules may use package exports or extensionless internal specifiers;
