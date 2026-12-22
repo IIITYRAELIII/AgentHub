@@ -4,6 +4,7 @@ import { ManagedRunHistoryService } from "../../../src/application/managed-run-h
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import { fitTaskHistoryPayload } from "../../../src/domain/response-budget.mjs";
 import { turnActivityPreview } from "../../../src/domain/run-activity.mjs";
+import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
 import { readCodexTracePage } from "../../../src/providers/codex/codex-trace-page.mjs";
 import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -1451,6 +1452,83 @@ test("desktop task history trusts durable interstream origin after the envelope 
   assert.equal(result.items[0].messages[0].author, "Agent HUB - Themes (Terra)");
   assert.deepEqual(result.items[0].messages[0].origin, origin);
 });
+
+for (const provider of ["opencode", "codex"]) {
+  test(`${provider} retained Dashboard Start preserves body, origin, and exact card on focused reads`, async () => {
+    const origin = {
+      workspaceId: "workspace-1", workspaceName: "Agent HUB", streamId: "stream-arch",
+      streamName: "Arch", provider: "codex", model: "gpt-6.2-sol", sourceThreadId: "arch-thread",
+      requestId: `start-${provider}`,
+    };
+    const clientUserMessageId = `mcp:${origin.requestId}`;
+    const binding = { provider, threadId: "thread-1" };
+    const reference = { kind: "task", taskId: "task-start", taskNumber: "HUB-1",
+      title: "Example", intent: "start", workflowStatus: "new" };
+    const request = provider === "codex" ? "Review the implementation." : "";
+    const text = messageWithTaskReferences(request, [reference]);
+    const envelope = createInterstreamMessage({ ...origin, text });
+    const receipt = {
+      ...binding, clientUserMessageId,
+      result: { turnId: "start-turn", steered: false, displayText: "Task: Example", origin, attachments: [] },
+    };
+    const startUser = { role: "user", itemId: "start-user", clientUserMessageId, text };
+    const manualUser = { role: "user", itemId: "manual-user", clientUserMessageId: "manual", text: envelope };
+    const start = { id: "start-turn", prompt: envelope, completed: true, messages: [startUser, manualUser] };
+    const neighbor = { id: "manual-turn", prompt: envelope, completed: true, messages: [manualUser] };
+    const { desktopTaskHistory, state } = fixture({
+      run: null, activeProvider: provider, readTurn: async ({ turnId }) => turnId === start.id ? structuredClone(start) : null,
+      receipts: {
+        forCommand: id => id === clientUserMessageId ? receipt : null,
+        forMessage: key => key.provider === provider && key.threadId === binding.threadId
+          && key.clientUserMessageId === clientUserMessageId ? receipt : null,
+      },
+    });
+    state.entries[0].provider = provider;
+    state.history = [start, neighbor];
+    const loadHistory = (options) => desktopTaskHistory({ ...binding, includeActive: false,
+      refreshSource: false, coldHistory: true, ...options });
+    const check = (item) => {
+      assert.equal(item.prompt, request);
+      assert.equal(item.promptAuthor, "Agent HUB - Arch (Sol)");
+      const [service, manual] = item.messages;
+      assert.equal(service.clientUserMessageId, clientUserMessageId);
+      assert.equal(service.text, request);
+      assert.equal(service.origin.requestId, origin.requestId);
+      assert.deepEqual(service.attachments.map(attachment => attachment.taskId), ["task-start"]);
+      if (manual) {
+        assert.equal(manual.text, envelope);
+        assert.equal(manual.origin, undefined);
+        assert.deepEqual(manual.attachments, []);
+      }
+    };
+    const retained = await loadHistory({ limit: 2 });
+    check(retained.items[0]);
+    assert.equal(retained.items[1].prompt, envelope);
+    assert.equal(retained.items[1].promptOrigin, undefined);
+    const addressed = await loadHistory({ limit: 1, focusTurnId: start.id });
+    check(addressed.focusedItem);
+
+    const steerText = request || "Later steer";
+    start.messages = [
+      { ...startUser, text: request, origin, attachments: [reference], turnUserSlot: "root" },
+      manualUser,
+      { role: "user", itemId: "late-steer", clientUserMessageId: "steer", turnUserSlot: "steer", text: steerText },
+    ];
+    const clean = await loadHistory({ limit: 1, focusTurnId: start.id });
+    check(clean.focusedItem);
+    const steer = clean.focusedItem.messages.find(message => message.itemId === "late-steer");
+    assert.equal(steer.text, steerText);
+    assert.equal(steer.origin, undefined);
+    assert.deepEqual(steer.attachments, []);
+
+    // A cold page can have the exact stored turn without its child messages.
+    // The focused read must still present the same command and its Task card.
+    start.messages = [];
+    const thin = await loadHistory({ limit: 1, focusTurnId: start.id });
+    assert.equal(thin.focusedItem.messages.length, 1);
+    check(thin.focusedItem);
+  });
+}
 
 test("desktop task history recovers a legacy task assignment from exact MCP audit identity", async () => {
   const envelopeOrigin = {

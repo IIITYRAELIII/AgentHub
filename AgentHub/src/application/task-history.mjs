@@ -4,10 +4,14 @@ import { applyTerminalFailureFields, codexTerminalFailureFields, retainedTermina
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { codexSubagentActivity } from "../domain/run-activity.mjs";
 import {
+  confirmedInterstreamOrigin,
+  interstreamMessageDetails,
   interstreamOriginAuthor,
   normalizeInterstreamOrigin,
+  sameInterstreamOrigin,
   trustedInterstreamMessageDetails,
 } from "../domain/interstream-message.mjs";
+import { receiptUserOrigin } from "../domain/user-message-display.mjs";
 import {
   isClaudeInterruptEntry,
   isClaudeSyntheticUserEntry,
@@ -549,6 +553,37 @@ function unwrappedUserPrompt(value) {
 
 export function userTaskReferencePromptDetails(value) {
   return taskReferencePromptDetails(unwrappedUserPrompt(value));
+}
+
+export function dashboardStartPrompt(value, {
+  provider, threadId, turnId, clientUserMessageId, messageOrigin,
+}, receiptForMessage) {
+  const raw = unwrappedUserPrompt(value);
+  const envelope = interstreamMessageDetails(raw);
+  const body = envelope?.text ?? raw;
+  const assignment = taskReferencePromptDetails(body);
+  if (!assignment?.references.some(reference => reference.intent === "start")) return null;
+
+  // An envelope can name the receipt to read. Only an already bound root
+  // receipt may supply a missing command ID; a native or manual occurrence
+  // with its own ID must never adopt that alias.
+  const suppliedId = String(clientUserMessageId ?? "").trim();
+  const id = suppliedId || (envelope?.origin.requestId ? `mcp:${envelope.origin.requestId}` : "");
+  if (!id.startsWith("mcp:")) return null;
+  const identity = { provider, threadId, clientUserMessageId: id };
+  const receipt = receiptForMessage?.(identity);
+  const delivered = receipt?.result;
+  const receiptTurnId = String(delivered?.turnId ?? "");
+  const receiptOrigin = !receiptTurnId || receiptTurnId === turnId ? receiptUserOrigin(receipt, identity) : null;
+  if (!suppliedId && (!receiptOrigin || !turnId || receiptTurnId !== turnId || delivered.steered !== false)) return null;
+  if (messageOrigin && receiptOrigin && !sameInterstreamOrigin(messageOrigin, receiptOrigin)) return null;
+  const origin = confirmedInterstreamOrigin(raw, { origin: messageOrigin ?? receiptOrigin, clientUserMessageId: id });
+  if (!origin) return null;
+
+  // The receipt's "Task: …" is the queue summary. The admitted prompt owns
+  // the request and the embedded Task reference. File attachments stay in
+  // their separate receipt/provider projection.
+  return { clientUserMessageId: id, origin, text: displayUserPrompt(body), references: assignment.references };
 }
 
 export function codexExplicitFinalTurnAnswer(turn) {

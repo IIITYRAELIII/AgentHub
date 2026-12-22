@@ -2399,6 +2399,62 @@ test("desktopSnapshot exposes an inter-Stream queue message without its service 
   assert.equal(snapshot.deferredInputs[0].author, "Agent HUB - Release Manager (Codex)");
 });
 
+for (const provider of ["opencode", "codex"]) {
+  test(`${provider} Dashboard Start keeps its author and card in the prompt-only frame`, () => {
+    const origin = {
+      workspaceId: "workspace-1", workspaceName: "Agent HUB", streamId: "stream-arch",
+      streamName: "Arch", provider: "codex", model: "gpt-6.2-sol", sourceThreadId: "arch-thread",
+      requestId: `start-${provider}`,
+    };
+    const clientUserMessageId = `mcp:${origin.requestId}`;
+    const reference = { kind: "task", taskId: "task-start", taskNumber: "HUB-1",
+      title: "Example", intent: "start", workflowStatus: "new" };
+    const request = provider === "codex" ? "Review the implementation." : "";
+    const text = messageWithTaskReferences(request, [reference]);
+    const envelope = createInterstreamMessage({ ...origin, text });
+    const receipt = {
+      provider, threadId: "thread-1", clientUserMessageId,
+      result: { turnId: "turn-1", runId: "run-1", steered: false,
+        displayText: "Task: Example", origin, attachments: [] },
+    };
+    const { desktopRunSnapshot, run } = fixture({
+      receiptForCommand: id => id === clientUserMessageId ? receipt : null,
+    });
+    Object.assign(run, { provider, id: "run-1", turnId: "turn-1",
+      clientUserMessageId: null, promptPreview: envelope, userMessages: [] });
+
+    const first = desktopRunSnapshot(run);
+    assert.equal(first.clientUserMessageId, clientUserMessageId);
+    assert.equal(first.promptAuthor, "Agent HUB - Arch (Sol)");
+    assert.equal(first.prompt, request);
+    assert.deepEqual(first.attachments.map(item => item.taskId), ["task-start"]);
+    assert.deepEqual(first.userMessages, []);
+
+    Object.assign(run, { clientUserMessageId, messageOrigin: origin, userMessages: [
+      { role: "user", itemId: "start-user", clientUserMessageId, text, origin },
+      { role: "user", itemId: "manual-user", clientUserMessageId: "manual", text: envelope },
+    ] });
+    const enriched = desktopRunSnapshot(run);
+    assert.equal(enriched.promptOrigin.requestId, origin.requestId);
+    assert.equal(enriched.userMessages[0].text, request);
+    assert.equal(enriched.userMessages[0].author, first.promptAuthor);
+    assert.deepEqual(enriched.userMessages[0].attachments.map(item => item.taskId), ["task-start"]);
+    assert.equal(enriched.userMessages[1].text, envelope);
+    assert.equal(enriched.userMessages[1].origin, undefined);
+    assert.deepEqual(enriched.userMessages[1].attachments, []);
+
+    Object.assign(run, { clientUserMessageId: null, messageOrigin: null, userMessages: [], turnId: "neighbor-turn" });
+    const foreign = desktopRunSnapshot(run);
+    assert.equal(foreign.prompt, envelope);
+    assert.equal(foreign.promptOrigin, undefined);
+    Object.assign(run, { clientUserMessageId: "manual", turnId: "turn-1" });
+    assert.equal(desktopRunSnapshot(run).prompt, envelope);
+    receipt.result.steered = true;
+    run.clientUserMessageId = null;
+    assert.equal(desktopRunSnapshot(run).promptOrigin, undefined);
+  });
+}
+
 test("desktopRunSnapshot attributes a live inter-Stream message to its source agent", () => {
   const { desktopRunSnapshot, run } = fixture();
   const messageOrigin = {
