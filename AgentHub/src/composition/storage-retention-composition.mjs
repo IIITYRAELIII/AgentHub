@@ -35,14 +35,15 @@ export async function runApprovedInstallerStorageCleanup({ runtimeRoot, store, a
 export function createStorageRetentionComposition({ config, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces,
   timers, readReady, readBusy, isStopping, isCutoverBlocked = () => false, health, trace = null, environment = process.env } = {}) {
   if (!storageRetentionEnabled({ environment })) return null;
+  const runtimeRoot = environment.AGENT_HUB_RUNTIME_ROOT ?? defaultRuntimeRoot({ environment });
   const readGeneration = (operationId, generation) => readHistoricalRetentionGeneration({ dataDir: config.dataDir, operationId, generation });
   const effectBlocked = () => isStopping() || isCutoverBlocked();
   const service = new StorageRetentionService({ store, timers, isStopping, trace,
-    owners: [new RuntimeUpdateBackupRetention({ runtimeRoot: environment.AGENT_HUB_RUNTIME_ROOT ?? defaultRuntimeRoot({ environment }), store,
+    owners: [new RuntimeUpdateBackupRetention({ runtimeRoot, store,
       isStopping: effectBlocked, readBusy, trace }),
       taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration,
         isStopping: () => effectBlocked() || readBusy() }),
-      new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), pythonExe: config.pythonExe,
+      new RuntimeReleaseRetention({ runtimeRoot, pythonExe: config.pythonExe,
         isStopping: effectBlocked, readOperation: id => store.get(id), trace }),
       releaseGitWorkspaces.storageRetentionOwner({
         readGeneration: readGeneration,
