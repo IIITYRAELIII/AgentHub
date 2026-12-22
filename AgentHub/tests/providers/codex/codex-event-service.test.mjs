@@ -645,6 +645,7 @@ test("live reply placement follows first native occurrences independently of pha
   const firstSteer = user("steer-one", "Clarify this");
   const secondSteer = user("steer-two", "Clarify more");
   const before = reply("prior", "Prior reply");
+  const asyncReply = { ...reply("async", "Delivered reply", "final_answer"), delivery: "async" };
   const after = reply("after", "Reply to clarification", "partial_answer");
   const known = reply("known", "Reply to acknowledged clarification", "commentary");
 
@@ -657,15 +658,23 @@ test("live reply placement follows first native occurrences independently of pha
   await observe("completed", { ...before, phase: "commentary" });
   assert.deepEqual(run.activityGroups[0].exchangeAfterUser, { itemId: root.id });
 
+  await observe("completed", asyncReply);
+  assert.equal(run.status, "running");
+  const delivery = run.activityGroups.find(group => group.sourceItemId === asyncReply.id);
+  assert.deepEqual(delivery?.exchangeAfterUser, { itemId: firstSteer.id });
+
   await observe("completed", secondSteer);
   await observe("completed", firstSteer);
+  await observe("completed", asyncReply);
+  assert.equal(run.activityGroups.filter(group => group.sourceItemId === asyncReply.id).length, 1);
+  assert.deepEqual(run.activityGroups.find(group => group.sourceItemId === asyncReply.id).nativeOrder, delivery.nativeOrder);
   await observe("started", after);
-  assert.deepEqual(run.activityGroups[1].exchangeAfterUser, { itemId: secondSteer.id });
+  assert.deepEqual(run.activityGroups[2].exchangeAfterUser, { itemId: secondSteer.id });
   run.userMessages.push({ role: "user", itemId: secondSteer.id });
   await observe("completed", after);
   await observe("started", known);
   await observe("completed", known);
-  assert.deepEqual(run.activityGroups[2].exchangeAfterUser, { itemId: secondSteer.id });
+  assert.deepEqual(run.activityGroups[3].exchangeAfterUser, { itemId: secondSteer.id });
 
   const record = (type, payload) => JSON.stringify({ type, payload });
   const rolloutItem = (item, role) => record("response_item", {
@@ -677,7 +686,10 @@ test("live reply placement follows first native occurrences independently of pha
     record("event_msg", { type: "task_started", turn_id: turnId }),
     rolloutItem(root, "user"),
     rolloutItem({ ...before, phase: "commentary" }, "assistant"),
-    rolloutItem(firstSteer, "user"), rolloutItem(secondSteer, "user"),
+    rolloutItem(firstSteer, "user"),
+    record("event_msg", { type: "item_completed", turn_id: turnId,
+      item: { ...asyncReply, type: "AgentMessage", content: [{ type: "Text", text: asyncReply.text }] } }),
+    rolloutItem(secondSteer, "user"),
     rolloutItem(after, "assistant"), rolloutItem(known, "assistant"),
   ].join("\n") + "\n");
   const placement = groups => groups.map(group => [group.sourceItemId, group.exchangeAfterUser?.itemId]);
@@ -808,13 +820,18 @@ test("live reply keeps unknown placement after an unanchored first occurrence", 
   });
   run.userMessages.push({ role: "user", itemId: "later" });
   await notify("item/completed", {
-    item: { type: "agentMessage", id: "reply", text: "Text", phase: "commentary" },
+    item: { type: "agentMessage", id: "reply", text: "Text", phase: "final_answer", delivery: "async" },
   });
   await notify("item/completed", {
     item: { type: "agentMessage", id: "completion-only", text: "Another reply", phase: "partial_answer" },
   });
+  await notify("item/completed", {
+    agentHubHydrationReplay: true,
+    item: { type: "agentMessage", id: "replayed-async", text: "Replayed reply", phase: "final_answer", delivery: "async" },
+  });
   assert.equal(Object.hasOwn(run.activityGroups[0], "exchangeAfterUser"), false);
   assert.equal(Object.hasOwn(run.activityGroups[1], "exchangeAfterUser"), false);
+  assert.equal(Object.hasOwn(run.activityGroups[2], "exchangeAfterUser"), false);
 });
 
 test("App Server stdout preserves delta ordering across live coalescing without granting it to hydration replay", { timeout: 15_000 }, async (t) => {
