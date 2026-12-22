@@ -1127,7 +1127,7 @@ html[data-view="chat"][data-surface][data-theme] {
   width: 100%;
 }
 
-.chat-log .msg-agent:not(.msg-live),
+:is(.chat-log, .live-turn-layout) .msg-agent:not(.msg-live),
 .chat-scroll > :where(.live-turn-layout) > .msg-live {
   background: var(--dialog-bubble-agent);
   border: 1px solid var(--card-border);
@@ -2013,7 +2013,7 @@ html[data-view="chat"][data-surface][data-theme] {
   margin: 0;
 }
 
-&[data-theme="pulsar"] .chat-log .msg-agent:not(.msg-live),
+&[data-theme="pulsar"] :is(.chat-log, .live-turn-layout) .msg-agent:not(.msg-live),
 &[data-theme="pulsar"] .chat-scroll > :where(.live-turn-layout) > .msg-live {
   background: transparent;
   border-color: transparent;

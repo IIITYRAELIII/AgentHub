@@ -133,7 +133,7 @@ html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
     }
     .stream-chat-identity, .stream-chat-meta, .msg-body, .stream-tab-title, .board-task-title { color: #102f4c; }
     .msg-user .msg-head, .msg-user .msg-meta { color: #092a45; text-shadow: 0 0 3px #fff; }
-    .chat-log .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live, .msg-user-bubble {
+    :is(.chat-log, .live-turn-layout) .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live, .msg-user-bubble {
       border-color: var(--sky-edge);
       box-shadow: var(--sky-shadow);
     }

@@ -7987,7 +7987,7 @@ function restoreRetainedChatScroll(snapshot) {
     const message = messages.find(node => node.dataset.messageId === anchor?.id);
     const final = retainedLiveFinal(state.messages.get(activeChatId), anchor);
     const finalBody = anchor?.bodyOffset != null && final
-      && messages.find(node => node.dataset.messageId === final.id)?.querySelector(".msg-body");
+      && messages.find(node => node.dataset.messageId === final.id)?.querySelector(":scope > .msg-body");
     if (finalBody) {
       chatScroll.scrollTop += finalBody.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.bodyOffset;
@@ -8281,7 +8281,7 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
   const head = article.querySelector(":scope > .msg-head");
   syncMessageUploadActions(head, message);
   if (!transcriptEntry) MessageView.syncTurnStatus(head, message);
-  const authorNode = head?.querySelector(".msg-author");
+  const authorNode = head?.querySelector(".msg-author:not([data-phase])");
   if (authorNode) authorNode.textContent = author;
   let time = head?.querySelector(".msg-time");
   if (message.time) {
@@ -9641,15 +9641,18 @@ function traceReasoningNode(group, identity = null) {
   return node;
 }
 
-function tracePhaseLabel(phase) {
-  return phase === "partial_answer"
-    ? el("div", { class: "turn-trace-phase", "data-phase": phase, text: "Промежуточный ответ" }) : null;
+function partialAnswerLabel() {
+  return el("span", { class: "msg-author", "data-phase": "partial_answer", text: "Промежуточный ответ" });
 }
 
 function traceOutputNodes(group, identity) {
-  const label = tracePhaseLabel(group.phase);
   const body = traceReasoningNode(group, identity);
-  return label ? [label, body] : [body];
+  if (group.phase !== "partial_answer") return [body];
+  body.classList.add("msg-body");
+  return [el("article", { class: "msg msg-agent", "data-phase": group.phase }, [
+    el("div", { class: "msg-head" }, [partialAnswerLabel()]),
+    body,
+  ])];
 }
 
 function turnExchangeKey(message) {
@@ -10155,7 +10158,8 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   const interstream = role === "user" && message.kind === "interstream";
   const subagent = role === "agent" && message.kind === "subagent";
   const subagentTitle = subagent ? subagentResponseTitle(message) : "";
-  const inlineCommentary = transcriptEntry && role === "agent" && !subagent;
+  const partialAnswer = transcriptEntry && role === "agent" && !subagent && message.phase === "partial_answer";
+  const inlineCommentary = transcriptEntry && role === "agent" && !subagent && !partialAnswer;
   const article = el(subagent ? "details" : "article", {
     class: inlineCommentary ? "msg-transcript-entry turn-trace-block" : `msg msg-${role}${maintenance ? " msg-maintenance" : ""}${subagent ? " msg-subagent" : ""}`,
     "data-role": role,
@@ -10171,6 +10175,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
       ? { title: String(message.maintenanceDetail ?? "Предварительная оценка провайдера после свёртки") }
       : {}),
     ...(subagent ? { "data-subagent-response": true } : {}),
+    ...(partialAnswer ? { "data-phase": message.phase } : {}),
   });
 
   if (!retainedTranscript) bindResponseAnnotationBody(article, message, task?.id);
@@ -10185,7 +10190,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
           ),
         ])
       : null,
-    el("span", { class: "msg-author", text: author }),
+    partialAnswer ? partialAnswerLabel() : el("span", { class: "msg-author", text: author }),
     subagent
       ? el("span", { class: "msg-subagent-title", text: subagentTitle, title: subagentTitle })
       : null,
@@ -10279,8 +10284,6 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
       updateUserMessageDisclosure(article);
     }
   } else if (!maintenance) {
-    const phase = inlineCommentary && tracePhaseLabel(message.phase);
-    if (phase) article.append(phase);
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
   }

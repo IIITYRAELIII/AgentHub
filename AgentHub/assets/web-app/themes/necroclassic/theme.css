@@ -211,7 +211,7 @@ html[data-theme="necroclassic"][data-view="chat"][data-surface] .msg-user .msg-u
   box-shadow: var(--turn-shadow);
 }
 
-html[data-theme="necroclassic"][data-view="chat"][data-surface] .chat-log .msg.msg-agent:not(.msg-live),
+html[data-theme="necroclassic"][data-view="chat"][data-surface] :is(.chat-log, .live-turn-layout) .msg.msg-agent:not(.msg-live),
 html[data-theme="necroclassic"][data-view="chat"][data-surface] .chat-scroll > :where(.live-turn-layout) > .msg.msg-live {
   background-image: var(--necro-graphite-sheen);
 }
