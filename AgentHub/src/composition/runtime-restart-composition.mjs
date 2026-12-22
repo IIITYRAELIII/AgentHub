@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
 import { armPackageRestart, packageCheckpoint, preflightPackageRestart } from "../runtime/runtime-package-handoff.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
+import { flushRuntimeLogs } from "../infrastructure/persistence/task-operation-timing-log.mjs";
 
 const unmeasured = (_stage, action) => action();
 
@@ -134,7 +135,10 @@ export function createRuntimeRestartComposition({
       { name: "Agent Hub MCP", run: () => hubMcpServer.close() },
     ],
     releaseLock: [
-      { name: "instance lock", run: () => instanceGuard.release() },
+      { name: "instance lock", run: async () => {
+        await flushRuntimeLogs();
+        return instanceGuard.release();
+      } },
     ],
     recover: [
       { name: "GitHub account", run: () => githubAccount?.resume?.() },
@@ -261,6 +265,7 @@ export function createRuntimeRestartComposition({
     },
     finishSuccessfulReplacement: async () => {
       await delay(500);
+      await flushRuntimeLogs();
       process.exit(0);
     },
   });

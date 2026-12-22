@@ -1,4 +1,5 @@
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
+import { flushRuntimeLogs } from "../infrastructure/persistence/task-operation-timing-log.mjs";
 
 export function createFatalProcessHandler({
   shutdown,
@@ -26,11 +27,15 @@ export function createFatalProcessHandler({
       await shutdown(kind);
     } catch (shutdownError) {
       logger.error("Agent Hub fatal shutdown failed:", shutdownError);
+      await flushRuntimeLogs();
       processRef.exit?.(1);
       return;
     }
     // A failed startup may keep the instance pipe, SQLite or timers open. Without
     // an explicit exit that half-started process would hold its lock forever.
-    if (exitAfterShutdown) processRef.exit?.(1);
+    if (exitAfterShutdown) {
+      await flushRuntimeLogs();
+      processRef.exit?.(1);
+    }
   };
 }

@@ -1,41 +1,84 @@
-import {
-  appendFileSync,
-  existsSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-} from "node:fs";
+import { appendFile, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { format } from "node:util";
 
 import { redactSecrets } from "../diagnostics/secret-redaction.mjs";
+
+const pending = new Map();
+
+function logKey(filePath) {
+  const absolute = path.resolve(filePath);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+}
 
 function backupPath(filePath, index) {
   const extension = path.extname(filePath);
   return `${filePath.slice(0, -extension.length)}.${index}${extension}`;
 }
 
-export function rotateLogFile(filePath, maxFiles) {
-  if (!existsSync(filePath)) return;
-  const lastBackup = backupPath(filePath, maxFiles);
-  if (existsSync(lastBackup)) unlinkSync(lastBackup);
-  for (let index = maxFiles - 1; index >= 1; index -= 1) {
-    const source = backupPath(filePath, index);
-    if (existsSync(source)) renameSync(source, backupPath(filePath, index + 1));
+async function absentIsFine(operation) {
+  try { return await operation; }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
   }
-  renameSync(filePath, backupPath(filePath, 1));
+}
+
+async function rotateLogFile(filePath, maxFiles) {
+  await absentIsFine(unlink(backupPath(filePath, maxFiles)));
+  for (let index = maxFiles - 1; index >= 1; index -= 1) {
+    await absentIsFine(rename(backupPath(filePath, index), backupPath(filePath, index + 1)));
+  }
+  await rename(filePath, backupPath(filePath, 1));
 }
 
 export function appendRotatingLog(filePath, text, {
   maxBytes,
   maxFiles,
+  onSettled,
 } = {}) {
-  const value = redactSecrets(text);
-  const currentBytes = existsSync(filePath) ? statSync(filePath).size : 0;
-  if (currentBytes > 0 && currentBytes + Buffer.byteLength(value, "utf8") > maxBytes) {
-    rotateLogFile(filePath, maxFiles);
+  const absolute = path.resolve(filePath);
+  const key = logKey(absolute);
+  const render = typeof text === "function" ? text : null;
+  const redacted = render ? null : redactSecrets(text);
+  const queuedAt = performance.now();
+  const write = (pending.get(key) ?? Promise.resolve()).then(async () => {
+    const started = performance.now();
+    let ioStarted;
+    let outcome = "error";
+    try {
+      // A timing footer can read the cost of earlier writes to this file.
+      const value = render ? redactSecrets(render()) : redacted;
+      const valueBytes = Buffer.byteLength(value, "utf8");
+      ioStarted = performance.now();
+      const currentBytes = (await absentIsFine(stat(absolute)))?.size ?? 0;
+      if (currentBytes > 0 && currentBytes + valueBytes > maxBytes) {
+        await rotateLogFile(absolute, maxFiles);
+      }
+      await appendFile(absolute, value, "utf8");
+      outcome = "ok";
+    } finally {
+      try {
+        onSettled?.({ queueMs: started - queuedAt, ioMs: ioStarted == null ? 0 : performance.now() - ioStarted, outcome });
+      } catch { /* Diagnostics never affect the next append. */ }
+    }
+  });
+  const tail = write.then(settled, settled);
+  pending.set(key, tail);
+  function settled() {
+    if (pending.get(key) === tail) pending.delete(key);
   }
-  appendFileSync(filePath, value, "utf8");
+  return write;
+}
+
+export async function drainRotatingLogs(filePath) {
+  if (filePath) {
+    const key = logKey(filePath);
+    while (pending.has(key)) await pending.get(key);
+  } else {
+    while (pending.size) await Promise.all(pending.values());
+  }
 }
 
 export function installRotatingConsole({
@@ -53,11 +96,9 @@ export function installRotatingConsole({
   };
   const write = (filePath, originalMethod, args) => {
     const line = `${new Date().toISOString()} ${format(...args)}\n`;
-    try {
-      appendRotatingLog(filePath, line, { maxBytes, maxFiles });
-    } catch (error) {
+    void appendRotatingLog(filePath, line, { maxBytes, maxFiles }).catch(error => {
       original.error(`Cannot write rotating log ${filePath}:`, error.message);
-    }
+    });
     if (mirror) originalMethod(...args);
   };
   console.log = (...args) => write(stdoutFile, original.log, args);

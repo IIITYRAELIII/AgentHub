@@ -7,7 +7,7 @@ import test from "node:test";
 import { createTaskOperationTimingBatchRecorder, measureTaskOperation, measureTaskOperationAwait,
   withTaskOperationTiming, recordTaskOperationTiming } from "../../src/infrastructure/process/task-operation-timing.mjs";
 import { TaskGitWorkspaceService, runTaskGitCommand } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { createTaskOperationTimingLogRecorder } from "../../src/infrastructure/persistence/task-operation-timing-log.mjs";
+import { createTaskOperationTimingLogRecorder, flushRuntimeLogs } from "../../src/infrastructure/persistence/task-operation-timing-log.mjs";
 import * as timing from "../../src/infrastructure/process/task-operation-timing.mjs";
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
@@ -109,12 +109,16 @@ test("operation progress projects the existing timing log and remains non-author
   await pending;
   assert.equal(record.readProgress(identity).phase, "end");
   assert.equal(record.readProgress(identity).canonicalOutcome, null);
+  await flushRuntimeLogs();
 });
 
 test("Await progress reports acquisition only until the repository lock is held", async t => {
   const { withInterprocessLocks } = await import("../../src/infrastructure/process/interprocess-lock.mjs");
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-await-progress-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(async () => {
+    await flushRuntimeLogs();
+    await rm(root, { recursive: true, force: true });
+  });
   const record = createTaskOperationTimingLogRecorder({
     logFile: path.join(root, "timing.log"), maxBytes: 1024 * 1024, maxFiles: 1, maxEvents: 1,
   });
@@ -233,6 +237,7 @@ test("batch writer preserves timestamped timing lines in a rotating log", async 
   await withTaskOperationTiming({ operationId: "physical-log", record }, async () => {
     for (let i = 0; i < 8; i += 1) await measureTaskOperation("git-child", () => i, { detail: true });
   });
+  await flushRuntimeLogs();
   const lines = (await readFile(log, "utf8")).trim().split("\n");
   assert.equal(lines.length, 20);
   assert.ok(lines.every(line => line.includes("[task-operation-timing]")));
@@ -243,6 +248,9 @@ test("batch writer preserves timestamped timing lines in a rotating log", async 
   assert.equal(tail.unmeasuredTailWrites, 1);
   assert.ok(summary.batchWrites > 0);
   assert.ok(summary.batchWriteMs >= 0);
+  assert.ok(tail.totalBatchIoMs >= tail.finalBatchIoMs && tail.finalBatchIoMs > 0);
+  assert.ok(tail.totalBatchQueueMs >= tail.finalBatchQueueMs);
+  assert.equal(tail.batchWriteErrors, 0);
 });
 
 test("a running child start is persisted by the batch deadline", async () => {
