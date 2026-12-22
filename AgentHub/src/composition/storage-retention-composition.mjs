@@ -33,30 +33,32 @@ export async function runApprovedInstallerStorageCleanup({ runtimeRoot, store, a
 }
 
 export function createStorageRetentionComposition({ config, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces,
-  timers, readReady, readBusy, isStopping, health, trace = null, environment = process.env } = {}) {
+  timers, readReady, readBusy, isStopping, isCutoverBlocked = () => false, health, trace = null, environment = process.env } = {}) {
   if (!storageRetentionEnabled({ environment })) return null;
   const readGeneration = (operationId, generation) => readHistoricalRetentionGeneration({ dataDir: config.dataDir, operationId, generation });
+  const effectBlocked = () => isStopping() || isCutoverBlocked();
   const service = new StorageRetentionService({ store, timers, isStopping, trace,
     owners: [new RuntimeUpdateBackupRetention({ runtimeRoot: environment.AGENT_HUB_RUNTIME_ROOT ?? defaultRuntimeRoot({ environment }), store,
-      isStopping, readBusy, trace }),
+      isStopping: effectBlocked, readBusy, trace }),
       taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration,
-        isStopping: () => isStopping() || readBusy() }),
+        isStopping: () => effectBlocked() || readBusy() }),
       new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), pythonExe: config.pythonExe,
-        isStopping: () => isStopping() || readBusy(), readOperation: id => store.get(id) }),
+        isStopping: effectBlocked, readOperation: id => store.get(id) }),
       releaseGitWorkspaces.storageRetentionOwner({
         readGeneration: readGeneration,
-        isStopping: () => isStopping() || readBusy(),
+        isStopping: () => effectBlocked() || readBusy(),
       }),
       releaseGitWorkspaces.selectedRepositoryRetentionOwner({ taskBoard, store,
         recordTiming: taskGitWorkspaces.recordTiming,
         readGeneration: readGeneration,
-        isStopping: () => isStopping() || readBusy(),
+        isStopping: () => effectBlocked() || readBusy(),
       }),
       taskGitWorkspaces.artifactRetentionOwner({ taskBoard, store,
         readGeneration: readGeneration,
-        isStopping: () => isStopping() || readBusy(),
+        isStopping: () => effectBlocked() || readBusy(),
       })],
-    readContext: () => ({ ready: readReady(), busy: readBusy(), releaseId: environment.AGENT_HUB_RELEASE_ID, isolated: false }),
+    readContext: () => ({ ready: readReady(), busy: readBusy(), cutoverBlocked: isCutoverBlocked(),
+      releaseId: environment.AGENT_HUB_RELEASE_ID, isolated: false }),
     withLease: fn => withStorageRetentionLease(config.dataDir, fn),
   });
   // Health reads only cached bounded status, never the maintenance DB or files.

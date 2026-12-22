@@ -401,7 +401,8 @@ reconciles that same original transport and never starts a second delete.
 Normal installed startup schedules versioned storage maintenance after actual
 ready, then periodically; update installation itself does not launch the runtime.
 Test/recording/acceptance isolation and development do not construct production
-cleanup owners. Active user work defers admission. Storage maintenance reuses the
+cleanup owners. During ordinary active turns, only the automatic runtime-package
+and update-backup owners can admit work. Storage maintenance reuses the
 existing maintenance-operation store in its own runtime scope; it is neither a
 user turn, a dispatch reservation nor a restart UI marker.
 
@@ -424,9 +425,10 @@ A manual restart checks the current storage-retention pass before entering
 cutover. If a pass is still active, the original restart settles as a pre-cutover
 failure, input stays open, and the pass keeps its lease and original intent. The restart trace
 identifies the phase that was in progress without recording its binding or paths.
-Once cutover starts, storage retention cannot start another pass. Shutdown stops
-new admission and drains the actual effect before closing stores or releasing the
-instance lock; a timeout does not prove the child stopped. Policy v1 owns
+Once installer cutover starts, storage retention defers effect admission and
+keeps its automatic retry for a still-Ready runtime. Shutdown cancels future
+passes and drains the actual effect before closing stores or releasing the
+instance lock. A timeout does not prove the child stopped. Policy v1 owns
 redundant completed/published native merge transports. Policy v2 adds only
 explicitly retired runtime bodies with exact current-pointer custody, fresh
 current/rollback/running/prepared/source pins and original child identity. The
@@ -462,7 +464,10 @@ durable admission recording the missing operation ID. The old row is never
 recreated. An existing original always stays on its own reconciliation path.
 See ADR-HUB-796-runtime-retirement-recovery.
 An active lease may reuse its verified runtime native producer between batches,
-without retaining target handles or target verification. Each reply identifies
+without retaining target handles or target verification. After producer readiness
+and source verification, the runtime owner rechecks its leases and stop or cutover
+fence at dispatch. A deferred batch keeps the original and uses no producer sequence.
+Each reply identifies
 one invocation; it is not a maintenance original, retry or replacement ID.
 Missing/invalid replies remain unknown and join the real child before rejection.
 A failed binding cannot restart within that scope, including after another
@@ -1014,9 +1019,11 @@ source checkouts and sibling scratch files are never cleanup candidates.
 
 Policy v4 adds the update-backup owner first while preserving the exact prior
 v1/v2/v3 owner identities and pending children. Ordinary active turns permit
-automatic work by the update-backup owner: its sealed copies and disposed
-installer artifacts have their own ownership checks. Other owners and explicit
-approved passes retain their busy gate. Readiness, stopping, lease, timer and
+automatic work by the update-backup and runtime-package owners. Their sealed
+artifacts are checked by their respective owners. Other owners and explicit
+approved passes retain their busy gate. A paused owner keeps its discovery
+cursor while later permitted owners checkpoint progress in the same cycle.
+Readiness, stopping, installer cutover, lease, timer and
 cooperative batch limits still apply. The normal restart admission and shutdown
 drain continue to join or refuse an in-flight pass. See
 ADR-HUB-650-active-turn-backup-retention. One canonical retention child

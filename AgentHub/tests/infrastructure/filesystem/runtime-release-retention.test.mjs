@@ -3,7 +3,9 @@ import { execFile } from "node:child_process";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +17,8 @@ import { MAX_RETIRED_RUNTIMES, runtimePointerTransition } from "../../../src/inf
 import { retireSealedRuntimeRelease } from "../../../src/infrastructure/filesystem/sealed-runtime-release.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
-import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
+import { createStorageRetentionComposition, withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
+import { TaskRunRegistry } from "../../../src/domain/task-runs.mjs";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
 const execute = promisify(execFile);
@@ -40,7 +43,7 @@ async function generatedCache(f) {
 async function fixture(t, count = 2) {
   const parent = await realpath(os.tmpdir());
   const root = await mkdtemp(path.join(parent, "runtime-retirement-"));
-  const runtimeRoot = path.join(root, "runtime"), sourceRoot = path.join(root, "source");
+  const runtimeRoot = path.join(root, "AgentHub"), sourceRoot = path.join(root, "source");
   await mkdir(sourceRoot);
   t.after(async () => {
     assert.equal(path.dirname(root), parent);
@@ -84,6 +87,118 @@ async function fixture(t, count = 2) {
   return { root, runtimeRoot, sourceRoot, release, owner, context, candidate, store, service,
     body: path.join(runtimeRoot, "releases/runtime-1") };
 }
+
+test("installed retention frees a full queue behind a busy Git owner while the ordinary turn continues", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows custody");
+  const f = await fixture(t);
+  const pinnedSource = await f.release(4);
+  const prepared = await f.release(5, 1, { sourceRoot: pinnedSource.body });
+  const panel = await f.release(6);
+  const toBeReplaced = await f.release(7);
+  const before = await readRuntimePointer(f.runtimeRoot);
+  before.localWindowRelease = panel.binding.releaseId;
+  const retired = before.runtimeRetention.retired;
+  Object.assign(retired[0], { operationId: randomUUID(), phase: "pruning" });
+  const missingOriginal = retired[0].operationId;
+  retired.push({ ...pinnedSource.binding, retiredAt: before.updatedAt });
+  retired.push({ ...toBeReplaced.binding, retiredAt: before.updatedAt });
+  for (let i = 3; i < MAX_RETIRED_RUNTIMES; i++) retired.push({
+    ...retired[0], releaseId: `reserved-${i}`, dispositionOperationId: "held-by-disposition",
+  });
+  await writeRuntimePointer(f.runtimeRoot, before);
+  const runs = new TaskRunRegistry();
+  const turn = runs.add({ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" });
+  const ownerIds = ["runtime-update-backup", "native-merge-transport", "runtime-release",
+    "release-generation-transport", "release-selected-repository", "task-git-artifact"];
+  const now = new Date();
+  f.store.create({ operationId: "storage-retention:v1", kind: "storage-retention", streamId: "agent-hub-runtime",
+    threadId: "storage-retention", metadata: { version: 1, policyVersion: 4, ownerIds, pending: [],
+      retainedHistoricalPending: [], cycle: `${f.context.releaseId}:${Math.floor(now.getTime() / (6 * 60 * 60_000))}`,
+      ownerIndex: 1, cursor: "last-transport", summary: { removed: 0, alreadyRemoved: 0, logicalBytes: 0, retained: 0, reasons: {} } } });
+  const guarded = id => ({ id, list: () => assert.fail(`${id} must wait until idle`),
+    preview: () => assert.fail("busy owner preview"), prune: () => assert.fail("busy owner prune"),
+    reconcile: () => assert.fail("busy owner reconcile") });
+  let stopping = false;
+  const spans = [];
+  const service = createStorageRetentionComposition({
+    config: { dataDir: f.store.dataDir }, store: f.store, taskBoard: {},
+    taskGitWorkspaces: { storageRetentionOwner: () => guarded(ownerIds[1]), artifactRetentionOwner: () => guarded(ownerIds[5]) },
+    releaseGitWorkspaces: { storageRetentionOwner: () => guarded(ownerIds[3]), selectedRepositoryRetentionOwner: () => guarded(ownerIds[4]) },
+    readReady: () => true, readBusy: () => runs.size > 0, isStopping: () => stopping,
+    health: { setDiagnosticSource() {} }, trace: { recordBestEffort: span => spans.push(span) },
+    environment: { LOCALAPPDATA: f.root, AGENT_HUB_RUNTIME_ROOT: f.runtimeRoot, AGENT_HUB_RELEASE_ID: f.context.releaseId },
+  });
+  service.now = () => now;
+  t.after(() => service.close());
+  const runtime = service.owners.find(owner => owner.id === "runtime-release");
+  const prune = runtime.prune.bind(runtime);
+  const preview = runtime.preview.bind(runtime);
+  let replacement;
+  runtime.preview = async input => {
+    const outcome = await preview(input);
+    if (!replacement && input.candidate.releaseId === toBeReplaced.binding.releaseId && outcome.status === "eligible") {
+      await rename(toBeReplaced.body, path.join(f.root, "superseded-body"));
+      replacement = await f.release(7);
+    }
+    return outcome;
+  };
+  let stopBeforePrune = true;
+  runtime.prune = async input => {
+    if (!stopBeforePrune || input.candidate.id !== f.candidate.id) return prune(input);
+    const preparedManifest = path.join(prepared.body, "runtime-manifest.json");
+    const open = fs.open;
+    const mock = t.mock.method(fs, "open", async (file, ...args) => {
+      const handle = await open(file, ...args);
+      if (file === preparedManifest) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => { await close(); stopping = true; };
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    try { return await prune(input); }
+    finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  };
+  let result;
+  for (let i = 0; i < MAX_RETIRED_RUNTIMES && !stopping; i++) {
+    result = await service.runOnce();
+    assert.notEqual(result.reason, "active-turns", "a later runnable package owner must get its discovery pass");
+  }
+  assert.ok(stopping);
+  assert.ok(await readFile(path.join(f.body, "assets/000.txt")));
+  const child = f.store.latestStorageArtifactReadonly("runtime-release", f.candidate.id);
+  assert.ok(child, "the admitted attempt survives cutover");
+  // The cutover boundary prevents new work while stopping remains set.
+  assert.equal((await service.runOnce()).reason, "runtime-not-ready-or-isolated");
+  stopBeforePrune = false;
+  stopping = false;
+  for (let i = 0; i < MAX_RETIRED_RUNTIMES; i++) {
+    result = await service.runOnce();
+    if (result.removed === 1 && result.reason === "active-turns") break;
+  }
+  assert.equal(result.removed, 1);
+  await assert.rejects(lstat(f.body), { code: "ENOENT" });
+  assert.equal(f.store.getReadonly(missingOriginal), null);
+  const final = await readRuntimePointer(f.runtimeRoot);
+  assert.equal(final.runtimeRetention.retired.length, MAX_RETIRED_RUNTIMES - 1);
+  assert.ok(final.runtimeRetention.retired.some(record => record.releaseId === pinnedSource.binding.releaseId));
+  assert.ok(final.runtimeRetention.retired.some(record => record.releaseId === toBeReplaced.binding.releaseId));
+  assert.ok(replacement, "discovery attempted the exact original before its replacement");
+  assert.notDeepEqual(replacement.binding.root, toBeReplaced.binding.root);
+  assert.equal(replacement.binding.manifestSha256, toBeReplaced.binding.manifestSha256);
+  assert.ok(await readFile(path.join(replacement.body, "assets/000.txt")));
+  assert.equal(f.store.latestStorageArtifactReadonly("runtime-release", f.candidate.id).operationId, child.operationId);
+  assert.equal(f.store.getReadonly(child.operationId).metadata.result.status, "removed");
+  for (const id of [final.current, final.previous, panel.binding.releaseId, pinnedSource.binding.releaseId, prepared.binding.releaseId]) {
+    assert.ok(await readFile(path.join(f.runtimeRoot, "releases", id, "runtime-manifest.json")));
+  }
+  const parent = f.store.get("storage-retention:v1");
+  assert.equal(parent.metadata.ownerIndex, 1);
+  assert.equal(parent.metadata.cursor, "last-transport");
+  assert.equal(runs.forEvent({ provider: "codex", threadId: turn.threadId, turnId: turn.turnId }), turn);
+  t.diagnostic(JSON.stringify({ operationId: child.operationId, turnId: turn.turnId, queueBefore: MAX_RETIRED_RUNTIMES,
+    queueAfter: final.runtimeRetention.retired.length, prunePhaseMs: spans.reduce((total, span) => total + (span.metadata.pruneMs ?? 0), 0) }));
+});
 
 test("missing maintenance receipt resumes the exact partially pruned body under durable fresh admission", async t => {
   if (process.platform !== "win32") return t.skip("Native Windows custody");
@@ -318,6 +433,44 @@ test("foreground stop joins before lease release and late source pin still refus
     assert.equal((await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired[0].operationId, originalId);
     assert.ok(await readFile(path.join(f.body, "runtime-manifest.json")));
   } finally { observed.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("cutover on the final producer source read prevents native dispatch and resumes the same original", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows custody");
+  const f = await fixture(t);
+  let stopping = false, sourceReads = 0;
+  f.owner.isStopping = () => stopping;
+  const producers = [], spawn = childProcess.spawn, read = fs.readFile;
+  const source = fileURLToPath(new URL("../../../src/infrastructure/filesystem/sealed-runtime-release.cs", import.meta.url));
+  const observeSpawn = t.mock.method(childProcess, "spawn", (...args) => {
+    const child = spawn(...args);
+    if (args[2]?.env?.AGENT_HUB_RUNTIME_RETIRE_SOURCE === source) {
+      const observed = { closed: false };
+      producers.push(observed);
+      child.once("close", () => { observed.closed = true; });
+    }
+    return child;
+  });
+  const hold = t.mock.method(fs, "readFile", async (file, ...args) => {
+    const bytes = await read(file, ...args);
+    if (file === source && ++sourceReads === 2) {
+      assert.equal(producers.length, 1, "the producer has already started");
+      stopping = true;
+    }
+    return bytes;
+  });
+  syncBuiltinESMExports();
+  try { await f.service.runOnce(); }
+  finally { hold.mock.restore(); observeSpawn.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(sourceReads, 2);
+  assert.deepEqual(producers, [{ closed: true }], "the idle producer joins at scope exit");
+  assert.ok(await readFile(path.join(f.body, "assets/000.txt")), "no native batch reached the artifact");
+  const { operationId } = (await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired[0];
+  assert.equal(f.store.getReadonly(operationId).metadata.lastObservation.reason, "runtime-owner-stopping");
+  stopping = false;
+  assert.equal((await f.service.runOnce()).removed, 1);
+  assert.equal(f.store.getReadonly(operationId).metadata.result.status, "removed");
+  await assert.rejects(lstat(f.body), { code: "ENOENT" });
 });
 
 test("lost native completion reply reconciles exact absence without a second deletion", async t => {

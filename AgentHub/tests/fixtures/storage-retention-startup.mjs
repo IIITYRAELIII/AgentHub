@@ -8,9 +8,10 @@ import { TaskIntegrationGitService } from "../../src/infrastructure/filesystem/t
 import { RuntimeReleaseRetention } from "../../src/infrastructure/filesystem/runtime-release-retention.mjs";
 import { RuntimeTimerCoordinator } from "../../src/runtime/runtime-timer-coordinator.mjs";
 import { agentHubRuntimeHealth } from "../../src/application/runtime-health.mjs";
+import { installerScope } from "../../src/application/installer-cutover.mjs";
 import { RuntimeUpdateBackupRetention } from "../../src/infrastructure/persistence/runtime-update-backup-retention.mjs";
 
-const events = [], owners = [], schedules = [];
+const events = [], owners = [], schedules = [], wakes = [];
 const installedSubset = process.argv.includes("--installed-subset");
 const installedOwners = ["runtime-update-backup", "native-merge-transport", "runtime-release"];
 const historicalOwners = [...installedOwners, "release-generation-transport", "release-selected-repository", "task-git-artifact"];
@@ -70,7 +71,10 @@ StorageRetentionService.prototype.scheduleInitial = function (...args) {
 };
 const schedule = RuntimeTimerCoordinator.prototype.schedule;
 RuntimeTimerCoordinator.prototype.schedule = function (name, callback, milliseconds, ...rest) {
-  if (name === "storage-retention") schedules.push(milliseconds);
+  if (name === "storage-retention") {
+    schedules.push(milliseconds);
+    wakes.push(callback);
+  }
   return schedule.call(this, name, callback, milliseconds, ...rest);
 };
 const close = StorageRetentionService.prototype.close;
@@ -132,6 +136,30 @@ try {
   assert.equal(agentHubRuntimeHealth.snapshot().diagnostics.storageRetention.state, "idle");
   process.send({ stage: "first-cycle", events, schedules });
 
+  // The actual production predicate reads the installer's durable original.
+  // Fire the scheduled callback while the Ready host is temporarily fenced.
+  const cutover = service.store.create({ operationId: "isolated-timer-cutover", ...installerScope(service.store.dataDir),
+    status: "running", phase: "installer-retiring", metadata: { autonomousInstaller: {
+      mode: "wait", runtimeRoot: process.env.AGENT_HUB_RUNTIME_ROOT,
+    } } });
+  service.now = () => new Date(Date.now() + 7 * 60 * 60_000);
+  const beforeCutover = events.length;
+  service.timers.clear("storage-retention");
+  wakes.at(-1)();
+  assert.equal((await service.runOnce()).state, "deferred");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.length, beforeCutover);
+  assert.equal(schedules.at(-1), 60_000, "a refused installer must leave an automatic retry");
+  assert.equal(service.timers.has("storage-retention"), true);
+  service.store.settle(cutover.operationId, { succeeded: false, phase: "installer-wait-refused" });
+  service.timers.clear("storage-retention");
+  wakes.at(-1)();
+  assert.equal((await service.runOnce()).state, "idle");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(events.length > beforeCutover, "the same Ready host resumes its scheduled discovery");
+  assert.equal(agentHubRuntimeHealth.snapshot().ready, true);
+  process.send({ stage: "cutover-recovered", schedules });
+
   // Hold an empty, real discovery reply to make shutdown's drain observable.
   let entered, release;
   const inDiscovery = new Promise(resolve => { entered = resolve; });
@@ -145,7 +173,7 @@ try {
     events.push("discovery-return");
     return result;
   };
-  service.now = () => new Date(Date.now() + 7 * 60 * 60_000);
+  service.now = () => new Date(Date.now() + 14 * 60 * 60_000);
   const flight = service.runOnce();
   await Promise.race([inDiscovery, delay(3000).then(() => {
     throw new Error(`second-cycle discovery unavailable: ${JSON.stringify(service.status())}`);
