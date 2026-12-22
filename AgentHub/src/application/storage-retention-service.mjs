@@ -7,7 +7,7 @@ const KIND = MAINTENANCE_OPERATION_KINDS.STORAGE_RETENTION;
 const ROOT_ID = `storage-retention:v${STORAGE_RETENTION_VERSION}`;
 const SCOPE = Object.freeze({ streamId: "agent-hub-runtime", threadId: "storage-retention" });
 const TIMER = "storage-retention";
-const BACKUP_CONTINUE_MS = 1_000;
+const PRODUCTIVE_CONTINUE_MS = 1_000;
 const TERMINAL = new Set(["succeeded", "failed"]);
 const OUTCOMES = new Set(["removed", "already-removed", "retained", "unknown", "partial"]);
 const METADATA_BYTES = 64 * 1024;
@@ -85,7 +85,7 @@ export class StorageRetentionService {
       }).finally(() => {
         const pending = (this.#last.pending ?? 0) - (this.#last.retainedPending ?? 0);
         const runnable = this.#last.more && this.#last.reason !== "active-turns";
-        this.#schedule(this.#last.backupProgress ? BACKUP_CONTINUE_MS
+        this.#schedule(this.#last.backupProgress || this.#last.runtimeReleaseProgress ? PRODUCTIVE_CONTINUE_MS
           : runnable ? 10_000 : pending || this.#last.retry ? 60_000 : this.intervalMs);
       });
     }, delay);
@@ -145,6 +145,7 @@ export class StorageRetentionService {
           metadata: { ...wake, approved: Boolean(approved), state: outcome,
             activeTurnsDeferred: outcome === "deferred" && this.#last.reason === "active-turns",
             backupProgress: outcome !== "error" && this.#last.backupProgress === true,
+            runtimeReleaseProgress: outcome !== "error" && this.#last.runtimeReleaseProgress === true,
             ...(leaseEnteredAt === undefined ? { leaseAdmissionFailed: true } : {
               leaseAdmissionMs: Math.max(0, leaseEnteredAt - startedAt),
               leaseReleaseMs: Math.max(0, end - leaseLeavingAt),
@@ -249,6 +250,7 @@ export class StorageRetentionService {
     const started = this.clock();
     let used = 0;
     const productiveBackups = new Set();
+    let runtimeReleaseProgress = false;
     const context = structuredClone(await this.#during("context", () => this.readContext()));
     const allowsActiveTurns = owner => !approved && owner.backgroundWhileBusy === true;
     const runtimeAvailable = current => current?.ready && !current.isolated && !current.cutoverBlocked
@@ -436,16 +438,31 @@ export class StorageRetentionService {
         if (result.status === "partial" && result.logicalBytes > 0) productiveBackups.add(operationId);
         else productiveBackups.delete(operationId);
       }
+      if (step.child && !approved && owner.id === "runtime-release") {
+        const partial = result.status === "partial" && (result.files > 0 || result.logicalBytes > 0);
+        runtimeReleaseProgress = partial || (result.status === "removed" && state.runtimeReleaseContinuation === step.child.operationId);
+        if (partial) state.runtimeReleaseContinuation = step.child.operationId;
+        else if (state.runtimeReleaseContinuation === step.child.operationId) delete state.runtimeReleaseContinuation;
+      }
       return true;
     };
     const deferForActiveTurns = () => this.#last = {
-      state: "deferred", reason: "active-turns", retry: true, more: true, backupProgress: productiveBackups.size > 0,
+      state: "deferred", reason: "active-turns", retry: true, more: true, backupProgress: productiveBackups.size > 0, runtimeReleaseProgress,
       pending: state.pending.length, retainedPending: retained.size, ...state.summary,
     };
-    const nextPending = approved ? -1 : state.pending.findIndex(record => canContinue(record)
-      && (!context.busy || this.owners.some(owner => owner.id === record.owner && allowsActiveTurns(owner))));
+    const runnable = approved ? [] : state.pending.filter(record => canContinue(record)
+      && this.owners.some(owner => owner.id === record.owner && (!context.busy || allowsActiveTurns(owner))));
+    const focused = runnable.find(record => record.owner === "runtime-release"
+      && record.operationId === state.runtimeReleaseContinuation)
+      ?? runnable.find(record => record.owner === "runtime-release" && this.store.get(record.operationId)?.phase === "partial");
+    if (focused) state.runtimeReleaseContinuation = focused.operationId;
+    else if (!approved) delete state.runtimeReleaseContinuation;
+    const otherPending = focused && runnable.find(record => record.owner !== "runtime-release");
+    const nextPending = focused
+      ? [focused, otherPending].filter(Boolean).sort((a, b) => runnable.indexOf(a) - runnable.indexOf(b))
+      : runnable.slice(0, 1);
     const discoveryOwner = this.owners[state.ownerIndex];
-    if (!approved && context.busy && nextPending < 0 && discoveryOwner
+    if (!approved && context.busy && !nextPending.length && discoveryOwner
         && !this.owners.slice(state.ownerIndex).some(owner =>
           allowsActiveTurns(owner) && !state.discoveryAhead?.[owner.id]?.done)) {
       return deferForActiveTurns();
@@ -461,10 +478,11 @@ export class StorageRetentionService {
       return this.#last = { state: "idle", approved: true, processed: used,
         pending: state.pending.length, ...state.summary };
     }
-    // One uncertain resource cannot starve all other artifact owners. Its SAME
-    // original operation is reconciled; it is never submitted as a fresh effect.
-    if (nextPending >= 0 && used < this.maxUnits && !(this.#closed || this.isStopping())) {
-      const [record] = state.pending.splice(nextPending, 1);
+    // Keep a productive runtime package on its original until it completes or
+    // stalls. Another owner still gets its ordinary pending slot in queue order.
+    for (const record of nextPending) {
+      if (used >= this.maxUnits || this.clock() - started >= this.budgetMs || this.#closed || this.isStopping()) break;
+      state.pending.splice(state.pending.indexOf(record), 1);
       state.pending.push(record);
       const owner = this.owners.find(o => o.id === record.owner);
       if (!owner) throw new Error("retention-owner-missing");
@@ -477,6 +495,10 @@ export class StorageRetentionService {
     while (index < this.owners.length && used < this.maxUnits
         && this.clock() - started < this.budgetMs && !(this.#closed || this.isStopping())) {
       const owner = this.owners[index];
+      if (owner.id === "runtime-release" && (focused || runtimeReleaseProgress)) {
+        index += 1;
+        continue;
+      }
       const atFront = index === state.ownerIndex;
       const ahead = state.discoveryAhead?.[owner.id];
       if (ahead?.done) {
@@ -529,18 +551,21 @@ export class StorageRetentionService {
         if (!await settle(owner, bounded(candidate, 4096))) { deferred = true; break; }
         cursor = candidate.cursor;
         await checkpoint(false, page.retry);
-        if (used >= this.maxUnits || this.clock() - started >= this.budgetMs || (this.#closed || this.isStopping())) break;
+        if (owner.id === "runtime-release" && runtimeReleaseProgress
+            || used >= this.maxUnits || this.clock() - started >= this.budgetMs || (this.#closed || this.isStopping())) break;
       }
       if (page.done && (!page.items.length || cursor === page.items.at(-1).cursor)) {
         await checkpoint(true, page.retry);
         index += 1;
       } else if ((this.#closed || this.isStopping()) || deferred) break;
+      else if (owner.id === "runtime-release" && runtimeReleaseProgress) index += 1;
     }
     if (blockedByActiveTurns && index >= this.owners.length) return deferForActiveTurns();
     const more = state.ownerIndex < this.owners.length;
     if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
-      more, retry, backupProgress: productiveBackups.size > 0, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
+      more, retry, backupProgress: productiveBackups.size > 0, runtimeReleaseProgress,
+      pending: state.pending.length, retainedPending: retained.size, ...state.summary };
     return this.status();
   }
 }

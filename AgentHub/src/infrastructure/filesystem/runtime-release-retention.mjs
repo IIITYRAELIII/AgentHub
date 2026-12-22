@@ -48,9 +48,9 @@ export class RuntimeReleaseRetention {
   id = "runtime-release";
   backgroundWhileBusy = true;
 
-  constructor({ runtimeRoot, pythonExe = "", isStopping = () => false, retire = retireSealedRuntimeRelease, readOperation } = {}) {
+  constructor({ runtimeRoot, pythonExe = "", isStopping = () => false, retire = retireSealedRuntimeRelease, readOperation, trace = null } = {}) {
     if (!runtimeRoot) throw new TypeError("Runtime root required");
-    Object.assign(this, { runtimeRoot, pythonExe, isStopping, retire, readOperation });
+    Object.assign(this, { runtimeRoot, pythonExe, isStopping, retire, readOperation, trace });
   }
 
   #withLease(callback) {
@@ -246,12 +246,14 @@ export class RuntimeReleaseRetention {
     });
   }
 
-  async #effect({ candidate, binding, context, operationId }, reconcile) {
-    return this.#withEffectLease(lease => this.#effectOwned({ candidate, binding, context, operationId }, reconcile, lease));
+  async #effect(input, reconcile) {
+    return this.#withEffectLease(lease => this.#effectOwned(input, reconcile, lease));
   }
 
-  async #effectOwned({ candidate, binding, context, operationId }, reconcile, lease) {
+  async #effectOwned({ candidate, binding, context, operationId, approved }, reconcile, lease) {
+    const selectionStarted = performance.now();
     const selected = await this.#select(candidate, context, binding, operationId);
+    const selectionMs = performance.now() - selectionStarted;
     if (selected.reason) return { status: reconcile || selected.reason === "runtime-owner-stopping" ? "unknown" : "retained",
       reason: selected.reason };
     const { pointer, record, root, orphanedOperationId } = selected;
@@ -280,8 +282,24 @@ export class RuntimeReleaseRetention {
       }
       await lease.assertOwned();
       if (this.isStopping()) return { status: "unknown", reason: "runtime-owner-stopping" };
-      const result = await this.retire(root, binding, { allowPartial: Boolean(orphanedOperationId) || (reconcile && wasPruning),
-        verifiedCache, dispatch: { assertOwned: () => lease.assertOwned(), isStopping: () => this.isStopping() } });
+      let nativeTiming, result;
+      const batchStarted = performance.now();
+      try {
+        result = await this.retire(root, binding, { allowPartial: Boolean(orphanedOperationId) || (reconcile && wasPruning),
+          verifiedCache, background: approved === false, onTiming: timing => { nativeTiming = timing; },
+          dispatch: { assertOwned: () => lease.assertOwned(), isStopping: () => this.isStopping() } });
+      } finally {
+        if (this.trace) {
+          const batchMs = performance.now() - batchStarted;
+          const preparationMs = batchStarted - selectionStarted - selectionMs;
+          try {
+            this.trace.recordBestEffort({ commandId: operationId, transport: "server-runtime", stage: "storage-runtime-package-batch",
+              outcome: result ? "succeeded" : "failed", monotonicDurationMs: selectionMs + preparationMs + batchMs,
+              metadata: { reconcile, batchStatus: result?.status ?? "unknown", files: result?.files ?? 0,
+                logicalBytes: result?.logicalBytes ?? 0, selectionMs, preparationMs, batchMs, ...nativeTiming } })?.catch?.(() => {});
+          } catch { /* Diagnostics do not own native deletion. */ }
+        }
+      }
       if (result?.status === "deferred") return { status: "unknown", reason: "runtime-owner-stopping" };
       const info = await statfs(this.runtimeRoot, { bigint: true });
       const after = info.bavail * info.bsize;

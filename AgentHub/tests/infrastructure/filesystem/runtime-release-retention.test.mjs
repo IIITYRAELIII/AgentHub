@@ -344,6 +344,28 @@ test("actual bounded batches retain SAME original operation, manifest and curren
   assert.equal(f.store.get(record.operationId).revision, revision);
 });
 
+test("large background packages advance more files on the same receipt and free the slot", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows custody");
+  const f = await fixture(t, 1100), spans = [];
+  f.owner.trace = { recordBestEffort: span => spans.push(span) };
+  const preview = await f.owner.preview({ candidate: f.candidate, context: f.context });
+  await f.service.runApproved([{ ownerId: f.owner.id, candidate: f.candidate, binding: preview.binding }]);
+  const [original] = (await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired;
+  assert.equal(f.store.getReadonly(original.operationId).metadata.lastObservation.files, 64);
+  f.context.busy = true;
+  const progress = await f.service.runOnce();
+  assert.equal(progress.runtimeReleaseProgress, true);
+  assert.equal(f.store.getReadonly(original.operationId).metadata.lastObservation.files, 1024);
+  assert.equal(await readdir(path.join(f.body, "assets")).then(files => files.length), 12);
+  assert.equal((await f.service.runOnce()).removed, 1);
+  await assert.rejects(lstat(f.body), { code: "ENOENT" });
+  assert.deepEqual((await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired, []);
+  assert.equal(f.store.getReadonly(original.operationId).status, "succeeded");
+  assert.deepEqual(spans.map(span => [span.commandId, span.metadata.files]), [[original.operationId, 64],
+    [original.operationId, 1024], [original.operationId, 12]]);
+  assert.ok(spans.every(span => Number.isSafeInteger(span.metadata.inventoryMs)));
+});
+
 test("finite foreground held storage lease reuses producer across real runApproved originals", async t => {
   if (process.platform !== "win32") return t.skip("Native Windows custody");
   const f = await fixture(t, 130), producers = [], originalSpawn = childProcess.spawn;

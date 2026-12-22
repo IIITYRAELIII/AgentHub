@@ -43,7 +43,7 @@ export function createStorageRetentionComposition({ config, store, taskBoard, ta
       taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration,
         isStopping: () => effectBlocked() || readBusy() }),
       new RuntimeReleaseRetention({ runtimeRoot: defaultRuntimeRoot({ environment }), pythonExe: config.pythonExe,
-        isStopping: effectBlocked, readOperation: id => store.get(id) }),
+        isStopping: effectBlocked, readOperation: id => store.get(id), trace }),
       releaseGitWorkspaces.storageRetentionOwner({
         readGeneration: readGeneration,
         isStopping: () => effectBlocked() || readBusy(),

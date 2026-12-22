@@ -148,13 +148,20 @@ encoded metadata budget, with at most 4096 roots and a 4 MiB decompression
 ceiling. They do not widen discovery, artifact-size, pass-unit or cooperative
 time budgets, and do not promise a hard deadline for an already admitted hash.
 
-Policy v2 runtime-body batches remove at most 64 files/256 MiB and check a
-cooperative ten-second deletion budget after bounded metadata preflight. Asset
+Runtime-body batches allow up to 64 files, or 1,024 during automatic retirement
+of a package with at least 1,024 declared assets. Both limits share the 256 MiB
+cap and a cooperative ten-second deletion budget after bounded metadata preflight. Asset
 bytes are hashed only for the admitted batch, through retained deletion handles;
 there is no repeated whole-body hash before every batch. The original partial
 operation remains pending between batches, and shutdown drains its actual child.
 The shared installation lease is scoped to the physical runtime root, outside
 ordinary provider/message admission. Install no longer sweeps prepared bodies.
+A productive runtime continuation keeps its original across passes and retries
+after one second. A pass leaves room for other owners to reconcile or discover
+within the shared budget. A stalled continuation releases its priority.
+The existing pass trace attributes timer, lease and checkpoint costs separately.
+Runtime batch traces use the original operation ID and report source and cache
+preparation, producer startup, inventory, deletion and directory disposition.
 
 The existing physical installation and storage-maintenance lease callbacks may
 share a producer across normal foreground runApproved passes only when the
@@ -165,9 +172,9 @@ background lease admissions close their producer independently. Those callbacks
 reuse one verified native runtime producer for consecutive batches of the same
 target/binding (ADR-HUB-385-runtime-native-executor). C# source bytes are bound at
 first native use and rechecked before each request; target metadata, content, ADS,
-reparse/link, original admission and lease checks are never cached. The unchanged
-C# method returns only after disposing that invocation's native handles, with a
-fresh 64-file/256-MiB/ten-second batch. A different resource joins the prior
+reparse/link, original admission and lease checks are never cached. The
+C# method returns only after disposing that invocation's native handles. Each
+batch reapplies its own file, byte and time limits. A different resource joins the prior
 producer before starting another; a failed binding cannot restart in that scope.
 Scope exit drains and joins the producer before releasing its real lease. There
 is no disk assembly cache, new admission lane or daemon outside that lifetime.

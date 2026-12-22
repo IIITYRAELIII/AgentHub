@@ -27,8 +27,7 @@ custody, serializes deletion with branch preparation and selection.
 Directories for which historical pointer or Local Window Ready evidence is
 unavailable remain outside automatic recovery. The legacy recovery path can
 be removed when those historical installs and missing maintenance rows are
-no longer supported. The existing queue format, capacity, native batch
-limits and storage cadence apply.
+no longer supported. The existing queue format and capacity apply.
 
 Automatic runtime-package retirement can proceed during ordinary turns.
 The retention pass keeps the paused owner's cursor and checkpoints discovery
@@ -39,3 +38,15 @@ owner's leases and stop or cutover state after preparation, immediately before
 dispatch. A deferred batch retains its original. While the installer fence is
 closed, the Ready Hub keeps the automatic retry. Shutdown cancels the timer
 and joins a batch that has already started.
+
+Automatic retirement finishes one productive package on its existing receipt
+before opening another. It can recover a productive partial receipt after a
+restart and yields priority when that receipt stops making progress. Other
+owners share the same bounded pass and continue their checkpoints. The next
+productive pass is scheduled after one second.
+
+For automatically retired manifests with at least 1,024 declared assets, a
+native invocation can remove up to 1,024 files. Other invocations keep 64.
+The 256 MiB cap, cooperative deletion budget, fresh inventory, handle-bound
+content checks and final empty-root disposition apply to both. The owner
+reports phase durations under the same receipt ID.
