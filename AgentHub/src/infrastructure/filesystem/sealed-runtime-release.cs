@@ -63,9 +63,9 @@ public static class AgentHubSealedRuntimeRelease {
   }
   private static SafeFileHandle Open(string p, bool directory, bool payload) {
     Info info;
-    return Open(p, directory, payload, out info);
+    return OpenWithInfo(p, directory, payload, out info);
   }
-  private static SafeFileHandle Open(string p, bool directory, bool payload, out Info i) {
+  private static SafeFileHandle OpenWithInfo(string p, bool directory, bool payload, out Info i) {
     SafeFileHandle h = CreateFileW(p, Delete | Attr | (payload ? Read : 0), 1, IntPtr.Zero, 3,
       0x200000 | (directory ? 0x2000000u : 0), IntPtr.Zero);
     try {
@@ -245,7 +245,7 @@ public static class AgentHubSealedRuntimeRelease {
               if (Case.Equals(relative, "runtime-manifest.json")) continue;
               Asset asset;
               if (!files.TryGetValue(relative, out asset)) throw new IOException("runtime-unexpected-file");
-              using (SafeFileHandle h = Open(child, false, true, out asset.Snapshot)) {
+              using (SafeFileHandle h = OpenWithInfo(child, false, true, out asset.Snapshot)) {
                 if (Number(asset.Snapshot.SizeHigh, asset.Snapshot.SizeLow) != (ulong)asset.Bytes)
                   throw new IOException("runtime-asset-changed");
               }

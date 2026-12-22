@@ -424,6 +424,51 @@ test("runtime continuation finishes the same productive package without blocking
   assert.deepEqual(expected, [a, a, b]);
 });
 
+test("a stalled runtime package yields durable priority without losing its original", async t => {
+  for (const stall of [{ status: "unknown" }, { status: "partial", files: 0, logicalBytes: 0 }]) {
+    await t.test(stall.status, async t => {
+      const f = await setup(t);
+      const runtimeCalls = [];
+      let backupCalls = 0;
+      const productive = { status: "partial", files: 1, logicalBytes: 0 };
+      const backup = { ...f.owner, id: "runtime-update-backup", backgroundWhileBusy: true,
+        list: () => ({ items: [], done: true }), prune: () => ({ status: "unknown" }),
+        reconcile: () => { backupCalls++; return { status: "unknown" }; } };
+      const git = { ...f.owner, id: "native-merge-transport", list: () => assert.fail("busy Git discovery") };
+      const runtime = { ...f.owner, id: "runtime-release", backgroundWhileBusy: true,
+        list: () => ({ items: [], done: true }), prune: () => productive,
+        reconcile: ({ operationId }) => {
+          runtimeCalls.push(operationId);
+          return runtimeCalls.length === 2 ? stall : productive;
+        } };
+      const make = store => f.make({ store, owners: [backup, git, runtime] });
+      const approve = (owner, id) => ({ ownerId: owner.id, candidate: { id, cursor: id }, binding: { id } });
+      await make(f.store).runApproved([approve(backup, "backup"), approve(runtime, "a"), approve(runtime, "b")]);
+      const parentId = "storage-retention:v1";
+      const pending = f.store.get(parentId).metadata.pending;
+      const a = pending.find(record => record.candidate.id === "a").operationId;
+      const b = pending.find(record => record.candidate.id === "b").operationId;
+      f.context.busy = true;
+      const service = make(f.store);
+      assert.equal((await service.runOnce()).runtimeReleaseProgress, true);
+      assert.equal(f.store.get(parentId).metadata.runtimeReleaseContinuation, a);
+      assert.equal((await service.runOnce()).runtimeReleaseProgress, false);
+      await service.close();
+
+      const reopened = new MaintenanceOperationStore({ dataDir: f.root });
+      assert.equal(reopened.get(parentId).metadata.runtimeReleaseContinuation, null);
+      assert.deepEqual(reopened.get(a).metadata.lastObservation, stall);
+      assert.equal(reopened.get(a).status, "reconciling");
+      assert.equal(reopened.get(b).phase, "partial");
+      await make(reopened).runOnce();
+      assert.deepEqual(runtimeCalls, [a, a, b]);
+      assert.equal(backupCalls, 3);
+      assert.equal(reopened.get(parentId).metadata.runtimeReleaseContinuation, b);
+      assert.ok(reopened.get(parentId).metadata.pending.some(record => record.operationId === a));
+    });
+  }
+});
+
 test("approved cleanup refuses stale previews and preserves readiness and budget checks", async t => {
   const f = await setup(t, { maxUnits: 1 });
   f.owner.backgroundWhileBusy = true;

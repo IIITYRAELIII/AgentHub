@@ -11,6 +11,7 @@ const PRODUCTIVE_CONTINUE_MS = 1_000;
 const TERMINAL = new Set(["succeeded", "failed"]);
 const OUTCOMES = new Set(["removed", "already-removed", "retained", "unknown", "partial"]);
 const METADATA_BYTES = 64 * 1024;
+const productiveRuntimeBatch = result => result?.status === "partial" && (result.files > 0 || result.logicalBytes > 0);
 // Keep room for the next bounded candidate cursor and the capped outcome summary.
 const PROGRESS_BYTES = 8 * 1024;
 
@@ -439,10 +440,11 @@ export class StorageRetentionService {
         else productiveBackups.delete(operationId);
       }
       if (step.child && !approved && owner.id === "runtime-release") {
-        const partial = result.status === "partial" && (result.files > 0 || result.logicalBytes > 0);
+        const partial = productiveRuntimeBatch(result);
         runtimeReleaseProgress = partial || (result.status === "removed" && state.runtimeReleaseContinuation === step.child.operationId);
         if (partial) state.runtimeReleaseContinuation = step.child.operationId;
-        else if (state.runtimeReleaseContinuation === step.child.operationId) delete state.runtimeReleaseContinuation;
+        // The metadata CAS merges keys. Persist a cleared priority explicitly.
+        else if (state.runtimeReleaseContinuation === step.child.operationId) state.runtimeReleaseContinuation = null;
       }
       return true;
     };
@@ -452,11 +454,15 @@ export class StorageRetentionService {
     };
     const runnable = approved ? [] : state.pending.filter(record => canContinue(record)
       && this.owners.some(owner => owner.id === record.owner && (!context.busy || allowsActiveTurns(owner))));
-    const focused = runnable.find(record => record.owner === "runtime-release"
-      && record.operationId === state.runtimeReleaseContinuation)
-      ?? runnable.find(record => record.owner === "runtime-release" && this.store.get(record.operationId)?.phase === "partial");
+    const runtimePending = runnable.filter(record => record.owner === "runtime-release");
+    const hasProductiveBatch = record => {
+      const child = this.store.get(record.operationId);
+      return child?.phase === "partial" && productiveRuntimeBatch(child.metadata.lastObservation);
+    };
+    const focused = runtimePending.find(record => record.operationId === state.runtimeReleaseContinuation && hasProductiveBatch(record))
+      ?? runtimePending.find(hasProductiveBatch);
     if (focused) state.runtimeReleaseContinuation = focused.operationId;
-    else if (!approved) delete state.runtimeReleaseContinuation;
+    else if (!approved && state.runtimeReleaseContinuation != null) state.runtimeReleaseContinuation = null;
     const otherPending = focused && runnable.find(record => record.owner !== "runtime-release");
     const nextPending = focused
       ? [focused, otherPending].filter(Boolean).sort((a, b) => runnable.indexOf(a) - runnable.indexOf(b))
