@@ -39,7 +39,7 @@ const assets = new Map(await Promise.all([
 const traceStore = new CommandTraceWorkerStore({ databaseFile: path.join(runtimeRoot, "data", "command-traces.sqlite") });
 const trace = new CommandTraceService({ store: traceStore, logger: { warn() {} } });
 const control = new LocalWindowControl({ runtimeRoot, trace });
-const handleManualLock = createManualLockRoutes({ runtimeRoot, origin, token });
+const handleManualLock = createManualLockRoutes({ runtimeRoot, origin, token, trace });
 let active;
 let commandError = null;
 

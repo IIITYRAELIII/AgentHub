@@ -18,3 +18,14 @@ The browser keeps the command ID when the response is lost. After a confirmed
 busy refusal, another click on the same selection uses a new command ID.
 Desktop reconciliation reads the exact Git receipt and verifies that the
 selected guard is gone. This read leaves a successor guard untouched.
+
+The full inventory reads lock-related Task fields and eligible receipt metadata
+in batches. The journal owner adds a partial SQLite index on its first writable
+open. A read-only emergency panel can still query an older journal. The live
+Web list scans only repository guard directories. Full offline inspection still
+includes Task guard directories and recorded integration blocks.
+
+Inventory traces share the command ID across the local panel, Desktop handler
+and serialization or the browser request and paint. They contain durations and
+counts. The independent panel probes Desktop for three seconds before using its
+offline journal projection. The maintenance CLI can request up to 75 seconds.

@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +14,9 @@ import { promisify } from "node:util";
 
 import { runtimeMaintenance } from "../../runtime-maintenance.mjs";
 import { TaskCommandService } from "../../src/application/task-command-service.mjs";
+import { manualLockInventory } from "../../src/application/manual-lock-inventory.mjs";
+import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
+import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { createManualLockRoutes } from "../../src/composition/local-window-web/manual-lock-api.mjs";
 import { DesktopControlServer } from "../../src/infrastructure/process/desktop-control.mjs";
@@ -25,6 +29,56 @@ import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 
 const execute = promisify(execFile);
 const longPanelError = "Состояние ходов или допуск к остановке не подтверждены. ".repeat(9).trim();
+
+test("manual lock inventory keeps exact actions with and without the new journal index", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ah-lock-read-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  const taskBoard = new TaskBoardStore({ databaseFile });
+  await catalog.load();
+  taskBoard.list();
+  const workspace = catalog.createWorkspace({ name: "Lock fixture" });
+  const stream = catalog.createStream({ workspaceId: workspace.id, name: "Lock reader" });
+  const db = new DatabaseSync(databaseFile);
+  try {
+    const addTask = db.prepare(`INSERT INTO hub_board_tasks(id,raw_text,created_at_ms,updated_at_ms,board_order,
+      workflow_status,blocked_by_json,start_request_id,start_destination_stream_id,start_effect_state)
+      VALUES(?,'fixture',1,1,?,?,?,?,?,'prepared')`);
+    addTask.run("first", 1, "blocked", JSON.stringify({ taskId: "source", resultCommit: "commit" }), "start-exact", "absent");
+    addTask.run("second", 2, "blocked", null, "foreign-start", "absent");
+    const addOperation = db.prepare(`INSERT INTO hub_mcp_operations(request_id,workspace_id,stream_id,provider,
+      provider_thread_id,tool_name,arguments_hash,status,receipt_state,created_at_ms,task_execution_json,
+      interstream_content_hash,result_json) VALUES(?,?,?,'codex','fixture-thread',?,'exact-hash',?,?,?,?,?,?)`);
+    const put = (id, tool, state, taskId, cancellation = null, interstreamHash = "") =>
+      addOperation.run(id, workspace.id, stream.id, tool,
+        ["failed", "succeeded"].includes(state) ? state : "pending", state, 1,
+        taskId ? JSON.stringify({ taskId, arguments: { status: "testing" }, cancellation }) : null,
+        interstreamHash, JSON.stringify({ unused: "fixture".repeat(512) }));
+    put("start-exact", "hub_task_start", "succeeded", null);
+    put("foreign-start", "hub_task_start", "succeeded", null, null, "foreign");
+    put("task-integrate", "hub_task_status_update", "unknown", "first");
+    put("cancel-original", "hub_task_claim", "failed", "first", {
+      phase: "requested", cancellationRequestId: "cancel-exact",
+    });
+    put("stopped", "hub_task_claim", "failed", "first", { phase: "stopped" });
+    put("unbound", "hub_task_claim", "reconciling", null);
+    put("unrelated", "hub_stream_message_send", "pending", null);
+    const inventory = () => manualLockInventory({ taskBoard, catalog }).locks;
+    const indexed = inventory();
+    assert.deepEqual(indexed.map(row => row.requestId ?? row.kind), [
+      "cancel-original", "task-integrate", "unbound", "task-dependency", "start-exact", "foreign-start",
+    ]);
+    assert.deepEqual(indexed.map(row => row.canCancel ?? row.actions), [
+      true, true, false, ["cancel-dependency-wait"], ["cancel-start"], [],
+    ]);
+    assert.equal(indexed[0].cancellationRequestId, "cancel-exact");
+    assert.equal(indexed[1].targetStatus, "testing");
+    assert.equal(indexed[1].argumentsHash, "exact-hash");
+    db.exec("DROP INDEX hub_mcp_lock_inventory_idx");
+    assert.deepEqual(inventory(), indexed);
+  } finally { db.close(); taskBoard.close(); catalog.close(); }
+});
 
 async function assertPanelLayout(surface, wide) {
   const [management, branch] = await surface.locator("main > section").all();

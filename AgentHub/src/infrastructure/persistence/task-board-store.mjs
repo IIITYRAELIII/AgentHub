@@ -1535,6 +1535,21 @@ export class TaskBoardStore {
     return [row.row_revision || 1, row.updated_at_ms, history?.revision || 0].join(":");
   }
 
+  manualLockTasks() {
+    return this.#withDatabase(database => database.prepare(`
+      SELECT id, task_number, row_revision, blocked_by_json, workflow_status, manual_workflow_status,
+        start_request_id, start_destination_stream_id, start_effect_state, start_effect_owner_id
+      FROM hub_board_tasks
+      ORDER BY (status = 'done'), bucket, workspace_id, board_order, created_at_ms DESC, id
+    `).all().map(row => ({
+      id: row.id, taskNumber: row.task_number ?? "", revision: Number(row.row_revision) || 1,
+      blockedBy: (row.manual_workflow_status ?? row.workflow_status) === "blocked" && row.blocked_by_json
+        ? parseJson(row.blocked_by_json) : null,
+      startRequestId: row.start_request_id, startDestinationStreamId: row.start_destination_stream_id,
+      startEffectState: row.start_effect_state, startEffectOwnerId: row.start_effect_owner_id,
+    })));
+  }
+
   #withChecklistWrite(operation) {
     return this.#withDatabase((database) => {
       database.exec("BEGIN IMMEDIATE");
