@@ -528,6 +528,25 @@ test("state coordinator recovers after a failed persisted revision", async () =>
   assert.deepEqual(saved, [{ revision: 2 }]);
 });
 
+test("retrying the shutdown write fence saves current state without replaying a failed command mutation", async () => {
+  const attempted = [];
+  let current = "before";
+  const coordinator = new HubRuntimeStateCoordinator({
+    createSnapshot: () => ({ value: current }),
+    store: { save: async snapshot => {
+      attempted.push(snapshot);
+      if (attempted.length === 1) throw new Error("writer failed");
+    } },
+  });
+  const mutation = { write: snapshot => { snapshot.value = "uncommitted"; }, publish: () => assert.fail() };
+  await assert.rejects(coordinator.save({ snapshotMutation: mutation }), /writer failed/u);
+  await assert.rejects(coordinator.flush(), /writer failed/u);
+  current = "latest";
+  await coordinator.flush({ retryFailed: true });
+  assert.deepEqual(attempted, [{ value: "uncommitted" }, { value: "latest" }]);
+  await coordinator.flush();
+});
+
 test("runtime snapshot keeps task identity and provider preferences separate", () => {
   const selectionStore = new TaskSelectionStore({
     activeProvider: "codex",

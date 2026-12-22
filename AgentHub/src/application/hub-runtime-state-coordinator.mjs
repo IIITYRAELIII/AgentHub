@@ -127,8 +127,15 @@ export class HubRuntimeStateCoordinator {
     return saved;
   }
 
-  flush() {
-    return this.writeQueue;
+  flush({ retryFailed = false } = {}) {
+    const pending = this.writeQueue;
+    if (!retryFailed) return pending;
+    return pending.catch(() => {
+      if (pending !== this.writeQueue) return this.writeQueue;
+      // Save current committed in-memory state. Failed command-specific
+      // snapshot mutations must not be replayed after their callers saw failure.
+      return this.save().then(() => this.flush());
+    });
   }
 
   #startDrain() {

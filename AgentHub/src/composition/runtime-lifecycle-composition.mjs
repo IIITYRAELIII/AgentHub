@@ -1,4 +1,5 @@
 import { AgentHubStartupCoordinator } from "../application/agent-hub-startup-coordinator.mjs";
+import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { RuntimeLifecycleController } from "../runtime/runtime-lifecycle-controller.mjs";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
 import { flushRuntimeLogs } from "../infrastructure/persistence/task-operation-timing-log.mjs";
@@ -30,6 +31,7 @@ export function createRuntimeLifecycleComposition({
   hasPendingRestart,
   finalizeRestart,
   markReady,
+  markNotReady = () => {},
   readyMessage,
   pollTelegram,
   warnUser,
@@ -51,7 +53,20 @@ export function createRuntimeLifecycleComposition({
   }
   const runtimeLifecycle = new RuntimeLifecycleController({
     captureException: (error, context) => sentryDiagnostics.captureException(error, context),
-    beginStopping,
+    beginStopping: () => {
+      if (!beginStopping()) return false;
+      agentHubRuntimeHealth.setCapability("runtime-shutdown", { critical: true, state: "degraded", error: "Остановка Agent Hub" });
+      return true;
+    },
+    onFailure: async (phase, { resource, retryable } = {}) => {
+      const boundary = resource ? `${phase}: ${resource}` : phase;
+      agentHubRuntimeHealth.setCapability("runtime-shutdown", {
+        critical: true, state: "failed",
+        error: `Остановка Agent Hub прервана (${boundary}).${retryable ? " Можно повторить остановку." : ""}`,
+      });
+      try { await markNotReady(); }
+      catch (error) { console.error("Cannot update Ready evidence after failed shutdown:", error.message); }
+    },
     stopTimers: stopRuntimeTimers,
     stopManagedRuns,
     stopMedia,

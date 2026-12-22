@@ -280,7 +280,7 @@ test("runtime lifecycle stops once and settles every named component", async () 
       drain: async () => events.push("drain"),
       close: async () => events.push("close"),
       releaseLock: async () => events.push("lock"),
-      finalize: async () => events.push("finalize"),
+      finalize: async ({ beforeRelease }) => events.push(beforeRelease ? "close stores" : "finalize"),
     },
     logger: { log: (message) => events.push(message), error: () => {} },
   });
@@ -296,6 +296,7 @@ test("runtime lifecycle stops once and settles every named component", async () 
     "quiesce",
     "drain",
     "close",
+    "close stores",
     "lock",
     "finalize",
   ]);
@@ -320,8 +321,9 @@ test("runtime lifecycle delegates all phases to the shared resource registry", a
     ["quiesce", "Shutdown quiesce failed"],
     ["drain", "Shutdown drain failed"],
     ["close", "Shutdown close failed"],
-    ["releaseLock", "Shutdown lock release failed"],
     ["finalize", "Shutdown finalize failed"],
+    ["releaseLock", "Shutdown lock release failed"],
+    ["finalize", "Post-release finalization failed"],
   ]);
 });
 
@@ -361,6 +363,122 @@ test("runtime lifecycle does not drain or release after quiesce fails", async ()
 
   assert.equal(await controller.shutdown("test"), true);
   assert.deepEqual(phases, ["Shutdown stopped after quiesce failure; the instance lock remains held."]);
+});
+
+test("shutdown joins concurrent requests and retries a settled drain failure under the same stopping fence", async () => {
+  const events = [];
+  const entered = Promise.withResolvers();
+  const rejectFirstDrain = Promise.withResolvers();
+  const logger = { log() {}, error() {} };
+  let stopping = false;
+  const resources = new RuntimeResourceRegistry({
+    logger,
+    quiesce: [{ name: "poll", run: () => events.push("quiesce") }],
+    drain: [{ name: "state writes", run: (_measure, { retry } = {}) => {
+      events.push(retry ? "retry drain" : "drain");
+      if (!retry) {
+        entered.resolve();
+        return rejectFirstDrain.promise;
+      }
+    } }],
+    close: [{ name: "listener", run: () => events.push("close") }],
+    finalize: [{ name: "store", run: () => events.push("finalize") }],
+    releaseLock: [{ name: "lock", run: () => events.push("release") }],
+  });
+  const controller = new RuntimeLifecycleController({
+    resources, logger,
+    beginStopping: () => {
+      if (stopping) return false;
+      stopping = true;
+      events.push("fence");
+      return true;
+    },
+    stopTimers: () => events.push("timers"),
+    onFailure: (phase, detail) => events.push([phase, detail.resource, detail.retryable]),
+  });
+  const first = controller.shutdown("SIGTERM");
+  assert.equal(stopping, true);
+  await entered.promise;
+  const concurrent = controller.shutdown("SIGINT");
+  rejectFirstDrain.reject(new Error("state write failed"));
+  assert.deepEqual(await Promise.all([first, concurrent]), [true, true]);
+  assert.deepEqual(events, ["fence", "timers", "quiesce", "drain", ["drain", "state writes", true]]);
+
+  assert.equal(await controller.shutdown("SIGTERM"), true);
+  assert.deepEqual(events.slice(5), ["retry drain", "close", "finalize", "release"]);
+  assert.equal(await controller.shutdown("SIGTERM"), false);
+});
+
+test("a timed-out drain still owns unfinished work and cannot be replayed by another stop", async () => {
+  const pending = Promise.withResolvers();
+  const logger = { log() {}, error() {} };
+  let attempts = 0, releases = 0, stopping = false;
+  const resources = new RuntimeResourceRegistry({
+    logger,
+    drain: [{ name: "writer", timeoutMs: 10, run: () => { attempts++; return pending.promise; } }],
+    releaseLock: [{ name: "lock", run: () => { releases++; } }],
+  });
+  const controller = new RuntimeLifecycleController({
+    resources, logger, stopTimers() {},
+    beginStopping: () => { if (stopping) return false; stopping = true; return true; },
+  });
+  try {
+    assert.equal(await controller.shutdown("SIGTERM"), true);
+    assert.equal(await controller.shutdown("SIGTERM"), false);
+    assert.equal(attempts, 1);
+    assert.equal(releases, 0);
+  } finally {
+    pending.resolve();
+  }
+});
+
+test("ordinary shutdown retains the lock if final writer closure fails", async () => {
+  let releases = 0;
+  const logger = { log() {}, error() {} };
+  const resources = new RuntimeResourceRegistry({
+    logger,
+    finalize: [{ name: "writer", run: () => { throw new Error("close failed"); } }],
+    releaseLock: [{ name: "lock", run: () => { releases++; } }],
+  });
+  const controller = new RuntimeLifecycleController({
+    resources, logger, beginStopping: () => true, stopTimers() {},
+  });
+  assert.equal(await controller.shutdown("SIGTERM"), true);
+  assert.equal(releases, 0);
+});
+
+test("ordinary shutdown releases after closing writers and while diagnostics are still pending", { timeout: 5_000 }, async () => {
+  const writerEntered = Promise.withResolvers(), writer = Promise.withResolvers();
+  const diagnosticEntered = Promise.withResolvers(), diagnostic = Promise.withResolvers();
+  const events = [];
+  const logger = { log() {}, error() {} };
+  const resources = new RuntimeResourceRegistry({
+    logger,
+    finalize: [
+      { name: "logs", afterInstanceRelease: true, run: async () => { diagnosticEntered.resolve(); await diagnostic.promise; } },
+      { name: "writer", run: async () => {
+        writerEntered.resolve();
+        await writer.promise;
+        events.push("closed");
+      } },
+    ],
+    releaseLock: [{ name: "lock", run: () => events.push("released") }],
+  });
+  const controller = new RuntimeLifecycleController({
+    resources, logger, beginStopping: () => true, stopTimers() {},
+  });
+  const stopped = controller.shutdown("SIGTERM");
+  await writerEntered.promise;
+  try {
+    assert.deepEqual(events, []);
+    writer.resolve();
+    await diagnosticEntered.promise;
+    assert.deepEqual(events, ["closed", "released"]);
+  } finally {
+    writer.resolve();
+    diagnostic.resolve();
+    await stopped;
+  }
 });
 
 test("runtime lifecycle reports an unexpected phase exception before rethrowing", async () => {

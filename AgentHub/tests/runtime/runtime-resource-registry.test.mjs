@@ -70,6 +70,22 @@ test("runtime restart preserves transport resources that own the public listener
   assert.deepEqual(events, ["local", "gateway", "local"]);
 });
 
+test("ordinary shutdown can split finalizers without changing managed restart order", async () => {
+  const events = [];
+  const resources = new RuntimeResourceRegistry({
+    finalize: [
+      { name: "data owner", run: () => events.push("data") },
+      { name: "diagnostics", afterInstanceRelease: true, run: () => events.push("logs") },
+    ],
+  });
+  await resources.finalize({ beforeRelease: true });
+  assert.deepEqual(events, ["data"]);
+  await resources.finalize({ beforeRelease: false });
+  assert.deepEqual(events, ["data", "logs"]);
+  await resources.finalize();
+  assert.deepEqual(events, ["data", "logs", "data", "logs"]);
+});
+
 test("runtime resources reject malformed registration and unknown phases", async () => {
   assert.throws(() => new RuntimeResourceRegistry({ drain: [{ name: "bad" }] }), /run/u);
   const resources = new RuntimeResourceRegistry();

@@ -105,7 +105,8 @@ export function createRuntimeRestartComposition({
       { name: "GitHub account", run: () => githubAccount?.drain?.() },
       { name: "storage retention", run: () => storageRetention?.close?.() },
       { name: "journal startup", run: () => journalStartupReady },
-      { name: "state writes", run: () => runtimeStateCoordinator.flush() },
+      { name: "state writes", run: (_measure, { retry } = {}) =>
+        runtimeStateCoordinator.flush({ retryFailed: retry }) },
       { name: "message binding writes", run: () => telegramDeliveryService.waitForBindingWrites() },
       { name: "media writes", run: () => mediaController.waitForWrites() },
       { name: "task sync", run: () => taskSyncStore.save() },
@@ -155,7 +156,7 @@ export function createRuntimeRestartComposition({
       { name: "Desktop Task Board reader", run: () => closeDesktopBoardReader?.() },
       { name: "command trace", run: () => commandTrace?.close?.() },
       { name: "runtime state store", run: () => runtimeStateStore.close() },
-      { name: "runtime logs", run: () => flushRuntimeLogs() },
+      { name: "runtime logs", afterInstanceRelease: true, run: () => flushRuntimeLogs() },
     ],
   });
 
