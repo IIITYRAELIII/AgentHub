@@ -396,6 +396,12 @@ function runGitWithInput(args, input, options = {}) {
   return runGit(args, { ...options, input });
 }
 
+async function publishedSyncDirectoryIdentity(root) {
+  const entry = await lstat(root, { bigint: true });
+  if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error("Published sync directory custody changed");
+  return `${await realpath(root)}:${entry.dev}:${entry.ino}`;
+}
+
 function requiredGuardLease(lease) {
   if (typeof lease?.assertOwned !== "function" || typeof lease?.beginProcessTreeGuard !== "function") {
     throw new Error("Task Git mutation requires an owned process-tree guard lease");
@@ -3404,6 +3410,98 @@ export class TaskGitWorkspaceService {
       headCommit, acceptedMainIntegrated: true, forwardReadOnly: true };
   }
 
+  #manualSyncRefusalPath(blockFile, operationId) {
+    return path.join(`${blockFile}.manual-sync-refused`, taskGitIdentityHash(operationId) + ".json");
+  }
+
+  async refuseUnappliedManualDevSync({ projectRoot, operationId, originalIdentityHash, originalJournalSha256 }) {
+    if (typeof operationId !== "string" || !operationId || operationId.length > 200 || operationId.includes("\0")
+        || ![originalIdentityHash, originalJournalSha256].every(hash => /^[a-f0-9]{64}$/u.test(hash ?? ""))) {
+      throw new Error("Manual sync refusal requires the exact original operation and journal");
+    }
+    const repoRoot = await repositoryRoot(projectRoot);
+    const blockFile = await this.#integrationBlockFile(repoRoot);
+    const refusedFile = this.#manualSyncRefusalPath(blockFile, operationId);
+    const capture = path.join(this.dataDir, "task-native-merges", originalIdentityHash.slice(0, 24));
+    const journalFile = path.join(capture, "merge.json");
+    const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+    const refuse = () => new Error("Manual sync cannot prove the original unapplied effect");
+    const readPlain = async file => {
+      await assertPlainIsolationPath(path.dirname(file));
+      const info = await lstat(file).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!info) return null;
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw refuse();
+      return readFile(file);
+    };
+    return withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(repoRoot)}`)],
+      releaseLease => this.#withClearDevLock(repoRoot, null, async devLease => {
+        const lease = combinedLease(devLease, releaseLease);
+        await lease.assertOwned();
+        const journalBytes = await readPlain(journalFile);
+        if (!journalBytes || sha(journalBytes) !== originalJournalSha256) throw refuse();
+        const journal = JSON.parse(journalBytes), original = journal.identity;
+        const target = journal.delivery, merge = journal.merges?.[0];
+        if (original?.policy !== "manual-main-dev-sync-v1" || original.operationId !== operationId
+            || sha(JSON.stringify(original)) !== originalIdentityHash || !samePath(original.repositoryRoot, repoRoot)
+            || original.devBranch !== this.devBranch || journal.version !== 1 || journal.next !== 1
+            || journal.merging || journal.conflict || !target || Object.hasOwn(target, "readback")
+            || Object.keys(target).some(key => key !== "commit" && key !== "tree")
+            || target.commit !== journal.head || target.commit === original.devCommit
+            || ![target.commit, target.tree, original.devCommit, original.localMainCommit, original.publishedRevision]
+              .every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))
+            || journal.merges?.length !== 1 || merge?.commit !== target.commit
+            || merge.resultCommit !== original.publishedRevision || merge.taskId !== `published:${operationId}`) throw refuse();
+        const exactBlock = bytes => {
+          const value = bytes && JSON.parse(bytes);
+          return value?.publishedDevSync === originalIdentityHash && samePath(value.nativeRoot, capture);
+        };
+        const retired = await readPlain(refusedFile);
+        const block = await readPlain(blockFile);
+        const result = status => ({ status, operationId, originalIdentityHash, originalJournalSha256,
+          devCommit: original.devCommit, targetCommit: target.commit, receiptFile: refusedFile });
+        if (retired) {
+          if (!exactBlock(retired) || exactBlock(block)) throw refuse();
+          return result("already_refused_unapplied");
+        }
+        if (!exactBlock(block)) throw refuse();
+        const devRoot = await worktreeForBranch(repoRoot, this.devBranch);
+        if (!devRoot || !pathInside(this.devWorktreesRoot, devRoot) || !samePath(devRoot, original.devRoot)) throw refuse();
+        const gitAt = (cwd, args) => this.#runOwned(["--no-optional-locks", "-c", "core.fsmonitor=false", ...args],
+          { cwd, lease, guardRepositoryRoot: repoRoot });
+        const git = args => gitAt(devRoot, args);
+        const [common, top] = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"])).split(/\r?\n/u);
+        if (!samePath(top, devRoot) || await publishedSyncDirectoryIdentity(devRoot) !== original.devDirectory
+            || await publishedSyncDirectoryIdentity(common) !== original.commonDirectory) throw refuse();
+        const branch = `refs/heads/${this.devBranch}`;
+        const native = path.join(capture, "repository");
+        await assertPlainIsolationPath(native);
+        if (await gitAt(native, ["rev-parse", "HEAD^{commit}"]) !== target.commit
+            || await gitAt(native, ["rev-parse", "HEAD^{tree}"]) !== target.tree) throw refuse();
+        const pending = ["index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"];
+        const paths = (await git(["rev-parse", "--path-format=absolute", ...pending.flatMap(name => ["--git-path", name])])).split(/\r?\n/u);
+        const inProgress = await Promise.all(paths.map(file => lstat(file).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        })));
+        if (paths.length !== pending.length || inProgress.some(Boolean)
+            || (await git(["ls-files", "-v", "-z"])).split("\0").some(entry => /^[a-zS] /u.test(entry))
+            || await git(["status", "--porcelain=v1", "--ignore-submodules=none", "--untracked-files=all"])
+            || await git(["symbolic-ref", "-q", "HEAD"]) !== branch
+            || await git(["rev-parse", "HEAD^{commit}", `${branch}^{commit}`, "refs/heads/main^{commit}"])
+              !== [original.devCommit, original.devCommit, original.localMainCommit].join("\n")) throw refuse();
+        await lease.assertOwned();
+        if (!(await readPlain(journalFile))?.equals(journalBytes) || !(await readPlain(blockFile))?.equals(block)) throw refuse();
+        await mkdir(path.dirname(refusedFile), { recursive: true });
+        // The atomic move is the refusal receipt. Both the original guard bytes
+        // and native journal survive; there is no interval with neither guard nor receipt.
+        await rename(blockFile, refusedFile);
+        return result("refused_unapplied");
+      }, { publishedSyncRecovery: true }), { signal: taskOperationExecution()?.signal });
+  }
+
   async synchronizeMainIntoDev({ projectRoot, publishedRevision = null,
     publishedSync = null, validatePublishedSync = null, manualSync = null, agreedMainSync = null,
     nativeResolutionReview = null, completedCheckpoint = null } = {}) {
@@ -3437,6 +3535,11 @@ export class TaskGitWorkspaceService {
       const currentLocalMain = await localMainCommit(repoRoot);
       if (manualSync) {
         if (publishedSync || validatePublishedSync) throw Error("Manual sync authority differs");
+        const refusal = this.#manualSyncRefusalPath(await this.#integrationBlockFile(repoRoot), manualSync.operationId);
+        if (await lstat(refusal).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        })) throw Error("Original manual sync was refused before dev changed");
         await releaseLease.assertOwned();
         let assertCurrent;
         const delivery = await this.#readManualDeliveryOwned(repoRoot, manualSync.delivery, [], lease,
@@ -3609,11 +3712,7 @@ export class TaskGitWorkspaceService {
     const boundDevRoot = await worktreeForBranch(repoRoot, this.devBranch);
     const devRoot = canonicalPath(boundDevRoot ?? path.join(this.devWorktreesRoot, taskRepositoryKey(repoRoot)));
     if (!devRoot || !pathInside(this.devWorktreesRoot, devRoot)) throw new Error("Published sync requires existing managed dev");
-    const directoryIdentity = async root => {
-      const entry = await lstat(root, { bigint: true });
-      if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error("Published sync directory custody changed");
-      return `${await realpath(root)}:${entry.dev}:${entry.ino}`;
-    };
+    const directoryIdentity = publishedSyncDirectoryIdentity;
     const devDirectory = await directoryIdentity(devRoot);
     const commonDir = path.resolve(repoRoot, await this.#runOwned(["rev-parse", "--git-common-dir"], { cwd: repoRoot, lease }));
     const commonDirectory = await directoryIdentity(commonDir);
