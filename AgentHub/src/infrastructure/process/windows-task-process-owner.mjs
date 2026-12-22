@@ -110,7 +110,7 @@ export function ownsNamedWindowsTaskRetirement(guardId, proof) {
     && ["drained", "absent"].includes(proof.state) && Object.keys(proof).length === 4);
 }
 
-export async function retireNamedWindowsTaskJob({ guardId, recordBase, protocol }) {
+export async function retireNamedWindowsTaskJob({ guardId, recordBase, protocol }, { idleOnly = false } = {}) {
   if (process.platform !== "win32" || protocol !== NAMED_WINDOWS_TASK_JOB) return null;
   const publisher = await prepareWindowsLockDirectoryPublisher();
   const executable = await publisher.ownedTaskProcessExecutable();
@@ -120,9 +120,16 @@ export async function retireNamedWindowsTaskJob({ guardId, recordBase, protocol 
   await rename(recordBase + ".permit", recordBase + ".retired").catch(error => {
     if (error?.code !== "ENOENT") throw error;
   });
-  const result = await execute(executable, ["--retire-named-task-job", guardId], {
+  const args = ["--retire-named-task-job", guardId];
+  if (idleOnly) args.push("--idle-only");
+  const result = await execute(executable, args, {
     windowsHide: true, timeout: 12_000, maxBuffer: 4096,
-  }).catch(() => null);
+  }).catch(error => {
+    if (idleOnly && error.code === 3) {
+      throw Object.assign(new Error("Windows Git Job ещё выполняется"), { code: "TASK_GIT_WINDOWS_JOB_ACTIVE" });
+    }
+    return null;
+  });
   if (!result || result.stderr) return null;
   await publisher.ownedTaskProcessExecutable();
   const receipt = JSON.parse(result.stdout);

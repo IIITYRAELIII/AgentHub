@@ -2175,11 +2175,22 @@ export class TaskGitWorkspaceService {
     });
   }
 
+  async recoverSelectedRepositoryGitGuard(original, { idleOnly = false, readbackOnly = false } = {}) {
+    const { taskId, repositoryRoot, guardId, guardOwner, operationId = null, selection } = original ?? {};
+    if (taskId != null) throw new TypeError("Select a repository Git guard without a Task");
+    const result = await this.recoverProcessTreeGuard(null, {
+      repositoryRoot, guardId, guardOwner, operationId, selection, idleOnly, readbackOnly,
+    });
+    if (!result) return null;
+    return { state: "git-guard-released", operationId, guardId, retirement: result.proof.kind, reused: result.reused };
+  }
+
   async recoverProcessTreeGuard(taskId, {
     repositoryRoot: root, guardId, proof, operationId = null, guardOwner = normalizedTaskId(taskId), lease = null,
-    selection = null,
+    selection = null, idleOnly = false, readbackOnly = false,
   } = {}) {
     const repositoryOnly = taskId === null;
+    if (readbackOnly && !repositoryOnly) throw new TypeError("Select a repository Git guard without a Task");
     if (repositoryOnly && (!path.isAbsolute(root ?? "") || !/^[a-f0-9]{64}$/u.test(selection ?? ""))) {
       throw new Error("Git recovery requires the exact repository and selected guard");
     }
@@ -2193,7 +2204,7 @@ export class TaskGitWorkspaceService {
     const scopeLock = shared && !dev ? path.join(this.dataDir,
       sharedOwner === "native-git-objects" ? "" : "locks", sharedOwner) : null;
     const recoverUnderOwner = async (combined) => {
-      await combined.assertOwned();
+      if (!readbackOnly) await combined.assertOwned();
       const file = path.join(
         this.#processGuardDirectory(guardOwner),
         `${taskRepositoryKey(repositoryRoot)}.json`,
@@ -2208,16 +2219,17 @@ export class TaskGitWorkspaceService {
         });
         if (info && (!info.isFile() || info.isSymbolicLink())) throw new Error("Selected Git guard is not a regular file");
       }
+      const priorRecovery = await readFile(recoveryFile, "utf8").then(JSON.parse, (error) => {
+        if (error?.code === "ENOENT") return null;
+        throw error;
+      });
+      if (readbackOnly && !priorRecovery) return null;
       const guardBytes = await readFile(file).catch(error => {
         if (error?.code === "ENOENT") return null;
         throw error;
       });
       const changed = repositoryOnly && guardBytes && createHash("sha256").update(guardBytes).digest("hex") !== selection;
       const guard = guardBytes && !changed ? JSON.parse(guardBytes) : null;
-      const priorRecovery = await readFile(recoveryFile, "utf8").then(JSON.parse, (error) => {
-        if (error?.code === "ENOENT") return null;
-        throw error;
-      });
       const guardIdentity = value => value?.taskId === guardOwner
         && samePath(value.repositoryRoot, repositoryRoot)
         && (!shared || (value.operationTaskId ?? null) === task)
@@ -2269,6 +2281,14 @@ export class TaskGitWorkspaceService {
         && priorRecovery.taskId === guardOwner && priorRecovery.guardId === guardId
         && samePath(priorRecovery.repositoryRoot, repositoryRoot)
         && nativeGuardRecoveryProofMatches(priorRecovery.guard, priorRecovery.proof);
+      if (readbackOnly) {
+        if (!exactPriorRecovery() && !exactNativeRecovery) return null;
+        // A recovery receipt is written before unlink. The original guard must
+        // already be gone. A successor at the same path belongs to its own command.
+        const currentId = guardBytes ? (guard ?? JSON.parse(guardBytes))?.guardId : null;
+        return !guardBytes || (nativeGuardId.test(currentId ?? "") && currentId !== guardId)
+          ? finish(priorRecovery, true) : null;
+      }
       if (!guard) {
         if (!exactPriorRecovery() && !exactNativeRecovery) {
           if (changed) throw new Error("Git recovery selection changed");
@@ -2303,8 +2323,10 @@ export class TaskGitWorkspaceService {
         let completion = await readOwnedWindowsTaskProcessProof(job);
         await combined.assertOwned();
         const permit = completion ? null : await fenceOwnedWindowsTaskLaunch(job);
-        if (!completion && !permit) completion = await stopLegacyWindowsTaskJob(job, () => combined.assertOwned());
-        const retirement = completion || permit ? null : await retireNamedWindowsTaskJob(job);
+        if (!completion && !permit && !idleOnly) {
+          completion = await stopLegacyWindowsTaskJob(job, () => combined.assertOwned());
+        }
+        const retirement = completion || permit ? null : await retireNamedWindowsTaskJob(job, { idleOnly });
         if (completion || permit || retirement) {
           const recovery = { version: 2, taskId: guard.taskId, guardId, repositoryRoot, guard,
             ...(repositoryOnly ? { selection } : {}),
@@ -2374,6 +2396,7 @@ export class TaskGitWorkspaceService {
       await this.removeProcessGuard(file);
       return finish(recovery, false);
     };
+    if (readbackOnly) return recoverUnderOwner(null);
     const lockOptions = repositoryOnly ? { timeoutMs: 0, localWaitTimeoutMs: 0 } : {};
     const withScope = (outer) => scopeLock ? withInterprocessLocks([scopeLock], owner =>
       recoverUnderOwner(outer ? combinedLease(outer, owner) : owner), lockOptions)

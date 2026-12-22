@@ -12,6 +12,7 @@ import { publicUsageSyncStatus } from "../interfaces/web/mini-app-journal-data.m
 import { TaskBoardLaunchService } from "../application/task-board-launch-service.mjs";
 import { taskReferenceDescriptor } from "../domain/task-board-task.mjs";
 import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
+import { inspectOperationalGitLocks, isRepositoryGitGuardSelection } from "../infrastructure/filesystem/operational-git-lock-inventory.mjs";
 import { createVoiceDictationService } from "../application/voice-dictation-service.mjs";
 import {
   chromiumDictationPackageAvailable, createChromiumDictationEngine,
@@ -263,6 +264,11 @@ export function createDesktopRunRouterWiring({
     attachmentDirectory: services.attachmentDirectory,
     snapshot: desktop.snapshot,
   });
+  const repositoryGitGuards = async () => ({
+    locks: (await inspectOperationalGitLocks(config.dataDir))
+      .filter(isRepositoryGitGuardSelection)
+      .map(row => ({ ...row, actions: ["recover-git-guard"] })),
+  });
   const router = createDesktopRouterComposition({
     handlers: {
       snapshot: desktop.snapshot,
@@ -339,12 +345,27 @@ export function createDesktopRunRouterWiring({
       boardTaskRebase: (params, context) => taskBoardController.rebase(params, context),
       cancelDesktopPreparedStart: params => services.hubMcpService.cancelDesktopPreparedStart(params),
       cancelDesktopDependencyWait: params => services.taskLifecycle.cancelDependencyWait(params),
-      manualLockInventory: () => manualLockInventory({
-        taskBoard: services.taskBoard, catalog: services.workspaceCatalog,
-        taskExecution: services.hubMcpService?.taskOperationInterruption,
-        activeRuns: services.activeRuns, deferredInputs: services.deferredInputs,
-        streamMaintenance: services.streamMaintenance,
-      }),
+      repositoryGitGuards,
+      recoverGitGuard: async ({ original }) => {
+        if (!isRepositoryGitGuardSelection(original)) throw new TypeError("Выбери точную Git-блокировку репозитория");
+        try {
+          return await services.taskGitWorkspaces.recoverSelectedRepositoryGitGuard(original, { idleOnly: true });
+        } catch (error) {
+          if (error.code !== "INTERPROCESS_LOCK_ADMISSION_TIMEOUT" && error.code !== "TASK_GIT_WINDOWS_JOB_ACTIVE"
+            && error.name !== "TimeoutError") throw error;
+          return { state: "git-guard-recovery-refused", guardId: original.guardId, error: error.message };
+        }
+      },
+      manualLockInventory: async () => {
+        const { locks } = manualLockInventory({
+          taskBoard: services.taskBoard, catalog: services.workspaceCatalog,
+          taskExecution: services.hubMcpService?.taskOperationInterruption,
+          activeRuns: services.activeRuns, deferredInputs: services.deferredInputs,
+          streamMaintenance: services.streamMaintenance,
+        });
+        const repository = await repositoryGitGuards().catch(() => ({ locks: [] }));
+        return { locks: [...locks, ...repository.locks] };
+      },
       boardTaskDiff: (params) => taskBoardController.diff(params),
       boardTaskChecklist: (params) => taskBoardController.checklist(params),
       boardTaskChecklistLinkedAction: (params) => taskBoardController.checklistLinkedTaskAction(params),
@@ -375,6 +396,9 @@ export function createDesktopRunRouterWiring({
     receiptOptions: {
       legacyFile: path.join(config.dataDir, "desktop-control-receipts.json"),
     },
+    readGitGuardRecovery: (original) => isRepositoryGitGuardSelection(original)
+      ? services.taskGitWorkspaces.recoverSelectedRepositoryGitGuard(original, { readbackOnly: true })
+      : null,
     commandTrace: services.commandTrace,
   });
 

@@ -5,6 +5,7 @@
 const agentHub = window.AgentHub;
 const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
 const commandTrace = window.AgentHubCommandTrace;
+const repositoryGitLocks = document.querySelector("[data-repository-git-locks]");
 const boardMoveTrace = { trigger: "board-task-move" };
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
@@ -2880,7 +2881,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     await localSessionReady;
   }
   const commandId = previewAccess?.commandId
-    ?? (action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID());
+    ?? (action === "submit-bug-report" && params.reportId ? params.reportId
+      : action === "recover-git-guard" && params.clientTraceId ? params.clientTraceId : crypto.randomUUID());
   const tracedControl = Boolean(interactiveTrigger)
     || ["send-message", "runtime-health", "snapshot", "open-turn", "workspace-message-open", "board-task-read"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
@@ -4243,6 +4245,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   });
   agentHub.setOwnerAccess?.(snapshot.ownerAccess === true);
   const openCodeOwner = snapshot.ownerAccess ?? localWorkspaceFilesAvailable;
+  if (repositoryGitLocks) repositoryGitLocks.hidden = !openCodeOwner;
   agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && openCodeOwner,
     Boolean(snapshot.server?.openCodeInstallation) && openCodeOwner);
   const selectedDraft = tasks.find((task) => task.id === effectiveSelectedId && task.draftStream);
@@ -8748,6 +8751,65 @@ agentHub.on("server:autostart", ({ enabled }) => runAction(async () => {
 }));
 async function openCodeOwnerAccess() {
   return lastSnapshot?.ownerAccess ?? await hasLocalWorkspaceFileAccess();
+}
+
+if (repositoryGitLocks) {
+  const refresh = repositoryGitLocks.querySelector("[data-git-lock-refresh]");
+  const status = repositoryGitLocks.querySelector("[data-git-lock-status]");
+  const list = repositoryGitLocks.querySelector("[data-git-lock-list]");
+  let busy = false;
+  const pendingRecoveries = new Map();
+  async function loadLocks() {
+    const { locks } = await control("repository-git-guards");
+    const selections = new Set(locks.map(lock => lock.selection));
+    for (const selection of pendingRecoveries.keys()) {
+      if (!selections.has(selection)) pendingRecoveries.delete(selection);
+    }
+    list.replaceChildren(...locks.map(original => {
+      const row = document.createElement("div");
+      row.className = "server-component repository-git-lock";
+      const resource = document.createElement("strong");
+      resource.textContent = original.repositoryRoot;
+      const identity = document.createElement("small");
+      identity.textContent = [original.guardId, original.operationId].filter(Boolean).join(" · ");
+      const recover = document.createElement("button");
+      recover.type = "button";
+      recover.className = "chip-button";
+      recover.textContent = "Восстановить";
+      recover.addEventListener("click", () => update(async () => {
+        const commandId = pendingRecoveries.get(original.selection) ?? commandTrace.newId();
+        pendingRecoveries.set(original.selection, commandId);
+        const result = await control("recover-git-guard", { original, clientTraceId: commandId });
+        if (result?.guardId !== original.guardId
+          || !["git-guard-released", "git-guard-recovery-refused"].includes(result.state)) {
+          throw new Error("Снятие выбранной блокировки не подтверждено");
+        }
+        pendingRecoveries.delete(original.selection);
+        if (result.state === "git-guard-recovery-refused") throw new Error(result.error);
+        row.remove();
+        return `Блокировка ${original.guardId} снята`;
+      }));
+      row.append(resource, identity, recover);
+      return row;
+    }));
+    return locks.length ? "" : "Блокировок Git нет";
+  }
+  async function update(operation) {
+    if (busy) return;
+    busy = true;
+    const buttons = [...repositoryGitLocks.querySelectorAll("button")];
+    for (const button of buttons) button.disabled = true;
+    try { status.textContent = await operation(); }
+    catch (error) { status.textContent = error.message; }
+    finally {
+      for (const button of buttons) button.disabled = false;
+      busy = false;
+    }
+  }
+  refresh.addEventListener("click", () => update(loadLocks));
+  repositoryGitLocks.addEventListener("toggle", () => {
+    if (repositoryGitLocks.open) void update(loadLocks);
+  });
 }
 
 let openCodeSaved = null;

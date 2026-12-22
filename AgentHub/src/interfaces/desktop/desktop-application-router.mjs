@@ -17,6 +17,7 @@ const MUTATION_ACTIONS = Object.freeze([
   "board-task-create", "board-task-ingest", "board-task-update", "board-task-checklist", "board-task-checklist-linked-action", "board-task-attachment-add", "board-task-status", "board-task-move", "board-task-complete", "board-task-remove",
   "board-task-start", "board-task-operation-cancel", "board-task-rebase", "board-column-move", "board-column-comment",
   "board-workspace-move",
+  "recover-git-guard",
   "usage-sync", "usage-sync-status", "usage-sync-now", "usage-sync-invite", "usage-sync-enroll",
   "usage-sync-device-label",
   "message-pin-set", "message-pins-clear",
@@ -31,6 +32,7 @@ const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
   "reconcile-terminal-commands",
   "provider-cli-update",
+  "recover-git-guard",
 ]);
 
 const OWNER_ACTIONS = Object.freeze([
@@ -47,6 +49,7 @@ const OWNER_ACTIONS = Object.freeze([
   "command-trace-timeline",
   "command-trace-percentiles",
   "command-trace-stats",
+  "repository-git-guards", "recover-git-guard",
 ]);
 const DEVICE_PAIRING_SOURCES = new Set(["desktop-control", "local-mini-app", "trusted-device"]);
 
@@ -102,6 +105,8 @@ export function createDesktopApplicationRouter({
         if (context?.source !== "desktop-control") throw new Error("Lock inventory requires authenticated Desktop IPC");
         return handlers.manualLockInventory(params);
       },
+      "repository-git-guards": handlers.repositoryGitGuards,
+      "recover-git-guard": handlers.recoverGitGuard,
       "manual-cancel-prepared-start": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Start cancellation requires authenticated Desktop IPC");
         return handlers.cancelDesktopPreparedStart(params);

@@ -15216,6 +15216,14 @@ html[data-view="server"] .server-view {
   display: none;
 }
 
+.repository-git-lock {
+  overflow-wrap: anywhere;
+}
+
+.repository-git-lock > button {
+  justify-self: start;
+}
+
 .server-config-actions {
   align-items: center;
   display: flex;

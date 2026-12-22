@@ -1848,6 +1848,12 @@
               <p role="status" hidden></p>
               <iframe title="Управление Agent Hub" sandbox="allow-scripts allow-same-origin" hidden></iframe>
             </details>
+            <details class="server-local-window" data-repository-git-locks hidden>
+              <summary>Блокировки Git</summary>
+              <button type="button" class="chip-button ghost" data-git-lock-refresh>Обновить</button>
+              <p data-git-lock-status role="status"></p>
+              <div class="server-component-grid" data-git-lock-list></div>
+            </details>
           </section>
 
           <section class="server-card" aria-labelledby="server-config-title">

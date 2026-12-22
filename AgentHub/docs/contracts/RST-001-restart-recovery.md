@@ -591,6 +591,14 @@ outcome still come from the original owner and its durable journal. The
 stopped-runtime local panel can address a repository guard without a Task
 using its repository, scope, guard ID, original operation ID when present,
 and selected record. Rechecking the same recovery preserves a later guard.
+While Hub is running, both the local maintenance client and the owner panel
+use the live Git owner for a selected repository guard without a Task. The
+owner panel has the same access for a protected local session and a paired
+domain owner. Recovery acquires the original repository lease. It can reuse
+exact retirement evidence, fence a launch permit, or prove a named Job absent
+or empty with a query-only handle. A live Job or busy lease keeps the guard
+and does not stop the Job. The original Git operation and its outcome remain
+under their existing owner. See ADR-HUB-798.
 For an older anonymous Job with matching launch and admission records, recovery
 can ask the original helper to stop that Job under the same exact owner lease.
 It releases the guard only after matching completion arrives. The stop request
