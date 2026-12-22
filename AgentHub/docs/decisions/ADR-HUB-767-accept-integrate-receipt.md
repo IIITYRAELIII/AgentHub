@@ -12,6 +12,7 @@ observed dev identity and Await transition. The dev tree ID in the receipt
 identifies the observed commit's tree.
 
 Accept uses Git history for fresh acceptance and leaves refs and worktrees
-unchanged. Defer retains inverse application. Release pinning and combined
-Task closure retain their content verification. Recovery of historical
+unchanged. Defer retains inverse application, and combined Task closure
+retains content verification. Release pinning is governed by
+[ADR-HUB-779](ADR-HUB-779-dev-release-pin-receipts.md). Recovery of historical
 operations keeps the original durable identity and rules.

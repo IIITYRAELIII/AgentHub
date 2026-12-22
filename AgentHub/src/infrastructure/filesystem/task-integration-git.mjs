@@ -31,7 +31,7 @@ import { publicationStateFile, publicationStateRepositories, readPublicationStat
 import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
   assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, readReviewedIntegrateMain,
   mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY, existingNativeMergeCapture, withCompositionObjects } from "./native-release-merge.mjs";
-import { composeDevTrees, devResultEffects, verifyDevResult } from "./task-dev-result.mjs";
+import { composeDevTrees, devResultEffects, verifyDevIntegrationReceipt, verifyDevResult } from "./task-dev-result.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, devReleaseWorktrees, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -1506,11 +1506,9 @@ export class TaskIntegrationGitService {
             let historical;
             try {
               const { results } = readTaskDevHistory(item.id, root);
-              verified = await verifyDevResult(git, { head: dev.headCommit, tree: pinnedTree,
-                resultCommit: result.resultCommit, results });
+              verified = await verifyDevIntegrationReceipt(git, { head: dev.headCommit, resultCommit: result.resultCommit, results });
             } catch (error) {
-              if (item.workflowStatus === "awaiting_implementation"
-                  && ["TASK_DEV_RESULT_MISSING", "TASK_DEV_RESULT_CONFLICT"].includes(error.code)) {
+              if (item.workflowStatus === "awaiting_implementation" && error.code === "TASK_DEV_RESULT_MISSING") {
                 legacyCoverage ??= await this.#readLegacyDevCoverage(git, {
                   root, workspaceId, head: dev.headCommit, tree: pinnedTree,
                 }) ?? false;

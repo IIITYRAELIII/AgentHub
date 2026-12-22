@@ -31,9 +31,8 @@ Successful activation retains the old head at a historical archive ref.
 Old checkouts, evidence and publication identities keep their original paths
 and IDs. The preview and activation have no installation or publication effect.
 
-Release pinning uses the same tree proof as Accept. A Task commit that remains
-reachable after its changes were removed cannot enter the release checklist on
-that basis. Legacy Await results superseded within a verified earlier
+The current release pin rule is in
+[ADR-HUB-779](ADR-HUB-779-dev-release-pin-receipts.md). Legacy Await results superseded within a verified earlier
 composition retain the exact approved selection, archived tree and original
 base. They can be carried forward only when a replay from that base proves
 that the approved effect is still present in the pinned dev tree.

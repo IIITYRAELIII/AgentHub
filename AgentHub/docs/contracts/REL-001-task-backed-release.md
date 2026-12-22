@@ -70,8 +70,8 @@ Accept matches the Task result to its latest successful Integrate receipt and
 verifies that the recorded integration of that result is in current dev
 history. The owner records the tested result and dev identity with the Await
 CAS. Accept leaves Git refs and worktrees unchanged. The recorded dev tree ID
-identifies that observation. Content verification belongs to release pinning
-and combined Task closure. See [ADR-HUB-767](../decisions/ADR-HUB-767-accept-integrate-receipt.md).
+identifies that observation. Combined Task closure retains its own content
+verification. See [ADR-HUB-767](../decisions/ADR-HUB-767-accept-integrate-receipt.md).
 
 An ordinary Defer reverses the Task's unpublished Integrate effects in reverse
 order. Each effect is the change between the actual dev parent and integrated
@@ -94,11 +94,14 @@ Integrate after Defer restores the effective dev change and applies the
 Task correction. Reachability of the original Task commit does not prove its
 effect is present after a Defer.
 
-The release Task pins the complete dev commit and tree. The result list includes
-Test and Await Tasks whose current Integrate effects pass the release tree
-proof. A reachable commit with a missing effect refuses the pin. The native
-linked checklist identifies
-the included Tasks. A release preparation checkout starts at the pinned
+The release Task pins the complete dev commit and tree. For Test and Await
+results, the pin matches each exact result to its successful Integrate receipt
+and checks that the receipt's dev commit belongs to the pinned dev history.
+The Release Manager reviews later commits, including reverts, in Git history.
+Pinning does not replay old Task patches. The existing legacy Await evidence
+remains available for migrated results. See
+[ADR-HUB-779](../decisions/ADR-HUB-779-dev-release-pin-receipts.md).
+The native linked checklist identifies the included Tasks. A release preparation checkout starts at the pinned
 commit. Each build owns a separate detached checkout and retained ref at
 the exact candidate SHA and tree. The pinned source and build survive later
 dev work. The existing installer, installed verification, main publication
