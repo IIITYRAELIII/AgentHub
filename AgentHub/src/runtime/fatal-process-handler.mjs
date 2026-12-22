@@ -33,10 +33,11 @@ export function createFatalProcessHandler({
         logger.error("Agent Hub fatal shutdown failed:", shutdownError);
         exit = true;
       }
-      const drained = await flushRuntimeLogs().catch(() => false);
-      // A failed startup or stuck diagnostic writer may leave referenced
-      // handles open, including the instance pipe.
-      if (exit || !drained) processRef.exit?.(1);
+      // A ready runtime may deliberately hold its instance lock after
+      // incomplete quiesce. A diagnostic timeout cannot change that decision.
+      if (!exit) return;
+      await flushRuntimeLogs().catch(() => {});
+      processRef.exit?.(1);
     });
   };
 }

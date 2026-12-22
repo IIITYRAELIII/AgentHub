@@ -235,3 +235,31 @@ for (const action of ["fatal", "fatal-during-shutdown"]) {
     assert.deepEqual(await retiring.closed, [0, null]);
   });
 }
+
+test("a ready runtime retains ownership and finishes accepted work after quiesce and log drain time out",
+  handoffTest, async t => {
+    const { root, current, retiring, replacement } = await startLogHandoff(t);
+    retiring.send("write-progress");
+    await retiring.waitFor("append-start");
+    replacement.send("ready-fatal");
+    const { errorName } = await replacement.waitFor("quiesce-failed");
+    assert.equal(errorName, "LifecycleOperationTimeoutError");
+    await replacement.waitFor("shared-writer-busy");
+    const phase = await Promise.race([
+      replacement.waitFor("ready-fatal-returned", "unexpected-release").then(message => message.phase),
+      replacement.closed.then(([code]) => `exited with ${code}`),
+    ]);
+    assert.equal(phase, "ready-fatal-returned");
+    assert.equal(await instanceLockIsHeld(root), true);
+    await assert.rejects(readFile(current, "utf8"), { code: "ENOENT" });
+    replacement.send("finish-work");
+    await replacement.waitFor("work-finished");
+    assert.equal(await instanceLockIsHeld(root), true);
+    retiring.send("resume-append");
+    await retiring.waitFor("written");
+    retiring.send("finish");
+    replacement.send("finish");
+    assert.deepEqual(await retiring.closed, [0, null]);
+    assert.deepEqual(await replacement.closed, [1, null]);
+    assert.match(await readFile(current, "utf8"), /ready diagnostic/u);
+  });

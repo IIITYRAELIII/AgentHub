@@ -6,6 +6,8 @@ import { SingleInstanceGuard } from "../../src/infrastructure/process/instance-l
 import { appendRotatingLog, drainRotatingLogs } from "../../src/infrastructure/persistence/rotating-log.mjs";
 import { createTaskOperationTimingLogRecorder, flushRuntimeLogs } from "../../src/infrastructure/persistence/task-operation-timing-log.mjs";
 import { createFatalProcessHandler } from "../../src/runtime/fatal-process-handler.mjs";
+import { RuntimeLifecycleController } from "../../src/runtime/runtime-lifecycle-controller.mjs";
+import { RuntimeResourceRegistry } from "../../src/runtime/runtime-resource-registry.mjs";
 
 const [directory, role] = process.argv.slice(2);
 const log = path.join(directory, "agent-hub.log");
@@ -37,6 +39,7 @@ if (role === "replacement") {
 await guard.acquire();
 await guard.markReady();
 let ownsInstance = true;
+const acceptedWork = Promise.withResolvers();
 process.send({ phase: "ready" });
 process.on("message", async action => {
   try {
@@ -71,6 +74,35 @@ process.on("message", async action => {
         exitAfterShutdown: true,
       });
       await fatal("startup failed", new Error("fixture failure"));
+    } else if (action === "ready-fatal") {
+      void appendRotatingLog(log, "ready diagnostic\n").catch(() => {});
+      const logger = { log() {}, error() {} };
+      const resources = new RuntimeResourceRegistry({
+        logger,
+        quiesce: [{ name: "accepted work", timeoutMs: 20, run: async () => {
+          await acceptedWork.promise;
+          process.send({ phase: "work-finished" });
+        } }],
+        releaseLock: [{ name: "instance lock", run: async () => {
+          await guard.release();
+          process.send({ phase: "unexpected-release" });
+        } }],
+        captureException: error => process.send({ phase: "quiesce-failed", errorName: error.name }),
+      });
+      const lifecycle = new RuntimeLifecycleController({
+        logger, beginStopping: () => true, stopTimers() {}, resources,
+      });
+      const fatal = createFatalProcessHandler({
+        logger, captureException: () => {}, flushDiagnostics: async () => {},
+        shutdown: async kind => {
+          try { return await lifecycle.shutdown(kind); }
+          finally { await flushRuntimeLogs(); }
+        },
+      });
+      await fatal("unhandled rejection", new Error("fixture failure"));
+      process.send({ phase: "ready-fatal-returned" });
+    } else if (action === "finish-work") {
+      acceptedWork.resolve();
     } else if (action === "finish") {
       await drainRotatingLogs();
       if (ownsInstance) await guard.release();

@@ -16,7 +16,6 @@ async function drainRuntimeLogs() {
     for (const recorder of bufferedRecorders) recorder.flushPending();
     await drainRotatingLogs();
   } while (bufferedRecorders.size);
-  return true;
 }
 
 export function withBestEffortLogDrain(timeoutMs, operation) {
@@ -31,13 +30,13 @@ export async function flushRuntimeLogs() {
   // down unrelated resources. Timing out stops waiting without cancelling writes.
   budget.deadline ??= performance.now() + budget.timeoutMs;
   const remainingMs = budget.deadline - performance.now();
-  if (remainingMs <= 0) return false;
+  if (remainingMs <= 0) return;
 
   let timer;
   try {
     return await Promise.race([
       drainRuntimeLogs(),
-      new Promise(resolve => { timer = setTimeout(() => resolve(false), remainingMs); }),
+      new Promise(resolve => { timer = setTimeout(resolve, remainingMs); }),
     ]);
   } finally {
     clearTimeout(timer);
