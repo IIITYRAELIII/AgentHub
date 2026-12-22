@@ -105,7 +105,8 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
   --sky-edge: #e1ffff;
   --sky-facet: linear-gradient(115deg, #ddfafff5, #b8eaffec 47%, #aadfffe8 47.4%, #bedcffed);
   --sky-shadow: inset 0 1px 0 white, inset 0 -2px 0 #3187c83d, 0 3px 9px #0a519335;
-  --nexus-panel-shadow: 0 5px 12px #10548350, inset 0 1px 0 #fff;
+  --sky-panel-shadow: 0 5px 12px #10548350;
+  --nexus-panel-shadow: var(--sky-panel-shadow), inset 0 1px 0 #fff;
   --shell-panel-border: 1px solid var(--sky-edge);
   --dialog-header-fill: linear-gradient(125deg, #dbf9ffed, #a2defff5 54%, #b1cefff0);
   --shell-view-switch-background: var(--dialog-header-fill);
@@ -137,8 +138,11 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     border-radius: var(--shell-panel-radius);
     box-shadow: var(--nexus-panel-shadow), 0 0 0 0.6rem var(--sky-gutter);
   }
-  .task-board-sidebar-head, .task-board-toolbar, .task-board-column-head,
-  .task-board-lane-heading, .journal-shell-head, .journal-ledger-head,
+  .task-board-toolbar, .task-board-column-head {
+    background: var(--dialog-header-fill);
+    border-bottom: 0;
+  }
+  .task-board-sidebar-head, .task-board-lane-heading, .journal-shell-head, .journal-ledger-head,
   .context-rules-sections, .statistics-pager {
     background: var(--dialog-header-fill);
     border-color: var(--sky-edge);
@@ -155,8 +159,15 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
   .server-health-card { border-color: var(--sky-edge); }
   .task-board-columns {
     border: var(--shell-panel-border);
+    border-top: 0;
     border-radius: 0 0 var(--radius-lg) var(--radius-lg);
-    box-shadow: var(--nexus-panel-shadow);
+    box-shadow: var(--sky-panel-shadow);
+  }
+  .task-board-matrix-head {
+    /* Keep scrolling cards behind the scene, including the gap below the headings. */
+    background: var(--shell-header-background);
+    background-color: var(--bg);
+    padding-bottom: 0.5rem;
   }
   .task-board-lane-heading { border-radius: var(--radius-sm); }
   .task-board-view:not(.is-status-view) .task-board-column-list {

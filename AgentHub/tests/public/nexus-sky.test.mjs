@@ -101,6 +101,14 @@ test("Nexus Sky navigation keeps the same geometry and type on every page", asyn
         assert.equal(await page.locator("[data-view-title]").textContent(), title);
         assert.deepEqual(await bounds(), chat, `${view} at ${width}px`);
         assert.equal(await nav.evaluate(image), header, view + " navigation fill");
+        if (view === "dashboard") {
+          const gap = await page.locator(".task-board-matrix-content").evaluate(matrix => {
+            const column = matrix.querySelector(".task-board-column-head").getBoundingClientRect();
+            const lane = matrix.querySelector(".task-board-lane-heading").getBoundingClientRect();
+            return lane.top - column.bottom;
+          });
+          assert.ok(gap > 0 && gap <= 12, `Workspace clears the column headers at ${width}px: ${gap}px`);
+        }
         if (cards[view]) {
           assert.equal(await page.locator(cards[view]).first().evaluate(image), facet, view + " card fill");
         }
