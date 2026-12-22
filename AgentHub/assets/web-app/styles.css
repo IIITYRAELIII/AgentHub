@@ -16729,6 +16729,7 @@ html[data-surface="mobile"][data-view="statistics"] .statistics-view {
 
 html[data-surface="mobile"] .statistics-content {
   gap: 0.8rem;
+  grid-template-columns: minmax(0, 1fr);
   padding: 0.75rem 0.65rem 1rem;
 }
 
@@ -16928,6 +16929,16 @@ html[data-surface="mobile"] .statistics-account-control {
 
 html[data-surface="mobile"] .statistics-account-control .themed-select {
   min-width: min(14rem, 68vw);
+}
+
+html[data-surface="mobile"] .statistics-account-control[data-usage-source-field] {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
+html[data-surface="mobile"] .statistics-account-control[data-usage-source-field] .themed-select {
+  flex: 1 1 12rem;
+  min-width: 0;
 }
 
 html[data-surface="mobile"] .statistics-total {
@@ -17210,6 +17221,18 @@ html[data-browser-auth] {
 .statistics-pager-tab:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+html[data-surface="mobile"] .statistics-pager {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+html[data-surface="mobile"] .statistics-pager-tab {
+  flex: 1 1 auto;
+  min-height: 44px;
+  padding-inline: 0.5rem;
+  white-space: normal;
 }
 
 .statistics-pages {
