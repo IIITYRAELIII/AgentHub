@@ -3,15 +3,15 @@ import { execFile } from "node:child_process";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
-import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { RuntimeReleaseRetention } from "../../../src/infrastructure/filesystem/runtime-release-retention.mjs";
 import { captureRuntimeReleaseBinding, readRuntimePointer, withRuntimeInstallationLease,
   writeRuntimePointer } from "../../../src/infrastructure/filesystem/runtime-installation-custody.mjs";
-import { runtimePointerTransition } from "../../../src/infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { MAX_RETIRED_RUNTIMES, runtimePointerTransition } from "../../../src/infrastructure/filesystem/runtime-release-retention-policy.mjs";
 import { retireSealedRuntimeRelease } from "../../../src/infrastructure/filesystem/sealed-runtime-release.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
@@ -54,8 +54,8 @@ async function fixture(t, count = 2) {
     }
     await rm(root, { recursive: true });
   });
-  const release = async (number, filesCount = 1) => {
-    const releaseId = `runtime-${number}`, body = path.join(runtimeRoot, "releases", releaseId);
+  const release = async (number, filesCount = 1, metadata = {}) => {
+    const releaseId = metadata.releaseId ?? `runtime-${number}`, body = path.join(runtimeRoot, "releases", releaseId);
     await mkdir(path.join(body, "assets"), { recursive: true });
     const files = [];
     for (let n = 0; n < filesCount; n++) {
@@ -63,7 +63,7 @@ async function fixture(t, count = 2) {
       await writeFile(path.join(body, relative), bytes);
       files.push({ path: relative, bytes: bytes.length, sha256: hash(bytes) });
     }
-    await writeFile(path.join(body, "runtime-manifest.json"), JSON.stringify({ releaseId, sourceRoot, directories: ["assets"], files }));
+    await writeFile(path.join(body, "runtime-manifest.json"), JSON.stringify({ releaseId, sourceRoot, directories: ["assets"], files, ...metadata }));
     return { body, binding: await captureRuntimeReleaseBinding(body, releaseId) };
   };
   let pointer = {};
@@ -73,17 +73,113 @@ async function fixture(t, count = 2) {
   }
   await writeRuntimePointer(runtimeRoot, pointer);
   const context = { ready: true, isolated: false, releaseId: "runtime-3" };
-  const owner = new RuntimeReleaseRetention({ runtimeRoot });
-  const candidate = (await owner.list({ limit: 3, context })).items[0];
-  assert.equal(candidate.releaseId, "runtime-1");
   await mkdir(path.join(root, "maintenance"));
   const store = new MaintenanceOperationStore({ dataDir: path.join(root, "maintenance") });
   t.after(() => store.close?.());
+  const owner = new RuntimeReleaseRetention({ runtimeRoot, readOperation: id => store.get(id) });
+  const candidate = (await owner.list({ limit: 3, context })).items[0];
+  assert.equal(candidate.releaseId, "runtime-1");
   const service = new StorageRetentionService({ store, owners: [owner], maxUnits: 1,
     readContext: () => context, withLease: fn => fn({ assertOwned: async () => {} }) });
   return { root, runtimeRoot, sourceRoot, release, owner, context, candidate, store, service,
     body: path.join(runtimeRoot, "releases/runtime-1") };
 }
+
+test("missing maintenance receipt resumes the exact partially pruned body under durable fresh admission", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows custody");
+  const f = await fixture(t, 66);
+  const pointer = await readRuntimePointer(f.runtimeRoot);
+  const orphanedOperationId = randomUUID();
+  const original = pointer.runtimeRetention.retired[0];
+  Object.assign(original, { phase: "pruning", operationId: orphanedOperationId });
+  await writeRuntimePointer(f.runtimeRoot, pointer);
+  await unlink(path.join(f.body, "assets/000.txt"));
+
+  assert.equal((await f.service.runOnce()).partialBatches, 1);
+  const resumed = (await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired[0];
+  assert.notEqual(resumed.operationId, orphanedOperationId);
+  assert.equal(f.store.get(orphanedOperationId), null);
+  assert.equal(f.store.get(resumed.operationId).metadata.binding.orphanedOperationId, orphanedOperationId);
+  assert.equal((await f.service.runOnce()).removed, 1);
+  assert.equal(f.store.get(resumed.operationId).status, "succeeded");
+  await assert.rejects(lstat(f.body), { code: "ENOENT" });
+});
+
+test("missing maintenance receipt preserves a replacement or in-use release and frees an absent slot", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows custody");
+  const f = await fixture(t);
+  const pointer = await readRuntimePointer(f.runtimeRoot);
+  const record = pointer.runtimeRetention.retired[0];
+  const operationId = randomUUID();
+  Object.assign(record, { phase: "pruning", operationId });
+  await writeRuntimePointer(f.runtimeRoot, pointer);
+  const inspect = context => f.owner.preview({ candidate: f.candidate, context });
+  assert.equal((await inspect({ ...f.context, releaseId: record.releaseId })).reason, "runtime-retirement-pinned-or-unproven");
+  const panel = path.join(f.runtimeRoot, "data", "local-window");
+  await mkdir(panel, { recursive: true });
+  const pending = path.join(panel, "current.json");
+  await writeFile(pending, JSON.stringify({ release: record.releaseId, phase: "prepared" }));
+  assert.equal((await inspect(f.context)).reason, "runtime-local-window-pinned");
+  await unlink(pending);
+  await rename(f.body, path.join(f.root, "original"));
+  const replacement = await f.release(1, 2);
+  assert.equal(replacement.binding.manifestSha256, record.manifestSha256);
+  assert.equal((await inspect(f.context)).reason, "runtime-original-root-changed");
+  assert.ok(await readFile(path.join(replacement.body, "assets/000.txt")));
+  await rename(replacement.body, path.join(f.root, "replacement"));
+  f.owner.retire = () => assert.fail("An absent directory needs no native effect");
+  assert.equal((await f.service.runOnce()).alreadyRemoved, 1);
+  assert.equal(f.store.get(operationId), null);
+  assert.deepEqual((await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired, []);
+});
+
+test("the normal discovery cycle refills a freed slot from a Local Window Ready receipt", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows custody");
+  const f = await fixture(t);
+  const pointer = await readRuntimePointer(f.runtimeRoot);
+  const commit = "a".repeat(40);
+  const release = await f.release(null, 1, { releaseId: `local-branch-${commit}-9c24f45a7ea9e466`, publicationRevision: commit });
+  const foreign = await f.release(null, 1, { releaseId: `local-branch-${"b".repeat(40)}-9c24f45a7ea9e466`, publicationRevision: "b".repeat(40) });
+  const replacement = await f.release(null, 1, { releaseId: `local-branch-${"c".repeat(40)}-9c24f45a7ea9e466`, publicationRevision: "c".repeat(40) });
+  const receipts = path.join(f.runtimeRoot, "data", "local-window");
+  await mkdir(receipts, { recursive: true });
+  const receipt = async (releaseId, revision, phase) => {
+    const id = randomUUID();
+    const file = path.join(receipts, id + ".json");
+    await writeFile(file, JSON.stringify({ id, action: "launch-branch-after-turns",
+      release: releaseId, commit: revision, phase, error: null }));
+    return { file, id };
+  };
+  const original = await receipt(release.binding.releaseId, commit, "ready");
+  await receipt(foreign.binding.releaseId, commit, "ready");
+  await receipt(foreign.binding.releaseId, "b".repeat(40), "failed");
+  const old = await receipt(replacement.binding.releaseId, "c".repeat(40), "ready");
+  const beforeReplacement = new Date("2026-01-01T00:00:00Z");
+  await utimes(old.file, beforeReplacement, beforeReplacement);
+  const retired = pointer.runtimeRetention.retired;
+  for (let i = 1; i < MAX_RETIRED_RUNTIMES; i++) retired.push({
+    ...retired[0], releaseId: `reserved-${i}`, retiredAt: pointer.updatedAt,
+  });
+  await writeRuntimePointer(f.runtimeRoot, pointer);
+  const list = () => f.owner.list({ context: f.context, limit: MAX_RETIRED_RUNTIMES });
+  assert.equal((await list()).items.some(item => item.releaseId === release.binding.releaseId), false);
+  const preview = await f.owner.preview({ candidate: f.candidate, context: f.context });
+  assert.equal((await f.service.runApproved([{ ownerId: f.owner.id, candidate: f.candidate, binding: preview.binding }])).removed, 1);
+  let observed;
+  f.owner.retire = async (...args) => {
+    const records = (await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired;
+    assert.equal(records.length, MAX_RETIRED_RUNTIMES);
+    observed = records.find(record => record.releaseId === release.binding.releaseId);
+    assert.equal(records.some(record => [foreign.binding.releaseId, replacement.binding.releaseId].includes(record.releaseId)), false);
+    return retireSealedRuntimeRelease(...args);
+  };
+  for (let pass = 0; pass < MAX_RETIRED_RUNTIMES && !observed; pass++) await f.service.runOnce();
+  assert.equal(observed?.localWindowOperationId, original.id);
+  assert.equal(f.store.get(observed.operationId).metadata.result.status, "removed");
+  await assert.rejects(lstat(release.body), { code: "ENOENT" });
+  assert.ok(await readFile(path.join(foreign.body, "assets/000.txt")));
+  assert.ok(await readFile(path.join(replacement.body, "assets/000.txt")));
+});
 
 test("actual bounded batches retain SAME original operation, manifest and current/rollback bodies", async t => {
   if (process.platform !== "win32") return t.skip("Native Windows custody");
@@ -98,6 +194,7 @@ test("actual bounded batches retain SAME original operation, manifest and curren
   assert.equal(record.phase, "pruning");
   const child = f.store.get(record.operationId);
   assert.equal(child.status, "reconciling");
+  assert.equal((await f.owner.preview({ candidate: f.candidate, context: f.context })).reason, "runtime-original-operation-required");
   assert.equal(child.metadata.lastObservation.status, "partial");
   const second = await f.service.runOnce();
   assert.equal(second.pending, 0);

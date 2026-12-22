@@ -1,6 +1,7 @@
 # Source-free installed runtime pins
 
-Status: accepted implementation pending independent review, 2026-10-27.
+Status: accepted 2026-10-27. The treatment of unbound manifests is superseded
+by [ADR-HUB-796](ADR-HUB-796-runtime-retirement-recovery.md).
 
 The public packager intentionally removes the author's private sourceRoot from
 its copied manifest. The recipient installer verifies that payload and records
@@ -8,12 +9,12 @@ its exact manifest SHA-256 and physical directory identity in existing
 current.json installation custody. Treating every missing sourceRoot as unknown
 prevented the existing after-ready owner from retiring any known old ZIP version.
 
-The retention owner accepts that omission only for current/rollback entries
+The original retention owner accepted that omission only for current/rollback entries
 whose raw manifest and physical root match the existing installation binding.
 It neither reconstructs a private source path nor treats a distribution marker,
 directory name, age or absence of sourceRoot as independent deletion authority.
 Explicit null/empty/relative sourceRoot values still refuse. Prepared, legacy,
-changed and otherwise unproven source-free entries still conservatively block.
+changed and otherwise unproven source-free entries originally blocked the pass.
 Existing absolute sourceRoot dependency checks remain unchanged.
 
 This is support for the normal shipped manifest format, not a legacy adoption

@@ -206,7 +206,7 @@ test("source-free classification refuses a manifest changed between classificati
   assert.ok(await readFile(path.join(f.runtimeRoot, "releases/zip-1/assets/000.txt")));
 });
 
-test("source-free pins reject changed custody, malformed manifests and unselected prepared bodies", async t => {
+test("unrelated source-free bodies do not block retirement, while wrong custody and actual dependencies do", async t => {
   if (process.platform !== "win32") return t.skip("Native Windows custody");
   const f = await recipient(t);
   for (let n = 1; n <= 3; n++) await f.install(n);
@@ -238,12 +238,13 @@ test("source-free pins reject changed custody, malformed manifests and unselecte
   await writeRuntimePointer(f.runtimeRoot, pointer);
   assert.deepEqual((await owner.list({ limit: 3, context: { ...f.context, releaseId: "zip-1" } })).items, []);
   const prepared = await f.prepare(4);
-  assert.deepEqual(await preview(), { status: "retained", reason: "runtime-pin-manifest-unknown" });
+  assert.equal((await preview()).status, "eligible");
   const manifest = JSON.parse(await readFile(path.join(prepared.releaseRoot, "runtime-manifest.json"), "utf8"));
   manifest.sourceRoot = path.join(f.runtimeRoot, "releases/zip-1");
   await writeFile(path.join(prepared.releaseRoot, "runtime-manifest.json"), JSON.stringify(manifest));
   assert.deepEqual(await preview(), { status: "retained", reason: "runtime-source-pinned" });
   assert.equal((await service.runOnce()).removed, 0);
+  assert.ok(await readFile(path.join(prepared.releaseRoot, "runtime-manifest.json")));
   assert.ok(await readFile(path.join(f.runtimeRoot, "releases/zip-1/assets/000.txt")));
   assert.ok(await readFile(file));
   await service.close();
