@@ -16,6 +16,11 @@ runs separately; a committed terminal does not appear again as live.
 `hub_stream_history_read` uses the exact Stream, provider, Thread, turn and
 optional item identity. Its `nextOffset` addresses additional messages or
 UTF-16 text in a long message, depending on the requested object.
+An unambiguous item address can read the original body from the existing
+search index after the retained timeline evicts the turn. While the turn is
+still retained, the index extends a capped body only when the full text
+matches its exact history projection. Ambiguous item addresses require the
+message key from the search result.
 
 `hub_messages_search` reuses the existing FTS5 index and its index scheduler.
 The default Workspace is the caller's; an explicit Stream can belong to a

@@ -237,4 +237,52 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   } finally {
     db.close();
   }
+
+  await t.test("direct message IDs preserve the saved tail and resolve beyond retained history", async () => {
+    const marker = "RetainedExactTailMarker";
+    const original = `${"x".repeat(40_010)}\n${marker}`;
+    const longTurn = { ...turns[3], id: "long-turn", startedAt: clock(201), completedAt: clock(202),
+      messages: [{ itemId: "long-item", role: "agent", text: original }] };
+    const ambiguous = { ...turns[4], id: "duplicate-item-turn", messages: [
+      { itemId: "reused-id", role: "user", text: "DuplicateUserMarker" },
+      { itemId: "reused-id", role: "agent", text: "DuplicateAgentMarker" },
+    ] };
+    await history.recordHistory(binding("old"), [...turns.slice(0, 60), longTurn, ambiguous]);
+    const address = { provider: "codex", thread_id: "old", turn_id: longTurn.id, item_id: "long-item" };
+    const readName = "hub_stream_history_read";
+    const originalTurn = await call(readName, { ...address, item_id: undefined });
+    assert.equal(originalTurn.turn.messages[0].textTruncated, true);
+    const { results: [hit] } = await call("hub_messages_search", { query: marker, stream_id: stream.id });
+    assert.equal(hit.address, originalTurn.turn.messages[0].address);
+    const readAll = async args => {
+      let offset = 0;
+      const blocks = [];
+      do {
+        const part = await call(readName, { ...address, ...args, offset });
+        assert.equal(part.address, hit.address);
+        blocks.push(part.text);
+        offset = part.nextOffset;
+      } while (offset != null);
+      return blocks.join("");
+    };
+    assert.equal(await readAll({}), original);
+    assert.equal(await readAll({ message_key: hit.messageKey }), original);
+    await call(readName, { ...address, stream_id: sibling.id }, /outside the selected Stream/u);
+    await call(readName, { ...address, workspace_id: secondary.id, stream_id: foreign.id }, /outside the selected Stream/u);
+    await call(readName, { ...address, item_id: "reused-id", message_key: hit.messageKey }, /Saved message not found/u);
+
+    const ambiguousAddress = { ...address, turn_id: ambiguous.id, item_id: "reused-id" };
+    await call(readName, ambiguousAddress, /not uniquely found/u);
+    const { results: [explicit] } = await call("hub_messages_search", { stream_id: stream.id, query: "DuplicateAgentMarker" });
+    assert.equal((await call(readName, { ...ambiguousAddress, message_key: explicit.messageKey })).text, "DuplicateAgentMarker");
+
+    const later = Array.from({ length: 161 }, (_, i) => ({
+      id: `replacement-${i}`, prompt: `Later request ${i}`, completed: true,
+      startedAt: clock(300 + i), completedAt: clock(301 + i),
+    }));
+    await history.recordHistory(binding("old"), [...turns.slice(0, 60), ...later]);
+    assert.equal(history.historyTurn({ provider: "codex", threadId: "old", turnId: longTurn.id }), null);
+    assert.equal(await readAll({}), original);
+    await call(readName, ambiguousAddress, /not uniquely found/u);
+  });
 });

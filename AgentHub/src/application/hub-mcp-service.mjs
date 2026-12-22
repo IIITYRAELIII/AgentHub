@@ -3331,17 +3331,16 @@ export class HubMcpService {
     if (documentKey && !itemId) throw new Error("item_id is required with message_key");
     const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
     const scope = { workspaceId: workspace.id, streamId: stream.id, ...identity };
-    if (documentKey) {
-      const message = store.searchMessage({ ...identity, itemId, documentKey });
+    if (itemId) {
+      const messageIdentity = { ...identity, itemId };
+      const message = documentKey
+        ? store.searchMessage({ ...messageIdentity, documentKey })
+        : store.exactHistoryMessage(messageIdentity);
+      if (message?.ambiguous) throw new Error("Saved message not uniquely found; use the search hit's message_key");
       if (!message) throw new Error("Saved message not found");
-      return messageRead(scope, { ...message, itemId }, offset);
+      return messageRead(scope, message, offset);
     }
     const turn = store.historyTurn({ ...identity, requireUnique: true });
-    if (itemId) {
-      const matches = (turn?.messages ?? []).filter(message => message.itemId === itemId);
-      if (matches.length !== 1) throw new Error("Saved message not uniquely found; use the search hit's message_key");
-      return messageRead(scope, matches[0], offset);
-    }
     const address = historyAddress(identity);
     if (!turn?.completed) {
       const run = this.#historyActiveRuns(stream.id).find(run => turnIdentityKey(run) === turnIdentityKey(identity));

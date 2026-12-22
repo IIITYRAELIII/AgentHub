@@ -49,6 +49,7 @@ const TERMINAL_HISTORY_BACKFILL_VERSION = "4";
 const TERMINAL_USER_RECOVERY_VERSION = 3;
 const DEFAULT_HISTORY_LIMIT = 50;
 const STORED_HISTORY_ANSWER_CHARS = 40_000;
+const STORED_HISTORY_USER_MESSAGE_CHARS = 12_000;
 const DEFAULT_RUNNING_FRESHNESS_MS = 10 * 60 * 1000;
 const DEFAULT_TASK_LIMIT = 1_000;
 const TERMINAL_IDENTITY_RECOVERY_LIMIT = 200;
@@ -281,7 +282,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         .slice(-100)
         .flatMap((message) => {
           const role = cleanText(message?.role, 20);
-          const text = cleanText(message?.text, role === "agent" ? STORED_HISTORY_ANSWER_CHARS : 12_000);
+          const text = cleanText(message?.text, role === "agent" ? STORED_HISTORY_ANSWER_CHARS : STORED_HISTORY_USER_MESSAGE_CHARS);
           if (!["user", "agent"].includes(role)) return [];
           const attachments = cleanAttachments(message?.attachments);
           if (!text && (role !== "user" || !attachments.length)) return [];
@@ -3295,20 +3296,25 @@ export class LocalTaskSyncStore {
     };
   }
 
-  searchMessage({ provider, threadId, turnId, itemId, documentKey = null, durableIdentity = null, historyOnly = false } = {}) {
-    const row = this.#database.prepare(`
+  #indexedMessageRows({ provider, threadId, turnId, itemId, documentKey = null, historyOnly = false }, limit) {
+    return this.#database.prepare(`
       SELECT * FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
       ${documentKey ? "AND document_key = ?" : ""}
       ${historyOnly ? "AND source = 'history'" : ""}
-      ORDER BY source = 'history' DESC LIMIT 1
-    `).get(
+      ORDER BY source = 'history' DESC LIMIT ?
+    `).all(
       cleanText(provider, 20).toLowerCase(),
       cleanText(threadId, 100),
-      cleanText(turnId, 100),
+      String(turnId ?? "").trim(),
       cleanText(itemId, 200),
       ...(documentKey ? [documentKey] : []),
+      limit,
     );
+  }
+
+  searchMessage(identity = {}) {
+    const [row] = this.#indexedMessageRows(identity, 1);
     if (!row) return null;
     const value = {
       provider: String(row.provider),
@@ -3330,7 +3336,7 @@ export class LocalTaskSyncStore {
     };
     return {
       ...value,
-      ...indexedDurableMessageMetadataWithEvidence(value, durableIdentity ?? {}),
+      ...indexedDurableMessageMetadataWithEvidence(value, identity.durableIdentity ?? {}),
     };
   }
 
@@ -3453,17 +3459,51 @@ export class LocalTaskSyncStore {
     return this.#readSnapshot(() => this.#historyTurn(identity));
   }
 
-  #historyTurn({ provider, threadId, turnId, requireUnique = false }) {
+  #historyTurnRows({ provider, threadId, turnId }, limit) {
     const exactProvider = cleanText(provider, 20).toLowerCase();
     const exactThreadId = cleanText(threadId, 100);
     const exactTurnId = cleanText(turnId, 200);
-    if (!exactProvider || !exactThreadId || !exactTurnId) return null;
-    const rows = this.#database.prepare(`
+    if (!exactProvider || !exactThreadId || !exactTurnId) return [];
+    return this.#database.prepare(`
       SELECT * FROM task_read_model_turns INDEXED BY task_read_model_turns_id
       WHERE provider = ? AND thread_id = ? AND id = ?
       ORDER BY position LIMIT ?
-    `).all(exactProvider, exactThreadId, exactTurnId, requireUnique ? 2 : 1);
+    `).all(exactProvider, exactThreadId, exactTurnId, limit);
+  }
+
+  #historyTurn(identity) {
+    const rows = this.#historyTurnRows(identity, identity.requireUnique ? 2 : 1);
     return rows.length === 1 ? this.#hydrateHistoryRows(rows)[0] ?? null : null;
+  }
+
+  exactHistoryMessage(identity) {
+    return this.#readSnapshot(() => {
+      const rows = this.#historyTurnRows(identity, 2);
+      if (rows.length > 1) return { ambiguous: true };
+      const retained = this.#hydrateHistoryRows(rows)[0]?.messages
+        .filter(message => message.itemId === identity.itemId) ?? [];
+      if (retained.length > 1) return { ambiguous: true };
+
+      const [indexed, second, third] = this.#indexedMessageRows(identity, 3);
+      // A journal copy can carry the same synthetic address as history. Only
+      // treat both rows as one occurrence when the address and body agree.
+      if (third || (second && !(indexed.source === "history" && second.source === "journal"
+        && indexed.turn_thread_id === second.turn_thread_id && indexed.role === second.role
+        && indexed.message_text === second.message_text))) return { ambiguous: true };
+      const [message] = retained;
+      if (!indexed) return message ?? null;
+      const original = {
+        itemId: indexed.item_id, role: indexed.role, text: indexed.message_text, turnThreadId: indexed.turn_thread_id,
+      };
+      if (!message) return original;
+      if (original.role !== message.role || original.turnThreadId !== identity.threadId) return { ambiguous: true };
+
+      // Only the history writer indexes the full text for its own capped projection.
+      const cap = message.role === "agent" ? STORED_HISTORY_ANSWER_CHARS : STORED_HISTORY_USER_MESSAGE_CHARS;
+      if (indexed.source === "history" && message.text.length === cap && original.text.length > cap
+        && cleanText(original.text, cap) === message.text) return original;
+      return message;
+    });
   }
 
   historyAnnotationBatch({ provider, threadId, turnId, clientUserMessageId }) {
