@@ -191,8 +191,7 @@ html:root[data-theme="nexus"][data-theme-variant] {
     .task-board-sidebar-head, .task-board-toolbar { background: var(--nx-head); }
     .task-board-toolbar { border-radius: 14px 14px 0 0; border-bottom: 0; }
     .task-board-column.is-backlog:not(.is-dragover) { background: transparent; }
-    .is-grouped-view:not(.has-status-filter) .task-board-columns { border-inline-start: 0; }
-    .is-grouped-view .task-board-status-columns > .is-backlog { border-top: 0; border-inline-start: 0; border-radius: 0; }
+    .is-grouped-view .task-board-status-columns > .is-backlog { border-radius: 0; }
     .task-board-matrix-head { padding-bottom: 8px; background: var(--shell-header-background); }
     .task-board-lane-heading { border-radius: 7px; background: var(--nx-strip); }
     .task-board-columns .board-task-card { border-radius: 10px; }
