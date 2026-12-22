@@ -252,7 +252,7 @@ test("adjacent Codex steer records keep one bubble at the partial rollout snapsh
   }
 });
 
-test("Codex keeps an async reply before a later steer in live history and reload", { timeout: 30_000 }, async () => {
+async function checkCodexReplyBeforeSteer(delivery) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-interleaved-steer-"));
   const rollout = path.join(directory, "rollout.jsonl");
   const filePath = path.join(directory, "tasks.json");
@@ -263,8 +263,8 @@ test("Codex keeps an async reply before a later steer in live history and reload
   const nativeSteerId = "native-steer-echo";
   const commentaryId = "ordinary-commentary";
   const commentaryText = "I'm checking the setting.";
-  const asyncReplyId = "call_async_reply";
-  const asyncReplyText = "I checked the setting and will continue.";
+  const replyId = delivery === "async" ? "call_async_reply" : "native_partial_reply";
+  const replyText = "I checked the setting and will continue.";
   const annotation = { text: "Selected source", annotation: "Correct this setting." };
   const steer = `# Response annotations:\n<response-annotations>\n${JSON.stringify([annotation])}\n</response-annotations>`;
   const png = { id: "00000000-0000-4000-8000-000000000044.png", name: "check.png", type: "image/png" };
@@ -286,7 +286,7 @@ test("Codex keeps an async reply before a later steer in live history and reload
   });
   const historyDTO = (items, version) => ({ ...binding, items, start: 0, end: 1, total: 1, version });
   const htmlUser = (page, id) => page.locator(`[data-item-id="${id}"] .msg-user-bubble`).filter({ visible: true });
-  const replyBody = (card) => card.locator(`[data-turn-history-item="${asyncReplyId}"] .turn-trace-reasoning`);
+  const replyBody = (card) => card.locator(`[data-turn-history-item="${replyId}"] .turn-trace-reasoning`);
   async function answerStyle(card) {
     return card.evaluate(node => {
       const styles = (element, properties) => {
@@ -297,27 +297,27 @@ test("Codex keeps an async reply before a later steer in live history and reload
         card: styles(node, ["backgroundColor", "backgroundImage", "borderColor", "borderRadius",
           "borderTopWidth", "paddingBlockStart", "paddingInlineStart", "boxShadow"]),
         body: styles(node.querySelector(":scope > .msg-body"), ["color", "fontSize", "lineHeight", "paddingInlineStart"]),
-        header: styles(node.querySelector(":scope > .msg-head .msg-author"), ["fontSize", "fontWeight"]),
       };
     });
   }
-  async function checkAsyncReply(card) {
+  async function checkReply(card) {
     const reply = replyBody(card);
-    await reply.filter({ hasText: asyncReplyText }).waitFor();
+    await reply.filter({ hasText: replyText }).waitFor();
     assert.equal(await reply.count(), 1);
     const commentary = card.locator(`[data-turn-history-item="${commentaryId}"] .turn-trace-reasoning`);
     await commentary.filter({ hasText: commentaryText }).waitFor();
     assert.equal(await commentary.evaluate(node => !!node.closest("[data-turn-history-item]").querySelector(".msg")), false);
-    const answer = card.locator(`[data-turn-history-item="${asyncReplyId}"] .msg-agent`);
-    assert.equal(await answer.count(), 1, "the native async reply uses the answer card inside the timeline");
-    assert.equal(await answer.getByText("Промежуточный ответ", { exact: true }).count(), 1);
+    const answer = card.locator(`[data-turn-history-item="${replyId}"] .msg-agent`);
+    assert.equal(await answer.count(), 1, "the intermediate reply uses the answer card inside the timeline");
+    assert.equal(await answer.getByText("Промежуточный ответ", { exact: true }).count(), 0);
+    assert.equal(await answer.locator(":scope > .msg-head").count(), 0, "there is no empty header above the reply");
     assert.equal(await answer.locator("[data-answer-end]").count(), 0);
     const style = await answerStyle(answer);
     assert.notEqual(style.body.fontSize, await commentary.evaluate(node => getComputedStyle(node).fontSize),
       "ordinary commentary keeps trace typography");
     return style;
   }
-  const assertAsyncBeforeSteer = async (card) => {
+  const assertReplyBeforeSteer = async (card) => {
     const reply = replyBody(card);
     assert.equal(await reply.evaluate((node, id) => {
       const steer = node.closest("[data-turn-history]")?.querySelector(`[data-item-id="${id}"]`);
@@ -333,8 +333,12 @@ test("Codex keeps an async reply before a later steer in live history and reload
       + record("response_item", { type: "message", role: "assistant", id: commentaryId, phase: "commentary",
         internal_chat_message_metadata_passthrough: { turn_id: turnId },
         content: [{ type: "output_text", text: commentaryText }] })
-      + completed({ type: "AgentMessage", id: asyncReplyId, phase: "final_answer", delivery: "async",
-        content: [{ type: "Text", text: asyncReplyText }] })
+      + (delivery === "async"
+        ? completed({ type: "AgentMessage", id: replyId, phase: "final_answer", delivery: "async",
+          content: [{ type: "Text", text: replyText }] })
+        : record("response_item", { type: "message", role: "assistant", id: replyId, phase: "partial_answer",
+          internal_chat_message_metadata_passthrough: { turn_id: turnId },
+          content: [{ type: "output_text", text: replyText }] }))
       + completed({ type: "CommandExecution", id: "exec-in-flight", status: "completed" }));
     const first = await service.read(binding);
     const run = createObservedTaskRun(binding, first);
@@ -367,9 +371,9 @@ test("Codex keeps an async reply before a later steer in live history and reload
     await htmlUser(page, rootId).waitFor();
     assert.equal(await htmlUser(page, nativeSteerId).count(), 0);
     const liveCard = page.locator("[data-chat-live]");
-    const liveStyle = await checkAsyncReply(liveCard);
+    const liveStyle = await checkReply(liveCard);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
-      await liveCard.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "async-reply-live.png") });
+      await liveCard.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `${delivery}-reply-live.png`) });
     }
 
     await appendFile(rollout, user(nativeSteerId, steer) + userCompleted(steerId, steer));
@@ -382,8 +386,8 @@ test("Codex keeps an async reply before a later steer in live history and reload
     await page.evaluate((value) => { window.__agentHubFixture.history = value; }, active);
     await applyFixtureSnapshot(page, liveAfter);
     await htmlUser(page, steerId).waitFor();
-    await assertAsyncBeforeSteer(liveCard);
-    assert.deepEqual(await checkAsyncReply(liveCard), liveStyle);
+    await assertReplyBeforeSteer(liveCard);
+    assert.deepEqual(await checkReply(liveCard), liveStyle);
     assert.equal(await htmlUser(page, steerId).count(), 1);
     assert.equal(await htmlUser(page, nativeSteerId).count(), 0);
     assert.deepEqual(run.userMessages.map((user) => user.clientUserMessageId), [rootId, steerId]);
@@ -419,6 +423,7 @@ test("Codex keeps an async reply before a later steer in live history and reload
         .filter({ hasText: "Result." });
       const finalBody = answer.locator(":scope > .msg-body").filter({ hasText: "Result." });
       await finalBody.locator("[data-response-citation-index='1']").waitFor();
+      assert.equal(await answer.locator(":scope > .msg-head .msg-author").count(), 1);
       assert.equal(await answer.locator(":scope > [data-answer-end]").count(), 1);
       const history = answer.locator("details[data-turn-history]");
       const open = await history.evaluate(node => node.open);
@@ -428,8 +433,8 @@ test("Codex keeps an async reply before a later steer in live history and reload
       }
       if (!open) await history.locator("summary").click();
       await htmlUser(view, steerId).waitFor();
-      await assertAsyncBeforeSteer(answer);
-      const retainedStyle = await checkAsyncReply(answer);
+      await assertReplyBeforeSteer(answer);
+      const retainedStyle = await checkReply(answer);
       const finalStyle = await answerStyle(answer);
       assert.deepEqual(retainedStyle, finalStyle);
       assert.deepEqual(liveStyle, finalStyle);
@@ -456,7 +461,7 @@ test("Codex keeps an async reply before a later steer in live history and reload
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
       await reloaded.locator("[data-chat-log] article[data-role='agent']")
         .filter({ hasText: "Result." }).screenshot({
-          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "async-reply-after-reload.png"),
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `${delivery}-reply-after-reload.png`),
         });
     }
     assert.deepEqual(errors, []);
@@ -466,7 +471,12 @@ test("Codex keeps an async reply before a later steer in live history and reload
     store?.close();
     await rm(directory, { recursive: true, force: true });
   }
-});
+}
+
+for (const delivery of ["async", "partial_answer"]) {
+  test(`Codex preserves ${delivery} reply order through a later steer and reload`, { timeout: 30_000 },
+    () => checkCodexReplyBeforeSteer(delivery));
+}
 
 test("commentary citation reaches the quoted user through live and streaming final", { timeout: 30_000 }, async () => {
   const raw = 'The correction is ready. :agent-annotation{index="1"}';
@@ -1018,7 +1028,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     assert.equal(await exchange.getByText("Second follow-up.", { exact: true }).count(), 0);
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     await exchange.locator('[data-turn-history-item="steer-two"]').waitFor();
-    await exchange.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
+    await exchange.locator('[data-turn-history-item="phase-part-two"] .msg-agent').waitFor();
     assert.deepEqual(await exchangeIds(exchange), exchangeOrder);
     assert.equal(await page.getByText("Show your progress.", { exact: true }).count(), 1);
     assert.equal(await page.getByText("First follow-up.", { exact: true }).count(), 1);
@@ -1135,7 +1145,8 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         assert.equal(await panel.getByText("По ходу работы", { exact: true }).count(), 0);
         assert.equal(await panel.getByText(browserControl, { exact: true }).count(), 1);
         assert.equal(await saved.getByText(browserControl, { exact: true }).count(), 1);
-        assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
+        assert.equal(await panel.locator('.msg-agent[data-phase="partial_answer"]').count(), partialCount);
+        assert.equal(await panel.getByText("Промежуточный ответ", { exact: true }).count(), 0);
         assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
         assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);
         assert.equal(await saved.title(), "Agent Hub");
