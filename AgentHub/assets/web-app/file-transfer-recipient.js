@@ -76,8 +76,18 @@
     return response;
   }
   function parseCapability() {
-    const match = /^#v1\.([A-Za-z0-9_-]{1,32})\.([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/u.exec(location.hash);
-    return match ? { kid: match[1], shareId: match[2], secret: match[3] } : null;
+    const legacy = /^#v1\.([A-Za-z0-9_-]{1,32})\.([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/u.exec(location.hash);
+    if (legacy) return { kid: legacy[1], shareId: legacy[2], secret: legacy[3] };
+
+    const compact = /^#v2\.(?:([A-Za-z0-9_-]{1,32})\.)?([A-Za-z0-9_-]{22})([A-Za-z0-9_-]{43})$/u.exec(location.hash);
+    if (!compact) return null;
+    const [, kid = "transfer-v1", encodedId, secret] = compact;
+    const binary = atob(encodedId.replaceAll("-", "+").replaceAll("_", "/") + "==");
+    const bytes = Uint8Array.from(binary, (byte) => byte.charCodeAt(0));
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const id = /^([0-9a-f]{8})([0-9a-f]{4})(4[0-9a-f]{3})([89ab][0-9a-f]{3})([0-9a-f]{12})$/u.exec(hex);
+    if (!id || base64url(bytes) !== encodedId) return null;
+    return { kid, shareId: id.slice(1).join("-"), secret };
   }
   function isWebView() {
     return /(?:; wv\)|Telegram|FBAN|FBAV|Instagram|Electron|VSCode)/iu.test(navigator.userAgent)

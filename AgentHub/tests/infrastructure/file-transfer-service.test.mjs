@@ -13,15 +13,16 @@ import { calculateJwkThumbprint, CompactSign, exportJWK, generateKeyPair } from 
 import { fileTransferPolicy, transferFilename, transferRange, TRANSFER_BLOCK_BYTES } from "../../src/domain/file-transfer.mjs";
 import { FileTransferService } from "../../src/infrastructure/filesystem/file-transfer-service.mjs";
 import { FileTransferStore } from "../../src/infrastructure/persistence/file-transfer-store.mjs";
+import { compactTransferCapability } from "../fixtures/file-transfer-link.mjs";
 
-async function fixture({ now = Date.now, instanceId, policyOverrides = {} } = {}) {
+async function fixture({ now = Date.now, instanceId, policyOverrides = {}, kid = "test-v1" } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-transfer-"));
   const workspace = path.join(root, "workspace");
   const dataDir = path.join(root, "data");
   await mkdir(workspace, { recursive: true });
   const policy = fileTransferPolicy({ enabled: true, publicBaseUrl: "https://files.example.test", ...policyOverrides });
   const key = randomBytes(32);
-  const keyring = { currentKid: "test-v1", keys: { "test-v1": key } };
+  const keyring = { currentKid: kid, keys: { [kid]: key } };
   const store = new FileTransferStore({ dataDir, policy, now, instanceId });
   const service = new FileTransferService({ dataDir, roots: [workspace], store, policy, keyring });
   return { dataDir, key, policy, root, service, store, workspace };
@@ -90,7 +91,7 @@ async function createClaimedTransfer(value, { owner, name, bytes }) {
   await value.service.waitForPreparation(artifact.id);
   const share = await value.service.createShare({ owner, artifactId: artifact.id,
     requestId: `${owner}:share`, ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
   const publicJwk = await exportJWK(publicKey);
   const jkt = await calculateJwkThumbprint(publicJwk, "sha256");
@@ -107,7 +108,7 @@ async function createClaimedTransfer(value, { owner, name, bytes }) {
 }
 
 async function downloadIssuedShare(service, share) {
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
   const publicJwk = await exportJWK(publicKey);
   const jkt = await calculateJwkThumbprint(publicJwk, "sha256");
@@ -131,7 +132,7 @@ async function downloadIssuedShare(service, share) {
 }
 
 test("file transfer preparation creates an immutable managed snapshot and explicit share", async (t) => {
-  const value = await fixture();
+  const value = await fixture({ kid: "transfer-v1" });
   t.after(async () => { await value.service.close(); await rm(value.root, { recursive: true, force: true }); });
   const source = path.join(value.workspace, "пример.bin");
   const bytes = Buffer.concat([Buffer.alloc(64 * 1024, 0x61), Buffer.from("tail")]);
@@ -156,7 +157,7 @@ test("file transfer preparation creates an immutable managed snapshot and explic
   assert.equal(share.sha256, ready.sha256);
   assert.equal(share.bytesServed, 0);
   assert.equal(share.claimedAt, null);
-  assert.match(share.url, /^https:\/\/files\.example\.test\/transfer\/#v1\.test-v1\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}$/u);
+  assert.match(share.url, /^https:\/\/files\.example\.test\/transfer\/#v2\.[A-Za-z0-9_-]{65}$/u);
   const ownerStatus = await value.service.ownerStatus("device:one", source);
   assert.deepEqual(ownerStatus.share, share,
     "create must return the same complete persisted view and capability as owner status");
@@ -166,7 +167,9 @@ test("file transfer preparation creates an immutable managed snapshot and explic
   const staleStatus = await value.service.ownerStatus("device:one", source);
   assert.equal(staleStatus.artifact, null, "changed source identity must not project an old ready snapshot");
   assert.deepEqual(staleStatus.share, share, "source replacement leaves the original share manageable");
-  const [, , kid, shareId, secret] = /^https:\/\/[^/]+\/transfer\/#(v1)\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
+  assert.equal(shareId, share.id);
+  assert.equal(`${new URL(share.url).origin}/transfer/#v1.${kid}.${shareId}.${secret}`.length - share.url.length, 27);
   const inspected = await value.service.inspect({ kid, shareId, secret });
   assert.equal(inspected.name, "пример.bin");
   assert.equal(inspected.size, bytes.length);
@@ -206,12 +209,12 @@ test("one early capability waits without claim and becomes ready after immutable
   const share = await value.service.createShare({ owner, sourcePath: source, artifactId: artifact.id,
     requestId: "early:share", ttlMs: 3_600_000 });
   assert.equal(share.state, "preparing");
-  assert.match(share.url, /#v1\.test-v1\./u);
+  assert.match(share.url, /#v2\.test-v1\./u);
   const lostResponseReplay = await value.service.createShare({ owner, sourcePath: source, artifactId: artifact.id,
     requestId: "early:share", ttlMs: 3_600_000 });
   assert.equal(lostResponseReplay.url, share.url);
   assert.equal(lostResponseReplay.state, "preparing");
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   const waiting = await Promise.all(Array.from({ length: 32 }, () => value.service.inspect({ kid, shareId, secret })));
   assert.equal(waiting.every((item) => item.state === "preparing" && item.sha256 === null), true,
     "concurrent early opens must observe waiting without partial publication");
@@ -260,7 +263,7 @@ test("early capability expiry and revoke remain terminal after publication", asy
   await reached;
   const share = await value.service.createShare({ owner, sourcePath: source, artifactId: artifact.id,
     requestId: "terminal:share", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   assert.equal((await value.service.inspect({ kid, shareId, secret })).state, "preparing");
   assert.equal((await value.service.revoke(owner, shareId)).state, "revoked");
   assert.equal((await value.service.inspect({ kid, shareId, secret })).state, "revoked");
@@ -273,7 +276,7 @@ test("early capability expiry and revoke remain terminal after publication", asy
   const second = await value.service.prepare({ owner, sourcePath: secondSource, requestId: "expiry:prepare" });
   const expiring = await value.service.createShare({ owner, sourcePath: secondSource, artifactId: second.id,
     requestId: "expiry:share", ttlMs: 3_600_000 });
-  const [, expiryKid, expiryShareId, expirySecret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(expiring.url);
+  const { kid: expiryKid, shareId: expiryShareId, secret: expirySecret } = compactTransferCapability(expiring.url);
   now += 3_600_001;
   assert.equal((await value.service.inspect({ kid: expiryKid, shareId: expiryShareId, secret: expirySecret })).state,
     "expired");
@@ -298,7 +301,7 @@ test("explicit preparation cancellation keeps the early link terminal and publis
   await reached;
   const share = await value.service.createShare({ owner, sourcePath: source, artifactId: artifact.id,
     requestId: "cancel:share", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   assert.equal((await value.service.cancelPreparation(owner, artifact.id)).state, "failed");
   assert.equal((await value.service.inspect({ kid, shareId, secret })).state, "cancelled");
   releaseResolve();
@@ -328,7 +331,7 @@ test("stale preparation recovery after restart keeps the early capability termin
   await reached;
   const share = await value.service.createShare({ owner, sourcePath: source, artifactId: artifact.id,
     requestId: "recovery:share", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   now += 31_000;
   const recoveredStore = new FileTransferStore({ dataDir: value.dataDir, policy: value.policy,
     now: () => now, instanceId: "early-recovered", isAlive: () => false });
@@ -519,7 +522,7 @@ test("same-size replacement during preparation fails closed without publishing m
   await reached;
   const early = await value.service.createShare({ owner, sourcePath: source, artifactId: artifact.id,
     requestId: "prepare-race-share", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(early.url);
+  const { kid, shareId, secret } = compactTransferCapability(early.url);
   assert.equal((await value.service.inspect({ kid, shareId, secret })).state, "preparing");
   releaseResolve();
   await assert.rejects(value.service.waitForPreparation(artifact.id), /transfer-source-changed/u);
@@ -584,7 +587,7 @@ test("atomic PoP claim has exactly one winner across independent store connectio
   await value.service.waitForPreparation(artifact.id);
   const issued = await value.service.createShare({ owner: "device:race", artifactId: artifact.id,
     requestId: "share-race", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(issued.url);
+  const { kid, shareId, secret } = compactTransferCapability(issued.url);
   const second = new FileTransferStore({ dataDir: value.dataDir, policy: value.policy });
   await second.initialize();
   const secondService = new FileTransferService({ dataDir: value.dataDir, roots: [value.workspace],
@@ -629,7 +632,7 @@ test("lost create and claim responses replay byte-identically across key rotatio
   await value.service.waitForPreparation(artifact.id);
   const firstShare = await value.service.createShare({ owner: "device:rotation", artifactId: artifact.id,
     requestId: "rotation:share", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(firstShare.url);
+  const { kid, shareId, secret } = compactTransferCapability(firstShare.url);
   const key2 = randomBytes(32);
   const rotatedStore = new FileTransferStore({ dataDir: value.dataDir, policy: value.policy });
   const rotated = new FileTransferService({ dataDir: value.dataDir, roots: [value.workspace],
@@ -774,7 +777,7 @@ test("atomic PoP claim has exactly one winner across child processes", async (t)
   await value.service.waitForPreparation(artifact.id);
   const share = await value.service.createShare({ owner: "device:process", artifactId: artifact.id,
     requestId: "process:share", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
   const publicJwk = await exportJWK(publicKey);
   const jkt = await calculateJwkThumbprint(publicJwk, "sha256");
@@ -1452,7 +1455,7 @@ test("700 MiB sparse source prepares and streams with bounded process memory", {
     artifactId: artifact.id, requestId: "large:share", ttlMs: 3_600_000 });
   assert.equal(share.state, "ready");
   assert.equal(share.url, earlyUrl);
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
   const publicJwk = await exportJWK(publicKey);
   const jkt = await calculateJwkThumbprint(publicJwk, "sha256");
