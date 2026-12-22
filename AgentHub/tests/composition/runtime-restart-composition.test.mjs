@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -16,6 +17,53 @@ import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/co
 import { ProviderLoginService } from "../../src/application/provider-login-service.mjs";
 import { EventEmitter } from "node:events";
 import { packageBindingDigest, packageDigest, packageDirectory, packageFile } from "../../src/infrastructure/filesystem/runtime-package-target.mjs";
+import { appendRotatingLog } from "../../src/infrastructure/persistence/rotating-log.mjs";
+
+test("held log append cannot delay or defer the instance release callback", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-restart-log-release-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "agent-hub.log");
+  const realAppend = fs.appendFile;
+  let entered, resume;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { resume = resolve; });
+  const append = t.mock.method(fs, "appendFile", async (file, ...args) => {
+    if (file === logFile) {
+      entered();
+      await gate;
+    }
+    return realAppend(file, ...args);
+  });
+  syncBuiltinESMExports();
+  let releases = 0;
+  const noop = () => {};
+  const { runtimeResources } = createRuntimeRestartComposition({
+    getRestartRequest: noop,
+    updateOffset: noop,
+    hasBlockingWork: noop,
+    setWaiting: noop,
+    updateRestartMessage: noop,
+    saveState: noop,
+    beginStopping: noop,
+    stopRuntimeTimers: noop,
+    instanceGuard: { release: () => { releases++; } },
+  });
+  const write = appendRotatingLog(logFile, "retiring Hub\n");
+  try {
+    await started;
+    const result = await runtimeResources.releaseLock({ timeoutMs: 1_000 });
+    assert.equal(result.ok, true);
+    assert.equal(releases, 1);
+    await assert.rejects(readFile(logFile, "utf8"), { code: "ENOENT" });
+  } finally {
+    resume();
+    await write;
+    append.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(logFile, "utf8"), "retiring Hub\n");
+  assert.equal(releases, 1);
+});
 
 test("restart composition records the original through its trace service and closes the composition worker", async t => {
   const area = await realpath(await mkdtemp(path.join(os.tmpdir(), "hub398-restart-trace-")));

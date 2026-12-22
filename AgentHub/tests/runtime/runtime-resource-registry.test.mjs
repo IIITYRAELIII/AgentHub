@@ -74,8 +74,8 @@ test("ordinary shutdown can split finalizers without changing managed restart or
   const events = [];
   const resources = new RuntimeResourceRegistry({
     finalize: [
-      { name: "data owner", requiresInstanceLock: true, run: () => events.push("data") },
-      { name: "diagnostics", run: () => events.push("logs") },
+      { name: "data owner", run: () => events.push("data") },
+      { name: "diagnostics", afterInstanceRelease: true, run: () => events.push("logs") },
     ],
   });
   await resources.finalize({ beforeRelease: true });

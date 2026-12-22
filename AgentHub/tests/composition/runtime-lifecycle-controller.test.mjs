@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { createAgentHubBootstrapComposition } from "../../src/composition/agent-hub-bootstrap-composition.mjs";
 import { createRuntimeLifecycleComposition } from "../../src/composition/runtime-lifecycle-composition.mjs";
 import { RuntimeResourceRegistry } from "../../src/runtime/runtime-resource-registry.mjs";
 import { RuntimeLifecycleController } from "../../src/runtime/runtime-lifecycle-controller.mjs";
+import { installRotatingConsole } from "../../src/infrastructure/persistence/rotating-log.mjs";
+import { createTaskOperationTimingLogRecorder } from "../../src/infrastructure/persistence/task-operation-timing-log.mjs";
 
 test("runtime composition marks readiness before starting background timers", async () => {
   const events = [];
@@ -40,6 +45,30 @@ test("runtime composition marks readiness before starting background timers", as
   assert.equal(await lifecycle.startAgentHub(), "polling");
   await setImmediate();
   assert.deepEqual(events, ["ready", "timers"]);
+});
+
+test("ordinary shutdown joins buffered timing and console lines emitted by resource finalizers", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-shutdown-log-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "hub.log");
+  const restore = installRotatingConsole({ stdoutFile: logFile, stderrFile: path.join(root, "error.log"), mirror: false });
+  const record = createTaskOperationTimingLogRecorder({ logFile, maxDelayMs: 30_000 });
+  const resources = new RuntimeResourceRegistry({ finalize: [{ name: "fixture", run: () => {
+    record({ operationId: "shutdown-original", stage: "diagnostic", phase: "checkpoint", at: new Date().toISOString() });
+    console.log("last lifecycle console line");
+  } }] });
+  const lifecycle = createRuntimeLifecycleComposition({
+    beginStopping: () => true, stopRuntimeTimers() {}, runtimeResources: resources,
+  });
+  try {
+    assert.equal(await lifecycle.shutdownAgentHub("test"), true);
+    const lines = (await readFile(logFile, "utf8")).trim().split("\n");
+    assert.match(lines[0], /Stopping on test/u);
+    assert.match(lines[1], /last lifecycle console line/u);
+    assert.match(lines[2], /"operationId":"shutdown-original"/u);
+  } finally {
+    restore();
+  }
 });
 
 test("Agent Hub bootstrap starts and stops every boundary without a real process", async () => {
@@ -349,7 +378,7 @@ test("shutdown joins concurrent requests and retries a settled drain failure und
       }
     } }],
     close: [{ name: "listener", run: () => events.push("close") }],
-    finalize: [{ name: "store", requiresInstanceLock: true, run: () => events.push("finalize") }],
+    finalize: [{ name: "store", run: () => events.push("finalize") }],
     releaseLock: [{ name: "lock", run: () => events.push("release") }],
   });
   const controller = new RuntimeLifecycleController({
@@ -404,7 +433,7 @@ test("ordinary shutdown retains the lock if final writer closure fails", async (
   const logger = { log() {}, error() {} };
   const resources = new RuntimeResourceRegistry({
     logger,
-    finalize: [{ name: "writer", requiresInstanceLock: true, run: () => { throw new Error("close failed"); } }],
+    finalize: [{ name: "writer", run: () => { throw new Error("close failed"); } }],
     releaseLock: [{ name: "lock", run: () => { releases++; } }],
   });
   const controller = new RuntimeLifecycleController({
@@ -422,8 +451,8 @@ test("ordinary shutdown releases after closing writers and while diagnostics are
   const resources = new RuntimeResourceRegistry({
     logger,
     finalize: [
-      { name: "logs", run: async () => { diagnosticEntered.resolve(); await diagnostic.promise; } },
-      { name: "writer", requiresInstanceLock: true, run: async () => {
+      { name: "logs", afterInstanceRelease: true, run: async () => { diagnosticEntered.resolve(); await diagnostic.promise; } },
+      { name: "writer", run: async () => {
         writerEntered.resolve();
         await writer.promise;
         events.push("closed");

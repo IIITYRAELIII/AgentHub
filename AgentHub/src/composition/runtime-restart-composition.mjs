@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
 import { armPackageRestart, packageCheckpoint, preflightPackageRestart } from "../runtime/runtime-package-handoff.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
+import { flushRuntimeLogs } from "../infrastructure/persistence/task-operation-timing-log.mjs";
 
 const unmeasured = (_stage, action) => action();
 
@@ -142,19 +143,20 @@ export function createRuntimeRestartComposition({
       { name: "file transfer", run: () => fileTransferService?.resume() },
     ],
     finalize: [
-      { name: "GitHub account", requiresInstanceLock: true, run: () => githubAccount?.dispose?.() },
-      { name: "provider sign-in", requiresInstanceLock: true, run: () => providerLogin?.dispose?.() },
-      { name: "work log usage", requiresInstanceLock: true, run: () => workLogUsageStore.close() },
-      { name: "rate limit history", requiresInstanceLock: true, run: () => rateLimitHistoryStore.close() },
-      { name: "provider turn telemetry", requiresInstanceLock: true, run: () => providerTurnTelemetryStore?.close?.() },
-      { name: "file transfer", requiresInstanceLock: true, run: () => fileTransferService?.close?.() },
-      { name: "task sync store", requiresInstanceLock: true, run: () => taskSyncStore.close() },
-      { name: "message pin store", requiresInstanceLock: true, run: () => messagePins?.close?.() },
-      { name: "workspace catalog store", requiresInstanceLock: true, run: () => workspaceCatalogStore.close() },
-      { name: "task read-state store", requiresInstanceLock: true, run: () => taskReadStateStore.close() },
-      { name: "Desktop Task Board reader", requiresInstanceLock: true, run: () => closeDesktopBoardReader?.() },
-      { name: "command trace", requiresInstanceLock: true, run: () => commandTrace?.close?.() },
-      { name: "runtime state store", requiresInstanceLock: true, run: () => runtimeStateStore.close() },
+      { name: "GitHub account", run: () => githubAccount?.dispose?.() },
+      { name: "provider sign-in", run: () => providerLogin?.dispose?.() },
+      { name: "work log usage", run: () => workLogUsageStore.close() },
+      { name: "rate limit history", run: () => rateLimitHistoryStore.close() },
+      { name: "provider turn telemetry", run: () => providerTurnTelemetryStore?.close?.() },
+      { name: "file transfer", run: () => fileTransferService?.close?.() },
+      { name: "task sync store", run: () => taskSyncStore.close() },
+      { name: "message pin store", run: () => messagePins?.close?.() },
+      { name: "workspace catalog store", run: () => workspaceCatalogStore.close() },
+      { name: "task read-state store", run: () => taskReadStateStore.close() },
+      { name: "Desktop Task Board reader", run: () => closeDesktopBoardReader?.() },
+      { name: "command trace", run: () => commandTrace?.close?.() },
+      { name: "runtime state store", run: () => runtimeStateStore.close() },
+      { name: "runtime logs", afterInstanceRelease: true, run: () => flushRuntimeLogs() },
     ],
   });
 
@@ -262,6 +264,7 @@ export function createRuntimeRestartComposition({
     },
     finishSuccessfulReplacement: async () => {
       await delay(500);
+      await flushRuntimeLogs();
       process.exit(0);
     },
   });

@@ -10,7 +10,7 @@ function normalizedEntries(entries) {
       name: String(entry.name ?? "resource"),
       run: entry.run,
       preserveOnRestart: entry.preserveOnRestart === true,
-      requiresInstanceLock: entry.requiresInstanceLock === true,
+      afterInstanceRelease: entry.afterInstanceRelease === true,
       ...(entry.timeoutMs === undefined ? {} : { timeoutMs: Number(entry.timeoutMs) }),
     };
   });
@@ -63,7 +63,7 @@ export class RuntimeResourceRegistry {
       entries = entries.filter(entry => !entry.preserveOnRestart);
     }
     if (phase === "finalize" && beforeRelease !== undefined) {
-      entries = entries.filter(entry => entry.requiresInstanceLock === beforeRelease);
+      entries = entries.filter(entry => entry.afterInstanceRelease === !beforeRelease);
     }
     const operations = measure || retry
       ? entries.map(entry => ({ ...entry, run: () => entry.run(measure, { retry }) }))
