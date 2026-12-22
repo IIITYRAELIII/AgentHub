@@ -20,15 +20,24 @@ try {
     if ([IO.Path]::GetFullPath($registered) -ine (Join-Path $b.path '.git')) {
       throw 'Build worktree no longer matches its Git registration'
     }
+    try {
+      $guard.StageForGit()
+      $gitPath = $b.path.Replace('\\', '/')
+      & git -C $b.repository --no-replace-objects worktree remove --force -- $gitPath
+      if ($LASTEXITCODE -ne 0) { throw 'Could not remove Local Window worktree registration' }
+    } catch {
+      $refusal = $_
+      try { $guard.RestoreAfterGitRefusal() }
+      catch { throw "$($refusal.Exception.Message). Checkout restore failed: $($_.Exception.GetBaseException().Message)" }
+      throw $refusal
+    }
   }
   $guard.Retire()
-  if ($b.gitAdmin) {
-    $gitPath = $b.path.Replace('\\', '/')
-    & git -C $b.repository --no-replace-objects worktree remove --force -- $gitPath
-    if ($LASTEXITCODE -ne 0) { throw 'Could not remove Local Window worktree registration' }
-  }
   'retired'
 } catch {
+  if ($guard -and $guard.StagedPath) {
+    [Console]::Error.WriteLine("Local Window checkout retained at: $($guard.StagedPath)")
+  }
   [Console]::Error.WriteLine($_.Exception.GetBaseException().Message)
   exit 1
 } finally {

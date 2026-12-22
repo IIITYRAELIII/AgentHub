@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { access, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import fs, { access, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +17,13 @@ const nativeCleanup = { skip: process.platform !== "win32" };
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Hub Test", "-c", "user.email=hub-test@invalid", ...args],
   { cwd, env: gitEnv, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const runNative = (script, binding) => execFileSync(trustedWindowsPowerShellPath(),
+  ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+    env: { ...gitEnv,
+      RETIRE_SOURCE: fileURLToPath(new URL("../../assets/local-window/local-window-source-retirement.cs", import.meta.url)),
+      RETIRE_FIXTURE: JSON.stringify(binding) },
+    windowsHide: true, encoding: "utf8",
+  }).trim();
 
 async function fixture(t, { remoteMain = false, builderMode = "success" } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "hub-window-build-")));
@@ -111,8 +118,10 @@ for (const remoteMain of [false, true]) {
     const f = await fixture(t, { remoteMain });
     const before = f.worktrees();
     const result = await f.build("original");
+    assert.equal(result.sourceCleanupWarning, undefined);
     assert.equal(result.commit, f.commit);
     await assert.rejects(access(path.join(f.scratchRoot, "original")), { code: "ENOENT" });
+    assert.deepEqual(await readdir(f.scratchRoot), ["another-operation"]);
     assert.equal(f.worktrees(), before);
     const release = path.join(f.runtime, "releases", result.releaseId);
     await verifyRuntimeManifest(release, result.releaseId);
@@ -133,6 +142,7 @@ test("Windows holds the verified checkout name until source retirement completes
   await mkdir(foreign);
   await writeFile(path.join(checkout, "source.txt"), "owned");
   await writeFile(path.join(foreign, "source.txt"), "keep");
+  await symlink(foreign, path.join(checkout, "outside"), "junction");
   const { dev, ino, birthtimeNs } = await lstat(checkout, { bigint: true });
   const script = `
     $ErrorActionPreference = 'Stop'
@@ -150,16 +160,49 @@ test("Windows holds the verified checkout name until source retirement completes
       'checkout remained pinned'
     } finally { $guard.Dispose() }
   `;
-  const output = execFileSync(trustedWindowsPowerShellPath(),
-    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-      env: { ...process.env,
-        RETIRE_SOURCE: fileURLToPath(new URL("../../assets/local-window/local-window-source-retirement.cs", import.meta.url)),
-        RETIRE_FIXTURE: JSON.stringify({ checkout, foreign, dev: String(dev), ino: String(ino), birthtimeNs: String(birthtimeNs) }) },
-      windowsHide: true, encoding: "utf8",
-    });
-  assert.equal(output.trim(), "checkout remained pinned");
+  assert.equal(runNative(script, { checkout, foreign, dev: String(dev), ino: String(ino), birthtimeNs: String(birthtimeNs) }),
+    "checkout remained pinned");
   await assert.rejects(access(checkout), { code: "ENOENT" });
   assert.equal(await readFile(path.join(foreign, "source.txt"), "utf8"), "keep");
+});
+
+test("a Git lock acquired after staging preserves the same worktree and its files", nativeCleanup, async t => {
+  const f = await fixture(t);
+  const checkout = path.join(f.scratchRoot, "late-lock");
+  git(f.repository, "worktree", "add", "--detach", checkout, f.commit);
+  const before = await lstat(checkout, { bigint: true });
+  const admin = git(checkout, "rev-parse", "--absolute-git-dir");
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    Add-Type -Path $env:RETIRE_SOURCE
+    $b = ConvertFrom-Json $env:RETIRE_FIXTURE
+    $guard = [LocalWindowSourceRetirement]::new($b.checkout, $b.repository, $b.dev, $b.ino, $b.birthtimeNs)
+    try {
+      $guard.StageForGit()
+      Push-Location $b.repository
+      try {
+        $original = $b.checkout.Replace('\\', '/')
+        & git worktree lock --reason 'late fixture lock' -- $original
+        if ($LASTEXITCODE -ne 0) { throw 'Git did not lock the staged worktree' }
+        $ErrorActionPreference = 'Continue'
+        $refusal = & git worktree remove --force -- $original 2>&1
+        $ErrorActionPreference = 'Stop'
+        if ($LASTEXITCODE -eq 0 -or "$refusal" -notmatch 'locked') { throw "Expected a Git lock refusal: $refusal" }
+      } finally { Pop-Location }
+      $guard.RestoreAfterGitRefusal()
+      'worktree restored'
+    } finally { $guard.Dispose() }
+  `;
+  assert.equal(runNative(script, { checkout, repository: f.repository,
+    dev: String(before.dev), ino: String(before.ino), birthtimeNs: String(before.birthtimeNs) }), "worktree restored");
+  const after = await lstat(checkout, { bigint: true });
+  assert.equal(after.ino, before.ino);
+  assert.equal(await readFile(path.join(checkout, "AgentHub", "source.txt"), "utf8"), "selected commit");
+  assert.equal(git(checkout, "rev-parse", "--absolute-git-dir"), admin);
+  assert.deepEqual((await readdir(f.scratchRoot)).sort(), ["another-operation", "late-lock"]);
+  assert.match(f.worktrees(), /locked late fixture lock/u);
+  await f.assertNeighbors();
 });
 
 test("an existing operation directory is not available for a new checkout", async t => {
