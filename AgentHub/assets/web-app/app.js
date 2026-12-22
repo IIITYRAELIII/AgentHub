@@ -1840,24 +1840,99 @@ function formatRunningDuration(input, now = Date.now()) {
   return `${days}д ${String(hours % 24).padStart(2, "0")}ч`;
 }
 
-let lastActivityRailRefreshMinute = -1;
+let lastActivityRailRefreshMinute = Math.floor(Date.now() / 60_000);
+let taskDurationTimer = null;
+const taskDurationSelector = ".task-time[data-task-started-at]";
+const liveDurationSelector = "[data-live-turn-duration][data-turn-started-at]";
+const durationTargetsByArea = new Map();
+const durationClocks = new Map();
+const visibleDurationTargets = new Set();
+const durationObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
+  const now = Date.now();
+  for (const { target, isIntersecting, intersectionRatio } of entries) {
+    if (!durationClocks.has(target)) continue;
+    if (isIntersecting && intersectionRatio > 0) {
+      visibleDurationTargets.add(target);
+      if (!document.hidden) refreshDurationTarget(target, now);
+    } else {
+      visibleDurationTargets.delete(target);
+    }
+  }
+}) : null;
+
+function trackDurationNodes(area, nodes, refresh, anchor = node => node) {
+  const targets = new Set();
+  for (const node of nodes) {
+    const target = anchor(node);
+    targets.add(target);
+    const observed = durationClocks.has(target);
+    durationClocks.set(target, { node, refresh });
+    if (!observed) {
+      if (durationObserver) durationObserver.observe(target);
+      else visibleDurationTargets.add(target);
+    }
+  }
+  for (const target of durationTargetsByArea.get(area) ?? []) {
+    if (targets.has(target)) continue;
+    durationObserver?.unobserve(target);
+    visibleDurationTargets.delete(target);
+    durationClocks.delete(target);
+  }
+  if (targets.size) durationTargetsByArea.set(area, targets);
+  else durationTargetsByArea.delete(area);
+}
+
+function refreshDurationTarget(target, now) {
+  const clock = durationClocks.get(target);
+  if (clock && target.isConnected && target.checkVisibility?.({ visibilityProperty: true }) !== false) {
+    clock.refresh(clock.node, now);
+  }
+}
+
+function refreshTaskDuration(node, now) {
+  const label = formatRunningDuration(node.dataset.taskStartedAt, now);
+  if (node.textContent !== label) node.textContent = label;
+}
+
+function refreshLiveDuration(node, now) {
+  const label = MessageView.turnDurationLabel(node.dataset.turnStartedAt, now);
+  if (node.textContent !== label) node.textContent = label;
+  if (node.hidden !== !label) node.hidden = !label;
+}
+
+function liveDurationAnchor(node) {
+  // Watch the heading even if the timestamp is initially in the future.
+  return node.parentElement;
+}
+
+function trackPreviewDurations() {
+  const labels = streamChatColumns.querySelectorAll(`.stream-chat-preview ${liveDurationSelector}`);
+  trackDurationNodes(streamChatColumns, labels, refreshLiveDuration, liveDurationAnchor);
+}
 
 function refreshTaskDurations() {
+  if (document.hidden) return;
   const now = Date.now();
-  for (const node of document.querySelectorAll(".task-time[data-task-started-at]")) {
-    node.textContent = formatRunningDuration(node.dataset.taskStartedAt, now);
-  }
-  for (const node of document.querySelectorAll("[data-live-turn-duration][data-turn-started-at]")) {
-    const label = MessageView.turnDurationLabel(node.dataset.turnStartedAt, now);
-    node.textContent = label;
-    node.hidden = !label;
-  }
+  for (const target of visibleDurationTargets) refreshDurationTarget(target, now);
   const minute = Math.floor(now / 60_000);
   if (minute !== lastActivityRailRefreshMinute) {
     lastActivityRailRefreshMinute = minute;
     renderActivityRail();
   }
-  renderStreamChatHeader(currentTask(), now);
+}
+
+function stopTaskDurationTimer() {
+  if (taskDurationTimer === null) return;
+  window.clearInterval(taskDurationTimer);
+  taskDurationTimer = null;
+}
+
+function syncTaskDurationTimer() {
+  if (document.hidden) stopTaskDurationTimer();
+  else if (taskDurationTimer === null) {
+    refreshTaskDurations();
+    taskDurationTimer = window.setInterval(refreshTaskDurations, 1_000);
+  }
 }
 
 let toastTimer = 0;
@@ -4370,6 +4445,7 @@ function renderTasksContent(activity) {
     for (const task of visible) rows.append(renderTaskItem(task));
   }
   taskList.insertBefore(rows, workspaceArchiveRow);
+  trackDurationNodes(taskList, taskList.querySelectorAll(taskDurationSelector), refreshTaskDuration);
 
   const hasCatalog = state.tasks.length > 0 || folderNames.length > 0 || visibleCount > 0;
   taskEmpty.hidden = hasCatalog;
@@ -4905,6 +4981,7 @@ function renderActivityRail(activity) {
   };
   activityStreamList.replaceChildren(...sections.active.map(renderEntry));
   activityRecentList.replaceChildren(...sections.recent.map(renderEntry));
+  trackDurationNodes(activityRail, activityRail.querySelectorAll(taskDurationSelector), refreshTaskDuration);
   window.AgentHubCommandTrace.countStreamCardRenders({
     activity: sections.active.length + sections.recent.length,
   });
@@ -5438,6 +5515,7 @@ function renderStreamChatDeckContent({ force, refreshTaskId }) {
       const preview = renderStreamChatPreview(shown[index]);
       preview.style.order = String(index);
       existing.replaceWith(preview);
+      trackPreviewDurations();
       syncReadyEnds();
       return;
     }
@@ -5461,6 +5539,7 @@ function renderStreamChatDeckContent({ force, refreshTaskId }) {
   streamChatColumns.toggleAttribute("data-multi-stream", shown.length > 1);
   streamChatColumns.style.setProperty("--stream-chat-count", String(Math.max(1, shown.length)));
   renderedStreamChatDeckKey = deckKey;
+  trackPreviewDurations();
   syncReadyEnds();
 }
 
@@ -7043,6 +7122,56 @@ function providerConnectionTitle(providerLabel, presentation, measurement) {
   return `${providerLabel} ↔ модель: ${presentation.label.toLowerCase()} · ${timing}`;
 }
 
+let streamHeaderClockTask = null;
+
+function refreshStreamHeaderDuration(_node, now) {
+  if (streamHeaderClockTask) renderStreamHeaderConnection(streamHeaderClockTask, now, { clock: true });
+}
+
+function renderStreamHeaderConnection(task, now, { clock = false } = {}) {
+  if (!streamHeaderProviderConnection) return false;
+  const providerLabel = task.agentLabel || providerLabels[task.provider] || "Агент";
+  const measurement = providerResponseForTask(task, now);
+  const presentation = window.AgentHubConnectionQuality.modelLinkState({
+    measurement,
+    status: state.connection || "offline",
+  });
+  const label = presentation.latencyMs == null
+    ? presentation.label.toLowerCase()
+    : presentation.state === "offline"
+      ? "нет связи"
+      : `${measurement?.sampleKind === "previous" ? "пред. " : ""}${formatModelResponseLatency(presentation.latencyMs)}`;
+  const title = providerConnectionTitle(providerLabel, presentation, measurement);
+  const indicator = streamHeaderProviderConnection;
+  if (indicator.hidden) indicator.hidden = false;
+  for (const [key, value] of Object.entries({
+    quality: presentation.quality, linkState: presentation.state, bars: String(presentation.bars),
+  })) {
+    if (indicator.dataset[key] !== value) indicator.dataset[key] = value;
+  }
+  if (indicator.title !== title) indicator.title = title;
+  if (indicator.getAttribute("aria-label") !== title) indicator.setAttribute("aria-label", title);
+  if (streamHeaderProviderConnectionLabel && streamHeaderProviderConnectionLabel.textContent !== label) {
+    streamHeaderProviderConnectionLabel.textContent = label;
+  }
+  if (streamHeaderProviderConnectionRetry && streamHeaderProviderConnectionRetry.hidden !== !presentation.retry) {
+    streamHeaderProviderConnectionRetry.hidden = !presentation.retry;
+  }
+  if (measurement) {
+    const telemetryPresentation = window.AgentHubConnectionQuality.modelResponseQuality(measurement);
+    providerTurnTelemetry.update({
+      task,
+      providerStart: cachedProviderStartForTask(task, measurement),
+      measurement,
+      presentation: telemetryPresentation,
+      title: providerResponseTitle(task, measurement, telemetryPresentation, providerLabel, now),
+    }, { clock });
+  } else {
+    providerTurnTelemetry.update(null);
+  }
+  return measurement?.active === true;
+}
+
 function renderStreamChatHeader(task, now = Date.now()) {
   mobileDialogs?.sync();
   if (!streamChatHeader) return;
@@ -7054,7 +7183,13 @@ function renderStreamChatHeader(task, now = Date.now()) {
     streamHeaderWorkspace.title = workspaceName;
   }
   if (streamHeaderName) streamHeaderName.textContent = streamName;
-  if (!task) return;
+  const hasClock = task && renderStreamHeaderConnection(task, now);
+  streamHeaderClockTask = hasClock ? task : null;
+  trackDurationNodes(streamChatHeader, hasClock ? [streamHeaderProviderConnection] : [], refreshStreamHeaderDuration);
+  if (!task) {
+    providerTurnTelemetry.update(null);
+    return;
+  }
   const provider = String(task.provider ?? "none");
   const providerLabel = task.agentLabel || providerLabels[provider] || "Агент";
   const statusState = window.AgentHubStreamTabs.streamStatusState(task);
@@ -7063,39 +7198,6 @@ function renderStreamChatHeader(task, now = Date.now()) {
     streamHeaderProviderDot.dataset.state = statusState;
   }
   if (streamHeaderProvider) streamHeaderProvider.textContent = providerLabel;
-  if (streamHeaderProviderConnection) {
-    const measurement = providerResponseForTask(task, now);
-    const presentation = window.AgentHubConnectionQuality.modelLinkState({
-      measurement,
-      status: state.connection || "offline",
-    });
-    const label = presentation.latencyMs == null
-      ? presentation.label.toLowerCase()
-      : presentation.state === "offline"
-        ? "нет связи"
-        : `${measurement?.sampleKind === "previous" ? "пред. " : ""}${formatModelResponseLatency(presentation.latencyMs)}`;
-    const title = providerConnectionTitle(providerLabel, presentation, measurement);
-    streamHeaderProviderConnection.hidden = false;
-    streamHeaderProviderConnection.dataset.quality = presentation.quality;
-    streamHeaderProviderConnection.dataset.linkState = presentation.state;
-    streamHeaderProviderConnection.dataset.bars = String(presentation.bars);
-    streamHeaderProviderConnection.title = title;
-    streamHeaderProviderConnection.setAttribute("aria-label", title);
-    if (streamHeaderProviderConnectionLabel) streamHeaderProviderConnectionLabel.textContent = label;
-    if (streamHeaderProviderConnectionRetry) streamHeaderProviderConnectionRetry.hidden = !presentation.retry;
-    if (measurement) {
-      const telemetryPresentation = window.AgentHubConnectionQuality.modelResponseQuality(measurement);
-      providerTurnTelemetry.update({
-        task,
-        providerStart: cachedProviderStartForTask(task, measurement),
-        measurement,
-        presentation: telemetryPresentation,
-        title: providerResponseTitle(task, measurement, telemetryPresentation, providerLabel, now),
-      });
-    } else {
-      providerTurnTelemetry.update(null);
-    }
-  }
   const model = String(task.modelLabel ?? "").trim();
   if (streamHeaderModel) {
     streamHeaderModel.textContent = shortModelLabel(model);
@@ -7154,6 +7256,8 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     chatHistoryRenderGeneration++;
     renderedStreamChatDeckKey = "";
     streamChatColumns?.replaceChildren(chatPane);
+    trackDurationNodes(streamChatColumns, [], refreshLiveDuration);
+    trackDurationNodes(chatLive, [], refreshLiveDuration);
     streamChatColumns.hidden = true;
     streamChatColumns?.removeAttribute("data-multi-stream");
     publishVisibleStreamTasks([]);
@@ -10990,11 +11094,12 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const durationNode = node.querySelector("[data-live-turn-duration]");
   if (durationNode) {
     const startedAt = String(live.turnStartedAt ?? "").trim();
-    if (startedAt) durationNode.dataset.turnStartedAt = startedAt;
-    else delete durationNode.dataset.turnStartedAt;
-    const durationLabel = MessageView.turnDurationLabel(startedAt, Date.now());
-    durationNode.textContent = durationLabel;
-    durationNode.hidden = !durationLabel;
+    if (startedAt && durationNode.dataset.turnStartedAt !== startedAt) durationNode.dataset.turnStartedAt = startedAt;
+    else if (!startedAt && durationNode.hasAttribute("data-turn-started-at")) delete durationNode.dataset.turnStartedAt;
+    refreshLiveDuration(durationNode, Date.now());
+    if (node === chatLive) {
+      trackDurationNodes(chatLive, startedAt ? [durationNode] : [], refreshLiveDuration, liveDurationAnchor);
+    }
   }
   const visibleGroups = visibleTurnTraceGroups(live.activityGroups);
   const groups = (history ? [] : live.activityTimeline ? live.activityGroups ?? [] : visibleGroups)
@@ -11191,6 +11296,7 @@ function renderLiveContent(previousLive) {
   if (!hasContent) {
     chatLive.hidden = true;
     layout.hidden = true;
+    trackDurationNodes(chatLive, [], refreshLiveDuration);
     if (stickToBottom) pinChatToBottom();
     scheduleUnderfilledHistoryLoad();
     return;
@@ -23068,13 +23174,14 @@ mobileDialogs = window.AgentHubMobileDialogs.create({
   },
 });
 mobileDialogs.sync();
-const taskDurationTimer = window.setInterval(refreshTaskDurations, 1_000);
 void ensureComposerDraftsRestored();
 window.addEventListener("pagehide", () => {
   saveDraft();
-  clearInterval(taskDurationTimer);
-}, { once: true });
+  stopTaskDurationTimer();
+});
+window.addEventListener("pageshow", syncTaskDurationTimer);
 window.addEventListener("visibilitychange", () => {
+  syncTaskDurationTimer();
   if (document.visibilityState === "hidden") saveDraft();
   else scheduleUnderfilledHistoryLoad();
 });
@@ -23088,6 +23195,7 @@ if (navigationTabs.isStandaloneNavigationTab(initialNavigationTab)) {
   setView("chat", { persist: false, activate: false });
   setPane(initialNavigationTab, { persist: false });
 }
+syncTaskDurationTimer();
 window.addEventListener("DOMContentLoaded", () => activateView(currentNavigationTab()), {
   once: true,
 });
