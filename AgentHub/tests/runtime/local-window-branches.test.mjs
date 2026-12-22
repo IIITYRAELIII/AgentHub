@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import fs, { access, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { prepareLocalBranch } from "../../src/runtime/local-window-branches.mjs";
 import { verifyRuntimeManifest } from "../../src/infrastructure/filesystem/runtime-manifest-verifier.mjs";
+import { trustedWindowsPowerShellPath } from "../../src/infrastructure/process/system-boot-identity.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+const nativeCleanup = { skip: process.platform !== "win32" };
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Hub Test", "-c", "user.email=hub-test@invalid", ...args],
   { cwd, env: gitEnv, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -104,7 +107,7 @@ async function fixture(t, { remoteMain = false, builderMode = "success" } = {}) 
 }
 
 for (const remoteMain of [false, true]) {
-  test(`verified Local Window package removes its ${remoteMain ? "shallow origin/main checkout" : "detached worktree"} and is reusable`, async t => {
+  test(`verified Local Window package removes its ${remoteMain ? "shallow origin/main checkout" : "detached worktree"} and is reusable`, nativeCleanup, async t => {
     const f = await fixture(t, { remoteMain });
     const before = f.worktrees();
     const result = await f.build("original");
@@ -120,6 +123,44 @@ for (const remoteMain of [false, true]) {
     await f.assertNeighbors();
   });
 }
+
+test("Windows holds the verified checkout name until source retirement completes", nativeCleanup, async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "hub-window-guard-")));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const checkout = path.join(root, "local-window-builds", "original");
+  const foreign = path.join(root, "unrelated-checkout");
+  await mkdir(checkout, { recursive: true });
+  await mkdir(foreign);
+  await writeFile(path.join(checkout, "source.txt"), "owned");
+  await writeFile(path.join(foreign, "source.txt"), "keep");
+  const { dev, ino, birthtimeNs } = await lstat(checkout, { bigint: true });
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    Add-Type -Path $env:RETIRE_SOURCE
+    $b = ConvertFrom-Json $env:RETIRE_FIXTURE
+    $guard = [LocalWindowSourceRetirement]::new($b.checkout, '', $b.dev, $b.ino, $b.birthtimeNs)
+    try {
+      $renamed = $false
+      try { [IO.Directory]::Move($b.checkout, "$($b.checkout)-swap"); $renamed = $true } catch {}
+      if ($renamed) { throw 'Pinned checkout was renamed' }
+      $guard.Retire()
+      try { [IO.Directory]::Move($b.foreign, $b.checkout); $renamed = $true } catch {}
+      if ($renamed) { throw 'Delete-pending checkout was replaced' }
+      'checkout remained pinned'
+    } finally { $guard.Dispose() }
+  `;
+  const output = execFileSync(trustedWindowsPowerShellPath(),
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+      env: { ...process.env,
+        RETIRE_SOURCE: fileURLToPath(new URL("../../assets/local-window/local-window-source-retirement.cs", import.meta.url)),
+        RETIRE_FIXTURE: JSON.stringify({ checkout, foreign, dev: String(dev), ino: String(ino), birthtimeNs: String(birthtimeNs) }) },
+      windowsHide: true, encoding: "utf8",
+    });
+  assert.equal(output.trim(), "checkout remained pinned");
+  await assert.rejects(access(checkout), { code: "ENOENT" });
+  assert.equal(await readFile(path.join(foreign, "source.txt"), "utf8"), "keep");
+});
 
 test("an existing operation directory is not available for a new checkout", async t => {
   const f = await fixture(t);
@@ -143,10 +184,10 @@ test("a package that fails manifest verification does not trigger cleanup", asyn
   await f.assertNeighbors();
 });
 
-test("a refused Git removal returns a warning and leaves the verified package reusable", async t => {
+test("a refused Git removal returns a warning and leaves the verified package reusable", nativeCleanup, async t => {
   const f = await fixture(t, { builderMode: "locked" });
   const { sourceCleanupWarning, ...prepared } = await f.build("locked");
-  assert.match(sourceCleanupWarning, /Could not remove the prepared source checkout:.*lock/iu);
+  assert.match(sourceCleanupWarning, /Build worktree is locked/iu);
   assert.deepEqual(await f.build("replay"), prepared);
   assert.equal(await readFile(path.join(f.runtime, "builder-runs"), "utf8"), "build\n");
   assert.match(f.worktrees(), /locked fixture lock/u);
@@ -155,31 +196,31 @@ test("a refused Git removal returns a warning and leaves the verified package re
 });
 
 for (const remoteMain of [false, true]) {
-  test(`a replacement during ${remoteMain ? "origin/main" : "worktree"} cleanup is retained`, async t => {
+  test(`a replacement before ${remoteMain ? "origin/main" : "worktree"} cleanup is retained`, nativeCleanup, async t => {
     const f = await fixture(t, { remoteMain });
     const scratch = path.join(f.scratchRoot, "replaced");
     const movedOriginal = path.join(f.scratchRoot, "original-stashed-by-fixture");
-    const originalLstat = fs.lstat;
-    let checks = 0;
-    const mocked = t.mock.method(fs, "lstat", async (entry, ...args) => {
-      const identity = await originalLstat(entry, ...args);
-      if (entry === scratch && ++checks === 2) {
+    const originalRead = fs.readFile;
+    let replaced = false;
+    const mocked = t.mock.method(fs, "readFile", async (entry, ...args) => {
+      const result = await originalRead(entry, ...args);
+      if (!replaced && entry.startsWith(path.join(f.runtime, "releases")) && entry.endsWith("launch-source.json")
+          && args[0] === "utf8") {
+        replaced = true;
         const registration = remoteMain ? null : await readFile(path.join(scratch, ".git"));
         await rename(scratch, movedOriginal);
         await mkdir(scratch);
         if (registration) await writeFile(path.join(scratch, ".git"), registration);
         await writeFile(path.join(scratch, "foreign.txt"), "keep replacement");
       }
-      return identity;
+      return result;
     });
     syncBuiltinESMExports();
     t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
 
     const { sourceCleanupWarning, ...prepared } = await f.build("replaced");
-    assert.equal(checks, 2);
-    const [disposal] = (await readdir(f.scratchRoot)).filter(name => name.startsWith(".retire-"));
-    const replacement = path.join(f.scratchRoot, disposal ?? "", "replaced", "foreign.txt");
-    assert.equal(await readFile(replacement, "utf8"), "keep replacement");
+    assert.equal(replaced, true);
+    assert.equal(await readFile(path.join(scratch, "foreign.txt"), "utf8"), "keep replacement");
     assert.match(sourceCleanupWarning, /Build checkout no longer matches the created directory/u);
     assert.equal(await readFile(path.join(movedOriginal, "AgentHub", "source.txt"), "utf8"), "selected commit");
     assert.deepEqual(await f.build("replay"), prepared);
