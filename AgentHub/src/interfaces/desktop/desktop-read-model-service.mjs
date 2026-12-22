@@ -397,6 +397,12 @@ export class DesktopReadModelService {
     }
     const exact = sameFinal(requested, current) && (params?.scope !== "interstream" || current.interstreamOnly);
     if (!exact) { recordDecision("stale-final"); return { marked: false, reason: "stale-final", latestFinal: current }; }
+    const preserveUnreadFailures = params?.scope === "interstream";
+    if (preserveUnreadFailures && (current.status === "failed"
+      || projection.readyAnswers.some(answer => answer.status === "failed"))) {
+      recordDecision("unread-failure");
+      return { marked: false, reason: "unread-failure" };
+    }
     recordDecision("exact");
     const cursor = await this.readStateStore.markRead({
       accountId,
@@ -405,7 +411,7 @@ export class DesktopReadModelService {
       answerAt: current.completedAt,
       answerTurnId: current.turnId,
       answerRevision: current.revision,
-    }, { commandId, commandTrace: this.commandTrace, assertReader });
+    }, { commandId, commandTrace: this.commandTrace, assertReader, preserveUnreadFailures });
     if (cursor === null) {
       assertReader();
       const { projection: currentProjection } = await this.#projectReadTask(task, accountId, commandId, reader);

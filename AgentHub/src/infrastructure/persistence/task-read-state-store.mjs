@@ -474,7 +474,7 @@ export class TaskReadStateStore {
     return this.#indexRevision.get().revision;
   }
 
-  async markRead(value, { commandId = "", commandTrace = null, assertReader } = {}) {
+  async markRead(value, { commandId = "", commandTrace = null, assertReader, preserveUnreadFailures = false } = {}) {
     const retained = { ...value };
     const entered = performance.now();
     let queueWait = null;
@@ -499,7 +499,7 @@ export class TaskReadStateStore {
         let contention = false;
         try {
           assertReader?.();
-          return this.#markRead(retained);
+          return this.#markRead(retained, preserveUnreadFailures);
         }
         catch (error) { outcome = "failed"; contention = sqliteContention(error); throw error; }
         finally {
@@ -518,7 +518,17 @@ export class TaskReadStateStore {
     }
   }
 
-  #markRead(value) {
+  #hasUnreadFailure(identity) {
+    const { provider, threadId } = identity;
+    const cursor = this.get(identity);
+    const answers = this.compactMarkerAnswers(provider, threadId, cursor, 32)
+      ?? this.readyAnswers(provider, threadId, cursor);
+    return answers.some(answer => answer.status === "failed" && taskHasUnreadAnswer({
+      answerAt: answer.completedAt, answerTurnId: answer.turnId, answerRevision: answer.revision,
+    }, cursor));
+  }
+
+  #markRead(value, preserveUnreadFailures) {
     const identity = normalizedIdentity(value);
     const next = marker(value);
     if (!next) return this.get(identity);
@@ -527,7 +537,8 @@ export class TaskReadStateStore {
     const updatedAt = new Date(readAtMs).toISOString();
     this.#database.exec("BEGIN IMMEDIATE");
     try {
-      if (next.turnId && next.revision > 0 && this.supersedes({ ...identity, turnId: next.turnId, revision: next.revision })) {
+      if ((next.turnId && next.revision > 0 && this.supersedes({ ...identity, turnId: next.turnId, revision: next.revision }))
+        || (preserveUnreadFailures && this.#hasUnreadFailure(identity))) {
         this.#database.exec("ROLLBACK");
         return null;
       }

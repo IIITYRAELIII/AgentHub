@@ -4974,18 +4974,22 @@ async function acknowledgeTaskFinal(id, entry) {
 }
 
 agentHub.on("activity:clear-ready", ({ interstreamOnly }) => runAction(async () => {
-  const targets = (lastSnapshot?.tasks ?? []).filter(task => task.unread && task.latestFinal
-    && (!interstreamOnly || readyFinal(task)?.interstreamOnly)
-    && (task.readyAnswerQueue ? Boolean(readyQueueEntry(task.readyAnswerQueue.tail))
-      : Array.isArray(task.readyAnswers) ? unreadAnswerQueue(task).length > 0
-      : !readMarker.cursorCovers(task.latestFinal, confirmedReadCursorByThread.get(readMarker.threadIdentity(task.latestFinal)))));
-  const results = await Promise.allSettled(targets.map(task => {
-    const final = readyQueueEntry(task.readyAnswerQueue?.tail) ?? unreadAnswerQueue(task)?.at(-1) ?? task.latestFinal;
-    return acknowledgeTaskFinal(taskId(task.provider, task.threadId, task.streamId), {
+  const targets = (lastSnapshot?.tasks ?? []).flatMap(task => {
+    if (!task.unread || !task.latestFinal) return [];
+    const summary = task.readyAnswerQueue;
+    const queue = unreadAnswerQueue(task);
+    const preferred = readyFinal(task, queue);
+    const final = summary ? readyQueueEntry(summary.tail) : queue ? queue.at(-1) : readyQueueEntry(task.latestFinal);
+    const failed = summary ? readyQueueEntry(summary.failed) : queue
+      ? queue.some(answer => answer.status === "failed") : readyQueueEntry(preferred)?.status === "failed";
+    if (!final || (interstreamOnly && (!preferred?.interstreamOnly || final.status === "failed" || failed))) return [];
+    return [{ id: taskId(task.provider, task.threadId, task.streamId), final }];
+  });
+  const results = await Promise.allSettled(targets.map(({ id, final }) =>
+    acknowledgeTaskFinal(id, {
       final, scope: interstreamOnly ? "interstream" : "all", identity: readMarker.finalIdentity(final),
       commandId: commandTrace.newId(), viewedAt: commandTrace.now(),
-    });
-  }));
+    })));
   const failed = results.find(result => result.status === "rejected");
   if (failed) throw failed.reason;
 }));

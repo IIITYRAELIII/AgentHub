@@ -1551,8 +1551,13 @@ substitution. The provider owner also refuses new Spark dispatch.
 
 The two eye controls beside the activity heading acknowledge the exact displayed
 ready identities on explicit user action. One selects finals of purely
-inter-Stream turns and the other selects all ready finals. Both use the existing
-account-scoped read cursor and exact-revision receipt. Opening the current queue leaves it intact. A newer revision retains its own marker.
+inter-Stream turns and the other selects ready finals across origins. Both use the
+existing account-scoped read cursor and exact-revision receipt. The inter-Stream
+control skips a Thread with an unread failure and its cursor write rechecks for
+failures in the transaction. The clear-all control can acknowledge those failures.
+Pending questions retain their independent state
+when the cursor advances. See [ADR-HUB-795](../decisions/ADR-HUB-795-protect-stream-attention.md).
+Opening the current queue leaves it intact. A newer revision retains its own marker.
 
 A confirmed failed turn shows "Ошибка" in live chat and retained history.
 Show its exact provider diagnostic when available: a recognized localized
@@ -1576,7 +1581,8 @@ the ordinary stroke. See ADR-HUB-420 and ADR-HUB-698.
 
 An unread direct final takes priority over later inter-Stream-only finals in the
 same Thread. One retained final identity and the account cursor determine the
-stroke. The queue remains chronological across answer origins. Explicit clear-all targets the observed newest entry. See ADR-HUB-534.
+stroke. The queue remains chronological across answer origins. Explicit clear-all
+targets the observed newest entry. See ADR-HUB-534.
 
 
 ## Whole-message reply (ADR-HUB-134)
