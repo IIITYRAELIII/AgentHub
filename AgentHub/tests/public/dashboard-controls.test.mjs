@@ -81,15 +81,22 @@ for (const width of [1600, 390]) test(`status filter shows one full-width column
       assert.equal(await board.locator('.task-board-column.is-backlog').count(), 1);
       const band = await board.evaluate(root => {
         const toolbar = root.querySelector('.task-board-toolbar').getBoundingClientRect();
-        const headers = Array.from(root.querySelectorAll('.task-board-column-head'), node => node.getBoundingClientRect());
+        const nodes = Array.from(root.querySelectorAll('.task-board-column-head'));
+        const headers = nodes.map(node => node.getBoundingClientRect());
+        const cells = root.querySelectorAll('.task-board-lane .task-board-lane-cell');
         return {
           left: headers[0].left - toolbar.left,
           top: headers[0].top - toolbar.bottom,
+          dividers: headers.slice(0, -1).map((rect, i) => {
+            const column = i && cells.length ? cells[i - 1] : nodes[i].parentElement;
+            return rect.right - column.getBoundingClientRect().right;
+          }),
           offsets: headers.slice(1).map((rect, i) => [rect.left - headers[i].right, rect.top - headers[0].top]),
         };
       });
       assert.equal(band.left, 0);
       assert.equal(band.top, 0);
+      assert.deepEqual(band.dividers, [0, 0, 0, 0, 0]);
       assert.deepEqual(band.offsets, Array.from({ length: 5 }, () => [0, 0]));
     }
     assert.deepEqual(diagnostics, []);

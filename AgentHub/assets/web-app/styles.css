@@ -3972,10 +3972,9 @@ html[data-view="dashboard"] .task-board-view {
 }
 
 .task-board-column {
-  --column-divider: 1px;
   background: transparent;
   border: 0;
-  border-inline-end: var(--column-divider) solid var(--line);
+  border-inline-end: 1px solid var(--line);
   border-radius: 0;
   display: flex;
   flex: 1 0 var(--task-board-column-base-width);
@@ -4379,9 +4378,14 @@ html[data-view="dashboard"] .task-board-columns .board-task-attachments {
   --status-gap: 0.6rem;
   gap: var(--status-gap);
 }
-/* Extend only the headings across the gutter. Keep cards and drop targets on their grid. */
+/* Start each heading in the preceding gutter so its end stays on the column divider. */
+.is-status-view .task-board-column + .task-board-column > .task-board-column-head {
+  margin-inline-start: calc(-1 * var(--status-gap));
+}
+.is-status-view .task-board-status-columns > .task-board-column > .task-board-column-head {
+  margin-inline-end: -1px;
+}
 .is-status-view .task-board-column:not(:last-child) > .task-board-column-head {
-  margin-inline-end: calc(-1 * (var(--status-gap) + var(--column-divider)));
   box-shadow: inset -1px 0 color-mix(in srgb, var(--text) 20%, transparent);
 }
 .is-status-view .task-board-status-columns > .is-backlog { flex: 0 0 12rem; }
@@ -4390,7 +4394,14 @@ html[data-view="dashboard"] .task-board-columns .board-task-attachments {
   --status-gap: 0.75rem;
   display: grid;
   grid-template-columns: 12rem minmax(0, 1fr);
+  gap: 0;
   min-width: 0;
+}
+/* The first gutter scrolls with the matrix, the Backlog divider stays fixed. */
+.is-backlog + .task-board-matrix { --backlog-gap: var(--status-gap); }
+.task-board-matrix-content { margin-inline-start: var(--backlog-gap, 0px); }
+.task-board-status-heading:first-child > .task-board-column-head {
+  margin-inline-start: calc(-1 * var(--backlog-gap, 0px));
 }
 .is-grouped-view .task-board-columns { overflow: hidden; }
 .is-grouped-view .task-board-status-columns > .is-backlog {
@@ -4423,8 +4434,8 @@ html[data-view="dashboard"] .is-status-view .is-backlog .board-task-executor { g
   background: transparent;
 }
 .task-board-status-heading {
-  --column-divider: 0px;
   min-width: 0;
+  border: 0;
   border-radius: 0;
   background: transparent;
 }
