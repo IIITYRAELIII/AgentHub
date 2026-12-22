@@ -269,8 +269,6 @@ function configureSchema(database) {
     BEGIN SELECT RAISE(ABORT, 'Authenticated-user operation identity is immutable'); END;`);
   database.exec(`CREATE INDEX IF NOT EXISTS hub_task_execution_task_idx
     ON hub_mcp_operations(json_extract(task_execution_json, '$.taskId'))`);
-  database.exec(`CREATE INDEX IF NOT EXISTS hub_mcp_lock_inventory_idx
-    ON hub_mcp_operations(created_at_ms, request_id) WHERE ${LOCK_INVENTORY_RECEIPTS}`);
   database.exec(`CREATE TRIGGER IF NOT EXISTS hub_interrupted_operation_history
     BEFORE UPDATE ON hub_mcp_operations
     WHEN json_extract(OLD.task_execution_json, '$.cancellation') IS NOT NULL AND (
@@ -346,6 +344,8 @@ function configureSchema(database) {
     database.exec("ALTER TABLE hub_mcp_operations ADD COLUMN receipt_state TEXT NOT NULL DEFAULT 'pending'");
     database.exec("UPDATE hub_mcp_operations SET receipt_state = status");
   }
+  database.exec(`CREATE INDEX IF NOT EXISTS hub_mcp_lock_inventory_idx
+    ON hub_mcp_operations(created_at_ms, request_id) WHERE ${LOCK_INVENTORY_RECEIPTS}`);
   database.exec(`CREATE TRIGGER IF NOT EXISTS hub_preparation_forward_legacy_fence
     BEFORE UPDATE ON hub_mcp_operations
     WHEN json_extract(OLD.preparation_state_json, '$.kind') = 'original-preparation-forward-v1'

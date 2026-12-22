@@ -921,6 +921,56 @@ test("Workspace events are ordered, cursor-based and idempotent by dedupe key", 
   );
 });
 
+test("Workspace catalog startup backfills old MCP receipts before indexing lock inventory", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-legacy-receipts-"));
+  const databaseFile = path.join(directory, "journal.sqlite");
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const legacy = new DatabaseSync(databaseFile);
+  try {
+    legacy.exec(`
+      CREATE TABLE hub_mcp_operations (
+        request_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        stream_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        provider_thread_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        arguments_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
+        result_json TEXT,
+        error_text TEXT NOT NULL DEFAULT '',
+        created_at_ms INTEGER NOT NULL,
+        completed_at_ms INTEGER
+      ) WITHOUT ROWID;
+      INSERT INTO hub_mcp_operations
+        (request_id, workspace_id, stream_id, provider, provider_thread_id, tool_name,
+         arguments_hash, status, result_json, created_at_ms, completed_at_ms)
+      VALUES ('retained-start', 'workspace-1', 'stream-1', 'codex', 'legacy-thread',
+              'hub_task_start', 'retained-hash', 'succeeded', '{"saved":true}', 1, 2);
+    `);
+  } finally { legacy.close(); }
+
+  for (const phase of ["first writable open", "cold reopen"]) {
+    const catalog = new WorkspaceCatalogStore({ databaseFile });
+    try {
+      await catalog.load();
+      const { requestId, status, receiptState, result } = catalog.mcpOperation("retained-start");
+      assert.deepEqual({ requestId, status, receiptState, result }, {
+        requestId: "retained-start",
+        status: "succeeded",
+        receiptState: "succeeded",
+        result: { saved: true },
+      }, phase);
+      const database = new DatabaseSync(databaseFile, { readOnly: true });
+      try {
+        assert.ok(database.prepare(`
+          SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'hub_mcp_lock_inventory_idx'
+        `).get(), phase);
+      } finally { database.close(); }
+    } finally { catalog.close(); }
+  }
+});
+
 test("MCP mutation audit is idempotent and scoped to its Workspace", async (t) => {
   const store = await fixture(t);
   const workspace = store.createWorkspace({ name: "Agent HUB" });
