@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import test from "node:test";
+import { HubMcpService } from "../../../src/application/hub-mcp-service.mjs";
+import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
+import { WorkLogUsageStore } from "../../../src/application/work-log-usage-store.mjs";
+import { HubMcpServer } from "../../../src/interfaces/mcp/hub-mcp-server.mjs";
+import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
+import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
+import { WorkLogUsageRepository } from "../../../src/infrastructure/persistence/work-log-usage-repository.mjs";
+
+test("MCP reads use retained SQLite history and search across exact scopes without changing the legacy wire", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-mcp-read-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  const boardStore = new TaskBoardStore({ databaseFile });
+  const journal = new JournalDatabase(databaseFile);
+  const repository = new WorkLogUsageRepository({ databaseFile, journalDatabase: journal,
+    ledgerFile: path.join(root, "legacy-journal.json"), normalizePersisted: ledger => ({ ledger, invalidRecords: [] }) });
+  const history = new LocalTaskSyncStore({ databaseFile, filePath: path.join(root, "history.json"), historyLimit: 160 });
+  let server;
+  t.after(async () => {
+    await server?.close();
+    await history.close();
+    await repository.close();
+    boardStore.close();
+    catalog.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await catalog.load();
+  await history.load();
+  const primary = await catalog.createWorkspace({ name: "Primary" });
+  const secondary = await catalog.createWorkspace({ name: "Other" });
+  const stream = await catalog.createStream({ workspaceId: primary.id, name: "Rotated" });
+  const sibling = await catalog.createStream({ workspaceId: primary.id, name: "Sibling" });
+  const foreign = await catalog.createStream({ workspaceId: secondary.id, name: "Foreign" });
+  for (const [owner, threadId] of [[stream, "old"], [stream, "new"], [sibling, "sibling"], [foreign, "outside"]]) {
+    await catalog.bindThread({ streamId: owner.id, provider: "codex", threadId, projectRoot: root });
+  }
+  const clock = index => new Date(Date.UTC(2026, 11, 22, 6, index)).toISOString();
+  const phrase = "Редкая строка на русском с owner.readExact";
+  const turns = Array.from({ length: 75 }, (_, i) => ({
+    id: `turn-${i}`, prompt: `Request ${i}`, completed: true, startedAt: clock(i), completedAt: clock(i + 1),
+    messages: [{ itemId: `answer-${i}`, role: "agent", text: [2, 73].includes(i) ? phrase : `Recorded output ${i}` }],
+  }));
+  const binding = threadId => ({ provider: "codex", threadId, projectRoot: root });
+  await history.recordHistory(binding("old"), turns.slice(0, 60));
+  await history.recordHistory(binding("new"), turns.slice(60));
+  for (const name of ["sibling", "outside"]) {
+    await history.recordHistory(binding(name), [{
+      ...turns[2], id: `turn-${name}`, messages: [{ itemId: `answer-${name}`, role: "user", text: phrase }],
+    }]);
+  }
+  await history.markMessageSearchThread(binding("old"));
+  await journal.upsertRecords(turns.map(({ id, ...turn }, i) => ({
+    ...turn, provider: "codex", threadId: i < 60 ? "old" : "new", turnId: id, projectRoot: root, body: `Journal ${i}`,
+  })));
+  const board = new TaskBoardService({ store: boardStore, workspaceCatalog: catalog });
+  const local = await board.create({ text: "Поиск команды\n\nДетали owner.readExact", workspaceId: primary.id, bucket: "workspace" });
+  const createdArchive = await board.create({ text: "Кириллица в архиве\n\nДетали owner.readExact", workspaceId: secondary.id, bucket: "workspace" });
+  const archive = await board.update({ id: createdArchive.id, title: createdArchive.title,
+    description: createdArchive.description, taskNumber: "FIX-197" });
+  await boardStore.complete(archive.id);
+  const backlog = await board.create({ text: "Проверка Backlog\n\nДетали owner.readExact", bucket: "backlog" });
+  const traces = [];
+  const indexing = [];
+  const hub = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board,
+    workLog: new WorkLogUsageStore({ repository }),
+    secret: "mcp-read-fixture", attachmentDirectory: root, taskLifecycle: {}, reconcilePendingOnStartup: false,
+    recordCommandTrace: value => traces.push(value) });
+  hub.setHistoryReader(history, (references, status) => indexing.push({ references, status }));
+  hub.setActiveRuns(() => [
+    { id: "live-run", provider: "codex", threadId: "new", turnId: "live", streamId: stream.id, startedAt: clock(80), status: "running" },
+    { id: "projected-run", provider: "codex", threadId: "new", turnId: "turn-74", streamId: stream.id, startedAt: clock(74), status: "running" },
+  ]);
+  const context_token = hub.contextToken({ provider: "codex", threadId: "new" });
+  server = new HubMcpServer({ service: hub, secret: "mcp-read-fixture", logger: {}, requestTimeoutMs: 3_000 });
+  const url = await server.start();
+  let rpcId = 0;
+  async function call(name, args = {}, error = null) {
+    const response = await fetch(url, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method: "tools/call",
+      params: { name, arguments: { context_token, ...args } },
+    }) });
+    const { result } = await response.json();
+    assert.equal(result.isError, Boolean(error), result.content?.[0].text);
+    assert.ok(traces.some(span => span.commandId === response.headers.get("x-agent-hub-trace-id")
+      && span.stage === "mcp-read-response" && span.metadata.bytes > 0 && span.outcome === (error ? "failed" : "succeeded")));
+    if (error) { assert.match(result.content[0].text, error); return null; }
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    return result.structuredContent;
+  }
+  const legacy = await call("hub_stream_history", { limit: 3, include_body: false });
+  assert.deepEqual(legacy.turns.map(turn => turn.turnId), ["live", "turn-74", "turn-73"]);
+  assert.ok(legacy.cursor && legacy.revision && !Object.hasOwn(legacy.turns[0], "body"));
+  const held = Promise.withResolvers();
+  const ownerEntered = Promise.withResolvers();
+  const writeOwner = repository.enqueue(() => {
+    ownerEntered.resolve();
+    return held.promise;
+  }, { load: false });
+  try {
+    await ownerEntered.promise;
+    const independent = await call("hub_stream_history", { limit: 3, include_body: false });
+    assert.deepEqual(independent, legacy);
+  } finally {
+    held.resolve();
+    await writeOwner;
+  }
+  const oldCard = await call("hub_task_get", { task_id: archive.id });
+  assert.equal(oldCard.description, archive.description);
+  const oldList = await call("hub_tasks_list", { include_completed: false, limit: 2 });
+  assert.deepEqual(oldList.tasks.map(task => [task.id, task.description]), board.snapshot({ includeDetails: true })
+    .filter(task => task.status !== "done").slice(0, 2).map(task => [task.id, task.description]));
+
+  const page = await call("hub_stream_history_page", { limit: 15 });
+  assert.deepEqual(page.activeTurns.map(turn => turn.turnId), ["live"]);
+  assert.deepEqual(page.turns.map(turn => turn.turnId), turns.slice(60).toReversed().map(turn => turn.id));
+  const earlier = await call("hub_stream_history_page", { before: page.nextBefore, limit: 15 });
+  assert.equal(earlier.activeTurns.length, 0);
+  assert.equal(earlier.turns[0].threadId, "old");
+  assert.equal(earlier.turns[0].turnId, "turn-59");
+  const oldest = [];
+  let before = earlier.nextBefore;
+  do {
+    const olderPage = await call("hub_stream_history_page", { before, limit: 16 });
+    oldest.push(...olderPage.turns.map(turn => turn.turnId));
+    before = olderPage.nextBefore;
+  } while (before != null);
+  assert.deepEqual(oldest, turns.slice(0, 45).toReversed().map(turn => turn.id));
+  assert.equal((await call("hub_stream_history_read", {
+    provider: "codex", thread_id: "old", turn_id: "turn-2",
+  })).turn.messages[0].text, phrase);
+  assert.equal((await call("hub_stream_history_read", {
+    provider: "codex", thread_id: "new", turn_id: "live",
+  })).turn.active, true);
+  await call("hub_stream_history_read", {
+    provider: "codex", thread_id: "outside", turn_id: "turn-outside",
+  }, /outside the selected Stream/u);
+
+  const matches = await call("hub_messages_search", { query: "РЕДКАЯ СТРОКА", mode: "phrase", limit: 1 });
+  assert.equal(matches.total, 3);
+  assert.equal(matches.indexing.totalThreads, 3);
+  assert.equal(matches.indexing.completedThreads, 1);
+  assert.equal(matches.indexing.state, "indexing");
+  assert.equal(indexing.at(-1).references.length, 3);
+  const next = await call("hub_messages_search", { query: "РЕДКАЯ СТРОКА", mode: "phrase", offset: matches.nextOffset });
+  assert.equal(next.results.length, 2);
+  assert.ok(next.results.every(message => message.id !== matches.results[0].id));
+  const scoped = await call("hub_messages_search", { query: "owner.readExact", stream_id: stream.id, role: "agent" });
+  assert.equal(scoped.total, 2);
+  const hit = scoped.results.at(-1);
+  assert.equal(hit.address, "#/chat/codex/old/turn/old/turn-2/message/agent/answer-2");
+  const exact = await call("hub_stream_history_read", {
+    stream_id: hit.streamId, provider: hit.provider, thread_id: hit.threadId,
+    turn_id: hit.turnId, item_id: hit.itemId, message_key: hit.messageKey,
+  });
+  assert.equal(exact.text, phrase);
+  assert.equal(exact.address, hit.address);
+  assert.equal((await call("hub_messages_search", { query: "строка редкая", mode: "phrase" })).total, 0);
+  assert.equal((await call("hub_messages_search", { query: "строка", workspace_id: secondary.id })).total, 1);
+  await history.recordHistory(binding("old"), [...turns.slice(0, 60), {
+    ...turns[2], id: "new-index-entry", messages: [{ itemId: "new-result", role: "agent", text: "Свежий идентификатор readNewValue" }],
+  }]);
+  assert.equal((await call("hub_messages_search", { query: "readNewValue", stream_id: stream.id })).total, 1);
+
+  const tasks = await call("hub_tasks_search", { query: "OWNER.READEXACT", field: "description" });
+  assert.deepEqual(new Set(tasks.results.map(task => task.id)), new Set([local.id, archive.id, backlog.id]));
+  assert.ok(tasks.results.every(task => task.snippet.includes("owner.readExact") && !Object.hasOwn(task, "description")));
+  assert.equal((await call("hub_tasks_search", { query: "КИРИЛЛИЦА", field: "title", include_completed: false })).results.length, 0);
+  const number = (await call("hub_tasks_search", { query: archive.taskNumber, field: "number", workspace_id: secondary.id })).results[0];
+  assert.equal(number.address, `agent-hub://task/${archive.id}`);
+  const firstTaskPage = await call("hub_tasks_search", { query: "owner.readExact", limit: 1 });
+  const secondTaskPage = await call("hub_tasks_search", { query: "owner.readExact", offset: firstTaskPage.nextOffset });
+  assert.equal(secondTaskPage.results.length, 2);
+  assert.ok(traces.some(span => span.stage === "mcp-read-work" && span.metadata.tool === "hub_stream_history"
+    && span.metadata.queryMs >= 0 && span.metadata.queueWaitMs >= 0));
+  assert.ok(traces.every(span => !JSON.stringify(span).includes(phrase) && !JSON.stringify(span).includes(context_token)));
+});

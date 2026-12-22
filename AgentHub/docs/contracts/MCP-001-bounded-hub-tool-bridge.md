@@ -1,4 +1,40 @@
-# MCP-001 — Bounded Agent Hub tool bridge
+# MCP-001 - Bounded Agent Hub tool bridge
+
+## Retained history and search
+
+Existing `hub_stream_history`, `hub_task_get` and `hub_tasks_list` keep
+their complete legacy response, scopes and limits. The bounded Task list
+chooses cards in SQLite before projecting their details. The journal first
+selects recent identities from its completion index, then hydrates only those
+records. These reads require no additional acknowledgement.
+
+`hub_stream_history_page` reads the retained chat timeline across attached
+Threads using the same SQLite chronology as chat, in newest-first order.
+`nextBefore` continues toward older rows. The first page also reports active
+runs separately; a committed terminal does not appear again as live.
+`hub_stream_history_read` uses the exact Stream, provider, Thread, turn and
+optional item identity. Its `nextOffset` addresses additional messages or
+UTF-16 text in a long message, depending on the requested object.
+
+`hub_messages_search` reuses the existing FTS5 index and its index scheduler.
+The default Workspace is the caller's; an explicit Stream can belong to a
+different Workspace. It reports index coverage, exact result identities,
+short snippets and a continuation offset. `terms` matches all token prefixes,
+while `phrase` matches consecutive full tokens. Case, accents and punctuation
+follow the existing Unicode FTS tokenizer. A search result's message key
+selects the exact indexed occurrence without scanning all history.
+
+`hub_tasks_search` searches Task numbers, titles and descriptions in SQLite
+by Unicode-normalized, case-insensitive literal substring. Explicit scopes
+filter the result; the default includes archived cards and unassigned Backlog
+cards. Search results contain compact previews with live Task links; the
+point read preserves the full card. Page offsets are positions in current
+results, so a concurrent update can change later search pages.
+
+MCP read diagnostics use one request identity through receipt, work,
+response serialization and HTTP write completion. Journal preparation
+queue/lock and query timings remain distinct. Diagnostics record counts,
+durations and byte sizes, never query or response text.
 
 ## Integration advisories (HUB-354)
 

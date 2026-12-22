@@ -1152,9 +1152,16 @@ export class JournalDatabase {
     const clauses = requested.map(() => "(provider = ? AND thread_id = ?)").join(" OR ");
     const parameters = requested.flatMap((value) => [value.provider, value.threadId]);
     const rows = (await this.#open()).prepare(`
-      SELECT provider, thread_id, turn_id, record_json FROM journal_records
-      WHERE ${clauses}
-      ORDER BY completed_at_ms DESC LIMIT ?
+      WITH recent AS MATERIALIZED (
+        SELECT provider, thread_id, turn_id, completed_at_ms
+        FROM journal_records INDEXED BY journal_records_completed_idx
+        WHERE ${clauses}
+        ORDER BY completed_at_ms DESC LIMIT ?
+      )
+      SELECT recent.provider, recent.thread_id, recent.turn_id, record.record_json FROM recent
+      CROSS JOIN journal_records AS record
+      WHERE record.provider = recent.provider AND record.thread_id = recent.thread_id AND record.turn_id = recent.turn_id
+      ORDER BY recent.completed_at_ms DESC
     `).all(...parameters, boundedLimit);
     return rows.map((row) => {
       try {

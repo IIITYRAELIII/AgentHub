@@ -509,7 +509,16 @@ export class WorkLogUsageStore {
     };
   }
 
-  threadTurns(identities = [], { limit = 20 } = {}) {
+  async threadTurns(identities = [], { limit = 20, independent = false, timing = null } = {}) {
+    if (independent) {
+      await this.#repository.prepareIndependentRead(timing);
+      const started = performance.now();
+      try {
+        return await this.#repository.threadRecords(identities, { limit });
+      } finally {
+        if (timing) timing.queryMs = performance.now() - started;
+      }
+    }
     return this.#repository.enqueue(
       async () => structuredClone(await this.#repository.threadRecords(identities, { limit })),
       { load: false, pointRead: true },

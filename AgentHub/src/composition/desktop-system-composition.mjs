@@ -41,6 +41,7 @@ export function createDesktopSystemComposition({
     desktopUsageHistory: (...args) => desktopSystemService.usageHistory(...args),
     desktopSearch: (...args) => desktopSystemService.search(...args),
     desktopWorkspaceMessageSearch: (...args) => desktopSystemService.workspaceMessageSearch(...args),
+    scheduleWorkspaceMessageIndex: (...args) => desktopSystemService.scheduleWorkspaceMessageIndex(...args),
     desktopTrustedDevices: (...args) => desktopSystemService.trustedDevices(...args),
     desktopCreateDevicePairing: (...args) => desktopSystemService.createDevicePairing(...args),
     desktopRevokeDevice: (...args) => desktopSystemService.revokeDevice(...args),

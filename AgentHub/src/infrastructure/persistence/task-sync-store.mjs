@@ -3236,7 +3236,7 @@ export class LocalTaskSyncStore {
     return Boolean(metadataChanged || historyChanged);
   }
 
-  searchMessages({ references = [], query, offset = 0, limit = 40 } = {}) {
+  searchMessages({ references = [], query, offset = 0, limit = 40, mode = "terms", role = null, textOnly = false } = {}) {
     const normalizedReferences = (Array.isArray(references) ? references : [])
       .map((reference) => ({
         provider: cleanText(reference?.provider, 20).toLowerCase(),
@@ -3247,27 +3247,32 @@ export class LocalTaskSyncStore {
     if (!normalizedReferences.length || !terms.length) return { total: 0, results: [] };
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 40), 100));
-    const identitySql = normalizedReferences.map(() => "(d.provider = ? AND d.thread_id = ?)").join(" OR ");
-    const identityParams = normalizedReferences.flatMap((reference) => [reference.provider, reference.threadId]);
-    const match = ftsSearchQuery(terms.join(" "));
+    const expression = mode === "phrase"
+      ? `"${String(query).normalize("NFKC").trim().replaceAll('"', '""')}"`
+      : ftsSearchQuery(terms.join(" "));
+    const match = textOnly ? `message_text : (${expression})` : expression;
+    const params = [match, JSON.stringify(normalizedReferences.map(reference => [reference.provider, reference.threadId])),
+      ...(role ? [role] : [])];
     const fromSql = `
       FROM task_message_search_fts AS f
       JOIN task_message_search_documents AS d ON d.id = f.rowid
-      WHERE task_message_search_fts MATCH ? AND (${identitySql})
+      WHERE task_message_search_fts MATCH ?
+        AND (d.provider, d.thread_id) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?))
+        ${role ? "AND d.role = ?" : ""}
     `;
     const { total, rows } = this.#readSnapshot(() => ({
       total: Number(this.#database.prepare(`SELECT COUNT(*) AS count ${fromSql}`)
-        .get(match, ...identityParams)?.count ?? 0),
+        .get(...params)?.count ?? 0),
       rows: this.#database.prepare(`
         SELECT d.* ${fromSql}
         ORDER BY d.occurred_at_ms DESC, d.document_key
         LIMIT ? OFFSET ?
-      `).all(match, ...identityParams, safeLimit, safeOffset),
+      `).all(...params, safeLimit, safeOffset),
     }));
     return {
       total,
       results: rows.map((row) => {
-        const matchedField = terms.some((term) => String(row.attachment_names ?? "")
+        const matchedField = !textOnly && terms.some((term) => String(row.attachment_names ?? "")
           .normalize("NFKC").toLocaleLowerCase("ru-RU").includes(term))
           ? "attachment" : "text";
         const source = matchedField === "attachment" ? row.attachment_names : (
@@ -3290,10 +3295,11 @@ export class LocalTaskSyncStore {
     };
   }
 
-  searchMessage({ provider, threadId, turnId, itemId, durableIdentity = null, historyOnly = false } = {}) {
+  searchMessage({ provider, threadId, turnId, itemId, documentKey = null, durableIdentity = null, historyOnly = false } = {}) {
     const row = this.#database.prepare(`
       SELECT * FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND item_id = ?
+      ${documentKey ? "AND document_key = ?" : ""}
       ${historyOnly ? "AND source = 'history'" : ""}
       ORDER BY source = 'history' DESC LIMIT 1
     `).get(
@@ -3301,6 +3307,7 @@ export class LocalTaskSyncStore {
       cleanText(threadId, 100),
       cleanText(turnId, 100),
       cleanText(itemId, 200),
+      ...(documentKey ? [documentKey] : []),
     );
     if (!row) return null;
     const value = {

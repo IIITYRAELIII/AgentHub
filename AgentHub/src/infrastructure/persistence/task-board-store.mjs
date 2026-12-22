@@ -131,6 +131,12 @@ function configure(database) {
   database.exec("PRAGMA busy_timeout = 0");
   database.exec("PRAGMA journal_mode = WAL");
   database.exec("PRAGMA foreign_keys = ON");
+  database.function("hub_task_search_fold", { deterministic: true },
+    value => String(value ?? "").normalize("NFKC").toLowerCase());
+  database.function("hub_task_legacy_search_field", { deterministic: true }, (text, field) => {
+    const { title, description } = taskPresentation(text);
+    return field === "title" ? title : field === "description" ? description : `${title}\n${description}`;
+  });
   database.exec(`
     CREATE TABLE IF NOT EXISTS hub_board_tasks (
       id TEXT PRIMARY KEY,
@@ -1822,15 +1828,16 @@ export class TaskBoardStore {
     });
   }
 
-  list({ includeDone = true, includeDetails = true, compactPresentation = false } = {}) {
+  list({ includeDone = true, includeDetails = true, compactPresentation = false, limit = -1 } = {}) {
     return this.#withDatabase((database) => {
       const compact = compactPresentation && !includeDetails;
       const query = database.prepare(`
         SELECT ${compact ? COMPACT_TASK_COLUMNS : "*"} FROM hub_board_tasks
         ${includeDone ? "" : "WHERE status != 'done'"}
         ORDER BY (status = 'done'), bucket, workspace_id, board_order, created_at_ms DESC, id
+        LIMIT ?
       `);
-      const rows = compact ? query.all(TASK_TITLE_WHITESPACE) : query.all();
+      const rows = compact ? query.all(TASK_TITLE_WHITESPACE, limit) : query.all(limit);
       const checklistProjections = taskChecklistProjectionMap(database, rows.map((row) => row.id));
       if (includeDetails) return rows.map((row) => this.#taskWithRelease(database, row, checklistProjections));
       const history = this.#tableExists(database, "hub_task_turn_projection_versions")
@@ -1843,6 +1850,42 @@ export class TaskBoardStore {
         detailsRevision: this.#taskDetailsRevision(database, row, history.get(row.id) ?? { count: 0, revision: 0 }),
       }));
     });
+  }
+
+  searchText({ query, workspaceId, streamId, includeDone, field, offset, limit }) {
+    const term = String(query).normalize("NFKC").toLowerCase();
+    const conditions = [];
+    const params = [];
+    if (workspaceId) { conditions.push("workspace_id = ?"); params.push(workspaceId); }
+    if (streamId) { conditions.push("stream_id = ?"); params.push(streamId); }
+    if (!includeDone) conditions.push("status != 'done' AND COALESCE(manual_workflow_status, workflow_status) != 'done'");
+    // Older cards can derive their presentation from corrected/raw input.
+    // Examine that input only when a card has no stored presentation.
+    const fields = {
+      number: "task_number",
+      title: "title",
+      description: "description",
+    };
+    const text = fields[field] ?? "task_number || char(10) || title || char(10) || description";
+    const legacy = ["title", "description"].includes(field)
+      ? `hub_task_legacy_search_field(COALESCE(corrected_text, raw_text), '${field}')`
+      : "task_number || char(10) || hub_task_legacy_search_field(COALESCE(corrected_text, raw_text), 'any')";
+    const matchText = field === "number" ? text
+      : `CASE WHEN COALESCE(trim(title), '') = '' THEN ${legacy} ELSE ${text} END`;
+    conditions.push(`instr(hub_task_search_fold(${matchText}), ?) > 0`);
+    return this.#withDatabase(database => database.prepare(`
+      SELECT id, task_number, title, description, status, workflow_status, manual_workflow_status,
+        workspace_id, stream_id, bucket, updated_at_ms,
+        CASE WHEN COALESCE(trim(title), '') = '' THEN COALESCE(corrected_text, raw_text) END AS legacy_text
+      FROM hub_board_tasks WHERE ${conditions.join(" AND ")}
+      ORDER BY updated_at_ms DESC, id LIMIT ? OFFSET ?
+    `).all(...params, term, limit, offset).map(row => ({
+      id: row.id, taskNumber: row.task_number,
+      ...(row.legacy_text == null ? { title: row.title, description: row.description } : taskPresentation(row.legacy_text)),
+      status: row.status, workflowStatus: row.manual_workflow_status ?? row.workflow_status,
+      workspaceId: row.workspace_id, streamId: row.stream_id, bucket: row.bucket,
+      updatedAt: new Date(row.updated_at_ms).toISOString(),
+    })));
   }
 
   manualDeliveryReleaseReference({ taskId, reference }) {

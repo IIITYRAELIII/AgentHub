@@ -361,6 +361,9 @@ one effect, a durable terminal result and refusal after revision drift.
 Persist required receipts promptly and move optional hydration off the critical
 path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
+For a bounded MCP read, apply the scope and limit before loading card details or
+journal bodies. Compare a small and a large Workspace at the same returned page
+size; measure owner work, serialization and HTTP transfer separately.
 For a slow limits read, measure store admission, reader startup, SQLite work,
 worker delivery and the parallel OpenCode lookup under the original request.
 Hold a queued operation and fail a reader or provider branch independently.
