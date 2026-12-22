@@ -97,9 +97,13 @@ effect is present after a Defer.
 The release Task pins the complete dev commit and tree. For Test and Await
 results, the pin matches each exact result to its successful Integrate receipt
 and checks that the receipt's dev commit belongs to the pinned dev history.
-The Release Manager reviews later commits, including reverts, in Git history.
-Pinning does not replay old Task patches. The existing legacy Await evidence
-remains available for migrated results. See
+Before the first pin, the release owner reports new commits on that Task's
+branch above its recorded result and explicit Git reverts in dev that name
+the result or its Integrate by SHA. It returns the affected cards and commits
+so the Release Manager can ask for ordinary Integrate or Defer. The report
+does not select an operation or create a pin. Later integrations of other
+Tasks do not trigger the report by themselves. Pinning does not replay old
+Task patches. Existing pins and legacy Await evidence remain valid. See
 [ADR-HUB-779](../decisions/ADR-HUB-779-dev-release-pin-receipts.md).
 The native linked checklist identifies the included Tasks. A release preparation checkout starts at the pinned
 commit. Each build owns a separate detached checkout and retained ref at

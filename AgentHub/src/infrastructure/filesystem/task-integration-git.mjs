@@ -31,7 +31,9 @@ import { publicationStateFile, publicationStateRepositories, readPublicationStat
 import { assertAwaitRetainedContent, assertNativeTaskHistories, assertNativePreparedComposition,
   assertNativeMergedResults, assertRetainedReleasePathDelta, historicalSelectedBase, readReviewedIntegrateMain,
   mergeSelectedResults, prepareNativeGitObjects, NATIVE_RELEASE_POLICY, existingNativeMergeCapture, withCompositionObjects } from "./native-release-merge.mjs";
-import { composeDevTrees, devResultEffects, verifyDevIntegrationReceipt, verifyDevResult } from "./task-dev-result.mjs";
+import {
+  composeDevTrees, devReleaseReverts, devReleaseTaskChanges, devResultEffects, verifyDevIntegrationReceipt, verifyDevResult,
+} from "./task-dev-result.mjs";
 import { activeReleaseWorktree, assertOwnedLinkedCheckout, assertSharedReleaseWorktree, devReleaseWorktrees, migrationDigest,
   PRERELEASE_REF, readReleaseWorktreeRecord, RELEASE_WORKTREE_KIND, RELEASE_WORKTREE_MARKER,
   releaseBuildWorktree, sharedReleaseLayout } from "./release-worktree.mjs";
@@ -1495,8 +1497,10 @@ export class TaskIntegrationGitService {
         if (!receipt) {
           if (commit) throw new Error("Pin the release source before pinning a build");
           const tasks = [];
+          const decisions = [];
           const pinnedTree = await treeAt(dev.headCommit);
           let legacyCoverage;
+          let reverts;
           for (const item of readReleaseTasks(workspaceId)) {
             if (item.id === releaseTaskId || item.status === "done"
                 || !["testing", "awaiting_implementation"].includes(item.workflowStatus)) continue;
@@ -1504,8 +1508,9 @@ export class TaskIntegrationGitService {
             if (!result) continue;
             let verified;
             let historical;
+            let results;
             try {
-              const { results } = readTaskDevHistory(item.id, root);
+              ({ results } = readTaskDevHistory(item.id, root));
               verified = await verifyDevIntegrationReceipt(git, { head: dev.headCommit, resultCommit: result.resultCommit, results });
             } catch (error) {
               if (item.workflowStatus === "awaiting_implementation" && error.code === "TASK_DEV_RESULT_MISSING") {
@@ -1519,12 +1524,19 @@ export class TaskIntegrationGitService {
                 throw new Error(`Pinned dev does not verify the current result for ${item.taskNumber || item.id}: ${error.message}`, { cause: error });
               }
             }
-            tasks.push({ taskId: item.id, taskNumber: item.taskNumber, title: item.title,
+            const member = { taskId: item.id, taskNumber: item.taskNumber, title: item.title,
               workflowStatus: item.workflowStatus, resultCommit: result.resultCommit,
               ...(verified ? { integrationOperationId: verified.integrationOperationId }
                 : { legacyAcceptance: { activationDigest: legacyCoverage.digest, manifestHash: legacyCoverage.manifestHash } }),
-            });
+            };
+            reverts ??= await devReleaseReverts(git, dev.headCommit);
+            const changes = await devReleaseTaskChanges(git, { branch: result.branch, resultCommit: result.resultCommit,
+              results: verified ? results : [], reverts });
+            if (changes.newCommits.length || changes.devReverts.length) decisions.push({ ...member, ...changes });
+            tasks.push(member);
           }
+          if (decisions.length) return { decisionRequired: true, commit: dev.headCommit, tree: pinnedTree,
+            choices: ["integrate", "defer"], tasks: decisions };
           tasks.sort((a, b) => a.taskId.localeCompare(b.taskId));
           const source = { workspaceId, releaseTaskId, projectRoot: root, mainCommit: dev.mainCommit,
             commit: dev.headCommit, tree: pinnedTree, tasks };
