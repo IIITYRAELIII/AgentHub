@@ -119,7 +119,7 @@ export class RuntimeReleaseRetention {
   async #readyBinding(file, releases) {
     try {
       const handle = await open(file, "r");
-      let receipt, readyAt;
+      let receipt;
       try {
         const info = await handle.stat({ bigint: true });
         const bytes = Buffer.alloc(4096);
@@ -127,19 +127,18 @@ export class RuntimeReleaseRetention {
         const { bytesRead } = await handle.read(bytes);
         if (BigInt(bytesRead) !== info.size) return null;
         receipt = JSON.parse(bytes.toString("utf8", 0, bytesRead));
-        readyAt = info.mtimeNs / 100n + 116444736000000000n;
       } finally { await handle.close(); }
       if (path.basename(file) !== receipt.id + ".json" || receipt.phase !== "ready" || receipt.error !== null
           || !["launch-branch", "launch-branch-after-turns"].includes(receipt.action) || !releases.has(receipt.release)
           || localBranchRelease.exec(receipt.release)?.[1] !== receipt.commit) return null;
+      const original = receipt.installedBinding;
+      if (!validReleaseBinding(original) || original.releaseId !== receipt.release) return null;
       const root = runtimeReleaseDirectory(this.runtimeRoot, receipt.release);
       const { manifest, sha256 } = await readRuntimeManifest(root);
-      if (manifest.releaseId !== receipt.release || manifest.publicationRevision !== receipt.commit) return null;
+      if (manifest.releaseId !== receipt.release || manifest.publicationRevision !== receipt.commit
+          || sha256 !== original.manifestSha256) return null;
       const binding = await captureRuntimeReleaseBinding(root, receipt.release);
-      // A receipt predating this directory belongs to a previous body with the
-      // same name. A subsequent successful launch can establish new custody.
-      return binding.manifestSha256 === sha256 && validReleaseBinding(binding)
-        && BigInt(binding.root.birthFileTime) <= readyAt ? { ...binding, localWindowOperationId: receipt.id } : null;
+      return sameRuntimeBinding(binding, original) ? { ...binding, localWindowOperationId: receipt.id } : null;
     } catch { return null; }
   }
 

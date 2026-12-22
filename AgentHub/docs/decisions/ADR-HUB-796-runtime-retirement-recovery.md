@@ -15,10 +15,12 @@ the existing partial-batch verifier. The new intent is durable before effects
 and cannot replace any original still present in the store.
 
 At the start of ordinary discovery, a free slot can receive a previously
-skipped Local Window branch release when its original Ready receipt, release
-ID and manifest commit agree. A receipt predating the directory cannot claim
-the new body. The pointer records the receipt ID and the freshly captured
-manifest and physical root. The next effect checks the normal pins and uses
+skipped Local Window branch release when its original Ready receipt contains
+the exact binding retained from the installer before native launch. The
+body must match that physical root and raw manifest hash, as well as the
+receipt's release and commit. The installer binding survives a lost launch
+reply on the same operation. The pointer records the matching binding and
+receipt ID. The next effect checks the normal pins and uses
 the same bounded native owner. Local Window dispatch, then installation
 custody, serializes deletion with branch preparation and selection.
 

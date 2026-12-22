@@ -438,8 +438,11 @@ invalid sourceRoot values, unreadable manifests and changed current/rollback
 bindings still defer. Confirmed absolute source dependencies remain pinned.
 The same installation pointer can recover a free retirement slot from an
 original Local Window branch Ready receipt matching the present release and
-commit. The directory must predate the receipt, and enrollment binds the same
-manifest bytes and physical directory for subsequent native retirement.
+commit. Before native launch, the original retains the installer's current
+manifest hash and physical directory binding. Ready and its reconciliation
+carry that same observation. Discovery compares both the raw manifest and
+physical directory against it. Legacy receipts carrying only release and
+commit leave the directory outside automatic retirement.
 The existing Local Window dispatch lease protects branch reuse, with dispatch
 acquired before the installation lease. Pending launches, selected releases,
 rollback and the independent Chromium window remain protected.

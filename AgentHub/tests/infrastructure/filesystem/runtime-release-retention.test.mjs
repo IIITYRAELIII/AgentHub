@@ -4,7 +4,7 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -141,21 +141,35 @@ test("the normal discovery cycle refills a freed slot from a Local Window Ready 
   const release = await f.release(null, 1, { releaseId: `local-branch-${commit}-9c24f45a7ea9e466`, publicationRevision: commit });
   const foreign = await f.release(null, 1, { releaseId: `local-branch-${"b".repeat(40)}-9c24f45a7ea9e466`, publicationRevision: "b".repeat(40) });
   const replacement = await f.release(null, 1, { releaseId: `local-branch-${"c".repeat(40)}-9c24f45a7ea9e466`, publicationRevision: "c".repeat(40) });
+  const changed = await f.release(null, 1, { releaseId: `local-branch-${"d".repeat(40)}-9c24f45a7ea9e466`, publicationRevision: "d".repeat(40) });
+  const legacy = await f.release(null, 1, { releaseId: `local-branch-${"e".repeat(40)}-9c24f45a7ea9e466`, publicationRevision: "e".repeat(40) });
+  const alternative = path.join(f.root, "already-existing-alternative");
+  await cp(replacement.body, alternative, { recursive: true });
   const receipts = path.join(f.runtimeRoot, "data", "local-window");
   await mkdir(receipts, { recursive: true });
-  const receipt = async (releaseId, revision, phase) => {
+  const receipt = async (releaseId, revision, phase, installedBinding) => {
     const id = randomUUID();
     const file = path.join(receipts, id + ".json");
     await writeFile(file, JSON.stringify({ id, action: "launch-branch-after-turns",
-      release: releaseId, commit: revision, phase, error: null }));
-    return { file, id };
+      release: releaseId, commit: revision, phase, error: null, installedBinding }));
+    return id;
   };
-  const original = await receipt(release.binding.releaseId, commit, "ready");
-  await receipt(foreign.binding.releaseId, commit, "ready");
-  await receipt(foreign.binding.releaseId, "b".repeat(40), "failed");
-  const old = await receipt(replacement.binding.releaseId, "c".repeat(40), "ready");
-  const beforeReplacement = new Date("2026-01-01T00:00:00Z");
-  await utimes(old.file, beforeReplacement, beforeReplacement);
+  const original = await receipt(release.binding.releaseId, commit, "ready", release.binding);
+  await receipt(foreign.binding.releaseId, commit, "ready", foreign.binding);
+  await receipt(foreign.binding.releaseId, "b".repeat(40), "failed", foreign.binding);
+  await receipt(replacement.binding.releaseId, "c".repeat(40), "ready", replacement.binding);
+  await receipt(changed.binding.releaseId, "d".repeat(40), "ready", changed.binding);
+  await receipt(legacy.binding.releaseId, "e".repeat(40), "ready");
+  await rename(replacement.body, path.join(f.root, "original-body"));
+  await rename(alternative, replacement.body);
+  const replacementBinding = await captureRuntimeReleaseBinding(replacement.body, replacement.binding.releaseId);
+  assert.notDeepEqual(replacementBinding.root, replacement.binding.root);
+  assert.equal(replacementBinding.manifestSha256, replacement.binding.manifestSha256);
+  const changedManifest = path.join(changed.body, "runtime-manifest.json");
+  await writeFile(changedManifest, (await readFile(changedManifest, "utf8")) + "\n");
+  const changedBinding = await captureRuntimeReleaseBinding(changed.body, changed.binding.releaseId);
+  assert.deepEqual(changedBinding.root, changed.binding.root);
+  assert.notEqual(changedBinding.manifestSha256, changed.binding.manifestSha256);
   const retired = pointer.runtimeRetention.retired;
   for (let i = 1; i < MAX_RETIRED_RUNTIMES; i++) retired.push({
     ...retired[0], releaseId: `reserved-${i}`, retiredAt: pointer.updatedAt,
@@ -163,22 +177,26 @@ test("the normal discovery cycle refills a freed slot from a Local Window Ready 
   await writeRuntimePointer(f.runtimeRoot, pointer);
   const list = () => f.owner.list({ context: f.context, limit: MAX_RETIRED_RUNTIMES });
   assert.equal((await list()).items.some(item => item.releaseId === release.binding.releaseId), false);
+  // Model earlier completions so every receipt can be considered on this pass.
+  retired.splice(-4);
+  await writeRuntimePointer(f.runtimeRoot, pointer);
   const preview = await f.owner.preview({ candidate: f.candidate, context: f.context });
   assert.equal((await f.service.runApproved([{ ownerId: f.owner.id, candidate: f.candidate, binding: preview.binding }])).removed, 1);
+  const eligible = (await list()).items.map(item => item.releaseId);
+  for (const other of [foreign, replacement, changed, legacy]) assert.ok(!eligible.includes(other.binding.releaseId), other.binding.releaseId);
+  assert.ok(eligible.includes(release.binding.releaseId));
   let observed;
   f.owner.retire = async (...args) => {
     const records = (await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired;
-    assert.equal(records.length, MAX_RETIRED_RUNTIMES);
+    assert.equal(records.length, MAX_RETIRED_RUNTIMES - 4);
     observed = records.find(record => record.releaseId === release.binding.releaseId);
-    assert.equal(records.some(record => [foreign.binding.releaseId, replacement.binding.releaseId].includes(record.releaseId)), false);
     return retireSealedRuntimeRelease(...args);
   };
   for (let pass = 0; pass < MAX_RETIRED_RUNTIMES && !observed; pass++) await f.service.runOnce();
-  assert.equal(observed?.localWindowOperationId, original.id);
+  assert.equal(observed?.localWindowOperationId, original);
   assert.equal(f.store.get(observed.operationId).metadata.result.status, "removed");
   await assert.rejects(lstat(release.body), { code: "ENOENT" });
-  assert.ok(await readFile(path.join(foreign.body, "assets/000.txt")));
-  assert.ok(await readFile(path.join(replacement.body, "assets/000.txt")));
+  for (const other of [foreign, replacement, changed, legacy]) assert.ok(await readFile(path.join(other.body, "assets/000.txt")));
 });
 
 test("actual bounded batches retain SAME original operation, manifest and current/rollback bodies", async t => {
