@@ -5,8 +5,9 @@
 Existing `hub_stream_history`, `hub_task_get` and `hub_tasks_list` keep
 their complete legacy response, scopes and limits. The bounded Task list
 chooses cards in SQLite before projecting their details. The journal first
-selects recent identities from its completion index, then hydrates only those
-records. These reads require no additional acknowledgement.
+selects recent identities for the requested Threads, then hydrates only those
+records. Prepared journal reads can proceed while the writer queue is occupied.
+These reads require no additional acknowledgement.
 
 `hub_stream_history_page` reads the retained chat timeline across attached
 Threads using the same SQLite chronology as chat, in newest-first order.

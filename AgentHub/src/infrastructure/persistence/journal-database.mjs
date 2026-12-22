@@ -1154,7 +1154,7 @@ export class JournalDatabase {
     const rows = (await this.#open()).prepare(`
       WITH recent AS MATERIALIZED (
         SELECT provider, thread_id, turn_id, completed_at_ms
-        FROM journal_records INDEXED BY journal_records_completed_idx
+        FROM journal_records
         WHERE ${clauses}
         ORDER BY completed_at_ms DESC LIMIT ?
       )

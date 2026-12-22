@@ -2,16 +2,20 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { HubMcpService } from "../../../src/application/hub-mcp-service.mjs";
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { WorkLogUsageStore } from "../../../src/application/work-log-usage-store.mjs";
+import { DesktopSystemService } from "../../../src/interfaces/desktop/desktop-system-service.mjs";
 import { HubMcpServer } from "../../../src/interfaces/mcp/hub-mcp-server.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
 import { WorkLogUsageRepository } from "../../../src/infrastructure/persistence/work-log-usage-repository.mjs";
+import { CommandTraceWorkerStore } from "../../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 
 test("MCP reads use retained SQLite history and search across exact scopes without changing the legacy wire", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-mcp-read-"));
@@ -22,17 +26,22 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   const repository = new WorkLogUsageRepository({ databaseFile, journalDatabase: journal,
     ledgerFile: path.join(root, "legacy-journal.json"), normalizePersisted: ledger => ({ ledger, invalidRecords: [] }) });
   const history = new LocalTaskSyncStore({ databaseFile, filePath: path.join(root, "history.json"), historyLimit: 160 });
+  const traceDatabaseFile = path.join(root, "trace.sqlite");
+  const traceStore = new CommandTraceWorkerStore({ databaseFile: traceDatabaseFile });
+  const traceService = new CommandTraceService({ store: traceStore });
   let server;
   t.after(async () => {
     await server?.close();
     await history.close();
     await repository.close();
+    await traceStore.close();
     boardStore.close();
     catalog.close();
     await rm(root, { recursive: true, force: true });
   });
   await catalog.load();
   await history.load();
+  await traceStore.initialize();
   const primary = await catalog.createWorkspace({ name: "Primary" });
   const secondary = await catalog.createWorkspace({ name: "Other" });
   const stream = await catalog.createStream({ workspaceId: primary.id, name: "Rotated" });
@@ -67,12 +76,26 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   await boardStore.complete(archive.id);
   const backlog = await board.create({ text: "Проверка Backlog\n\nДетали owner.readExact", bucket: "backlog" });
   const traces = [];
-  const indexing = [];
+  const failedReadIds = [];
+  const finishIndexing = Promise.withResolvers();
+  t.after(() => finishIndexing.resolve());
+  const indexedThreads = [];
+  const scheduler = new DesktopSystemService({
+    refreshHistory: async reference => {
+      await finishIndexing.promise;
+      indexedThreads.push(reference.threadId);
+    },
+    markMessageSearchThread: (...args) => history.markMessageSearchThread(...args),
+  });
   const hub = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board,
     workLog: new WorkLogUsageStore({ repository }),
     secret: "mcp-read-fixture", attachmentDirectory: root, taskLifecycle: {}, reconcilePendingOnStartup: false,
-    recordCommandTrace: value => traces.push(value) });
-  hub.setHistoryReader(history, (references, status) => indexing.push({ references, status }));
+    recordCommandTrace: value => {
+      traces.push(value);
+      return traceService.recordBestEffort(value);
+    },
+  });
+  hub.setHistoryReader(history, scheduler.scheduleWorkspaceMessageIndex.bind(scheduler));
   hub.setActiveRuns(() => [
     { id: "live-run", provider: "codex", threadId: "new", turnId: "live", streamId: stream.id, startedAt: clock(80), status: "running" },
     { id: "projected-run", provider: "codex", threadId: "new", turnId: "turn-74", streamId: stream.id, startedAt: clock(74), status: "running" },
@@ -87,9 +110,14 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     }) });
     const { result } = await response.json();
     assert.equal(result.isError, Boolean(error), result.content?.[0].text);
-    assert.ok(traces.some(span => span.commandId === response.headers.get("x-agent-hub-trace-id")
+    const traceId = response.headers.get("x-agent-hub-trace-id");
+    assert.ok(traces.some(span => span.commandId === traceId
       && span.stage === "mcp-read-response" && span.metadata.bytes > 0 && span.outcome === (error ? "failed" : "succeeded")));
-    if (error) { assert.match(result.content[0].text, error); return null; }
+    if (error) {
+      assert.match(result.content[0].text, error);
+      failedReadIds.push(traceId);
+      return null;
+    }
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     return result.structuredContent;
   }
@@ -146,7 +174,6 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   assert.equal(matches.indexing.totalThreads, 3);
   assert.equal(matches.indexing.completedThreads, 1);
   assert.equal(matches.indexing.state, "indexing");
-  assert.equal(indexing.at(-1).references.length, 3);
   const next = await call("hub_messages_search", { query: "РЕДКАЯ СТРОКА", mode: "phrase", offset: matches.nextOffset });
   assert.equal(next.results.length, 2);
   assert.ok(next.results.every(message => message.id !== matches.results[0].id));
@@ -162,6 +189,10 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   assert.equal(exact.address, hit.address);
   assert.equal((await call("hub_messages_search", { query: "строка редкая", mode: "phrase" })).total, 0);
   assert.equal((await call("hub_messages_search", { query: "строка", workspace_id: secondary.id })).total, 1);
+  finishIndexing.resolve();
+  await scheduler.messageSearchIndexTail;
+  assert.deepEqual(indexedThreads.toSorted(), ["new", "outside", "sibling"]);
+  assert.equal((await call("hub_messages_search", { query: "РЕДКая СТРО" })).indexing.state, "ready");
   await history.recordHistory(binding("old"), [...turns.slice(0, 60), {
     ...turns[2], id: "new-index-entry", messages: [{ itemId: "new-result", role: "agent", text: "Свежий идентификатор readNewValue" }],
   }]);
@@ -179,4 +210,31 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   assert.ok(traces.some(span => span.stage === "mcp-read-work" && span.metadata.tool === "hub_stream_history"
     && span.metadata.queryMs >= 0 && span.metadata.queueWaitMs >= 0));
   assert.ok(traces.every(span => !JSON.stringify(span).includes(phrase) && !JSON.stringify(span).includes(context_token)));
+  await traceStore.readCommandTimeline(failedReadIds[0]); // Drain earlier writes before reopening the same database.
+  await traceStore.close();
+  const reopened = new CommandTraceWorkerStore({ databaseFile: traceDatabaseFile });
+  try {
+    const saved = await reopened.readCommandTimeline(failedReadIds[0]);
+    assert.ok(saved.some(span => span.stage === "mcp-read-work" && span.outcome === "failed"));
+    assert.ok(saved.some(span => span.stage === "mcp-read-response" && span.outcome === "failed" && span.metadata.bytes > 0));
+  } finally {
+    await reopened.close();
+  }
+
+  // Rotation and backfill can give more than one page the same completion timestamp.
+  const tied = turns.map(({ id, ...turn }, i) => ({
+    ...turn, provider: "codex", threadId: i < 45 ? "older" : "latest", turnId: id,
+    projectRoot: root, completedAt: clock(200),
+  }));
+  await journal.upsertRecords(tied);
+  const db = new DatabaseSync(databaseFile, { readOnly: true });
+  try {
+    const expected = db.prepare(`SELECT turn_id FROM journal_records
+      WHERE (provider = ? AND thread_id = ?) OR (provider = ? AND thread_id = ?)
+      ORDER BY completed_at_ms DESC LIMIT 50`).all("codex", "latest", "codex", "older");
+    const recent = await journal.threadRecords([binding("latest"), binding("older")], { limit: 50 });
+    assert.deepEqual(recent.map(turn => turn.turnId), expected.map(row => row.turn_id));
+  } finally {
+    db.close();
+  }
 });

@@ -135,7 +135,7 @@ function configure(database) {
     value => String(value ?? "").normalize("NFKC").toLowerCase());
   database.function("hub_task_legacy_search_field", { deterministic: true }, (text, field) => {
     const { title, description } = taskPresentation(text);
-    return field === "title" ? title : field === "description" ? description : `${title}\n${description}`;
+    return field === "title" ? title : description;
   });
   database.exec(`
     CREATE TABLE IF NOT EXISTS hub_board_tasks (
@@ -213,6 +213,8 @@ function configure(database) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS hub_board_tasks_location_idx
       ON hub_board_tasks(status, bucket, workspace_id, updated_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS hub_board_tasks_search_order_idx
+      ON hub_board_tasks(updated_at_ms DESC, id);
     CREATE INDEX IF NOT EXISTS hub_board_tasks_triage_idx
       ON hub_board_tasks(triage_status, created_at_ms);
     CREATE TABLE IF NOT EXISTS hub_task_number_sequences (
@@ -1866,20 +1868,22 @@ export class TaskBoardStore {
       title: "title",
       description: "description",
     };
-    const text = fields[field] ?? "task_number || char(10) || title || char(10) || description";
-    const legacy = ["title", "description"].includes(field)
-      ? `hub_task_legacy_search_field(COALESCE(corrected_text, raw_text), '${field}')`
-      : "task_number || char(10) || hub_task_legacy_search_field(COALESCE(corrected_text, raw_text), 'any')";
-    const matchText = field === "number" ? text
-      : `CASE WHEN COALESCE(trim(title), '') = '' THEN ${legacy} ELSE ${text} END`;
-    conditions.push(`instr(hub_task_search_fold(${matchText}), ?) > 0`);
+    const blankTitle = "trim(title, $titleWhitespace) = ''";
+    const searchFields = Object.hasOwn(fields, field) ? [field] : Object.keys(fields);
+    const matches = searchFields.map(key => {
+      const column = fields[key];
+      const text = key === "number" ? column : `CASE WHEN ${blankTitle}
+        THEN hub_task_legacy_search_field(COALESCE(corrected_text, raw_text), '${key}') ELSE ${column} END`;
+      return `instr(hub_task_search_fold(${text}), $term) > 0`;
+    });
+    conditions.push(`(${matches.join(" OR ")})`);
     return this.#withDatabase(database => database.prepare(`
       SELECT id, task_number, title, description, status, workflow_status, manual_workflow_status,
         workspace_id, stream_id, bucket, updated_at_ms,
-        CASE WHEN COALESCE(trim(title), '') = '' THEN COALESCE(corrected_text, raw_text) END AS legacy_text
+        CASE WHEN ${blankTitle} THEN COALESCE(corrected_text, raw_text) END AS legacy_text
       FROM hub_board_tasks WHERE ${conditions.join(" AND ")}
       ORDER BY updated_at_ms DESC, id LIMIT ? OFFSET ?
-    `).all(...params, term, limit, offset).map(row => ({
+    `).all({ titleWhitespace: TASK_TITLE_WHITESPACE, term }, ...params, limit, offset).map(row => ({
       id: row.id, taskNumber: row.task_number,
       ...(row.legacy_text == null ? { title: row.title, description: row.description } : taskPresentation(row.legacy_text)),
       status: row.status, workflowStatus: row.manual_workflow_status ?? row.workflow_status,
