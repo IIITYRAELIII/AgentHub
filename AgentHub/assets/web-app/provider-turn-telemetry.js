@@ -104,19 +104,29 @@
     tooltip.style.top = `${Math.max(12, top)}px`;
   }
 
-  function createController({ indicator, tooltip, tooltipText, dialog, summary, metrics, timeline, close }) {
+  function createController({ indicator, tooltip, tooltipText, dialog, summary, metrics, timeline, close, onOpen }) {
     if (!indicator || !tooltip || !dialog) return { update() {} };
     let current = null;
     let hideTimer = null;
 
-    function renderDialog() {
+    function renderDialog({ clock = false } = {}) {
       if (!current || !dialog.open) return;
-      summary.textContent = current.title.split("\n")[0] || "История хода";
-      metrics.replaceChildren(...current.title.split("\n").slice(1).map((line) => {
-        const item = document.createElement("li");
-        item.textContent = line;
-        return item;
-      }));
+      const [heading, ...lines] = current.title.split("\n");
+      const label = heading || "История хода";
+      if (summary.textContent !== label) summary.textContent = label;
+      if (metrics.children.length === lines.length) {
+        lines.forEach((line, index) => {
+          const item = metrics.children[index];
+          if (item.textContent !== line) item.textContent = line;
+        });
+      } else {
+        metrics.replaceChildren(...lines.map((line) => {
+          const item = document.createElement("li");
+          item.textContent = line;
+          return item;
+        }));
+      }
+      if (clock) return;
       const rows = derivedTimeline(current.providerStart, current.measurement);
       timeline.replaceChildren(...rows.map((row) => {
         const item = document.createElement("li");
@@ -132,7 +142,9 @@
 
     function showTooltip() {
       clearTimeout(hideTimer);
+      if (tooltip.hidden) onOpen?.();
       if (!current) return;
+      if (tooltipText.textContent !== current.title) tooltipText.textContent = current.title;
       tooltip.hidden = false;
       requestAnimationFrame(() => {
         tooltip.dataset.visible = "true";
@@ -151,6 +163,7 @@
     }
 
     function openDialog() {
+      onOpen?.();
       if (!current) return;
       tooltip.dataset.visible = "false";
       tooltip.hidden = true;
@@ -176,7 +189,11 @@
     window.addEventListener("scroll", () => positionTooltip(indicator, tooltip), true);
 
     return {
-      update(details) {
+      get visible() {
+        return !tooltip.hidden || dialog.open;
+      },
+      update(details, { clock = false } = {}) {
+        const previousTitle = current?.title;
         current = details?.measurement ? details : null;
         if (!current) {
           tooltip.hidden = true;
@@ -184,9 +201,11 @@
           closeDialog();
           return;
         }
-        tooltipText.textContent = current.title;
-        if (!tooltip.hidden) positionTooltip(indicator, tooltip);
-        renderDialog();
+        if (!tooltip.hidden && tooltipText.textContent !== current.title) {
+          tooltipText.textContent = current.title;
+          positionTooltip(indicator, tooltip);
+        }
+        if (!clock || previousTitle !== current.title) renderDialog({ clock });
       },
     };
   }
