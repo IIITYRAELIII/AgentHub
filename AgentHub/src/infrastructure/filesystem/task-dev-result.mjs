@@ -243,7 +243,7 @@ export async function verifyDevIntegrationReceipt(git, { head, resultCommit, res
 }
 
 async function devLogRecords(git, args) {
-  const log = String(await git(["log", "-z", "--format=%H%x00%s%x00%b", ...args]));
+  const log = String(await git(["log", "--no-show-signature", "-z", "--format=%H%x00%s%x00%b", ...args]));
   const fields = log.split("\0").slice(0, -1);
   const records = [];
   for (let index = 0; index < fields.length; index += 3) {

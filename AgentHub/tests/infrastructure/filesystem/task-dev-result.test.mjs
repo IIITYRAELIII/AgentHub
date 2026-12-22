@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -26,7 +27,7 @@ async function bareRepository(t) {
     const blob = git(["hash-object", "-w", "--stdin"], { input: content });
     return `100644 blob ${blob}\t${name}`;
   };
-  return { git, tree, file };
+  return { cwd, git, tree, file };
 }
 
 test("Accept binds the latest Integrate receipt to its result and current dev ancestry", async t => {
@@ -73,6 +74,44 @@ test("a receipt that only observed dev cannot attribute a neighbor or hide an ex
   });
   assert.deepEqual(changes.newCommits, []);
   assert.deepEqual(changes.devReverts, [{ commit: reverted, subject: "Undo Task", target: resultCommit }]);
+});
+
+test("signature display does not change exact Git commits in a release decision", async t => {
+  const { cwd, git, tree, file } = await bareRepository(t);
+  const bundled = path.resolve(git(["--exec-path"]), "../../../usr/bin/ssh-keygen.exe");
+  const signer = process.platform === "win32" && existsSync(bundled) ? bundled : "ssh-keygen";
+  const key = path.join(cwd, "fixture-key");
+  const generated = spawnSync(signer, ["-q", "-t", "ed25519", "-N", "", "-f", key], { cwd, encoding: "utf8", windowsHide: true });
+  if (generated.error?.code === "ENOENT") return t.skip("Git SSH signature fixture requires ssh-keygen");
+  assert.ifError(generated.error);
+  assert.equal(generated.status, 0, generated.stderr);
+  const allowed = path.join(cwd, "allowed-signers");
+  await writeFile(allowed, `fixture@example.invalid ${await readFile(`${key}.pub`, "utf8")}`);
+  git(["config", "gpg.format", "ssh"]);
+  git(["config", "gpg.ssh.program", signer]);
+  git(["config", "gpg.ssh.allowedSignersFile", allowed]);
+  git(["config", "user.signingKey", key]);
+
+  const empty = tree();
+  const sourceTree = tree(file("result", "effect\n"));
+  const base = await devCommit(git, empty, [], "main");
+  const resultCommit = await devCommit(git, sourceTree, [base], "Task result");
+  const signed = (treeId, subject) => git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit-tree", "-S", treeId, "-p", resultCommit, "-m", subject]);
+  const newer = signed(sourceTree, "Later Task commit");
+  const reverted = signed(empty, `Undo result\n\nThis reverts commit ${resultCommit}.`);
+  git(["update-ref", "refs/heads/task", newer]);
+  const changes = async () => devReleaseTaskChanges(git, {
+    branch: "task", resultCommit, results: [{ resultCommit, devCommit: resultCommit }],
+    reverts: await devReleaseReverts(git, reverted),
+  });
+  git(["config", "log.showSignature", "false"]);
+  const expected = await changes();
+  assert.deepEqual(expected.newCommits, [{ commit: newer, subject: "Later Task commit" }]);
+  assert.deepEqual(expected.devReverts, [{ commit: reverted, subject: "Undo result", target: resultCommit }]);
+  git(["config", "log.showSignature", "true"]);
+  assert.notEqual(git(["log", "-1", "--format=%H", reverted]), reverted);
+  assert.deepEqual(await changes(), expected);
 });
 
 for (const emptied of [false, true]) {
