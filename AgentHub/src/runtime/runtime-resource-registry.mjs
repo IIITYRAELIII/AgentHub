@@ -10,6 +10,7 @@ function normalizedEntries(entries) {
       name: String(entry.name ?? "resource"),
       run: entry.run,
       preserveOnRestart: entry.preserveOnRestart === true,
+      requiresInstanceLock: entry.requiresInstanceLock === true,
       ...(entry.timeoutMs === undefined ? {} : { timeoutMs: Number(entry.timeoutMs) }),
     };
   });
@@ -54,11 +55,16 @@ export class RuntimeResourceRegistry {
     reason = "shutdown",
     measure,
     retry = false,
+    beforeRelease,
   } = {}) {
     if (!PHASES.includes(phase)) throw new Error(`unsupported runtime resource phase: ${phase}`);
-    const entries = phase === "close" && reason === "restart"
-      ? this.phases[phase].filter((entry) => !entry.preserveOnRestart)
-      : this.phases[phase];
+    let entries = this.phases[phase];
+    if (phase === "close" && reason === "restart") {
+      entries = entries.filter(entry => !entry.preserveOnRestart);
+    }
+    if (phase === "finalize" && beforeRelease !== undefined) {
+      entries = entries.filter(entry => entry.requiresInstanceLock === beforeRelease);
+    }
     const operations = measure || retry
       ? entries.map(entry => ({ ...entry, run: () => entry.run(measure, { retry }) }))
       : entries;

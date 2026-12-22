@@ -247,7 +247,7 @@ test("runtime lifecycle stops once and settles every named component", async () 
       drain: async () => events.push("drain"),
       close: async () => events.push("close"),
       releaseLock: async () => events.push("lock"),
-      finalize: async () => events.push("finalize"),
+      finalize: async ({ beforeRelease }) => events.push(beforeRelease ? "close stores" : "finalize"),
     },
     logger: { log: (message) => events.push(message), error: () => {} },
   });
@@ -263,8 +263,9 @@ test("runtime lifecycle stops once and settles every named component", async () 
     "quiesce",
     "drain",
     "close",
-    "finalize",
+    "close stores",
     "lock",
+    "finalize",
   ]);
 });
 
@@ -289,6 +290,7 @@ test("runtime lifecycle delegates all phases to the shared resource registry", a
     ["close", "Shutdown close failed"],
     ["finalize", "Shutdown finalize failed"],
     ["releaseLock", "Shutdown lock release failed"],
+    ["finalize", "Post-release finalization failed"],
   ]);
 });
 
@@ -347,7 +349,7 @@ test("shutdown joins concurrent requests and retries a settled drain failure und
       }
     } }],
     close: [{ name: "listener", run: () => events.push("close") }],
-    finalize: [{ name: "store", run: () => events.push("finalize") }],
+    finalize: [{ name: "store", requiresInstanceLock: true, run: () => events.push("finalize") }],
     releaseLock: [{ name: "lock", run: () => events.push("release") }],
   });
   const controller = new RuntimeLifecycleController({
@@ -402,7 +404,7 @@ test("ordinary shutdown retains the lock if final writer closure fails", async (
   const logger = { log() {}, error() {} };
   const resources = new RuntimeResourceRegistry({
     logger,
-    finalize: [{ name: "writer", run: () => { throw new Error("close failed"); } }],
+    finalize: [{ name: "writer", requiresInstanceLock: true, run: () => { throw new Error("close failed"); } }],
     releaseLock: [{ name: "lock", run: () => { releases++; } }],
   });
   const controller = new RuntimeLifecycleController({
@@ -410,6 +412,40 @@ test("ordinary shutdown retains the lock if final writer closure fails", async (
   });
   assert.equal(await controller.shutdown("SIGTERM"), true);
   assert.equal(releases, 0);
+});
+
+test("ordinary shutdown releases after closing writers and while diagnostics are still pending", { timeout: 5_000 }, async () => {
+  const writerEntered = Promise.withResolvers(), writer = Promise.withResolvers();
+  const diagnosticEntered = Promise.withResolvers(), diagnostic = Promise.withResolvers();
+  const events = [];
+  const logger = { log() {}, error() {} };
+  const resources = new RuntimeResourceRegistry({
+    logger,
+    finalize: [
+      { name: "logs", run: async () => { diagnosticEntered.resolve(); await diagnostic.promise; } },
+      { name: "writer", requiresInstanceLock: true, run: async () => {
+        writerEntered.resolve();
+        await writer.promise;
+        events.push("closed");
+      } },
+    ],
+    releaseLock: [{ name: "lock", run: () => events.push("released") }],
+  });
+  const controller = new RuntimeLifecycleController({
+    resources, logger, beginStopping: () => true, stopTimers() {},
+  });
+  const stopped = controller.shutdown("SIGTERM");
+  await writerEntered.promise;
+  try {
+    assert.deepEqual(events, []);
+    writer.resolve();
+    await diagnosticEntered.promise;
+    assert.deepEqual(events, ["closed", "released"]);
+  } finally {
+    writer.resolve();
+    diagnostic.resolve();
+    await stopped;
+  }
 });
 
 test("runtime lifecycle reports an unexpected phase exception before rethrowing", async () => {

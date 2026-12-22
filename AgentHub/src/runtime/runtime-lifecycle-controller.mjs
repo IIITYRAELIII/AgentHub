@@ -52,10 +52,11 @@ export class RuntimeLifecycleController {
       label: "Shutdown drain failed", ...(retryDrain ? { retry: true } : {}),
     })) return true;
     if (!await this.#runPhase("close", { label: "Shutdown close failed" })) return true;
-    // Unlike an in-process restart recovery, ordinary shutdown will not reuse
-    // these stores. Keep the instance lock until the last writer has closed.
-    if (!await this.#runPhase("finalize", { label: "Shutdown finalize failed" })) return true;
-    await this.#runPhase("releaseLock", { label: "Shutdown lock release failed" });
+    // Close data owners under the instance lock. Diagnostics may finish after
+    // handoff and cannot keep a retired writer in possession of the lock.
+    if (!await this.#runPhase("finalize", { label: "Shutdown finalize failed", beforeRelease: true })) return true;
+    if (!await this.#runPhase("releaseLock", { label: "Shutdown lock release failed" })) return true;
+    await this.#runPhase("finalize", { label: "Post-release finalization failed", beforeRelease: false });
     return true;
   }
 
@@ -64,7 +65,7 @@ export class RuntimeLifecycleController {
     try {
       result = await this.resources[phase](options);
     } catch (error) {
-      await this.onFailure(phase);
+      if (options.beforeRelease !== false) await this.onFailure(phase);
       try {
         this.captureException(error, {
           surface: "server",
@@ -76,6 +77,7 @@ export class RuntimeLifecycleController {
       throw error;
     }
     if (result?.ok !== false) return true;
+    if (options.beforeRelease === false) return false;
     // A timeout can return while a callback is still running. Never replay
     // that phase or advance to lock release without proof it was joined.
     this.#retryDrain = phase === "drain" && result.failures?.length > 0
