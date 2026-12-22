@@ -212,11 +212,13 @@ export class TaskBoardService {
 
   retentionTasks() { return this.store.retentionTasks(); }
 
-  snapshot({ includeDetails = false, compactPresentation = false } = {}) {
-    return projectTaskBoardCards(this.store.list({ includeDetails, compactPresentation }), {
+  snapshot({ includeDetails = false, compactPresentation = false, includeDone, limit } = {}) {
+    return projectTaskBoardCards(this.store.list({ includeDetails, compactPresentation, includeDone, limit }), {
       includeDetails, compactPresentation,
     });
   }
+
+  searchText(options) { return this.store.searchText(options); }
 
   readDesktopBoard() {
     if (this.desktopCardReader) return this.desktopCardReader.read();

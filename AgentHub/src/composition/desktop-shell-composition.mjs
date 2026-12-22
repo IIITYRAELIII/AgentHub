@@ -390,6 +390,8 @@ export function createDesktopShellComposition({
     },
   });
 
+  hubMcpService.setHistoryReader(taskSyncStore, desktopReadSystem.scheduleWorkspaceMessageIndex);
+
   let desktopRunCoordinator = null;
   const blockingRunForWorkspace = (workspaceId) => {
     const activeRun = taskRuns.values().find((run) => (

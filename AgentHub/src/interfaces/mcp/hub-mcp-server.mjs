@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 
 import { AGENT_HUB_VERSION } from "../../infrastructure/filesystem/agent-hub-package.mjs";
@@ -8,6 +8,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS = 75;
 const REQUEST_TIMEOUT_ERROR_CODE = -32001;
 const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
+const TRACED_READS = new Set(["hub_stream_history", "hub_stream_history_page", "hub_stream_history_read",
+  "hub_task_get", "hub_tasks_list", "hub_tasks_search", "hub_messages_search"]);
 
 function requestTimeoutMessage(timeoutMs) {
   const duration = timeoutMs % 1_000 === 0
@@ -52,11 +54,26 @@ async function readJson(request) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function writeJson(response, status, body) {
+function writeJson(response, status, body, trace, outcome = "succeeded") {
+  const encodeStarted = performance.now();
   const text = JSON.stringify(body);
+  const bytes = Buffer.byteLength(text);
+  if (trace) {
+    trace.record("mcp-read-encode", encodeStarted, outcome, { bytes });
+    let sent = false;
+    const sending = performance.now();
+    response.once("finish", () => {
+      sent = true;
+      trace.record("mcp-read-response", sending, outcome, { bytes });
+    });
+    response.once("close", () => {
+      if (!sent) trace.record("mcp-read-response", sending, "failed", { bytes, reason: "closed" });
+    });
+    response.setHeader("x-agent-hub-trace-id", trace.id);
+  }
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(text),
+    "content-length": bytes,
     "cache-control": "no-store",
   });
   response.end(text);
@@ -109,6 +126,19 @@ export class HubMcpServer {
         action,
       });
     } catch {}
+  }
+
+  #readTrace(name, transport) {
+    if (!TRACED_READS.has(name) || typeof this.service.recordCommandTrace !== "function") return null;
+    const id = randomUUID();
+    return { id, record: (stage, start, outcome, metadata = {}) => {
+      try {
+        this.service.recordCommandTrace({
+          commandId: id, stage, transport, outcome, monotonicDurationMs: performance.now() - start,
+          metadata: { tool: name, ...metadata },
+        });
+      } catch {}
+    } };
   }
 
   get running() {
@@ -175,6 +205,7 @@ export class HubMcpServer {
   }
 
   async #handle(request, response) {
+    const received = performance.now();
     const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
     if (pathname !== this.endpointPath) {
       writeJson(response, 404, jsonRpcError(null, -32601, "Not found"));
@@ -201,30 +232,36 @@ export class HubMcpServer {
       response.end();
       return;
     }
+    const trace = message.method === "tools/call" ? this.#readTrace(String(message.params?.name ?? "").trim(), "mcp-http") : null;
+    trace?.record("mcp-read-receive", received, "succeeded");
     try {
       const result = await withRequestTimeout(
-        this.#dispatch(message.method, message.params ?? {}, { rpcRequestId: message.id }),
+        this.#dispatch(message.method, message.params ?? {}, { rpcRequestId: message.id, trace }),
         this.requestTimeoutMs,
       );
-      writeJson(response, 200, jsonRpcResult(message.id, result));
+      writeJson(response, 200, jsonRpcResult(message.id, result), trace, result.isError ? "failed" : "succeeded");
     } catch (error) {
       if (error?.code !== REQUEST_TIMEOUT_ERROR_CODE) this.#capture(error, "dispatch");
-      writeJson(response, 200, jsonRpcError(message.id, Number(error?.code) || -32603, error.message));
+      if (error?.code === REQUEST_TIMEOUT_ERROR_CODE) trace?.record("mcp-read-timeout", received, "failed");
+      writeJson(response, 200, jsonRpcError(message.id, Number(error?.code) || -32603, error.message), trace, "failed");
     }
   }
 
   async callBoundTool(name, args, rpcRequestId) {
+    const trace = this.#readTrace(name, "mcp-bound");
+    const started = performance.now();
     try {
       return await withRequestTimeout(
-        this.#dispatch("tools/call", { name, arguments: args }, { rpcRequestId }),
+        this.#dispatch("tools/call", { name, arguments: args }, { rpcRequestId, trace }),
         this.requestTimeoutMs,
       );
     } catch (error) {
+      if (error?.code === REQUEST_TIMEOUT_ERROR_CODE) trace?.record("mcp-read-timeout", started, "failed");
       return { content: [{ type: "text", text: error.message }], isError: true };
     }
   }
 
-  async #dispatch(method, params, { rpcRequestId = null } = {}) {
+  async #dispatch(method, params, { rpcRequestId = null, trace = null } = {}) {
     if (method === "initialize") {
       const requested = String(params?.protocolVersion ?? "");
       return {
@@ -252,20 +289,29 @@ export class HubMcpServer {
         toolName,
         rpcRequestId: String(rpcRequestId ?? "") || null,
       });
+      const readTiming = trace ? {} : null;
+      const workStarted = performance.now();
+      let projectStarted = null;
       try {
         const structuredContent = this.service.taskOperationCanSubmit?.(toolName)
           ? await this.service.submitTaskOperation(toolName, toolArguments)
-          : await this.service.call(toolName, toolArguments);
+          : await this.service.call(toolName, toolArguments, ...(readTiming ? [{ readTiming }] : []));
+        trace?.record("mcp-read-work", workStarted, "succeeded", readTiming);
         this.mcpAdmissionCoordinator?.observeOperation("tool-call-completed", {
           serverName: "agent_hub", requestId, toolName, rpcRequestId: String(rpcRequestId ?? "") || null,
         });
         if (toolName === "hub_browser_call") return structuredContent;
+        projectStarted = performance.now();
+        const text = JSON.stringify(structuredContent, null, 2);
+        trace?.record("mcp-read-project", projectStarted, "succeeded", { textBytes: Buffer.byteLength(text) });
         return {
-          content: [{ type: "text", text: JSON.stringify(structuredContent, null, 2) }],
+          content: [{ type: "text", text }],
           structuredContent,
           isError: false,
         };
       } catch (error) {
+        trace?.record(projectStarted === null ? "mcp-read-work" : "mcp-read-project",
+          projectStarted ?? workStarted, "failed", readTiming);
         this.mcpAdmissionCoordinator?.observeOperation("tool-call-failed", {
           serverName: "agent_hub", requestId, toolName,
           rpcRequestId: String(rpcRequestId ?? "") || null,

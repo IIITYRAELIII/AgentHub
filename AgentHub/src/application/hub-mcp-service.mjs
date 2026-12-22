@@ -15,6 +15,7 @@ import { normalizedInitialNativeTest, TaskRebaseRejectedError } from "../domain/
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
 import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
+import { CHAT_HISTORY_VISIBILITY } from "../domain/history-page-visibility.mjs";
 import { displayUserPrompt } from "./task-history.mjs";
 import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationConflictError, TaskDevResultConflictError, TaskAwaitIntegrationError, TaskWithdrawalDependencyError, TaskWithdrawalBusyError, TaskSquashTransferRejectedError } from "./task-lifecycle-service.mjs";
 import { stoppedWorkflowReceipt, TaskOperationReconciliationService } from "./task-operation-reconciliation-service.mjs";
@@ -390,6 +391,37 @@ function streamHistoryRevision(value) {
     .digest("hex");
 }
 
+const mcpReadScope = {
+  workspace_id: { type: "string", description: "Optional Workspace scope or consistency check for stream_id." },
+  stream_id: { type: "string", description: "Optional exact Stream scope." },
+};
+const mcpReadOffset = { type: "integer", minimum: 0, default: 0 };
+const mcpSearchPage = {
+  ...mcpReadScope,
+  query: { type: "string", minLength: 1, maxLength: 200 },
+  offset: mcpReadOffset,
+  limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+};
+
+function historyAddress({ provider, threadId, turnThreadId = threadId, turnId, itemId, role }) {
+  if (!turnId) return null;
+  const root = "#/chat/" + [provider, threadId, "turn", turnThreadId, turnId].map(encodeURIComponent).join("/");
+  return itemId && role ? `${root}/message/${encodeURIComponent(role)}/${encodeURIComponent(itemId)}` : root;
+}
+
+function textExcerpt(value, query) {
+  const text = String(value ?? "");
+  const at = text.normalize("NFKC").toLowerCase().indexOf(query);
+  const start = Math.max(0, Math.min(at - 70, text.length - 220));
+  return `${start ? "…" : ""}${text.slice(start, start + 220).trim()}${start + 220 < text.length ? "…" : ""}`;
+}
+
+function messageRead(scope, { itemId, role, text, turnThreadId }, offset) {
+  const end = Math.min(text.length, offset + 12_000);
+  return { ...scope, itemId, role, text: text.slice(offset, end),
+    address: historyAddress({ ...scope, turnThreadId, itemId, role }), nextOffset: end < text.length ? end : null };
+}
+
 function compactTask(task) {
   return {
     id: task.id,
@@ -673,6 +705,11 @@ export class HubMcpService {
     this.#activeRuns = () => value().filter(taskRunIsActive);
   }
 
+  setHistoryReader(store, scheduleIndex) {
+    this.historyStore = store;
+    this.scheduleMessageSearchIndex = scheduleIndex;
+  }
+
   setOpenCodeSupportsActiveClaim(value) {
     this.#openCodeSupportsActiveClaim = value;
   }
@@ -752,6 +789,30 @@ export class HubMcpService {
         cursor: { type: "string", description: "Opaque cursor returned by an earlier active snapshot, used to report replaced or terminal state." },
         max_activity_items: { type: "integer", minimum: 1, maximum: 100, default: 40 },
       }),
+      tool("hub_stream_history_page", "Read the retained Stream timeline newest first, across its saved Threads. Active runs are separate on the first page. Use nextBefore to continue and hub_stream_history_read for an original.", {
+        ...mcpReadScope,
+        before: { type: "integer", minimum: 0, description: "Pass nextBefore from the previous page." },
+        limit: { type: "integer", minimum: 1, maximum: 30, default: 10 },
+      }),
+      tool("hub_stream_history_read", "Read an exact retained turn or message. Pass the provider, thread_id and turn_id from a page or search result. For a search hit pass item_id and message_key. nextOffset continues messages (a turn) or text (one message).", {
+        ...mcpReadScope,
+        provider: { type: "string" },
+        thread_id: { type: "string" },
+        turn_id: { type: "string" },
+        item_id: { type: "string" },
+        message_key: { type: "string", description: "Optional opaque message key from hub_messages_search." },
+        offset: mcpReadOffset,
+      }, ["provider", "thread_id", "turn_id"]),
+      tool("hub_messages_search", "Search saved message text in the existing SQLite index. Defaults to the caller Workspace. Terms require all token prefixes; phrase matches consecutive tokens. Punctuation is tokenized, not matched literally.", {
+        ...mcpSearchPage,
+        mode: { type: "string", enum: ["terms", "phrase"], default: "terms" },
+        role: { type: "string", enum: ["user", "agent"] },
+      }, ["query"]),
+      tool("hub_tasks_search", "Search Task numbers, titles and descriptions by case-insensitive literal substring. Includes archives and Backlog across Workspaces unless scoped explicitly.", {
+        ...mcpSearchPage,
+        include_completed: { type: "boolean", default: true },
+        field: { type: "string", enum: ["number", "title", "description"] },
+      }, ["query"]),
       tool("hub_stream_message_send", "Send a visible message from the caller Stream to any existing target Stream through the normal Hub admission queue.", {
         stream_id: { type: "string", description: "Globally unique target Stream ID." },
         text: { type: "string" },
@@ -1444,7 +1505,7 @@ export class HubMcpService {
     return receipt;
   }
 
-  async call(name, args = {}, { onAdmission = null } = {}) {
+  async call(name, args = {}, { onAdmission = null, readTiming = null } = {}) {
     if (name === "hub_task_operation_get") {
       const actor = this.#authorize(args.context_token);
       if (args.archive_preview_page) return { archivePreviewPage: this.#archivePreviewPage(actor, args, args.archive_preview_page) };
@@ -1474,7 +1535,7 @@ export class HubMcpService {
       return ["hub_task_complete", "hub_task_operation_reconcile"].includes(toolName)
         ? withArchiveCleanupInstruction(result) : result;
     }
-    return this.#dispatch(context, toolName, args);
+    return this.#dispatch(readTiming ? { ...context, readTiming } : context, toolName, args);
   }
 
   // Local frozen-source consumer, like callTaskStatusCutover. Serialized MCP
@@ -1603,6 +1664,14 @@ export class HubMcpService {
         return this.#activeRunsForWorkspace(context, args);
       case "hub_stream_history":
         return this.#streamHistory(context, args);
+      case "hub_stream_history_page":
+        return this.#streamHistoryPage(context, args);
+      case "hub_stream_history_read":
+        return this.#readStreamHistory(context, args);
+      case "hub_messages_search":
+        return this.#searchMessages(context, args);
+      case "hub_tasks_search":
+        return this.#searchTasks(args);
       case "hub_stream_message_send":
         return this.#sendStreamMessage(context, args);
       case "hub_rules_get":
@@ -1849,10 +1918,10 @@ export class HubMcpService {
   }
 
   #tasks(context, { include_completed: includeCompleted = false, limit = 50 } = {}) {
-    const boundedLimit = Math.max(1, Math.min(100, Number(limit) || 50));
+    const boundedLimit = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 50)));
     return {
       workspaceId: context.workspaceId,
-      tasks: this.taskBoard.snapshot({ includeDetails: true })
+      tasks: this.taskBoard.snapshot({ includeDetails: true, includeDone: includeCompleted, limit: boundedLimit })
         .filter((task) => includeCompleted || task.status !== "done")
         .slice(0, boundedLimit)
         .map(compactTask),
@@ -3213,6 +3282,142 @@ export class HubMcpService {
     };
   }
 
+  #historyActiveRuns(streamId) {
+    const background = this.workspaceCatalog.backgroundVisibility?.().thread;
+    return this.#activeRuns().filter((run) => {
+      if (!activeRun(run) || background?.(run)) return false;
+      return String(run?.streamId ?? "").trim() === streamId
+        || this.workspaceCatalog.resolveThread({ provider: run?.provider, threadId: run?.threadId })?.streamId === streamId;
+    });
+  }
+
+  #retainedHistory() {
+    if (!this.historyStore) throw new Error("Agent Hub retained history is not ready");
+    return this.historyStore;
+  }
+
+  #streamHistoryPage(context, { workspace_id, stream_id, before, limit = 10 } = {}) {
+    const { workspace, stream } = this.#streamTarget(context, { workspace_id, stream_id });
+    const store = this.#retainedHistory();
+    const page = store.historyPage(stream.threads.filter(thread => thread.detachedAtMs == null), { before, limit, ...CHAT_HISTORY_VISIBILITY });
+    const activeTurns = before == null ? this.#historyActiveRuns(stream.id)
+      .filter(run => !run.turnId || !store.historyTurn(run)?.completed)
+      .map(run => boundedActiveTurn(run, { includeBody: true, maximumActivities: 10 }))
+      .sort(compareStreamHistoryTurns) : [];
+    const live = new Set(activeTurns.filter(turn => turn.turnId).map(turnIdentityKey));
+    const turns = page.items.toReversed().flatMap(({ provider, threadId, turn }) => {
+      const ref = { provider, threadId, turnId: turn.id };
+      if (live.has(turnIdentityKey(ref))) return [];
+      return [{ ...ref, address: historyAddress(ref), status: turn.status,
+        startedAt: turn.startedAt ?? null, completedAt: turn.completedAt ?? null,
+        prompt: compactText(turn.prompt, 320), answer: compactText(turn.answer, 480), messageCount: turn.messages?.length ?? 0 }];
+    });
+    return { workspaceId: workspace.id, streamId: stream.id, total: page.total, turns, activeTurns,
+      nextBefore: page.start > 0 ? page.start : null };
+  }
+
+  async #readStreamHistory(context, args) {
+    const { workspace, stream } = this.#streamTarget(context, args);
+    const provider = requiredText(args.provider, "provider", 20).toLowerCase();
+    const threadId = requiredText(args.thread_id, "thread id", 100);
+    const turnId = requiredText(args.turn_id, "turn id", 200);
+    if (!stream.threads.some(thread => thread.provider === provider && thread.threadId === threadId && thread.detachedAtMs == null)) {
+      throw new Error("Thread is outside the selected Stream");
+    }
+    const identity = { provider, threadId, turnId };
+    const store = this.#retainedHistory();
+    const itemId = args.item_id == null ? null : requiredText(args.item_id, "item id", 200);
+    const documentKey = optionalText(args.message_key, 2_000);
+    if (documentKey && !itemId) throw new Error("item_id is required with message_key");
+    const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
+    const scope = { workspaceId: workspace.id, streamId: stream.id, ...identity };
+    if (itemId) {
+      const messageIdentity = { ...identity, itemId };
+      const message = documentKey
+        ? store.searchMessage({ ...messageIdentity, documentKey })
+        : store.exactHistoryMessage(messageIdentity);
+      if (message?.ambiguous) throw new Error("Saved message not uniquely found; use the search hit's message_key");
+      if (!message) throw new Error("Saved message not found");
+      return messageRead(scope, message, offset);
+    }
+    const turn = store.historyTurn({ ...identity, requireUnique: true });
+    const address = historyAddress(identity);
+    if (!turn?.completed) {
+      const run = this.#historyActiveRuns(stream.id).find(run => turnIdentityKey(run) === turnIdentityKey(identity));
+      if (run) return { ...scope, address, turn: boundedActiveTurn(run, { includeBody: true, maximumActivities: 30 }) };
+    }
+    if (!turn) {
+      const record = await this.workLog.getTurn?.(identity, { timing: context.readTiming });
+      if (!record) throw new Error("Saved turn not found");
+      return { ...scope, address, turn: boundedCompletedTurn(record, true), nextOffset: null };
+    }
+    const messages = turn.messages ?? [];
+    return { ...scope, address, turn: {
+      status: turn.status, completed: turn.completed, startedAt: turn.startedAt ?? null, completedAt: turn.completedAt ?? null,
+      prompt: compactText(turn.prompt, 2_000), answer: compactText(turn.answer, 6_000),
+      messages: messages.slice(offset, offset + 15).map(({ itemId, role, text, time }) => ({
+        itemId, role, time: time ?? null, text: text.slice(0, 4_000),
+        textTruncated: text.length > 4_000, address: historyAddress({ ...identity, itemId, role }),
+      })),
+    }, nextOffset: offset + 15 < messages.length ? offset + 15 : null };
+  }
+
+  #searchMessages(context, { workspace_id, stream_id, query, offset = 0, limit = 20, mode = "terms", role = null } = {}) {
+    const text = requiredText(query, "query", 200);
+    if (!["terms", "phrase"].includes(mode) || (role && !["user", "agent"].includes(role))) {
+      throw new Error("Invalid message search filter");
+    }
+    const target = stream_id ? this.#streamTarget(context, { workspace_id, stream_id }) : null;
+    const workspace = target?.workspace ?? this.#workspace(context, workspace_id);
+    const streams = target ? [target.stream] : workspace.streams;
+    const bindings = new Map();
+    for (const stream of streams) {
+      for (const thread of stream.threads) {
+        if (thread.detachedAtMs != null) continue;
+        bindings.set(`${thread.provider}\0${thread.threadId}`, {
+          provider: thread.provider, threadId: thread.threadId, streamId: stream.id,
+          projectRoot: thread.projectRoot, taskTitle: stream.displayName ?? stream.name,
+        });
+      }
+    }
+    const references = [...bindings.values()];
+    const store = this.#retainedHistory();
+    const { threads, ...indexing } = store.messageSearchStatus(references);
+    this.scheduleMessageSearchIndex?.(references, { threads, ...indexing });
+    const start = Math.max(0, Math.trunc(Number(offset) || 0));
+    const found = store.searchMessages({ references, query: text, mode, role, offset: start,
+      limit: Math.min(50, Math.max(1, Number(limit) || 20)), textOnly: true });
+    const results = found.results.map(result => ({
+      ...result, messageKey: result.id, workspaceId: workspace.id,
+      streamId: bindings.get(`${result.provider}\0${result.threadId}`).streamId,
+      address: historyAddress(result),
+    }));
+    const state = indexing.failedThreads ? "partial" : indexing.completedThreads < indexing.totalThreads ? "indexing" : "ready";
+    return { workspaceId: workspace.id, streamId: target?.stream.id ?? null, mode, total: found.total,
+      results, indexing: { state, ...indexing }, nextOffset: start + results.length < found.total ? start + results.length : null };
+  }
+
+  #searchTasks({ workspace_id, stream_id, query, field, offset = 0, limit = 20, include_completed = true } = {}) {
+    const text = requiredText(query, "query", 200).normalize("NFKC").toLowerCase();
+    if (field && !["number", "title", "description"].includes(field)) throw new Error("Invalid Task search field");
+    const stream = stream_id ? this.workspaceCatalog.stream(stream_id) : null;
+    if (stream_id && !stream) throw new Error("Agent Hub Stream not found");
+    if (workspace_id && !this.workspaceCatalog.workspace(workspace_id)) throw new Error("Agent Hub Workspace not found");
+    if (stream && workspace_id && stream.workspaceId !== workspace_id) throw new Error("Stream is outside the selected Workspace");
+    const start = Math.max(0, Math.trunc(Number(offset) || 0));
+    const length = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 20)));
+    const rows = this.taskBoard.searchText({ query: text, field, workspaceId: stream?.workspaceId ?? workspace_id,
+      streamId: stream?.id, includeDone: include_completed, offset: start, limit: length + 1 });
+    const results = rows.slice(0, length).map(({ description, ...row }) => {
+      const fields = { number: row.taskNumber, title: row.title, description };
+      const matchedField = field ?? Object.keys(fields).find(key => fields[key].normalize("NFKC").toLowerCase().includes(text))
+        ?? "description";
+      return { ...row, address: `agent-hub://task/${encodeURIComponent(row.id)}`,
+        matchedField, snippet: textExcerpt(fields[matchedField], text) };
+    });
+    return { results, nextOffset: rows.length > length ? start + length : null };
+  }
+
   async #streamHistory(context, {
     workspace_id: workspaceId = null,
     stream_id: streamId = null,
@@ -3246,20 +3451,12 @@ export class HubMcpService {
       };
       return { ...result, revision: streamHistoryRevision(result) };
     }
-    const records = await this.workLog.threadTurns(target.stream.threads, { limit: 50 });
+    const options = { limit: 50, independent: true, timing: context.readTiming };
+    const records = await this.workLog.threadTurns(target.stream.threads, options);
     const completedTurns = records
       .map((record) => boundedCompletedTurn(record, includeBody === true));
     const completedIdentities = new Set(completedTurns.flatMap(turnIdentityAliases));
-    const background = this.workspaceCatalog.backgroundVisibility?.().thread;
-    const activeRuns = this.#activeRuns()
-      .filter((run) => {
-        if (!activeRun(run) || background?.(run)) return false;
-        if (String(run?.streamId ?? "").trim() === target.stream.id) return true;
-        return this.workspaceCatalog.resolveThread({
-          provider: run?.provider,
-          threadId: run?.threadId,
-        })?.streamId === target.stream.id;
-      })
+    const activeRuns = this.#historyActiveRuns(target.stream.id)
       .filter((run) => !turnIdentityAliases(run).some((identity) => completedIdentities.has(identity)))
       .sort((left, right) => compareStreamHistoryTurns(
         { ...left, runId: left?.id, active: true },
