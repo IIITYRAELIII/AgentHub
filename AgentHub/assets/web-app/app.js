@@ -9062,25 +9062,25 @@ function restoreMarkdownImages(rootNode, images) {
 
 function observeMarkdownImage(link, preview, label) {
   link.dataset.markdownImage = JSON.stringify([preview.localPath, link.href, label, link.title, link.hasAttribute("data-hub-result")]);
-  // Keep the usable link until the image actually decodes, including on failure.
+  // Keep the link usable, but let a later redraw start a new read after failure.
+  const failed = () => { delete link.dataset.markdownImage; };
   loadVisibleAttachmentThumbnail(link, () => {
-    if (!link.isConnected) return;
+    if (!link.isConnected) return failed();
     const render = source => {
-      if (!link.isConnected) return;
+      if (!source || !link.isConnected) return failed();
       const image = el("img", { alt: label, decoding: "async", referrerPolicy: "no-referrer" });
       const transient = source instanceof Blob;
       const url = transient ? URL.createObjectURL(source) : source;
       image.onload = image.onerror = event => {
         if (transient) URL.revokeObjectURL(url);
         image.onload = image.onerror = null;
-        if (event.type === "load" && link.isConnected) {
-          const scroll = link.closest("[data-chat-scroll]");
-          const above = scroll && link.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top;
-          const previousOffset = above ? scroll.scrollHeight - scroll.scrollTop : 0;
-          link.classList.add("inline-image-link");
-          link.replaceChildren(image);
-          if (above) scroll.scrollTop = scroll.scrollHeight - previousOffset;
-        }
+        if (event.type !== "load" || !link.isConnected) return failed();
+        const scroll = link.closest("[data-chat-scroll]");
+        const above = scroll && link.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top;
+        const previousOffset = above ? scroll.scrollHeight - scroll.scrollTop : 0;
+        link.classList.add("inline-image-link");
+        link.replaceChildren(image);
+        if (above) scroll.scrollTop = scroll.scrollHeight - previousOffset;
       };
       image.src = url;
     };
@@ -11088,6 +11088,8 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     : null;
   node.dataset.messageKey = MessageView.messageKey(liveMessage, historyMessages.length);
   bindResponseAnnotationBody(node, liveMessage, task?.id);
+  const traceOwner = [liveMessage.streamId, liveMessage.provider, liveMessage.threadId, liveMessage.turnId];
+  const bodyOwner = JSON.stringify([task?.id, ...traceOwner, liveMessage.itemId, liveMessage.responsePhase]);
   const renderParts = window.AgentHubLiveCardRender.liveCardRenderParts({
     visibleText,
     standaloneReasoning,
@@ -11096,18 +11098,13 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     activityCount: live.activityCount,
     stageDetail: liveStage.detail,
     fileContext,
-    bodyState: visualizationOwner ? {
-      citations: liveMessage.responseCitationPresentations,
-      threadId: visualizationOwner.threadId, turnId: visualizationOwner.turnId,
-      itemId: visualizationOwner.itemId, streamId: visualizationOwner.streamId,
-    } : liveMessage.responseCitationPresentations,
+    bodyState: { owner: bodyOwner, citations: liveMessage.responseCitationPresentations },
   });
   liveCardRenderController.reconcile(node, "reasoning", renderParts.reasoning, () => {
     renderMarkdown(reasoning, standaloneReasoning, fileContext);
   });
   reasoning.hidden = !standaloneReasoning;
   const liveTrace = node.querySelector("[data-live-trace]");
-  const traceOwner = [liveMessage.streamId, liveMessage.provider, liveMessage.threadId, liveMessage.turnId];
   const historyItems = history?.items.filter(item => !item.activity).map(item => item.group
     ? { group: traceCitationPresentation(item.group, liveMessage) } : item);
   liveCardRenderController.reconcile(node, "trace",
@@ -11147,9 +11144,8 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   liveTrace.hidden = history ? !liveTrace.firstElementChild : groups.length === 0 && !live.activityTimeline?.length;
   const body = node.querySelector("[data-live-body]");
   liveCardRenderController.reconcile(node, "body", renderParts.body, () => {
-    const owner = JSON.stringify([task?.id, ...traceOwner, liveMessage.itemId, liveMessage.responsePhase]);
-    const images = liveMessage.turnId && liveImageOwners.get(body) === owner && collectMarkdownImages(body);
-    liveImageOwners.set(body, owner);
+    const images = liveMessage.turnId && liveImageOwners.get(body) === bodyOwner && collectMarkdownImages(body);
+    liveImageOwners.set(body, bodyOwner);
     if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
     else visualizationResponseOwners.delete(body);
     if (liveMessage.responseCitationPresentations.length) {

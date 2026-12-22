@@ -57,8 +57,8 @@ test("inline images keep their decoded nodes and the reader's position during hi
         { ...common, id: "one", role: "agent", turnId: "one", text, activityCount: n, activities: [{ id: "a", text: "done" }] },
         { ...common, id: "question", role: "user", turnId: "two", text: "Question" },
       ]);
-      window.answer = content => api.setLive("stream-a", {
-        ...common, turnId: "two", itemId: "answer", projectionState: "active", operationKind: "user-turn", text: content,
+      window.answer = (content, itemId = "answer") => api.setLive("stream-a", {
+        ...common, turnId: "two", itemId, projectionState: "active", operationKind: "user-turn", text: content,
       });
       window.publish(1);
       window.answer("Starting");
@@ -99,7 +99,58 @@ test("inline images keep their decoded nodes and the reader's position during hi
     await page.evaluate(() => window.answer(window.liveImage.replace("one.png", "changed.png")));
     assert.ok(await live.evaluate(node => node !== window.previousLive));
     assert.equal(await page.evaluate(() => window.reads), 4);
+    await live.evaluate(node => {
+      window.previousLive = node;
+      window.answer(window.liveImage.replace("one.png", "changed.png"), "another-item");
+    });
+    assert.ok(await live.evaluate(node => node !== window.previousLive));
+    assert.equal(await page.evaluate(() => window.reads), 5);
   });
+});
+
+test("a failed inline image stays clickable and can recover on redraw after a bad file or failed read", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = await openFixture(page, { surface: "web", localWeb: true });
+    await page.locator(".chat-log-empty").waitFor();
+    let attempts = 0;
+    await page.route("**/api/workspace-file?*", route => {
+      attempts++;
+      if (attempts === 1) return route.fulfill({ contentType: "image/png", body: "broken image" });
+      if (attempts === 2) return route.fulfill({ status: 404, body: "unavailable" });
+      return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="70"/>' });
+    });
+    await page.evaluate(() => {
+      const revoke = URL.revokeObjectURL;
+      URL.revokeObjectURL = url => {
+        revoke.call(URL, url);
+        URL.revokeObjectURL = revoke;
+        window.finishedDecode = true;
+      };
+      window.publish = activityCount => window.AgentHub.setMessages("stream-a", [{
+        id: "image", role: "agent", threadId: "thread-a", turnId: "image", activityCount,
+        text: '![Diagram](</D:/Demo/diagram.png> "hub-result")',
+      }]);
+      window.publish(1);
+    });
+    await page.waitForFunction(() => window.finishedDecode);
+    const link = page.getByRole("link", { name: "Diagram", exact: true });
+    assert.ok(await link.isVisible());
+    assert.equal(await link.locator("img").count(), 0);
+    const unavailable = page.waitForResponse(response => response.status() === 404 && response.url().includes("/api/workspace-file?"));
+    await page.evaluate(() => window.publish(2));
+    await (await unavailable).finished();
+    assert.ok(await link.isVisible());
+    await page.evaluate(() => window.publish(3));
+    await link.locator("img").waitFor();
+    assert.equal(await link.locator("img").evaluate(node => node.naturalWidth), 100);
+    await page.evaluate(() => window.publish(4));
+    assert.equal(await link.locator("img").evaluate(node => node.naturalWidth), 100);
+    assert.equal(attempts, 3);
+    assert.deepEqual(errors.filter(error => !/Failed to load resource: .*404/.test(error)), []);
+  } finally { await browser.close(); }
 });
 
 test("a pending image above the viewport can finish after a redraw without pushing the reader down", async () => {
