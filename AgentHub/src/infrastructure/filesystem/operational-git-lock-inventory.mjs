@@ -36,11 +36,12 @@ async function evidence(directory) {
   return rows;
 }
 
-export async function inspectOperationalGitLocks(dataDir) {
+export async function inspectOperationalGitLocks(dataDir, { repositoryOnly = false } = {}) {
   const rows = [];
   const guards = path.join(dataDir, "task-process-tree-guards");
   for (const entry of await children(guards)) {
-    if (!entry.isDirectory() || !/^[a-zA-Z0-9-]+$/u.test(entry.name)) continue;
+    if (!entry.isDirectory() || !/^[a-zA-Z0-9-]+$/u.test(entry.name)
+      || (repositoryOnly && !entry.name.startsWith("repository-"))) continue;
     for (const { file, record, selection } of await evidence(path.join(guards, entry.name))) {
       const exact = record?.taskId === entry.name && typeof record?.guardId === "string";
       rows.push({
@@ -57,6 +58,7 @@ export async function inspectOperationalGitLocks(dataDir) {
       });
     }
   }
+  if (repositoryOnly) return rows;
   for (const { file, record, selection } of await evidence(path.join(dataDir, "integration-blocks"))) {
     rows.push({
       kind: "git-integration-block", name: "Git integration block", lockPath: file,

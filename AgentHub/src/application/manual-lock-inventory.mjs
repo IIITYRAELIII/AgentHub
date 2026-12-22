@@ -1,39 +1,61 @@
-const taskOperations = new Set([
+import { taskOperationInterruptible } from "./task-operation-interruption.mjs";
+
+const taskOperations = [
   "hub_task_start", "hub_task_reassign", "hub_task_claim", "hub_task_status_update",
   "hub_task_complete", "hub_task_delete",
-]);
+];
 
 export function manualLockInventory({
-  taskBoard, catalog, taskExecution, activeRuns = () => [], deferredInputs, streamMaintenance,
+  taskBoard, catalog, includeTaskExecutions = true, activeRuns = () => [], deferredInputs, streamMaintenance,
+  onRead,
 }) {
+  const started = performance.now();
+  const tasks = taskBoard.manualLockTasks();
+  const tasksRead = performance.now();
+  const operations = catalog.manualLockOperations(taskOperations);
+  const operationsRead = performance.now();
+  const startReceipts = catalog.manualLockStartReceipts(tasks.filter(task =>
+    task.startRequestId && task.startDestinationStreamId && ["prepared", "cancelling"].includes(task.startEffectState))
+    .map(task => task.startRequestId));
+  onRead?.({ taskReadMs: tasksRead - started, operationReadMs: operationsRead - tasksRead,
+    startReadMs: performance.now() - operationsRead, taskCount: tasks.length, operationCount: operations.length });
+  const byTask = new Map();
+  if (includeTaskExecutions) {
+    for (const operation of operations) {
+      const taskId = operation.taskExecution?.taskId;
+      if (!taskId || operation.taskExecution.cancellation?.phase === "stopped") continue;
+      const rows = byTask.get(taskId) ?? [];
+      rows.push(operation);
+      byTask.set(taskId, rows);
+    }
+  }
   const taskRows = [];
   const operationRows = [];
   const seen = new Set();
-  for (const task of taskBoard.snapshot({ compactPresentation: true })) {
+  for (const task of tasks) {
     if (task.blockedBy) taskRows.push({
       kind: "task-dependency", taskId: task.id, taskNumber: task.taskNumber, revision: task.revision,
       blocker: { taskId: task.blockedBy.taskId, taskNumber: task.blockedBy.taskNumber, resultCommit: task.blockedBy.resultCommit },
       state: "awaiting-dependency-publication",
       actions: task.blockedBy.resultCommit ? ["cancel-dependency-wait"] : [],
     });
-    for (const operation of taskExecution?.list(task.id) ?? []) {
-      if (operation.cancellation?.phase === "stopped" || !taskOperations.has(operation.toolName)) continue;
+    for (const operation of byTask.get(task.id) ?? []) {
+      const { arguments: args, cancellation } = operation.taskExecution;
       seen.add(operation.requestId);
       operationRows.push({
         kind: "task-operation", taskId: task.id, taskNumber: task.taskNumber, revision: task.revision,
-        requestId: operation.requestId, operation: operation.toolName, targetStatus: operation.targetStatus,
+        requestId: operation.requestId, operation: operation.toolName, targetStatus: args?.status ?? null,
         argumentsHash: operation.argumentsHash, streamId: operation.streamId, provider: operation.provider,
-        threadId: operation.threadId, state: operation.cancellation?.phase ?? operation.status,
-        cancellationRequestId: operation.cancellation?.cancellationRequestId ?? null,
-        canCancel: operation.canCancel,
+        threadId: operation.threadId, state: cancellation?.phase ?? operation.status,
+        cancellationRequestId: cancellation?.cancellationRequestId ?? null,
+        canCancel: taskOperationInterruptible(operation.toolName, args),
       });
     }
     if (task.startRequestId && !seen.has(task.startRequestId)) {
       seen.add(task.startRequestId);
-      const original = catalog.mcpOperation(task.startRequestId);
-      const cancellable = ["prepared", "cancelling"].includes(task.startEffectState)
-        && task.startDestinationStreamId && !catalog.stream(task.startDestinationStreamId)
-        && original?.toolName === "hub_task_start" && !original.interstreamContentHash;
+      const cancellable = startReceipts.has(task.startRequestId)
+        && ["prepared", "cancelling"].includes(task.startEffectState)
+        && task.startDestinationStreamId && !catalog.stream(task.startDestinationStreamId);
       taskRows.push({
         kind: "task-start", taskId: task.id, taskNumber: task.taskNumber, revision: task.revision,
         requestId: task.startRequestId, streamId: task.startDestinationStreamId, state: task.startEffectState ?? "starting",
@@ -42,8 +64,8 @@ export function manualLockInventory({
       });
     }
   }
-  for (const operation of catalog.pendingMcpOperations()) {
-    if (seen.has(operation.requestId) || !taskOperations.has(operation.toolName)) continue;
+  for (const operation of operations) {
+    if (seen.has(operation.requestId) || !["pending", "reconciling"].includes(operation.receiptState)) continue;
     operationRows.push({
       kind: "task-operation", requestId: operation.requestId, argumentsHash: operation.argumentsHash,
       operation: operation.toolName, state: operation.status, streamId: operation.streamId,

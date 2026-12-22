@@ -2882,7 +2882,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   }
   const commandId = previewAccess?.commandId
     ?? (action === "submit-bug-report" && params.reportId ? params.reportId
-      : action === "recover-git-guard" && params.clientTraceId ? params.clientTraceId : crypto.randomUUID());
+      : ["recover-git-guard", "repository-git-guards"].includes(action) && params.clientTraceId
+        ? params.clientTraceId : crypto.randomUUID());
   const tracedControl = Boolean(interactiveTrigger)
     || ["send-message", "runtime-health", "snapshot", "open-turn", "workspace-message-open", "board-task-read"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
@@ -8760,7 +8761,10 @@ if (repositoryGitLocks) {
   let busy = false;
   const pendingRecoveries = new Map();
   async function loadLocks() {
-    const { locks } = await control("repository-git-guards");
+    const commandId = commandTrace.newId();
+    const { locks } = await commandTrace.measure("ui-control", "repository-git-lock-list-read",
+      () => control("repository-git-guards", { clientTraceId: commandId }), commandId);
+    const renderStarted = commandTrace.now();
     const selections = new Set(locks.map(lock => lock.selection));
     for (const selection of pendingRecoveries.keys()) {
       if (!selections.has(selection)) pendingRecoveries.delete(selection);
@@ -8792,6 +8796,8 @@ if (repositoryGitLocks) {
       row.append(resource, identity, recover);
       return row;
     }));
+    commandTrace.afterPaint("ui-render", "repository-git-lock-list-paint", renderStarted, commandId,
+      { count: locks.length }, null, () => repositoryGitLocks.open);
     return locks.length ? "" : "Блокировок Git нет";
   }
   async function update(operation) {

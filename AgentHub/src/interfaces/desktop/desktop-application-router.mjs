@@ -103,7 +103,7 @@ export function createDesktopApplicationRouter({
       }),
       "manual-lock-inventory": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Lock inventory requires authenticated Desktop IPC");
-        return handlers.manualLockInventory(params);
+        return handlers.manualLockInventory(params, context);
       },
       "repository-git-guards": handlers.repositoryGitGuards,
       "recover-git-guard": handlers.recoverGitGuard,

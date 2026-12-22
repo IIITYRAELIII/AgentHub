@@ -1,10 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 
 import { cancelInstallerWaitingAdmission, installerCutoverOperation } from "../application/installer-cutover.mjs";
 import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
-import { TaskOperationInterruption } from "../application/task-operation-interruption.mjs";
 import { runtimeLayout } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { inspectOperationalGitLocks, isRepositoryGitGuardSelection } from "../infrastructure/filesystem/operational-git-lock-inventory.mjs";
 import { TaskGitWorkspaceService } from "../infrastructure/filesystem/task-git-workspace.mjs";
@@ -48,7 +47,7 @@ async function physicalDirectory(directory) {
 
 export class ManualLockControl {
   constructor({ runtimeRoot, inspect = inspectManualInterprocessLock, retire = retireManualInterprocessLock,
-    desktop } = {}) {
+    desktop, trace = null } = {}) {
     if (typeof runtimeRoot !== "string" || !path.isAbsolute(runtimeRoot)) throw new TypeError("An absolute runtime root is required");
     const layout = runtimeLayout(runtimeRoot);
     this.root = layout.root;
@@ -56,6 +55,7 @@ export class ManualLockControl {
     this.inspect = inspect;
     this.retire = retire;
     this.desktop = desktop ?? callDesktopControl;
+    this.trace = trace;
     this.stopDesktop = desktop ?? ((action, params, options) => this.#sendDesktopStop(action, params, options));
     this.maintenance = new MaintenanceOperationStore({ dataDir: this.dataDir });
     this.receipts = new DurableCommandReceipts({ file: path.join(this.dataDir, "local-window", "lock-action-receipts.json") });
@@ -134,16 +134,20 @@ export class ManualLockControl {
     return { locks: rows };
   }
 
-  async inventory() {
+  async inventory({ commandId = randomUUID(), desktopTimeoutMs = 3_000 } = {}) {
+    const measure = (stage, operation) => this.trace?.measureBestEffort
+      ? this.trace.measureBestEffort({ commandId, stage, transport: "native-local-window" }, operation)
+      : operation();
     const [offline, live] = await Promise.all([
-      this.list(),
-      this.desktop("manual-lock-inventory", {}, { runtimeRoot: this.root, timeoutMs: 750 }).catch(() => null),
+      measure("manual-lock-panel-files", () => this.list()),
+      measure("manual-lock-panel-desktop", () => this.desktop("manual-lock-inventory", {},
+        { runtimeRoot: this.root, timeoutMs: desktopTimeoutMs, commandId })).catch(() => null),
     ]);
     if (live) {
       const observed = new Set(live.locks.map(row => row.lockPath).filter(Boolean));
       return { locks: [...offline.locks.filter(row => !observed.has(row.lockPath)), ...live.locks], desktopStatus: "observed" };
     }
-    const retained = await this.#readTaskLocks().catch(() => null);
+    const retained = await measure("manual-lock-panel-journal", () => this.#readTaskLocks()).catch(() => null);
     return { locks: [...offline.locks, ...(retained ?? [])], desktopStatus: "unknown",
       journalStatus: retained ? "observed" : "unknown" };
   }
@@ -158,10 +162,7 @@ export class ManualLockControl {
     try {
       await catalog.load();
       taskBoard = new TaskBoardStore({ databaseFile, readOnly: true });
-      const { locks } = manualLockInventory({
-        taskBoard: { snapshot: options => taskBoard.list(options) }, catalog,
-        taskExecution: new TaskOperationInterruption({ catalog }),
-      });
+      const { locks } = manualLockInventory({ taskBoard, catalog });
       const stopped = await stoppedTaskOwner(this.dataDir).catch(() => false);
       return locks.map(row => ({ ...row, canCancel: false,
         actions: stopped && row.kind === "task-operation" && row.canCancel ? ["cancel-offline-task"] : [],

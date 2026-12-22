@@ -237,6 +237,8 @@ export class TaskBoardService {
     return this.desktopCardReader?.close();
   }
 
+  manualLockTasks() { return this.store.manualLockTasks(); }
+
   workspaces() {
     const workspaces = this.workspaceCatalog.hierarchy();
     return orderTaskBoardWorkspaces(workspaces, taskBoardColumnOrder(this.store, workspaces));

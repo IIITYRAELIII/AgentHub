@@ -20,6 +20,10 @@ import {
 } from "../../domain/task-board-task.mjs";
 import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 
+const LOCK_INVENTORY_RECEIPTS = `receipt_state IN ('pending', 'reconciling')
+  OR (task_execution_json IS NOT NULL AND (receipt_state NOT IN ('succeeded', 'failed')
+    OR json_extract(task_execution_json, '$.cancellation') IS NOT NULL))`;
+
 import { normalizeInterstreamOrigin } from "../../domain/interstream-message.mjs";
 
 import {
@@ -340,6 +344,8 @@ function configureSchema(database) {
     database.exec("ALTER TABLE hub_mcp_operations ADD COLUMN receipt_state TEXT NOT NULL DEFAULT 'pending'");
     database.exec("UPDATE hub_mcp_operations SET receipt_state = status");
   }
+  database.exec(`CREATE INDEX IF NOT EXISTS hub_mcp_lock_inventory_idx
+    ON hub_mcp_operations(created_at_ms, request_id) WHERE ${LOCK_INVENTORY_RECEIPTS}`);
   database.exec(`CREATE TRIGGER IF NOT EXISTS hub_preparation_forward_legacy_fence
     BEFORE UPDATE ON hub_mcp_operations
     WHEN json_extract(OLD.preparation_state_json, '$.kind') = 'original-preparation-forward-v1'
@@ -1698,6 +1704,25 @@ export class WorkspaceCatalogStore {
       WHERE receipt_state IN ('pending', 'reconciling')
       ORDER BY created_at_ms ASC, request_id ASC
     `).all().map(mcpOperationFromRow);
+  }
+
+  manualLockOperations(toolNames) {
+    return this.#database.prepare(`
+      SELECT request_id, stream_id, provider, provider_thread_id, tool_name, arguments_hash,
+        status, receipt_state, created_at_ms, task_execution_json
+      FROM hub_mcp_operations
+      WHERE (${LOCK_INVENTORY_RECEIPTS}) AND tool_name IN (SELECT value FROM json_each(?))
+      ORDER BY created_at_ms, request_id
+    `).all(JSON.stringify(toolNames)).map(mcpOperationFromRow);
+  }
+
+  manualLockStartReceipts(requestIds) {
+    if (!requestIds.length) return new Set();
+    return new Set(this.#database.prepare(`
+      SELECT receipt.request_id FROM json_each(?) AS selection
+      JOIN hub_mcp_operations AS receipt ON receipt.request_id = selection.value
+      WHERE receipt.tool_name = 'hub_task_start' AND receipt.interstream_content_hash = ''
+    `).all(JSON.stringify(requestIds)).map(row => row.request_id));
   }
 
   mcpOperations(workspaceId, { limit = 50 } = {}) {

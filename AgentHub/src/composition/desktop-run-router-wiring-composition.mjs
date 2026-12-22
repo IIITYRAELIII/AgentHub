@@ -264,11 +264,40 @@ export function createDesktopRunRouterWiring({
     attachmentDirectory: services.attachmentDirectory,
     snapshot: desktop.snapshot,
   });
-  const repositoryGitGuards = async () => ({
-    locks: (await inspectOperationalGitLocks(config.dataDir))
-      .filter(isRepositoryGitGuardSelection)
-      .map(row => ({ ...row, actions: ["recover-git-guard"] })),
+  const inventorySpan = (context, stage) => services.commandTrace?.startBestEffortSpan?.({
+    commandId: context?.commandId, transport: context?.source ?? "desktop-control", stage,
   });
+  const repositoryGitGuards = async (_params, context) => {
+    const span = inventorySpan(context, "manual-lock-git-inventory");
+    try {
+      const locks = (await inspectOperationalGitLocks(config.dataDir, { repositoryOnly: true }))
+        .filter(isRepositoryGitGuardSelection)
+        .map(row => ({ ...row, actions: ["recover-git-guard"] }));
+      span?.finish({ outcome: "succeeded", metadata: { lockCount: locks.length } });
+      return { locks };
+    } catch (error) {
+      span?.finish({ outcome: "failed" });
+      throw error;
+    }
+  };
+  function taskLocks(context) {
+    const span = inventorySpan(context, "manual-lock-task-inventory");
+    let timings;
+    try {
+      const { locks } = manualLockInventory({
+        taskBoard: services.taskBoard, catalog: services.workspaceCatalog,
+        includeTaskExecutions: Boolean(services.hubMcpService?.taskOperationInterruption),
+        activeRuns: services.activeRuns, deferredInputs: services.deferredInputs,
+        streamMaintenance: services.streamMaintenance,
+        onRead: span ? value => { timings = value; } : undefined,
+      });
+      span?.finish({ outcome: "succeeded", metadata: { ...timings, lockCount: locks.length } });
+      return locks;
+    } catch (error) {
+      span?.finish({ outcome: "failed" });
+      throw error;
+    }
+  }
   const router = createDesktopRouterComposition({
     handlers: {
       snapshot: desktop.snapshot,
@@ -356,14 +385,9 @@ export function createDesktopRunRouterWiring({
           return { state: "git-guard-recovery-refused", guardId: original.guardId, error: error.message };
         }
       },
-      manualLockInventory: async () => {
-        const { locks } = manualLockInventory({
-          taskBoard: services.taskBoard, catalog: services.workspaceCatalog,
-          taskExecution: services.hubMcpService?.taskOperationInterruption,
-          activeRuns: services.activeRuns, deferredInputs: services.deferredInputs,
-          streamMaintenance: services.streamMaintenance,
-        });
-        const repository = await repositoryGitGuards().catch(() => ({ locks: [] }));
+      manualLockInventory: async (params, context) => {
+        const locks = taskLocks(context);
+        const repository = await repositoryGitGuards(params, context).catch(() => ({ locks: [] }));
         return { locks: [...locks, ...repository.locks] };
       },
       boardTaskDiff: (params) => taskBoardController.diff(params),

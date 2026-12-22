@@ -76,6 +76,7 @@ export function createAgentHubBootstrapComposition({
       desktopControlServer = createDesktopControlServer({
         runtimeRoot: runtimeCommandRoot,
         handler: handleDesktopControl,
+        commandTrace,
         onResultDelivered: ({ id }) => forgetDesktopControl(id),
         protectSecret: process.env.AGENT_HUB_DISABLE_SECRET_ACL === "1"
           ? async () => {}

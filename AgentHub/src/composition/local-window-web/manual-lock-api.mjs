@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { ManualLockControl } from "../../runtime/manual-lock-control.mjs";
 
 async function readAction(request) {
@@ -18,7 +19,9 @@ function json(response, status, value) {
 
 // Mounted on the existing independent localhost panel. It does not own HTTP
 // listen(), authentication secrets, runtime restart or a second dispatch lane.
-export function createManualLockRoutes({ runtimeRoot, origin, token, control = new ManualLockControl({ runtimeRoot }) }) {
+export function createManualLockRoutes({
+  runtimeRoot, origin, token, trace, control = new ManualLockControl({ runtimeRoot, trace }),
+}) {
   return async (request, response) => {
     if (request.url !== "/api/locks" || !["GET", "POST"].includes(request.method)) return false;
     const requestOrigin = request.headers.origin;
@@ -30,8 +33,15 @@ export function createManualLockRoutes({ runtimeRoot, origin, token, control = n
       return true;
     }
     try {
-      if (request.method === "GET") json(response, 200, await control.inventory());
-      else json(response, 200, await control.command(await readAction(request)));
+      if (request.method === "GET") {
+        const commandId = randomUUID();
+        response.setHeader("X-Agent-Hub-Command-Id", commandId);
+        const result = await control.inventory({ commandId });
+        const span = trace?.startBestEffortSpan({ commandId, stage: "manual-lock-panel-response",
+          transport: "native-local-window" });
+        json(response, 200, result);
+        span?.finish({ outcome: "succeeded", metadata: { lockCount: result.locks.length } });
+      } else json(response, 200, await control.command(await readAction(request)));
     } catch (error) {
       const invalid = error instanceof TypeError || error instanceof SyntaxError || error instanceof RangeError;
       json(response, invalid ? 400 : 503, { state: "unknown", error: error.message });

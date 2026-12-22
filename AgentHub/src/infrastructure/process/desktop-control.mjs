@@ -246,6 +246,7 @@ export class DesktopControlServer {
   #handler;
   #reportUnexpectedError;
   #onResultDelivered;
+  #commandTrace;
   #server = null;
   #secret = null;
   #descriptor = null;
@@ -258,12 +259,14 @@ export class DesktopControlServer {
     onResultDelivered = null,
     protectSecret = protectRuntimeConfig,
     reportUnexpectedError = null,
+    commandTrace = null,
   }) {
     this.#runtimeRoot = runtimeRoot;
     this.#handler = handler;
     this.#onResultDelivered = typeof onResultDelivered === "function" ? onResultDelivered : null;
     this.#protectSecret = protectSecret;
     this.#reportUnexpectedError = typeof reportUnexpectedError === "function" ? reportUnexpectedError : null;
+    this.#commandTrace = commandTrace;
   }
 
   async start(measure = (_phase, operation) => operation()) {
@@ -383,6 +386,10 @@ export class DesktopControlServer {
               },
             });
             const acknowledgementRequired = Boolean(handledCommandId && this.#onResultDelivered);
+            const frame = request.action === "manual-lock-inventory"
+              ? this.#commandTrace?.startBestEffortSpan({ commandId: handledCommandId,
+                stage: "manual-lock-desktop-frame", transport: "desktop-control" })
+              : null;
             const response = `${JSON.stringify({
               ok: true,
               result: result ?? null,
@@ -391,9 +398,12 @@ export class DesktopControlServer {
                 commandId: handledCommandId,
               } : {}),
             })}\n`;
-            if (Buffer.byteLength(response, "utf8") > MAX_RESPONSE_BYTES) {
+            const responseBytes = Buffer.byteLength(response, "utf8");
+            if (responseBytes > MAX_RESPONSE_BYTES) {
+              frame?.finish({ outcome: "failed", metadata: { responseBytes } });
               throw new Error("Desktop control response is too large");
             }
+            frame?.finish({ outcome: "succeeded", metadata: { responseBytes } });
             if (acknowledgementRequired) {
               state = "result";
               socket.setTimeout(HANDSHAKE_TIMEOUT_MS, () => socket.destroy());

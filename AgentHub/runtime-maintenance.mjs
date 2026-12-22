@@ -32,7 +32,11 @@ export async function runtimeMaintenance(action, input) {
   if (action === "verify") return verifyInstalledRuntime(input);
   if (["manual-locks", "manual-lock-retire", "manual-lock-command"].includes(action)) {
     const locks = new ManualLockControl({ runtimeRoot: input.runtimeRoot });
-    if (action === "manual-locks") return locks.inventory();
+    if (action === "manual-locks") return locks.inventory({
+      commandId: input.requestId,
+      desktopTimeoutMs: Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0
+        ? Math.min(input.timeoutMs, 75_000) : undefined,
+    });
     return action === "manual-lock-retire" ? locks.release(input) : locks.command(input);
   }
   if (action === "install") return installPreparedRuntime(input);
