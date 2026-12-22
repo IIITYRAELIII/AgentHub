@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot } from './composer-production.fixture.mjs';
+import { launchBrowser, openFixture, snapshot, task, applyFixtureSnapshot } from './composer-production.fixture.mjs';
 
 function readySnapshot(revision = 1) {
   const next = snapshot();
@@ -523,4 +523,44 @@ test('activity eyes clear only the requested exact ready finals', async () => {
   } finally {
     await browser.close();
   }
+});
+
+test('only the second activity eye clears errors and both preserve open questions', async () => {
+  const browser = await launchBrowser();
+  try {
+    for (const [label, scope] of [
+      ['Снять отметки с межпоточных ответов', 'interstream'],
+      ['Снять отметки со всех готовых ответов', 'all'],
+    ]) {
+      const page = await browser.newPage({ viewport: { width: 1680, height: 1000 } });
+      page.setDefaultTimeout(5000);
+      const next = readySnapshot();
+      const protectedTask = next.tasks[1];
+      const failed = { ...protectedTask.latestFinal, turnId: 'failed-turn', status: 'failed', interstreamOnly: true };
+      const later = { ...protectedTask.latestFinal, completedAt: '2026-10-06T08:00:00.000Z', interstreamOnly: true };
+      Object.assign(protectedTask, { latestFinal: later, readyAnswerQueue: {
+        first: failed, tail: later, failed, count: 2, version: 'mixed-ready',
+      } });
+      const ordinary = { ...task('stream-c'), unread: true, latestFinal: { ...later, threadId: 'thread-c' } };
+      next.tasks.push(ordinary);
+      next.workspaces[0].streams.push({ id: 'stream-c', name: 'Stream C', ordinal: 3, threads: [{ id: 'thread-c' }] });
+      next.pendingApprovals = [{ key: 'question-c', kind: 'async-user-input', state: 'pending', provider: 'codex',
+        threadId: 'thread-c', streamId: 'stream-c', questions: [{ id: 'q', question: 'Продолжить?' }] }];
+
+      const diagnostics = await readFixture(page, next);
+      const failMarker = page.locator('[data-activity-task-id="stream-b"]').getByRole('img', { name: 'Ошибка хода' });
+      const questionMarker = page.locator('[data-activity-task-id="stream-c"]').getByRole('img', { name: 'Открытый вопрос' });
+      await failMarker.waitFor();
+      await questionMarker.waitFor();
+      await page.getByRole('button', { name: label }).click();
+      await page.waitForFunction(() => window.__readRequests.some(message => message.params.streamId === 'stream-c'));
+      const expected = scope === 'all' ? [['stream-b', scope], ['stream-c', scope]] : [['stream-c', scope]];
+      assert.deepEqual(await page.evaluate(() => window.__readRequests.map(({ params }) => [params.streamId, params.scope])), expected);
+      if (scope === 'all') await failMarker.waitFor({ state: 'hidden' });
+      else assert.equal(await failMarker.isVisible(), true);
+      assert.equal(await questionMarker.isVisible(), true);
+      assert.deepEqual(diagnostics, []);
+      await page.close();
+    }
+  } finally { await browser.close(); }
 });

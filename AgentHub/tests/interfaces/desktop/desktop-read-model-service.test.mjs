@@ -306,6 +306,36 @@ async function sqliteSnapshotFixture(t, { beforeProject, afterProject, beforeRes
   return { store, service, tasks, terminal };
 }
 
+test("interstream bulk read preserves a concurrent failure, while clear-all may acknowledge it", async t => {
+  const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
+  const [initial] = await service.snapshot({ tasks: [task] });
+  assert.equal((await service.markTaskRead({ final: initial.latestFinal, scope: "queue" })).marked, true);
+  const messageOrigin = requestId => ({ workspaceId: "w", workspaceName: "W", streamId: "s", streamName: "S", requestId });
+  await terminal.commit({ ...task, turnId: "interstream-answer", completedAt: "2026-08-05T10:02:00Z",
+    status: "completed", finalAnswer: "Answer", messageOrigin: messageOrigin("answer"), clientUserMessageId: "mcp:answer" });
+  const [before] = await service.snapshot({ tasks: [task] });
+  assert.equal(before.latestFinal.interstreamOnly, true);
+  const markRead = store.markRead.bind(store);
+  const lateFailure = t.mock.method(store, "markRead", async (value, options) => {
+    await terminal.commit({ ...task, turnId: "late-failure", completedAt: "2026-08-05T10:01:00Z",
+      status: "failed", finalAnswer: "Failed", messageOrigin: messageOrigin("failure"), clientUserMessageId: "mcp:failure" });
+    return markRead(value, options);
+  });
+  const requested = { final: before.latestFinal, scope: "interstream" };
+  assert.equal((await service.markTaskRead(requested)).marked, false);
+  assert.equal(lateFailure.mock.callCount(), 1);
+  assert.equal(store.get({ ...task, accountId: "local" }).answerTurnId, initial.latestFinal.turnId);
+  lateFailure.mock.restore();
+
+  assert.deepEqual(await service.markTaskRead(requested), { marked: false, reason: "unread-failure" });
+  const [after] = await service.snapshot({ tasks: [task] });
+  const failure = after.readyAnswers.find(answer => answer.status === "failed");
+  assert.equal(failure.turnId, "late-failure");
+  assert.equal((await service.markTaskRead({ ...requested, scope: "all" })).marked, true);
+  const [cleared] = await service.snapshot({ tasks: [task] });
+  assert.deepEqual(cleared.readyAnswers, []);
+});
+
 test("compact snapshot reads the exact committed answer without opening the snapshot worker", async t => {
   const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
   await store.markRead({ ...task, accountId: "owner", answerTurnId: "turn-a", answerRevision: 1,
