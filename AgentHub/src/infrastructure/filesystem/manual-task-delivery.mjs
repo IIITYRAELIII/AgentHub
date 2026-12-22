@@ -108,8 +108,9 @@ export async function readManualTaskDelivery({ runtimeRoot, input, git, resultCo
   const releaseRoot = runtimeReleaseDirectory(runtimeRoot, input.releaseId);
   const manifestPath = path.join(releaseRoot, "runtime-manifest.json");
   const pointerPath = runtimeLayout(runtimeRoot).currentFile;
-  const [manifestRaw, pointerRaw] = await Promise.all([readFile(manifestPath), readFile(pointerPath)]);
-  const manifest = JSON.parse(manifestRaw), pointer = JSON.parse(pointerRaw);
+  const readPointer = async () => JSON.parse(await readFile(pointerPath));
+  const [manifestRaw, pointer] = await Promise.all([readFile(manifestPath), readPointer()]);
+  const manifest = JSON.parse(manifestRaw);
   if (sha(manifestRaw) !== input.manifestSha256 || manifest.releaseId !== input.releaseId
       || manifest.publicationRevision !== input.revision || pointer.current !== input.releaseId
       || manifest.distributionSource?.commit && manifest.distributionSource.commit !== input.revision) {
@@ -138,7 +139,7 @@ export async function readManualTaskDelivery({ runtimeRoot, input, git, resultCo
   };
   const running = await inspect();
   const observedFiles = onVerified && Array.isArray(manifest.files) ? await observeRuntimeContent([
-    manifestPath, pointerPath,
+    manifestPath,
     ...manifest.files.map(file => releasePath(releaseRoot, file.path)),
     ...stableRuntimeFiles(runtimeLayout(runtimeRoot), releaseRoot).flatMap(file => [file.source, file.target]),
     ...(hostSourceRoot ? RUNTIME_HOST_SOURCE_INPUTS.map(file => path.join(hostSourceRoot, file)) : []),
@@ -188,12 +189,14 @@ export async function readManualTaskDelivery({ runtimeRoot, input, git, resultCo
     await git(["merge-base", "--is-ancestor", result, input.revision]);
   }
   const assertCurrent = async () => {
-    if (!(await readFile(manifestPath)).equals(manifestRaw) || !(await readFile(pointerPath)).equals(pointerRaw)
+    if (!(await readFile(manifestPath)).equals(manifestRaw) || (await readPointer()).current !== input.releaseId
         || JSON.stringify(await inspect()) !== JSON.stringify(running)) throw Error("Manual delivery changed during verification");
     await observedFiles?.();
   };
   await assertCurrent();
   onVerified?.(assertCurrent);
+  // Retain the v1 proof field consumed by already installed release owners.
+  // Its digest now binds only the selected release, not pointer bookkeeping.
   return { kind: "verified-manual-task-delivery-v1", runtimeRoot: path.resolve(runtimeRoot),
-    ...input, pointerSha256: sha(pointerRaw), running, resultCommits: [...resultCommits] };
+    ...input, pointerSha256: sha(JSON.stringify(pointer.current)), running, resultCommits: [...resultCommits] };
 }

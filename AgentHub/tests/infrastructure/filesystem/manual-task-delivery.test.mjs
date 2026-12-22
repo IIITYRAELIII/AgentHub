@@ -470,6 +470,151 @@ test("manual delivery verifies actual Git containment and rejects source/manifes
   } }), /changed during/u);
 });
 
+test("manual sync refuses an unapplied guarded legacy attempt before a new sync", async t => {
+  const f = await fixture(t);
+  const dataDir = path.join(f.root, "data");
+  const pointer = path.join(f.runtimeRoot, "current.json");
+  const owner = (legacy = false) => new TaskGitWorkspaceService({ dataDir, runtimeRoot: f.runtimeRoot, recordTiming: () => {},
+    readManualDelivery: async args => {
+      const delivery = await readManualTaskDelivery({ ...args, ...f.ports });
+      if (!legacy) return delivery;
+      return { ...delivery, pointerSha256: sha(await readFile(pointer)) };
+    } });
+  const first = owner(true);
+  const dev = await first.prepareDev(f.repo);
+  await writeFile(path.join(dev.projectRoot, "later.txt"), "preserve dev\n");
+  const oldDev = await f.commit(dev.projectRoot);
+  await writeFile(path.join(f.repo, "AgentHub/app.mjs"), "export const version = 'delivered';\n");
+  const main = await f.commit();
+  await f.git(["update-ref", "refs/remotes/origin/main", main]);
+  const delivery = await f.install(main);
+  const binding = { releaseId: "manual", manifestSha256: delivery.manifestSha256,
+    root: { dev: "1", ino: "2", birthFileTime: "3" } };
+  const current = { current: "manual", previous: null, runtimeRetention: { version: 1, current: binding,
+    previous: null, retired: [{ ...binding, releaseId: "old", retiredAt: "2026-01-01T00:00:00Z" }] } };
+  const replacePointer = async value => {
+    await writeFile(pointer + ".new", JSON.stringify(value));
+    await rename(pointer + ".new", pointer);
+  };
+  await replacePointer(current);
+  const args = { projectRoot: f.repo, publishedRevision: main, manualSync: {
+    operationId: "original-manual-sync", workspaceId: "workspace", expectedDevCommit: oldDev, delivery } };
+  const run = first.runCommand;
+  let changed = false;
+  first.runCommand = async (command, options) => {
+    const result = await run(command, options);
+    if (!changed && command.includes("--no-write-fetch-head")) {
+      changed = true;
+      current.runtimeRetention.retired = [];
+      await replacePointer(current);
+      throw new Error("fixture stops before managed dev checkout");
+    }
+    return result;
+  };
+  await assert.rejects(first.synchronizeMainIntoDev(args), /fixture stops before managed dev checkout/u);
+  assert.equal(changed, true);
+  const block = path.join(dataDir, "integration-blocks", taskRepositoryKey(f.repo) + ".json");
+  const blockBytes = await readFile(block);
+  const { publishedDevSync, nativeRoot } = JSON.parse(blockBytes);
+  const file = path.join(nativeRoot, "merge.json");
+  const originalBytes = await readFile(file);
+  const original = JSON.parse(originalBytes);
+  assert.equal(publishedDevSync, sha(JSON.stringify(original.identity)));
+  assert.equal(original.delivery.readback, undefined);
+  const refuse = (overrides = {}) => owner().refuseUnappliedManualDevSync({ projectRoot: f.repo,
+    operationId: args.manualSync.operationId, originalIdentityHash: publishedDevSync,
+    originalJournalSha256: sha(originalBytes), ...overrides });
+  const denied = /cannot prove the original unapplied effect/u;
+  const preserved = async () => {
+    assert.equal(await f.git(["rev-parse", "dev"]), oldDev);
+    assert.deepEqual(await readFile(file), originalBytes);
+    assert.deepEqual(await readFile(block), blockBytes);
+  };
+  await assert.rejects(refuse({ operationId: "foreign-sync" }), denied);
+  await assert.rejects(refuse({ originalIdentityHash: "a".repeat(64) }), denied);
+  await preserved();
+  await writeFile(block, JSON.stringify({ ...JSON.parse(blockBytes), nativeRoot: f.root }));
+  await assert.rejects(refuse(), denied);
+  await writeFile(block, blockBytes);
+  await writeFile(file, JSON.stringify({ ...original, delivery: { ...original.delivery, readback: {} } }));
+  await assert.rejects(refuse(), denied);
+  await assert.rejects(refuse({ originalJournalSha256: sha(await readFile(file)) }), denied);
+  await writeFile(file, originalBytes);
+  const devGit = command => runTaskGitCommand(command, { cwd: dev.projectRoot });
+  await devGit(["checkout", "--detach", original.delivery.commit]);
+  await assert.rejects(refuse(), denied);
+  await devGit(["checkout", "dev"]);
+  await devGit(["update-ref", "refs/heads/dev", original.delivery.commit, oldDev]);
+  await assert.rejects(refuse(), denied);
+  await devGit(["update-ref", "refs/heads/dev", oldDev, original.delivery.commit]);
+  await writeFile(path.join(dev.projectRoot, "dirty.txt"), "foreign work\n");
+  await devGit(["add", "dirty.txt"]);
+  await assert.rejects(refuse(), denied);
+  await devGit(["reset", "HEAD", "--", "dirty.txt"]);
+  await assert.rejects(refuse(), denied);
+  await unlink(path.join(dev.projectRoot, "dirty.txt"));
+  await preserved();
+  const refused = await refuse();
+  assert.equal(refused.status, "refused_unapplied");
+  await assert.rejects(stat(block), { code: "ENOENT" });
+  assert.equal(await f.git(["rev-parse", "dev"]), oldDev);
+  assert.deepEqual(await readFile(refused.receiptFile), blockBytes);
+  assert.deepEqual(await readFile(file), originalBytes);
+  await assert.rejects(owner().synchronizeMainIntoDev(args), /refused before dev changed/u);
+  const next = ({ ...args, manualSync: { ...args.manualSync, operationId: "new-manual-sync" } });
+  await replacePointer({ ...current, current: "replacement" });
+  await assert.rejects(owner().synchronizeMainIntoDev(next), /installed pointer differs/u);
+  await replacePointer(current);
+  const nextOwner = owner();
+  const nextRun = nextOwner.runCommand;
+  let rewrote = false;
+  nextOwner.runCommand = async (command, options) => {
+    const result = await nextRun(command, options);
+    if (!rewrote && command.includes("--no-write-fetch-head")) {
+      rewrote = true;
+      await replacePointer({ maintenance: { sequence: 2 }, ...current });
+    }
+    return result;
+  };
+  const delivered = await nextOwner.synchronizeMainIntoDev(next);
+  assert.equal(rewrote, true);
+  assert.equal(delivered.integrated, true);
+  assert.notEqual(delivered.nativeRoot, path.join(nativeRoot, "repository"));
+  assert.equal(delivered.tree, original.delivery.tree);
+  assert.equal((await owner().synchronizeMainIntoDev(next)).headCommit, delivered.headCommit);
+  assert.equal((await refuse()).status, "already_refused_unapplied");
+  assert.deepEqual(await readFile(file), originalBytes);
+  assert.equal(await f.git(["rev-parse", "main"]), main);
+  assert.equal(await readFile(path.join(dev.projectRoot, "later.txt"), "utf8"), "preserve dev\n");
+});
+
+test("manual delivery follows the installed release across retention and formatting changes", async t => {
+  const f = await fixture(t);
+  const pointer = path.join(f.runtimeRoot, "current.json");
+  const binding = { releaseId: "manual", manifestSha256: f.input.manifestSha256,
+    root: { dev: "1", ino: "2", birthFileTime: "3" } };
+  const current = { current: "manual", previous: null, runtimeRetention: { version: 1, current: binding,
+    previous: null, retired: [{ ...binding, releaseId: "old", retiredAt: "2026-01-01T00:00:00Z" }] } };
+  const replace = async () => {
+    await writeFile(pointer + ".new", JSON.stringify(current));
+    await rename(pointer + ".new", pointer);
+  };
+  await replace();
+  let assertCurrent;
+  const before = await f.read({ onVerified: check => { assertCurrent = check; } });
+  current.runtimeRetention.retired = [];
+  await replace();
+  await assertCurrent();
+  await writeFile(pointer, JSON.stringify({ runtimeRetention: current.runtimeRetention, current: "manual" }, null, 2));
+  await assertCurrent();
+  const after = await f.read();
+  assert.deepEqual(after, before);
+  current.current = "replacement";
+  await replace();
+  await assert.rejects(assertCurrent(), /changed during verification/u);
+});
+
+
 test("manual delivery proof refuses an installed write with unchanged size and restored mtime", async t => {
   const f = await fixture(t), file = path.join(f.runtimeRoot, "releases/manual/app.mjs");
   let recheck;
