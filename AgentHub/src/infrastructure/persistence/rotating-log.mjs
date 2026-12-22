@@ -41,13 +41,13 @@ function observeWrite(write, result) {
   try { write.onSettled?.(result); } catch { /* Diagnostics never affect the next append. */ }
 }
 
-async function withLogLease(filePath, write) {
+export async function withRotatingLogAccess(filePath, operation) {
   const directory = await realpath(path.dirname(filePath));
   const key = logKey(path.join(directory, path.basename(filePath)));
   if (process.platform === "win32" || process.platform === "linux") {
-    return withLocalProcessChannel(`rotating-log:${key}`, write);
+    return withLocalProcessChannel(`rotating-log:${key}`, operation);
   }
-  return withInterprocessLocks([key], ({ signal }) => write(signal), {
+  return withInterprocessLocks([key], ({ signal }) => operation(signal), {
     onReleaseError: failures => {
       for (const { error } of failures) process.stderr.write(`Cannot release rotating log lock: ${error.message}\n`);
     },
@@ -86,7 +86,7 @@ async function writePending(key, filePath, owner) {
       try {
         // The log directory belongs to the runtime. The lease arbitrates
         // writers sharing the path, including a retiring Hub and its replacement.
-        await withLogLease(filePath, async signal => {
+        await withRotatingLogAccess(filePath, async signal => {
           for (const write of writes) {
             signal?.throwIfAborted();
             results.push(await writeLine(filePath, write));

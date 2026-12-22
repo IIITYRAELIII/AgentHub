@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { appendRotatingLog, installRotatingConsole } from "../../../src/infrastructure/persistence/rotating-log.mjs";
 import { createTaskOperationTimingLogRecorder, flushRuntimeLogs } from "../../../src/infrastructure/persistence/task-operation-timing-log.mjs";
+import { instanceLockIsHeld } from "../../../src/infrastructure/process/instance-lock.mjs";
 import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
 
 test("appendRotatingLog bounds the current log and numbered backups", async () => {
@@ -137,57 +138,100 @@ test("a failed timing append preserves the operation error and records sink fail
   }
 });
 
-test("the retiring Hub and its ready replacement rotate the shared file in append order",
-  { skip: !["win32", "linux"].includes(process.platform), timeout: 15_000 }, async t => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "hub-log-replacement-"));
-    const fixture = new URL("../../fixtures/rotating-log-replacement.mjs", import.meta.url);
-    const old = "retiring", next = "replacement";
-    const children = [];
-    t.after(async () => {
-      for (const { child, closed } of children) {
-        if (child.exitCode === null && child.signalCode === null) child.kill();
-        await closed;
-      }
-      await rm(root, { recursive: true, force: true });
-    });
-    function start(role) {
-      const child = fork(fixture, [root, role], { windowsHide: true, execArgv: [] });
-      const closed = once(child, "close");
-      children.push({ child, closed });
-      const messages = [];
-      child.on("message", message => messages.push(message));
-      return {
-        send: action => child.send(action),
-        async waitFor(...phases) {
-          for (;;) {
-            const message = messages.find(item => phases.includes(item.phase) || item.phase === "error");
-            if (message) {
-              assert.notEqual(message.phase, "error", message.message);
-              return message.phase;
-            }
-            await once(child, "message");
-          }
-        },
-        closed,
-      };
+const handoffTest = { skip: !["win32", "linux"].includes(process.platform), timeout: 15_000 };
+
+async function startLogHandoff(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-log-replacement-"));
+  const fixture = new URL("../../fixtures/rotating-log-replacement.mjs", import.meta.url);
+  const children = [];
+  t.after(async () => {
+    for (const { child, closed } of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
     }
-    await writeFile(path.join(root, "agent-hub.log"), "seed\n");
-    const retiring = start(old);
-    await retiring.waitFor("ready");
-    retiring.send("handoff");
-    await retiring.waitFor("released");
-    const replacement = start(next);
-    await replacement.waitFor("ready");
-    retiring.send("write");
-    await retiring.waitFor("append-start");
-    replacement.send("write");
-    assert.equal(await replacement.waitFor("shared-writer-busy", "append-start"), "shared-writer-busy");
-    retiring.send("resume-append");
-    await Promise.all([retiring.waitFor("written"), replacement.waitFor("written")]);
-    retiring.send("finish");
-    replacement.send("finish");
-    assert.deepEqual(await retiring.closed, [0, null]);
-    assert.deepEqual(await replacement.closed, [0, null]);
-    assert.equal(await readFile(path.join(root, "agent-hub.1.log"), "utf8"), "seed\nolder\n");
-    assert.equal(await readFile(path.join(root, "agent-hub.log"), "utf8"), "newer\n");
+    await rm(root, { recursive: true, force: true });
   });
+  function start(role) {
+    const child = fork(fixture, [root, role], { windowsHide: true, execArgv: [] });
+    const closed = once(child, "close");
+    children.push({ child, closed });
+    const messages = [];
+    child.on("message", message => messages.push(message));
+    return {
+      send: action => child.send(action),
+      async waitFor(...phases) {
+        for (;;) {
+          const message = messages.find(item => phases.includes(item.phase) || item.phase === "error");
+          if (message) {
+            assert.notEqual(message.phase, "error", message.message);
+            return message;
+          }
+          await once(child, "message", { signal: t.signal });
+        }
+      },
+      closed,
+    };
+  }
+  const current = path.join(root, "agent-hub.log"), backup = path.join(root, "agent-hub.1.log");
+  await writeFile(current, "seed\n");
+  const retiring = start("retiring");
+  await retiring.waitFor("ready");
+  retiring.send("handoff");
+  await retiring.waitFor("released");
+  const replacement = start("replacement");
+  await replacement.waitFor("ready");
+  return { root, current, backup, retiring, replacement };
+}
+
+test("the retiring Hub and its ready replacement rotate the shared file in append order", handoffTest, async t => {
+  const { current, backup, retiring, replacement } = await startLogHandoff(t);
+  retiring.send("write");
+  await retiring.waitFor("append-start");
+  replacement.send("write");
+  assert.equal((await replacement.waitFor("shared-writer-busy", "append-start")).phase, "shared-writer-busy");
+  retiring.send("resume-append");
+  await Promise.all([retiring.waitFor("written"), replacement.waitFor("written")]);
+  retiring.send("finish");
+  replacement.send("finish");
+  assert.deepEqual(await retiring.closed, [0, null]);
+  assert.deepEqual(await replacement.closed, [0, null]);
+  assert.equal(await readFile(backup, "utf8"), "seed\nolder\n");
+  assert.equal(await readFile(current, "utf8"), "newer\n");
+});
+
+test("the replacement's first progress restore sees a cross-process rotation through append", handoffTest, async t => {
+  const { current, backup, retiring, replacement } = await startLogHandoff(t);
+  retiring.send("write-progress");
+  await retiring.waitFor("append-start");
+  assert.equal(await readFile(backup, "utf8"), "seed\n");
+  await assert.rejects(readFile(current, "utf8"), { code: "ENOENT" });
+  replacement.send("restore-progress");
+  assert.equal((await replacement.waitFor("shared-writer-busy", "restored")).phase, "shared-writer-busy");
+  retiring.send("resume-append");
+  const { progress } = await replacement.waitFor("restored");
+  assert.equal(progress.stage, "workflow");
+  assert.equal(progress.phase, "running");
+  assert.equal(progress.live, false);
+  replacement.send("finish");
+  retiring.send("finish");
+  assert.deepEqual(await replacement.closed, [0, null]);
+  assert.deepEqual(await retiring.closed, [0, null]);
+});
+
+for (const action of ["fatal", "fatal-during-shutdown"]) {
+  test(`replacement exits and releases its instance lock with a held journal: ${action}`, handoffTest, async t => {
+    const { root, current, retiring, replacement } = await startLogHandoff(t);
+    retiring.send("write-progress");
+    await retiring.waitFor("append-start");
+    assert.equal(await instanceLockIsHeld(root), true);
+    replacement.send(action);
+    await replacement.waitFor("shared-writer-busy");
+    assert.deepEqual(await replacement.closed, [1, null]);
+    assert.equal(await instanceLockIsHeld(root), false);
+    await assert.rejects(readFile(current, "utf8"), { code: "ENOENT" });
+    retiring.send("resume-append");
+    await retiring.waitFor("written");
+    retiring.send("finish");
+    assert.deepEqual(await retiring.closed, [0, null]);
+  });
+}

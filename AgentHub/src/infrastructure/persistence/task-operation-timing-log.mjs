@@ -1,18 +1,64 @@
-import { appendRotatingLog, drainRotatingLogs } from "./rotating-log.mjs";
-import { createTaskOperationTimingBatchRecorder } from "../process/task-operation-timing.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { open } from "node:fs/promises";
+import { performance } from "node:perf_hooks";
+import { appendRotatingLog, drainRotatingLogs, withRotatingLogAccess } from "./rotating-log.mjs";
+import { createTaskOperationTimingBatchRecorder } from "../process/task-operation-timing.mjs";
 
 const PROGRESS_STAGES = new Set(["workflow", "lock-local-acquire", "lock-native-acquire",
   "release:await-owned", "native:promotion-authority", "prepare-task", "prepare-dev",
   "sparse-worktree", "dependency-project", "dependency-inventory", "dependency-full-proof",
   "dependency-installed-lock-proof", "dependency-npm", "task-binding", "mcp:receipt"]);
 const bufferedRecorders = new Set();
+const logDrainBudget = new AsyncLocalStorage();
 
-export async function flushRuntimeLogs() {
+async function drainRuntimeLogs() {
   do {
     for (const recorder of bufferedRecorders) recorder.flushPending();
     await drainRotatingLogs();
   } while (bufferedRecorders.size);
+  return true;
+}
+
+export function withBestEffortLogDrain(timeoutMs, operation) {
+  return logDrainBudget.run({ timeoutMs }, operation);
+}
+
+export async function flushRuntimeLogs() {
+  const budget = logDrainBudget.getStore();
+  if (!budget) return drainRuntimeLogs();
+
+  // Start the shared fatal budget at the first log drain, not while shutting
+  // down unrelated resources. Timing out stops waiting without cancelling writes.
+  budget.deadline ??= performance.now() + budget.timeoutMs;
+  const remainingMs = budget.deadline - performance.now();
+  if (remainingMs <= 0) return false;
+
+  let timer;
+  try {
+    return await Promise.race([
+      drainRuntimeLogs(),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), remainingMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readLogTail(logFile) {
+  return withRotatingLogAccess(logFile, async () => {
+    const handle = await open(logFile, "r");
+    try {
+      const { size } = await handle.stat();
+      const start = Math.max(0, size - 256 * 1024);
+      const buffer = Buffer.alloc(size - start);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+      const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
+      if (start) lines.shift();
+      return lines;
+    } finally {
+      await handle.close();
+    }
+  });
 }
 
 const timingLine = event => `${event.at} [task-operation-timing] ${JSON.stringify(event)}\n`;
@@ -25,6 +71,7 @@ export function createTaskOperationTimingLogRecorder({ logFile, maxBytes, maxFil
     if (!PROGRESS_STAGES.has(event.stage) || !["start", "end"].includes(event.phase)) return;
     const key = JSON.stringify([event.operationId, event.taskId]);
     let state = progress.get(key);
+    if (!live && state?.value.live) return;
     if (!state || state.traceId !== event.traceId) state = { traceId: event.traceId, active: new Map() };
     if (event.phase === "start") state.active.set(event.spanId, event.stage);
     else state.active.delete(event.spanId);
@@ -74,17 +121,9 @@ export function createTaskOperationTimingLogRecorder({ logFile, maxBytes, maxFil
     return value ? { ...value, source: "task-operation-timing", canonicalOutcome: null } : null;
   };
   record.restore = async () => {
-    await drainRotatingLogs(logFile);
-    let handle;
     try {
-      handle = await open(logFile, "r");
-      const info = await handle.stat();
-      const start = Math.max(0, info.size - 256 * 1024);
-      const buffer = Buffer.alloc(info.size - start);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-      const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
-      if (start) lines.shift();
-      for (const line of lines) {
+      await drainRotatingLogs(logFile);
+      for (const line of await readLogTail(logFile)) {
         const index = line.indexOf("[task-operation-timing] ");
         if (index < 0) continue;
         try {
@@ -94,7 +133,6 @@ export function createTaskOperationTimingLogRecorder({ logFile, maxBytes, maxFil
         } catch {}
       }
     } catch {}
-    finally { await handle?.close().catch(() => {}); }
   };
   return record;
 }

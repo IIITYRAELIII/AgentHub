@@ -105,6 +105,12 @@ test("operation progress projects the existing timing log and remains non-author
   assert.equal(restored.readProgress(identity).stage, "dependency-project");
   assert.equal(restored.readProgress(identity).live, false);
   assert.equal(restored.readProgress(identity).canonicalOutcome, null);
+  const concurrentRestore = restored.restore();
+  restored({ ...identity, component: "task-operation-timing", traceId: "new-trace", spanId: 1,
+    stage: "task-binding", phase: "start", at: new Date().toISOString() });
+  await concurrentRestore;
+  assert.equal(restored.readProgress(identity).stage, "task-binding");
+  assert.equal(restored.readProgress(identity).live, true);
   release.resolve();
   await pending;
   assert.equal(record.readProgress(identity).phase, "end");

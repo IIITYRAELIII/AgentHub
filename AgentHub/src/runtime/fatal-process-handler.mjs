@@ -1,5 +1,7 @@
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
-import { flushRuntimeLogs } from "../infrastructure/persistence/task-operation-timing-log.mjs";
+import { flushRuntimeLogs, withBestEffortLogDrain } from "../infrastructure/persistence/task-operation-timing-log.mjs";
+
+const FATAL_LOG_DRAIN_TIMEOUT_MS = 2_000;
 
 export function createFatalProcessHandler({
   shutdown,
@@ -23,19 +25,18 @@ export function createFatalProcessHandler({
     } catch (diagnosticsError) {
       logger.error("Agent Hub fatal diagnostics failed:", diagnosticsError);
     }
-    try {
-      await shutdown(kind);
-    } catch (shutdownError) {
-      logger.error("Agent Hub fatal shutdown failed:", shutdownError);
-      await flushRuntimeLogs();
-      processRef.exit?.(1);
-      return;
-    }
-    // A failed startup may keep the instance pipe, SQLite or timers open. Without
-    // an explicit exit that half-started process would hold its lock forever.
-    if (exitAfterShutdown) {
-      await flushRuntimeLogs();
-      processRef.exit?.(1);
-    }
+    await withBestEffortLogDrain(FATAL_LOG_DRAIN_TIMEOUT_MS, async () => {
+      let exit = exitAfterShutdown;
+      try {
+        await shutdown(kind);
+      } catch (shutdownError) {
+        logger.error("Agent Hub fatal shutdown failed:", shutdownError);
+        exit = true;
+      }
+      const drained = await flushRuntimeLogs().catch(() => false);
+      // A failed startup or stuck diagnostic writer may leave referenced
+      // handles open, including the instance pipe.
+      if (exit || !drained) processRef.exit?.(1);
+    });
   };
 }
