@@ -929,6 +929,17 @@ function legacySearchDocumentKey({ provider, threadId, turnId, itemId, role }) {
   return JSON.stringify([provider, threadId, turnId, itemId, role]);
 }
 
+function isJournalCopyOfHistory(history, journal) {
+  if (history.source !== "history" || journal.source !== "journal"
+    || history.turn_thread_id !== journal.turn_thread_id || history.role !== journal.role) return false;
+  if (history.message_key && journal.message_key) {
+    // A legacy journal can retain an older body for the same synthetic slot.
+    return (history.semantic_slot === "final" || history.semantic_slot === "prompt")
+      && history.semantic_slot === journal.semantic_slot && history.message_key === journal.message_key;
+  }
+  return history.message_text === journal.message_text;
+}
+
 function parseInterstreamOrigin(value) {
   try {
     return normalizeInterstreamOrigin(JSON.parse(String(value ?? "{}")));
@@ -3485,11 +3496,7 @@ export class LocalTaskSyncStore {
       if (retained.length > 1) return { ambiguous: true };
 
       const [indexed, second, third] = this.#indexedMessageRows(identity, 3);
-      // A journal copy can carry the same synthetic address as history. Only
-      // treat both rows as one occurrence when the address and body agree.
-      if (third || (second && !(indexed.source === "history" && second.source === "journal"
-        && indexed.turn_thread_id === second.turn_thread_id && indexed.role === second.role
-        && indexed.message_text === second.message_text))) return { ambiguous: true };
+      if (third || (second && !isJournalCopyOfHistory(indexed, second))) return { ambiguous: true };
       const [message] = retained;
       if (!indexed) return message ?? null;
       const original = {

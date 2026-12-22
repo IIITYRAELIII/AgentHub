@@ -285,4 +285,45 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(await readAll({}), original);
     await call(readName, ambiguousAddress, /not uniquely found/u);
   });
+
+  await t.test("the saved history body wins over an older journal copy of the same final slot", async () => {
+    const turnId = "legacy-answer-projections";
+    const itemId = `${turnId}:answer`;
+    const prefix = "x".repeat(40_000);
+    const original = `${prefix}\nLegacyAuthoritativeTail`;
+    const saved = {
+      prompt: "Legacy prompt", status: "completed", startedAt: clock(201), completedAt: clock(202),
+    };
+    const journalCopy = { ...saved, provider: "codex", threadId: "old", turnId, projectRoot: root, body: prefix };
+    const foreignTurnId = "legacy-answer-other-thread";
+    await journal.upsertRecords([journalCopy, {
+      ...journalCopy, threadId: "another-thread", taskThreadId: "old", turnId: foreignTurnId, body: prefix,
+    }]);
+    await history.load();
+    await history.recordHistory(binding("old"), [...turns.slice(0, 60), {
+      ...saved, id: turnId, answer: original, completed: true,
+    }, {
+      ...saved, id: foreignTurnId, answer: prefix, completed: true,
+    }]);
+    const db = new DatabaseSync(databaseFile, { readOnly: true });
+    try {
+      const copies = db.prepare(`SELECT source, semantic_slot, message_key, length(message_text) AS chars
+        FROM task_message_search_documents WHERE provider = 'codex' AND thread_id = 'old'
+        AND turn_id = ? AND item_id = ? ORDER BY source`).all(turnId, itemId);
+      assert.deepEqual(copies.map(copy => [copy.source, copy.semantic_slot, copy.chars]), [
+        ["history", "final", original.length], ["journal", "final", prefix.length],
+      ]);
+      assert.ok(copies[0].message_key);
+      assert.equal(copies[0].message_key, copies[1].message_key);
+    } finally {
+      db.close();
+    }
+    const address = { provider: "codex", thread_id: "old", turn_id: turnId, item_id: itemId, offset: prefix.length - 1 };
+    const direct = await call("hub_stream_history_read", address);
+    assert.equal(direct.text, original.slice(address.offset));
+    assert.equal(direct.address, `#/chat/codex/old/turn/old/${turnId}/message/agent/${encodeURIComponent(itemId)}`);
+    await call("hub_stream_history_read", {
+      ...address, turn_id: foreignTurnId, item_id: `${foreignTurnId}:answer`,
+    }, /not uniquely found/u);
+  });
 });
