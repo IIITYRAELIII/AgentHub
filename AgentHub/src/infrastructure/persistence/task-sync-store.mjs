@@ -3248,24 +3248,46 @@ export class LocalTaskSyncStore {
     return Boolean(metadataChanged || historyChanged);
   }
 
-  searchMessages({ references = [], query, offset = 0, limit = 40, mode = "terms", role = null, textOnly = false } = {}) {
+  get searchDatabaseFile() { return this.#databaseFile; }
+
+  static searchRegexMessages(databaseFile, options, regex) {
+    const store = new LocalTaskSyncStore({ filePath: databaseFile, databaseFile });
+    const database = new DatabaseSync(databaseFile, { readOnly: true });
+    try {
+      store.#database = database;
+      database.function("hub_message_search_regex", { deterministic: true }, regex.test);
+      database.exec("BEGIN");
+      return store.searchMessages(options, regex);
+    } finally {
+      database.close();
+    }
+  }
+
+  searchMessages({ references = [], query, offset = 0, limit = 40, mode = "terms", role = null, textOnly = false } = {},
+    regex = null) {
     const normalizedReferences = (Array.isArray(references) ? references : [])
       .map((reference) => ({
         provider: cleanText(reference?.provider, 20).toLowerCase(),
         threadId: cleanText(reference?.threadId, 100),
       }))
       .filter((reference) => reference.provider && reference.threadId);
-    const terms = normalizedSearchTerms(query).slice(0, 20);
-    if (!normalizedReferences.length || !terms.length) return { total: 0, results: [] };
+    const terms = regex ? [] : normalizedSearchTerms(query).slice(0, 20);
+    if (!normalizedReferences.length || (!regex && !terms.length)) return { total: 0, results: [] };
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 40), 100));
-    const expression = mode === "phrase"
+    const expression = regex ? null : mode === "phrase"
       ? `"${String(query).normalize("NFKC").trim().replaceAll('"', '""')}"`
       : ftsSearchQuery(terms.join(" "));
     const match = textOnly ? `message_text : (${expression})` : expression;
-    const params = [match, JSON.stringify(normalizedReferences.map(reference => [reference.provider, reference.threadId])),
+    const params = [...(regex ? [] : [match]),
+      JSON.stringify(normalizedReferences.map(reference => [reference.provider, reference.threadId])),
       ...(role ? [role] : [])];
-    const fromSql = `
+    const fromSql = regex ? `
+      FROM task_message_search_documents AS d
+      WHERE (d.provider, d.thread_id) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?))
+        ${role ? "AND d.role = ?" : ""}
+        AND hub_message_search_regex(d.message_text)
+    ` : `
       FROM task_message_search_fts AS f
       JOIN task_message_search_documents AS d ON d.id = f.rowid
       WHERE task_message_search_fts MATCH ?
@@ -3300,7 +3322,7 @@ export class LocalTaskSyncStore {
           role: String(row.role),
           ...(row.author ? { author: String(row.author) } : {}),
           matchedField,
-          snippet: compactSearchSnippet(source, terms),
+          snippet: regex ? regex.excerpt(row.message_text) : compactSearchSnippet(source, terms),
           occurredAt: row.occurred_at ? String(row.occurred_at) : null,
         };
       }),

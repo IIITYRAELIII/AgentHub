@@ -76,6 +76,7 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   await boardStore.complete(archive.id);
   const backlog = await board.create({ text: "Проверка Backlog\n\nДетали owner.readExact", bucket: "backlog" });
   const traces = [];
+  let observeReadTrace;
   const failedReadIds = [];
   const finishIndexing = Promise.withResolvers();
   t.after(() => finishIndexing.resolve());
@@ -92,6 +93,7 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     secret: "mcp-read-fixture", attachmentDirectory: root, taskLifecycle: {}, reconcilePendingOnStartup: false,
     recordCommandTrace: value => {
       traces.push(value);
+      observeReadTrace?.(value);
       return traceService.recordBestEffort(value);
     },
   });
@@ -207,6 +209,82 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
   const firstTaskPage = await call("hub_tasks_search", { query: "owner.readExact", limit: 1 });
   const secondTaskPage = await call("hub_tasks_search", { query: "owner.readExact", offset: firstTaskPage.nextOffset });
   assert.equal(secondTaskPage.results.length, 2);
+
+  await t.test("regex searches saved text and card fields without changing literal or FTS modes", async () => {
+    const messageSearch = { mode: "regex", query: String.raw`^редк[а-я]+ строка.+OWNER\.READEXACT$`,
+      stream_id: stream.id, role: "agent", limit: 1 };
+    const [head, responsive] = await Promise.all([
+      call("hub_messages_search", messageSearch),
+      call("hub_stream_history", { limit: 3, include_body: false }),
+    ]);
+    assert.deepEqual(responsive, legacy);
+    assert.equal(head.total, 2);
+    assert.equal(head.indexing.state, "ready");
+    assert.equal(head.results[0].threadId, "new");
+    assert.equal(head.results[0].snippet, phrase);
+    assert.equal(head.nextOffset, 1);
+    const tail = await call("hub_messages_search", { ...messageSearch, offset: head.nextOffset });
+    assert.equal(tail.results[0].address, hit.address);
+    assert.equal(tail.results[0].messageKey, hit.messageKey);
+    assert.equal(tail.nextOffset, null);
+    assert.equal((await call("hub_messages_search", { ...messageSearch, role: "user" })).total, 0);
+    const other = await call("hub_messages_search", { ...messageSearch, stream_id: foreign.id,
+      workspace_id: secondary.id, role: "user" });
+    assert.equal(other.results[0].threadId, "outside");
+    const noLiteral = await call("hub_messages_search", {
+      mode: "regex", query: String.raw`[0-9]{2}$`, stream_id: stream.id, role: "agent", limit: 5,
+    });
+    assert.equal(noLiteral.total, 64);
+    assert.equal(noLiteral.results[0].turnId, "turn-74");
+
+    const taskSearch = { mode: "regex", query: String.raw`owner\.(read|write)Exact$`, field: "description", limit: 1 };
+    const taskHead = await call("hub_tasks_search", taskSearch);
+    const taskTail = await call("hub_tasks_search", { ...taskSearch, limit: 3, offset: taskHead.nextOffset });
+    assert.deepEqual(new Set([...taskHead.results, ...taskTail.results].map(row => row.id)),
+      new Set([local.id, archive.id, backlog.id]));
+    assert.equal(taskTail.nextOffset, null);
+    assert.ok(taskTail.results.every(row => row.matchedField === "description"
+      && row.snippet.includes("owner.readExact") && !Object.hasOwn(row, "description")));
+    const archived = { mode: "regex", query: String.raw`^fix-\d{3}$`, field: "number", workspace_id: secondary.id };
+    assert.equal((await call("hub_tasks_search", archived)).results[0].address, number.address);
+    assert.deepEqual((await call("hub_tasks_search", { ...archived, include_completed: false })).results, []);
+    assert.deepEqual((await call("hub_tasks_search", { query: taskSearch.query, field: "description" })).results, []);
+
+    const invalidPattern = "(?<=SensitiveRegexFixture)result";
+    await call("hub_messages_search", { mode: "regex", query: invalidPattern }, /unsupported RE2/u);
+    await call("hub_tasks_search", { mode: "regex", query: "[broken" }, /unsupported RE2/u);
+    assert.ok(traces.some(span => span.stage === "mcp-read-work" && span.metadata.regexQueryMs >= 0
+      && span.metadata.regexWorkerMs >= span.metadata.regexQueryMs));
+    assert.ok(traces.every(span => !JSON.stringify(span).includes(invalidPattern)));
+  });
+
+  await t.test("the MCP deadline retires a regex worker and leaves other reads available", { timeout: 3000 }, async () => {
+    const originalTimeout = server.requestTimeoutMs;
+    const workerExited = Promise.withResolvers();
+    const regexRequest = { mode: "regex", query: String.raw`^Recorded output [0-9]{2}$`, stream_id: stream.id };
+    observeReadTrace = span => {
+      if (span.stage === "mcp-read-work" && span.outcome === "failed" && span.metadata.regexWorkerMs >= 0) {
+        workerExited.resolve(span.commandId);
+      }
+    };
+    try {
+      server.requestTimeoutMs = 5;
+      const response = await fetch(url, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId,
+        method: "tools/call", params: { name: "hub_messages_search", arguments: { context_token, ...regexRequest } },
+      }) });
+      const { error } = await response.json();
+      assert.equal(error.code, -32001);
+      server.requestTimeoutMs = originalTimeout;
+      const independent = await call("hub_stream_history", { limit: 3, include_body: false });
+      assert.deepEqual(independent, legacy);
+      assert.equal(await workerExited.promise, response.headers.get("x-agent-hub-trace-id"));
+    } finally {
+      server.requestTimeoutMs = originalTimeout;
+      observeReadTrace = null;
+    }
+    assert.equal((await call("hub_messages_search", regexRequest)).total, 64);
+  });
+
   assert.ok(traces.some(span => span.stage === "mcp-read-work" && span.metadata.tool === "hub_stream_history"
     && span.metadata.queryMs >= 0 && span.metadata.queueWaitMs >= 0));
   assert.ok(traces.every(span => !JSON.stringify(span).includes(phrase) && !JSON.stringify(span).includes(context_token)));
@@ -254,6 +332,11 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(originalTurn.turn.messages[0].textTruncated, true);
     const { results: [hit] } = await call("hub_messages_search", { query: marker, stream_id: stream.id });
     assert.equal(hit.address, originalTurn.turn.messages[0].address);
+    const regexHit = (await call("hub_messages_search", {
+      query: "(?m)^RetainedExactTailMarker$", mode: "regex", stream_id: stream.id,
+    })).results[0];
+    assert.equal(regexHit.address, hit.address);
+    assert.ok(regexHit.snippet.includes(marker));
     const readAll = async args => {
       let offset = 0;
       const blocks = [];

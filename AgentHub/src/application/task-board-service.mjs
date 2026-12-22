@@ -220,6 +220,8 @@ export class TaskBoardService {
 
   searchText(options) { return this.store.searchText(options); }
 
+  get searchDatabaseFile() { return this.store.databaseFile; }
+
   readDesktopBoard() {
     if (this.desktopCardReader) return this.desktopCardReader.read();
     return {

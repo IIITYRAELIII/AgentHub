@@ -21,6 +21,7 @@ import { TaskLifecycleService, TaskLifecyclePersistenceError, TaskIntegrationCon
 import { stoppedWorkflowReceipt, TaskOperationReconciliationService } from "./task-operation-reconciliation-service.mjs";
 import { TaskIntegrationRejectedError } from "./task-lifecycle-service.mjs";
 import { createWorkspaceCatalogMutationOwner } from "./sqlite-mutation-owner.mjs";
+import { runMcpRegexSearch } from "./mcp-regex-search.mjs";
 import { McpAdmissionContentionError } from "../domain/mcp-admission-contention.mjs";
 import { samePath } from "../infrastructure/filesystem/config.mjs";
 
@@ -402,6 +403,14 @@ const mcpSearchPage = {
   offset: mcpReadOffset,
   limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
 };
+
+function regexSearchPattern(query) {
+  // Spaces, case and punctuation belong to the pattern itself.
+  if (typeof query !== "string" || !query.length || query.length > 200 || query.includes("\0")) {
+    throw new Error("Invalid regex search query");
+  }
+  return query;
+}
 
 function historyAddress({ provider, threadId, turnThreadId = threadId, turnId, itemId, role }) {
   if (!turnId) return null;
@@ -803,13 +812,14 @@ export class HubMcpService {
         message_key: { type: "string", description: "Optional opaque message key from hub_messages_search." },
         offset: mcpReadOffset,
       }, ["provider", "thread_id", "turn_id"]),
-      tool("hub_messages_search", "Search saved message text in the existing SQLite index. Defaults to the caller Workspace. Terms require all token prefixes; phrase matches consecutive tokens. Punctuation is tokenized, not matched literally.", {
+      tool("hub_messages_search", "Search saved message text. Terms match token prefixes, phrase matches consecutive full tokens, and regex uses case-insensitive RE2 syntax. Defaults to the caller Workspace.", {
         ...mcpSearchPage,
-        mode: { type: "string", enum: ["terms", "phrase"], default: "terms" },
+        mode: { type: "string", enum: ["terms", "phrase", "regex"], default: "terms" },
         role: { type: "string", enum: ["user", "agent"] },
       }, ["query"]),
-      tool("hub_tasks_search", "Search Task numbers, titles and descriptions by case-insensitive literal substring. Includes archives and Backlog across Workspaces unless scoped explicitly.", {
+      tool("hub_tasks_search", "Search Task numbers, titles and descriptions by case-insensitive literal substring or RE2 regex. Includes archives and Backlog across Workspaces unless scoped explicitly.", {
         ...mcpSearchPage,
+        mode: { type: "string", enum: ["literal", "regex"], default: "literal" },
         include_completed: { type: "boolean", default: true },
         field: { type: "string", enum: ["number", "title", "description"] },
       }, ["query"]),
@@ -1505,7 +1515,7 @@ export class HubMcpService {
     return receipt;
   }
 
-  async call(name, args = {}, { onAdmission = null, readTiming = null } = {}) {
+  async call(name, args = {}, { onAdmission = null, readTiming = null, signal = null } = {}) {
     if (name === "hub_task_operation_get") {
       const actor = this.#authorize(args.context_token);
       if (args.archive_preview_page) return { archivePreviewPage: this.#archivePreviewPage(actor, args, args.archive_preview_page) };
@@ -1535,7 +1545,7 @@ export class HubMcpService {
       return ["hub_task_complete", "hub_task_operation_reconcile"].includes(toolName)
         ? withArchiveCleanupInstruction(result) : result;
     }
-    return this.#dispatch(readTiming ? { ...context, readTiming } : context, toolName, args);
+    return this.#dispatch(readTiming || signal ? { ...context, readTiming, signal } : context, toolName, args);
   }
 
   // Local frozen-source consumer, like callTaskStatusCutover. Serialized MCP
@@ -1671,7 +1681,7 @@ export class HubMcpService {
       case "hub_messages_search":
         return this.#searchMessages(context, args);
       case "hub_tasks_search":
-        return this.#searchTasks(args);
+        return this.#searchTasks(context, args);
       case "hub_stream_message_send":
         return this.#sendStreamMessage(context, args);
       case "hub_rules_get":
@@ -3362,9 +3372,9 @@ export class HubMcpService {
     }, nextOffset: offset + 15 < messages.length ? offset + 15 : null };
   }
 
-  #searchMessages(context, { workspace_id, stream_id, query, offset = 0, limit = 20, mode = "terms", role = null } = {}) {
-    const text = requiredText(query, "query", 200);
-    if (!["terms", "phrase"].includes(mode) || (role && !["user", "agent"].includes(role))) {
+  async #searchMessages(context, { workspace_id, stream_id, query, offset = 0, limit = 20, mode = "terms", role = null } = {}) {
+    const text = mode === "regex" ? regexSearchPattern(query) : requiredText(query, "query", 200);
+    if (!["terms", "phrase", "regex"].includes(mode) || (role && !["user", "agent"].includes(role))) {
       throw new Error("Invalid message search filter");
     }
     const target = stream_id ? this.#streamTarget(context, { workspace_id, stream_id }) : null;
@@ -3385,8 +3395,11 @@ export class HubMcpService {
     const { threads, ...indexing } = store.messageSearchStatus(references);
     this.scheduleMessageSearchIndex?.(references, { threads, ...indexing });
     const start = Math.max(0, Math.trunc(Number(offset) || 0));
-    const found = store.searchMessages({ references, query: text, mode, role, offset: start,
-      limit: Math.min(50, Math.max(1, Number(limit) || 20)), textOnly: true });
+    const options = { references, query: text, mode, role, offset: start,
+      limit: Math.min(50, Math.max(1, Number(limit) || 20)), textOnly: true };
+    const found = mode === "regex"
+      ? await runMcpRegexSearch("messages", store.searchDatabaseFile, options, context)
+      : store.searchMessages(options);
     const results = found.results.map(result => ({
       ...result, messageKey: result.id, workspaceId: workspace.id,
       streamId: bindings.get(`${result.provider}\0${result.threadId}`).streamId,
@@ -3397,8 +3410,10 @@ export class HubMcpService {
       results, indexing: { state, ...indexing }, nextOffset: start + results.length < found.total ? start + results.length : null };
   }
 
-  #searchTasks({ workspace_id, stream_id, query, field, offset = 0, limit = 20, include_completed = true } = {}) {
-    const text = requiredText(query, "query", 200).normalize("NFKC").toLowerCase();
+  async #searchTasks(context, { workspace_id, stream_id, query, field, offset = 0, limit = 20,
+    include_completed = true, mode = "literal" } = {}) {
+    if (!["literal", "regex"].includes(mode)) throw new Error("Invalid Task search mode");
+    const text = mode === "regex" ? regexSearchPattern(query) : requiredText(query, "query", 200).normalize("NFKC").toLowerCase();
     if (field && !["number", "title", "description"].includes(field)) throw new Error("Invalid Task search field");
     const stream = stream_id ? this.workspaceCatalog.stream(stream_id) : null;
     if (stream_id && !stream) throw new Error("Agent Hub Stream not found");
@@ -3406,8 +3421,14 @@ export class HubMcpService {
     if (stream && workspace_id && stream.workspaceId !== workspace_id) throw new Error("Stream is outside the selected Workspace");
     const start = Math.max(0, Math.trunc(Number(offset) || 0));
     const length = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 20)));
-    const rows = this.taskBoard.searchText({ query: text, field, workspaceId: stream?.workspaceId ?? workspace_id,
-      streamId: stream?.id, includeDone: include_completed, offset: start, limit: length + 1 });
+    const options = { query: text, field, workspaceId: stream?.workspaceId ?? workspace_id,
+      streamId: stream?.id, includeDone: include_completed, offset: start, limit: length + 1 };
+    if (mode === "regex") {
+      const rows = await runMcpRegexSearch("tasks", this.taskBoard.searchDatabaseFile, options, context);
+      const results = rows.slice(0, length).map(row => ({ ...row, address: `agent-hub://task/${encodeURIComponent(row.id)}` }));
+      return { results, nextOffset: rows.length > length ? start + length : null };
+    }
+    const rows = this.taskBoard.searchText(options);
     const results = rows.slice(0, length).map(({ description, ...row }) => {
       const fields = { number: row.taskNumber, title: row.title, description };
       const matchedField = field ?? Object.keys(fields).find(key => fields[key].normalize("NFKC").toLowerCase().includes(text))
