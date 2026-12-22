@@ -249,10 +249,10 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     .task-rail-head, .activity-rail-head, .stream-tabs { border-bottom-color: var(--sky-edge) !important; }
     .stream-chat-header { background: linear-gradient(110deg, #b7efffe6, #88d5fff2 50%, #a7d1ffed); }
     .activity-section-head, .workspace-task-section > header {
-      background: #c1efffe8;
+      background: #fff;
       border-radius: 7px;
       padding-inline: 6px;
-      color: #12344f;
+      > strong { color: var(--text); }
     }
     .activity-section-head { margin: 4px 6px; }
     .activity-stream-empty, .workspace-task-empty {
