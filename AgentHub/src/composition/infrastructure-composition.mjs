@@ -448,7 +448,9 @@ export async function createHubInfrastructure({
     logFile: path.join(logDirectory, "agent-hub.log"), maxBytes: config.logMaxBytes,
     maxFiles: config.logMaxFiles, mirror: process.stdout.isTTY || process.stderr.isTTY,
   });
-  await recordTaskTiming.restore();
+  // Historical progress is diagnostic. A retiring writer may still be
+  // rotating the file; live operation progress is available independently.
+  void recordTaskTiming.restore();
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir: config.dataDir,
     runtimeRoot: runtimeCommandRoot,
     recordTiming: recordTaskTiming,

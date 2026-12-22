@@ -1,6 +1,7 @@
 import { AgentHubStartupCoordinator } from "../application/agent-hub-startup-coordinator.mjs";
 import { RuntimeLifecycleController } from "../runtime/runtime-lifecycle-controller.mjs";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
+import { flushRuntimeLogs } from "../infrastructure/persistence/task-operation-timing-log.mjs";
 
 export function createRuntimeLifecycleComposition({
   telegramEnabled,
@@ -105,8 +106,9 @@ export function createRuntimeLifecycleComposition({
       startPromise ??= startupCoordinator.start();
       return startPromise;
     },
-    shutdownAgentHub(signal = "shutdown") {
-      return runtimeLifecycle.shutdown(signal);
+    async shutdownAgentHub(signal = "shutdown") {
+      try { return await runtimeLifecycle.shutdown(signal); }
+      finally { await flushRuntimeLogs(); }
     },
   };
 }

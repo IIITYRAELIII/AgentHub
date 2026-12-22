@@ -29,7 +29,7 @@ import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
 
 
 import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
-import { createTaskOperationTimingLogRecorder } from "../../../src/infrastructure/persistence/task-operation-timing-log.mjs";
+import { createTaskOperationTimingLogRecorder, flushRuntimeLogs } from "../../../src/infrastructure/persistence/task-operation-timing-log.mjs";
 import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
 import { readdirSync } from "node:fs";
 
@@ -434,6 +434,7 @@ test("native foreground lease series uses one producer and one leased archive pr
     const reopened = new MaintenanceOperationStore({ dataDir: f.dataDir });
     assert.equal(reopened.getReadonly(originalId).metadata.captureArchive.operationId, archiveId);
     assert.equal(reopened.getReadonly(originalId).metadata.captureTiming.batchSequence, passes.length);
+    await flushRuntimeLogs();
     const events = (await readFile(logFile, "utf8")).split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line.slice(line.indexOf("{"))));
     const nativeEvents = events.filter(event => event.stage.startsWith("native-retire:"));
     assert.ok(nativeEvents.some(event => event.stage === "native-retire:producer-close" && event.joined && event.exitCode === 0));
@@ -483,6 +484,7 @@ test("held native owner keeps source/current refusals and foreign-file failure o
   await withStorageRetentionLease(f.dataDir, lease => lease.assertOwned());
   const reopened = new MaintenanceOperationStore({ dataDir: f.dataDir }), retained = reopened.getReadonly(originalId);
   assert.equal(retained.outcome, "unknown"); assert.equal(retained.metadata.captureTiming.batchSequence, 4);
+  await flushRuntimeLogs();
   const events = (await readFile(logFile, "utf8")).split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line.slice(line.indexOf("{"))));
   assert.ok(events.some(x => x.stage === "native-retire:producer-close" && x.joined && x.outcome === "error" && x.operationId === originalId));
   assert.ok(events.some(x => x.stage === "native-retire:native-phases" && x.outcome === "error" && x.native.unlinkedFiles === 0));
@@ -531,7 +533,11 @@ test("native owner preserves lost framed reply UNKNOWN after real partial effect
     assert.equal(reopened.getReadonly(originalId).outcome, "unknown");
     assert.equal(reopened.getReadonly(originalId).metadata.captureTiming.phases["native-retire:native-call"].errorCount, 1);
     await withStorageRetentionLease(f.dataDir, lease => lease.assertOwned());
-  } finally { observed.mock.restore(); syncBuiltinESMExports(); }
+  } finally {
+    await flushRuntimeLogs();
+    observed.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("admitted native intake recovers SAME child from full source and retains a lost durable archive-intent reply", { skip: process.platform !== "win32" }, async t => {

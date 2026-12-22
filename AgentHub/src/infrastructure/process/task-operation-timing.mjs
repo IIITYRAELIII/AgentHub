@@ -2,6 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 
 const context = new AsyncLocalStorage();
+export function withoutTaskOperationTiming(operation) {
+  return context.exit(operation);
+}
 const MAX_DETAIL_SPANS = 512;
 // Fixed diagnostic classes only; no argv, paths or caller-provided stage labels.
 const AGGREGATE_AWAITS = new Set(["lock-owner-readdir-await", "lock-owner-read-await", "native:object-alias-owner",
@@ -90,7 +93,9 @@ function emit(state, event) {
   }
 }
 
-export function createTaskOperationTimingBatchRecorder(writeBatch, { maxEvents = 16, maxDelayMs = 250 } = {}) {
+export function createTaskOperationTimingBatchRecorder(writeBatch, {
+  maxEvents = 16, maxDelayMs = 250, keepAlive = false,
+} = {}) {
   if (typeof writeBatch !== "function" || !Number.isSafeInteger(maxEvents) || maxEvents < 1
     || !Number.isSafeInteger(maxDelayMs) || maxDelayMs < 1) {
     throw new TypeError("Task timing batch recorder requires a writer and positive bounds");
@@ -119,14 +124,14 @@ export function createTaskOperationTimingBatchRecorder(writeBatch, { maxEvents =
     }
     return elapsedMs;
   };
-  return (event) => {
+  const record = (event) => {
     const key = event.traceId ?? event.operationId;
     let batch = pending.get(key);
     if (!batch) {
       const timer = setTimeout(() => {
         try { flush(key); } catch { /* Diagnostics never change the operation outcome. */ }
       }, maxDelayMs);
-      timer.unref?.();
+      if (!keepAlive) timer.unref?.();
       batch = { events: [], timer };
       pending.set(key, batch);
     }
@@ -157,6 +162,13 @@ export function createTaskOperationTimingBatchRecorder(writeBatch, { maxEvents =
       }
     }
   };
+  record.hasPending = () => pending.size > 0;
+  record.flushPending = () => {
+    for (const key of pending.keys()) {
+      try { flush(key); } catch { /* Flush other diagnostic batches after a failure. */ }
+    }
+  };
+  return record;
 }
 
 export async function measureTaskOperationAwait(stage, operation, { reportAtMs = 50 } = {}) {

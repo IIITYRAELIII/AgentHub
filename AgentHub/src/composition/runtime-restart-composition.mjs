@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
 import { armPackageRestart, packageCheckpoint, preflightPackageRestart } from "../runtime/runtime-package-handoff.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
+import { flushRuntimeLogs } from "../infrastructure/persistence/task-operation-timing-log.mjs";
 
 const unmeasured = (_stage, action) => action();
 
@@ -154,6 +155,7 @@ export function createRuntimeRestartComposition({
       { name: "Desktop Task Board reader", run: () => closeDesktopBoardReader?.() },
       { name: "command trace", run: () => commandTrace?.close?.() },
       { name: "runtime state store", run: () => runtimeStateStore.close() },
+      { name: "runtime logs", run: () => flushRuntimeLogs() },
     ],
   });
 
@@ -261,6 +263,7 @@ export function createRuntimeRestartComposition({
     },
     finishSuccessfulReplacement: async () => {
       await delay(500);
+      await flushRuntimeLogs();
       process.exit(0);
     },
   });

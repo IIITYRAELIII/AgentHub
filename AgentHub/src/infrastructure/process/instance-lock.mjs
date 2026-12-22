@@ -5,6 +5,7 @@ import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { processIsAlive } from "./process-liveness.mjs";
 
 function pipeName(dataDir) {
@@ -131,6 +132,24 @@ function listen(server, endpoint) {
 function close(server) {
   if (!server?.listening) return Promise.resolve();
   return new Promise((resolve) => server.close(() => resolve()));
+}
+
+// A named pipe or abstract socket has no filesystem entry to recover after
+// process death. Filesystem socket platforms need a different lease owner.
+export async function withLocalProcessChannel(key, operation) {
+  const id = createHash("sha256").update(key).digest("hex").slice(0, 24);
+  const endpoint = instanceEndpointForId(id);
+  if (isFilesystemSocket(endpoint)) throw new Error("Local process channel requires a kernel-owned endpoint");
+  const server = createServer(socket => socket.destroy());
+  for (;;) {
+    try { await listen(server, endpoint); break; }
+    catch (error) {
+      if (error.code !== "EADDRINUSE") throw error;
+      await delay(25);
+    }
+  }
+  try { return await operation(); }
+  finally { await close(server); }
 }
 
 function parseLock(raw) {
