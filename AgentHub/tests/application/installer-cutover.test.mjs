@@ -6,8 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
-import { cancelInstallerWaitingAdmission, claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
-  installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../../src/application/installer-cutover.mjs";
+import { cancelInstallerWaitingAdmission, claimInstallerWaitCutover, createRuntimeInstallerCutover, installerAdmissionClosed,
+  installerCutoverOperation, installerCutoverSnapshot, installerScope, settlePreApplyInstallerRecovery,
+  wakeRefusedInstallerWait } from "../../src/application/installer-cutover.mjs";
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 import { DatabaseSync } from "node:sqlite";
 
@@ -18,6 +19,30 @@ function coordinatorPorts() {
     beginRun: async () => { throw Error("Unexpected new run"); },
     rollbackAdmission: async () => {}, launchTurn: async () => { throw Error("Unexpected provider launch"); } };
 }
+
+test("startup excludes each retained installer stop phase by original identity", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-startup-cutover-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  await mkdir(dataDir);
+  const store = new MaintenanceOperationStore({ dataDir });
+  const start = () => createRuntimeInstallerCutover({ store, dataDir, runtimeReady: () => true });
+  const running = start();
+  for (const phase of ["installer-stopping", "installer-retiring", "installer-backed-up", "installer-applying"]) {
+    const original = store.create({ ...installerScope(dataDir), operationId: phase, phase, status: "running",
+      metadata: { autonomousInstaller: { runtimeRoot: root, mode: "wait", nativeStopFence: 1, workerPid: process.pid } } });
+    assert.equal(running.admissionClosed(), true, phase);
+    const replacement = start();
+    assert.equal(replacement.admissionClosed(), false, phase);
+    assert.deepEqual(store.getReadonly(original.operationId), original);
+    const change = store.transition(original.operationId, { phase: "installer-applying" }, { expectedRevision: original.revision });
+    assert.equal(change.applied, true);
+    assert.equal(replacement.admissionClosed(), false, phase);
+    assert.equal(running.admissionClosed(), true, phase);
+    assert.equal(store.transition(original.operationId, { status: "succeeded", phase: "ready", outcome: "succeeded" },
+      { expectedRevision: change.operation.revision }).applied, true);
+  }
+});
 
 test("manual installer wait cancellation fences the exact original before native stop", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-installer-cancel-"));

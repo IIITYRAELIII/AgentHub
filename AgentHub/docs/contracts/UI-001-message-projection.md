@@ -1011,6 +1011,10 @@ not provider preparation or running, and does not relax the restart barrier.
 A scheduled restart alone emits no such admission barrier: ordinary input keeps
 its normal intake/steer/queue semantics. The restart explanation applies to the
 actual stopping/cutover fence (ADR-0127), never to the pending request alone.
+Once a new runtime opens admission, an inherited restart reason projects as
+ordinary queue backlog. It still owns the queue surface under the original
+message ID, including when the composer originally chose conversation
+projection. See ADR-HUB-799.
 Legacy rows without that field use exact `conflictKind=message-intake` only as a
 temporary compatibility boundary; remove it after every retained active command
 has an explicit projection intent. Text, time and display order cannot choose

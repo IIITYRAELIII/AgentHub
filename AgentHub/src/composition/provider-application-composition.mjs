@@ -13,7 +13,7 @@ import { StreamContextMaintenanceService } from "../application/stream-context-m
 import { UsageSyncAutoService } from "../application/usage-sync-auto-service.mjs";
 import { UsageSyncRemoteClient } from "../infrastructure/http/usage-sync-remote-client.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
-import { installerAdmissionClosed, installerCutoverOperation } from "../application/installer-cutover.mjs";
+import { createRuntimeInstallerCutover, installerAdmissionClosed, installerCutoverOperation } from "../application/installer-cutover.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
 import { ClaudeContextMaintenanceService } from "../providers/claude/claude-context-maintenance-service.mjs";
 import { processIsAlive } from "../providers/claude/claude-run-io.mjs";
@@ -188,9 +188,11 @@ export async function createProviderApplicationComposition({
     runTaskTitle,
   });
   const maintenanceOperations = new MaintenanceOperationStore({ dataDir: config.dataDir });
+  const installerCutover = createRuntimeInstallerCutover({ store: maintenanceOperations, dataDir: config.dataDir,
+    runtimeReady: () => agentHubRuntimeHealth.snapshot().ready && !hostState.stopping });
+  const isRuntimeStopping = () => hostState.stopping || installerCutover.admissionClosed();
   const runtimeData = await createRuntimeDataComposition({
-    installerAdmissionClosed: () => hostState.stopping || installerAdmissionClosed(
-      installerCutoverOperation(maintenanceOperations, config.dataDir), agentHubRuntimeHealth.snapshot().ready),
+    installerAdmissionClosed: isRuntimeStopping,
     config,
     measureStartup,
     startStartupSpan,
@@ -210,7 +212,7 @@ export async function createProviderApplicationComposition({
     health: agentHubRuntimeHealth, trace: commandTraceService });
   agentHubRuntimeHealth.setDiagnosticSource("restart", () => {
     const stoppingId = hostState.stopping && hostState.restartRequest?.operationId;
-    const installer = stoppingId ? null : installerCutoverOperation(maintenanceOperations, config.dataDir);
+    const installer = stoppingId ? null : installerCutover.operation();
     const retiring = stoppingId ? maintenanceOperations.getReadonly(stoppingId)
       : installer?.phase === "installer-retiring" && installerAdmissionClosed(installer, true) ? installer : null;
     if (retiring && ["requested", "running"].includes(retiring.status)) {
@@ -436,11 +438,9 @@ export async function createProviderApplicationComposition({
     retargetClientSelections: (binding) => retargetTelegramClientSelections(hostState, binding),
     saveState: api.saveState,
     scheduleDeferred: (item, delayMs) => late.runCoordinator().scheduleDeferred(item, delayMs),
-    autoCompactEnabled: () => config.contextAutomation.autoCompactAfterTurn
-      && !installerCutoverOperation(maintenanceOperations, config.dataDir),
+    autoCompactEnabled: () => config.contextAutomation.autoCompactAfterTurn && !installerCutover.operation(),
     autoCompactThreshold: () => config.contextAutomation.autoCompactThresholdPercent,
-    autoRotateEnabled: () => config.contextAutomation.autoRotateAfterCompaction
-      && !installerCutoverOperation(maintenanceOperations, config.dataDir),
+    autoRotateEnabled: () => config.contextAutomation.autoRotateAfterCompaction && !installerCutover.operation(),
     autoRotateThreshold: () => config.contextAutomation.autoRotateThresholdPercent,
     commandTrace: commandTraceService,
   });
@@ -865,6 +865,8 @@ export async function createProviderApplicationComposition({
     turnTokenUsage: codexObservability.turnTokenUsage,
     contextCompactions: codexObservability.compactions,
     maintenanceOperations,
+    installerCutover,
+    isRuntimeStopping,
     claudeRunAdmission,
     codexTurnStarts: codexObservability.turnStarts,
     codexHookReceipts: codexObservability.hookReceipts,

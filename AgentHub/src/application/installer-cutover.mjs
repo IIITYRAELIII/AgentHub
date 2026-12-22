@@ -17,12 +17,27 @@ function matchesInstaller(operation, scope) {
     && ["wait", "force"].includes(binding.mode);
 }
 
-// The maintenance original owns the fence. This adapter creates no operation,
-// timer, run state or provider effect. Every admission reads the current row.
 export function installerCutoverOperation(store, dataDir) {
   const scope = installerScope(dataDir);
   const operation = store.activeForReadonly({ ...scope, allowMissingTable: true });
   return matchesInstaller(operation, scope) ? operation : null;
+}
+
+export function createRuntimeInstallerCutover({ store, dataDir, runtimeReady }) {
+  // Capture before the new instance exposes admission. Later revisions of a
+  // retained original still belong to its installer, not to this instance.
+  const retainedId = installerCutoverOperation(store, dataDir)?.operationId;
+  const operation = () => {
+    const active = installerCutoverOperation(store, dataDir);
+    return active?.operationId === retainedId ? null : active;
+  };
+  return {
+    operation,
+    admissionClosed: () => {
+      const active = operation();
+      return active ? installerAdmissionClosed(active, runtimeReady()) : false;
+    },
+  };
 }
 
 function observesOpenWait(operation) {
@@ -135,12 +150,13 @@ export function installerCutoverSnapshot({
 
 // Executed on the owning runtime. Every SQLite retry repeats idle inspection
 // inside the synchronous callback immediately before the original's CAS.
-export function claimInstallerWaitCutover({ store, dataDir, observe, isStopping },
+export function claimInstallerWaitCutover({ store, dataDir, observe, isStopping,
+  readOperation = () => installerCutoverOperation(store, dataDir) },
   { operationId, process: expectedProcess, oldProcesses } = {}) {
   return store.runMaintenanceMutation(() => {
     const health = observe();
     const state = health.installerCutover;
-    const operation = installerCutoverOperation(store, dataDir);
+    const operation = readOperation();
     const binding = operation?.metadata?.autonomousInstaller;
     const local = binding?.localWindowBranch;
     const sameProcess = expectedProcess && health.process.pid === expectedProcess.pid
@@ -172,7 +188,8 @@ export function claimInstallerWaitCutover({ store, dataDir, observe, isStopping 
   }, { requestId: operationId });
 }
 
-export function wakeRefusedInstallerWait({ store, dataDir, wake }, operationId) {
+export function wakeRefusedInstallerWait({ store, dataDir, wake,
+  admissionClosed = () => installerAdmissionClosed(installerCutoverOperation(store, dataDir)) }, operationId) {
   const operation = store.getReadonly(operationId);
   if (!matchesInstaller(operation, installerScope(dataDir))) return false;
   const released = (operation.status === "failed" && (
@@ -182,7 +199,7 @@ export function wakeRefusedInstallerWait({ store, dataDir, wake }, operationId) 
       && operation.metadata.autonomousInstaller.waitAdmissionProtocol === 2)
   )) || (operation.status === "succeeded" && operation.phase === "ready")
     || (operation.status === "reconciling" && operation.phase === "installer-recovery-required");
-  if (!released || installerAdmissionClosed(installerCutoverOperation(store, dataDir))) return false;
+  if (!released || admissionClosed()) return false;
   wake();
   return true;
 }
