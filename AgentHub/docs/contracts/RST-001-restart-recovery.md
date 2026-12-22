@@ -430,10 +430,22 @@ instance lock; a timeout does not prove the child stopped. Policy v1 owns
 redundant completed/published native merge transports. Policy v2 adds only
 explicitly retired runtime bodies with exact current-pointer custody, fresh
 current/rollback/running/prepared/source pins and original child identity. The
-public source-free manifest is a valid installed pin only when its complete raw
-manifest hash and physical release-root binding match the installer's existing
-current/rollback custody. Explicit invalid sourceRoot values, changed bindings
-and unselected/prepared source-free bodies remain unknown and block retirement.
+public source-free manifest remains an exact current/rollback pin when its raw
+manifest hash and physical root match the existing installation binding.
+A separate well-formed manifest without a sourceRoot declaration supplies no
+source dependency. Its omission alone grants no retirement authority. Explicit
+invalid sourceRoot values, unreadable manifests and changed current/rollback
+bindings still defer. Confirmed absolute source dependencies remain pinned.
+The same installation pointer can recover a free retirement slot from an
+original Local Window branch Ready receipt matching the present release and
+commit. Before native launch, the original retains the installer's current
+manifest hash and physical directory binding. Ready and its reconciliation
+carry that same observation. Discovery compares both the raw manifest and
+physical directory against it. Legacy receipts carrying only release and
+commit leave the directory outside automatic retirement.
+The existing Local Window dispatch lease protects branch reuse, with dispatch
+acquired before the installation lease. Pending launches, selected releases,
+rollback and the independent Chromium window remain protected.
 In explicit technical artifact disposal only, the signed live set may supply
 the exact original prepared manifest for an unselected source-free body.
 The owner verifies the original bytes against the packaged parent digest and
@@ -443,6 +455,12 @@ that disposal, without admitting the runtime body for retirement or changing
 current/rollback custody. See ADR-HUB-685-prepared-source-proof.
 No whole-body rehash is added before each batch; installed custody, bounded
 manifest reads and the existing native per-batch content guards remain owners.
+For a pruning record whose original is absent from the maintenance store, the
+same owner verifies pointer custody and protects present replacements.
+It can settle an absent name or continue the exact remaining body through a new
+durable admission recording the missing operation ID. The old row is never
+recreated. An existing original always stays on its own reconciliation path.
+See ADR-HUB-796-runtime-retirement-recovery.
 An active lease may reuse its verified runtime native producer between batches,
 without retaining target handles or target verification. Each reply identifies
 one invocation; it is not a maintenance original, retry or replacement ID.

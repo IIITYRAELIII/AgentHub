@@ -18,6 +18,8 @@ import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 import { DeferredInputStore } from "../../src/application/deferred-input-store.mjs";
 import { DeferredInputService } from "../../src/application/deferred-input-service.mjs";
+import { captureRuntimeReleaseBinding, readRuntimePointer, writeRuntimePointer } from "../../src/infrastructure/filesystem/runtime-installation-custody.mjs";
+import { runtimePointerTransition } from "../../src/infrastructure/filesystem/runtime-release-retention-policy.mjs";
 
 const root = () => mkdtemp(path.join(os.tmpdir(), "local-window-"));
 const original = "11111111-1111-4111-8111-111111111111";
@@ -95,7 +97,12 @@ async function checkLateReadyPanelUpgrade(t, modern, twoGroups = false) {
     await writeFile(path.join(body, "runtime-manifest.json"),
       JSON.stringify({ releaseId: id, version: "2.2.0", publicationRevision: commit, files }));
   }
-  const choose = id => writeFile(pointer, JSON.stringify({ current: id, localWindowRelease: previous }));
+  const choose = async id => {
+    const installed = await captureRuntimeReleaseBinding(path.join(runtimeRoot, "releases", id), id);
+    const { pointer } = runtimePointerTransition({ pointer: await readRuntimePointer(runtimeRoot), installed });
+    await writeRuntimePointer(runtimeRoot, { ...pointer, localWindowRelease: previous });
+    return installed;
+  };
   await choose(previous);
   let state = { state: "stopped", release: previous };
   const hostCalls = [];
@@ -114,6 +121,8 @@ async function checkLateReadyPanelUpgrade(t, modern, twoGroups = false) {
   const launch = await controller.request({ action: "launch-branch", id: original,
     branch: { repository: runtimeRoot, ref: "refs/heads/dev", commit } });
   assert.equal(launch.operation.phase, "unknown");
+  const expectedBinding = await captureRuntimeReleaseBinding(path.join(runtimeRoot, "releases", release), release);
+  assert.deepEqual(launch.operation.installedBinding, expectedBinding);
   const effects = [];
   const upgrade = upgradePanelAfterLocalLaunch({
     runtimeRoot, releaseId: release, operationId: original,
@@ -124,6 +133,7 @@ async function checkLateReadyPanelUpgrade(t, modern, twoGroups = false) {
   assert.equal(JSON.parse(await readFile(pointer, "utf8")).localWindowRelease, previous);
   const reconcile = await controller.request({ action: "reconcile", id: original });
   assert.equal(reconcile.operation.phase, "ready");
+  assert.deepEqual(reconcile.operation.installedBinding, expectedBinding);
   const timeout = new AbortController();
   try {
     assert.equal(await Promise.race([upgrade, delay(8_000, false, { signal: timeout.signal })]), true);

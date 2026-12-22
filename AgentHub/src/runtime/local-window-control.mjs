@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { readRuntimeManifest, readRuntimePointer } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
+import { RETIRED_RUNTIME_FORMAT, validReleaseBinding } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 import { callDesktopControl } from "../infrastructure/process/desktop-control.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
@@ -248,7 +249,16 @@ export class LocalWindowControl {
           await update("installing");
           await this.install(original.release, before.release);
         }
-        await update("starting");
+        let installedBinding;
+        if (isLocalBranchLaunch(action)) {
+          // Retain the installer's exact observation on this original before
+          // native launch. Ready reconciliation then carries the same binding.
+          const pointer = await readRuntimePointer(this.runtimeRoot).catch(() => null);
+          const binding = pointer?.runtimeRetention?.current;
+          if (pointer?.current === original.release && pointer.runtimeRetention?.version === RETIRED_RUNTIME_FORMAT
+              && binding?.releaseId === original.release && validReleaseBinding(binding)) installedBinding = binding;
+        }
+        await update("starting", installedBinding ? { installedBinding } : {});
         possibleLaunch = true;
         await this.runHost("--local-window-launch", id, original.release);
         const host = await this.hostPid(id);
