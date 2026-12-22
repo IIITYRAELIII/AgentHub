@@ -1,13 +1,59 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const assets = new URL("../../assets/web-app/", import.meta.url);
 const require = createRequire(import.meta.url);
 const { loadThemeRegistry, renderThemeHtml } = require("../../theme-registry.cjs");
+
+test("the header fills a short page and its controls stay put when the page scrolls", async () => {
+  // Headless Chromium normally hides classic scrollbars, masking the empty gutter.
+  const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
+    ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
+  const browser = await chromium.launch({
+    ...(process.platform === "win32" ? { channel: "msedge" } : {}),
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+    const themeRegistry = loadThemeRegistry(fileURLToPath(assets));
+    await openFixture(page, { themeRegistry, surface: "web" });
+    await page.addStyleTag({ content: "* { transition: none !important; }" });
+    await page.locator('[data-view-switch] [data-view-button="journal"]').click();
+    for (const { id } of themeRegistry.themes) {
+      await page.locator("[data-theme-select]").first().selectOption(id, { force: true });
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, id);
+      await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        await document.fonts.ready;
+      });
+      const { short, tall, scrolled } = await page.evaluate(() => {
+        const measure = () => ({
+          width: document.querySelector(".app-header").getBoundingClientRect().width,
+          viewport: innerWidth,
+          menu: document.querySelector("[data-view-switch]").getBoundingClientRect().x,
+          settings: document.querySelector(".view-settings").getBoundingClientRect().right,
+        });
+        const journal = document.querySelector(".journal-view");
+        const short = measure();
+        journal.style.minHeight = "200vh";
+        const tall = measure();
+        window.scrollTo(0, 100);
+        const scrolled = scrollY;
+        window.scrollTo(0, 0);
+        journal.style.removeProperty("min-height");
+        return { short, tall, scrolled };
+      });
+      assert.equal(short.width, short.viewport, id + " no unused strip");
+      assert.ok(scrolled > 0, id + " vertical scroll");
+      assert.ok(Math.abs(short.menu - tall.menu) < 1, id + " menu position");
+      assert.ok(Math.abs(short.settings - tall.settings) < 1 && tall.settings <= tall.width, id + " settings position");
+    }
+  } finally { await browser.close(); }
+});
 
 test("chat headers have equal heights and center stream tabs in every theme", async () => {
   const browser = await launchBrowser();
@@ -61,6 +107,22 @@ test("chat headers have equal heights and center stream tabs in every theme", as
       assert.equal(listGap, 6, id + " Workspace list gap");
       assert.ok(controlsReachable, id + " Workspace buttons and first row must receive clicks");
       assert.ok(above > 0 && Math.abs(above - below) <= 1, `${id}: ${above}px above, ${below}px below`);
+      const checkSectionHeights = async () => {
+        const sizes = await page.locator(".activity-section-head, .workspace-task-section > header")
+          .evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height));
+        assert.equal(sizes.length, 4);
+        assert.ok(sizes[0] >= 32 && sizes.every(height => height === sizes[0]), id + " section heights " + sizes);
+      };
+      await checkSectionHeights();
+      const toggleSections = () => page.evaluate(() => {
+        for (const button of document.querySelectorAll("[data-stream-task-toggle], [data-workspace-task-toggle], [data-activity-recent-toggle]")) {
+          button.click();
+        }
+      });
+      await toggleSections();
+      assert.equal(await page.locator(".activity-rail [data-section-collapsed]").count(), 3);
+      await checkSectionHeights();
+      await toggleSections();
       const tasks = page.locator("[data-activity-task-toggle]");
       const streams = page.locator("[data-activity-rail-toggle]");
       for (const [toggle, visibleColumns] of [[tasks, 1], [streams, 0], [tasks, 1], [streams, 2]]) {
@@ -108,6 +170,9 @@ test("Gothic centers stream tabs when the activity headings stack", async () => 
       await page.setViewportSize({ width, height: 900 });
       await page.locator('html[data-theme="gothic"] .activity-rail[data-activity-headings-stacked]')
         .waitFor({ state: "visible" });
+      const heights = await page.locator(".activity-section-head, .workspace-task-section > header")
+        .evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height));
+      assert.ok(heights.every(height => height === heights[0] && height > 0), "narrow Gothic " + heights);
       const { above, below } = await page.locator(".stream-tabs .stream-tab[data-current]").evaluate(tab => {
         const strip = tab.closest(".stream-tabs");
         const bounds = strip.getBoundingClientRect();

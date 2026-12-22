@@ -57,11 +57,22 @@ test("Nexus Sky navigation keeps the same geometry and type on every page", asyn
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
     const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../assets/web-app/", import.meta.url)));
-    await openFixture(page, { surface: "web", themeRegistry });
+    const fixtureSnapshot = snapshot();
+    fixtureSnapshot.boardTasks = [{
+      id: "sky", title: "Check panel", bucket: "workspace", workspaceId: "workspace-1", status: "open", workflowStatus: "new",
+    }];
+    await openFixture(page, { surface: "web", themeRegistry, fixtureSnapshot });
     await page.locator("[data-theme-select]").first().selectOption("nexus-sky", { force: true });
     await page.waitForFunction(() => document.documentElement.dataset.theme === "nexus-sky");
     await page.evaluate(() => document.fonts.ready);
     const nav = page.locator("[data-view-switch]");
+    const image = node => getComputedStyle(node).backgroundImage;
+    const facet = await page.locator(".composer").first().evaluate(image);
+    const header = await nav.evaluate(image);
+    const cards = {
+      dashboard: ".task-board-columns .board-task-card", journal: ".journal-ledger",
+      context: ".context-rules-view .server-card", statistics: ".statistics-card", server: ".server-card",
+    };
     const bounds = () => nav.evaluate(node => {
       const box = element => {
         const { x, y, width, height } = element.getBoundingClientRect();
@@ -89,6 +100,10 @@ test("Nexus Sky navigation keeps the same geometry and type on every page", asyn
         await nav.locator(`[data-view-button="${view}"]`).click();
         assert.equal(await page.locator("[data-view-title]").textContent(), title);
         assert.deepEqual(await bounds(), chat, `${view} at ${width}px`);
+        assert.equal(await nav.evaluate(image), header, view + " navigation fill");
+        if (cards[view]) {
+          assert.equal(await page.locator(cards[view]).first().evaluate(image), facet, view + " card fill");
+        }
       }
     }
   } finally { await browser.close(); }

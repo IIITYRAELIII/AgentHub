@@ -153,10 +153,6 @@ html {
   background: var(--bg);
   min-height: 100%;
   scroll-padding-top: calc(var(--header-height) + 1rem);
-  /* Место под вертикальную полосу резервируется всегда: без этого страницы без
-     прокрутки шире прокручиваемых, и при переключении разделов вся оболочка
-     дёргается на ширину полосы. */
-  scrollbar-gutter: stable;
   -webkit-text-size-adjust: 100%;
 }
 
@@ -3058,10 +3054,6 @@ html[data-view="chat"] body {
   overflow: hidden;
 }
 
-html[data-view="chat"][data-surface="mobile"] {
-  scrollbar-gutter: auto;
-}
-
 .app-header {
   flex: 0 0 auto;
 }
@@ -3442,8 +3434,20 @@ html[data-surface="mobile"]
   width: 100%;
 }
 
+.activity-rail {
+  --activity-button-height: 1.5rem;
+  /* The read buttons, their 1px frame and the space above and below them. */
+  --activity-heading-height: calc(var(--activity-button-height) + 2px + 0.65rem);
+  --task-section-inset: 9px;
+}
+
+.activity-section-head,
+.workspace-task-section > header {
+  min-height: var(--activity-heading-height);
+}
+
 .workspace-task-panel {
-  --task-section-min-height: 2.75rem;
+  --task-section-min-height: calc(var(--activity-heading-height) + 2 * var(--task-section-inset));
   border-top: 1px solid var(--line);
   display: grid;
   flex: 0 0 50%;
@@ -3483,7 +3487,7 @@ html[data-surface="mobile"]
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  padding: 9px;
+  padding: var(--task-section-inset);
 }
 
 .workspace-task-section.is-stream { grid-row: 1; }
@@ -3639,7 +3643,7 @@ html[data-surface="mobile"]
   border-top: 1px solid var(--line);
   flex-grow: 1;
   flex-shrink: 1000;
-  min-height: 2rem;
+  min-height: calc(var(--activity-heading-height) + 1px);
 }
 
 .activity-section-head {
@@ -3650,8 +3654,7 @@ html[data-surface="mobile"]
   font-size: 0.68rem;
   justify-content: space-between;
   letter-spacing: var(--label-spacing);
-  min-height: 2rem;
-  padding: 0.4rem 0.75rem 0.25rem;
+  padding: 0 0.75rem;
   text-transform: uppercase;
 }
 
@@ -6905,7 +6908,11 @@ html[data-surface="mobile"]
     margin: 0 !important;
     max-width: none !important;
     padding-left: var(--shell-header-content-padding-left, var(--shell-header-padding-left, clamp(1rem, 4vw, 4.25rem))) !important;
-    padding-right: var(--shell-header-content-padding-right, var(--shell-header-padding-right, clamp(1rem, 4vw, 4.25rem))) !important;
+    /* A real page scrollbar occupies part of the header inset. Keep the
+       controls fixed without reserving a blank strip on short pages. */
+    --header-end-inset: var(--shell-header-content-padding-right, var(--shell-header-padding-right, clamp(1rem, 4vw, 4.25rem)));
+    --header-scrollbar: calc(100vw - 100% - 2 * var(--shell-header-outer-inset, 0px));
+    padding-right: max(0px, max(0.75rem, var(--header-end-inset)) - var(--header-scrollbar)) !important;
     width: 100% !important;
   }
 

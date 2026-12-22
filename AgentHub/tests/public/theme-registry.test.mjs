@@ -277,10 +277,6 @@ test("desktop shell owns and tokenizes the shared header and Stream control shap
   );
   assert.match(
     styles,
-    /html:not\(\[data-surface="mobile"\]\) \.app-header-inner\s*\{[^}]*max-width:\s*none\s*!important;[^}]*padding-left:\s*var\(--shell-header-content-padding-left, var\(--shell-header-padding-left, clamp\(1rem, 4vw, 4\.25rem\)\)\)\s*!important;[^}]*padding-right:\s*var\(--shell-header-content-padding-right, var\(--shell-header-padding-right, clamp\(1rem, 4vw, 4\.25rem\)\)\)\s*!important;[^}]*width:\s*100%\s*!important;/su,
-  );
-  assert.match(
-    styles,
     /html:not\(\[data-surface="mobile"\]\) \.view-tab\s*\{[^}]*border-radius:\s*var\(--shell-tab-radius, 3px\)\s*!important;/su,
   );
   assert.match(

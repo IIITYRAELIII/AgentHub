@@ -204,7 +204,7 @@
   place-items: center;
   flex: 1 1 0;
   min-inline-size: 0;
-  height: 1.5rem;
+  height: var(--activity-button-height);
   padding: .2rem .36rem;
   background: var(--bg);
   border: 0;
@@ -232,9 +232,13 @@
 .activity-read-button svg { width: 100%; height: 100%; }
 .activity-section-head:has(.activity-read-pair) {
   justify-content: flex-start;
-  flex-wrap: wrap;
   gap: .25rem;
   padding-inline: .375rem;
+}
+.activity-section-head > strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .queue-item:has(.queue-action) {
