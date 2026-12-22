@@ -291,7 +291,8 @@
     return range;
   }
 
-  const MESSAGE_BODY_SELECTOR = ".msg-body, [data-message-body]";
+  // A partial reply can share answer typography while keeping its native trace identity.
+  const MESSAGE_BODY_SELECTOR = ".msg-body:not([data-trace-group-id]), [data-message-body]";
   const traceReasoningSelector = ".turn-trace-reasoning:not([data-message-body])";
 
   function responseAnnotationSourceSurface(root, source) {

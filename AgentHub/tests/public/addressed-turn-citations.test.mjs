@@ -508,7 +508,7 @@ test("interrupted history keeps the full ordered transcript on a direct link and
        assert.equal(await turnStack.count(), 1);
        assert.equal(await card.count(), 1);
       assert.equal(await card.locator(":scope > .msg-head").count(), 1);
-      assert.equal(await card.locator(".msg-agent").count(), 0);
+      assert.equal(await card.locator(":scope > .msg-agent").count(), 0);
       assert.equal(await card.locator('[data-turn-status="interrupted"]').count(), Number(interrupted));
       assert.equal(await finalPlaceholder.isVisible(), interrupted);
       assert.equal(await chat.locator("[data-answer-end]").count(), 0);
@@ -521,6 +521,10 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     async function checkTranscript(interrupted = true) {
       await checkCard(interrupted);
       await chat.getByText("Last commentary", { exact: true }).waitFor();
+      const reply = disclosure.locator(".msg-agent");
+      assert.equal(await reply.count(), 1);
+      assert.equal(await reply.getAttribute("data-item-id"), "partial");
+      assert.equal(await reply.getByText("Промежуточный ответ", { exact: true }).count(), 1);
       assert.deepEqual(await card.locator("[data-item-id]").evaluateAll(nodes => nodes.map(node => node.dataset.itemId)),
          messages.map(message => message.itemId));
       for (const { text } of messages) if (text !== quote) assert.equal(await card.getByText(text, { exact: true }).count(), 1, text);
