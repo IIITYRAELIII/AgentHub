@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
@@ -172,6 +172,7 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     await git(subject.repository, "--no-replace-objects", "-c", "core.hooksPath=NUL",
       "worktree", "add", "--detach", scratch, subject.commit);
   }
+  const worktreeAdmin = remoteMain ? null : await git(scratch, "rev-parse", "--absolute-git-dir");
   const assertSource = async () => {
     if (await git(scratch, "rev-parse", "HEAD") !== subject.commit
         || await git(scratch, "status", "--porcelain=v1", "--untracked-files=all")) {
@@ -218,24 +219,45 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   await assertLaunchSource(releaseRoot);
   await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: actual.manifest });
   const prepared = { releaseId, commit: subject.commit };
+  let disposal;
   try {
-    const current = await lstat(scratch, { bigint: true });
-    if (!scratchIdentity.isDirectory() || !current.isDirectory() || current.dev !== scratchIdentity.dev
-        || current.ino !== scratchIdentity.ino || current.birthtimeNs !== scratchIdentity.birthtimeNs
-        || path.relative(scratch, await realpath(scratch)) !== "") {
-      throw new Error("Build checkout no longer matches the created directory");
-    }
+    await assertOwnedCheckout(scratch);
+    disposal = await mkdtemp(path.join(buildsRoot, ".retire-"));
+    const retired = path.join(disposal, operationId);
+    // The reusable operation name is only moved, never recursively deleted.
+    // Recheck custody at the private destination before disposing of its contents.
     if (remoteMain) {
-      await rm(scratch, { recursive: true });
+      await rename(scratch, retired);
     } else {
-      // Git removes both the directory (including ignored build output) and its registration.
-      await sourceGit(["worktree", "remove", "--force", "--", scratch]);
+      await sourceGit(["worktree", "move", "--", scratch, retired]);
     }
+    await assertOwnedCheckout(retired);
+    if (remoteMain) {
+      await rm(retired, { recursive: true });
+    } else {
+      await sourceGit(["worktree", "remove", "--force", "--", retired]);
+    }
+    await rmdir(disposal);
   } catch (error) {
     const detail = String(error.stderr || error.message).trim().slice(0, 1000);
-    return { ...prepared, sourceCleanupWarning: `Could not remove the prepared source checkout: ${detail}` };
+    // Remove an empty container only. A moved but unproved checkout stays inside.
+    if (disposal) await rmdir(disposal).then(() => { disposal = null; }, () => {});
+    const retained = disposal ? ` (retained at ${disposal})` : "";
+    return { ...prepared, sourceCleanupWarning: `Could not remove the prepared source checkout: ${detail}${retained}` };
   }
   return prepared;
+
+  async function assertOwnedCheckout(directory) {
+    const current = await lstat(directory, { bigint: true });
+    if (!scratchIdentity.isDirectory() || !current.isDirectory() || current.dev !== scratchIdentity.dev
+        || current.ino !== scratchIdentity.ino || current.birthtimeNs !== scratchIdentity.birthtimeNs
+        || path.relative(directory, await realpath(directory)) !== "") {
+      throw new Error("Build checkout no longer matches the created directory");
+    }
+    if (worktreeAdmin !== null && await git(directory, "rev-parse", "--absolute-git-dir") !== worktreeAdmin) {
+      throw new Error("Build worktree no longer matches its Git registration");
+    }
+  }
 
   async function assertLaunchSource(directory) {
     const expected = JSON.stringify(sourceProof) + "\n";

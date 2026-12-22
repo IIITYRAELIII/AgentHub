@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import fs, { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -152,3 +153,36 @@ test("a refused Git removal returns a warning and leaves the verified package re
   await access(path.join(f.scratchRoot, "locked", ".git"));
   await f.assertNeighbors();
 });
+
+for (const remoteMain of [false, true]) {
+  test(`a replacement during ${remoteMain ? "origin/main" : "worktree"} cleanup is retained`, async t => {
+    const f = await fixture(t, { remoteMain });
+    const scratch = path.join(f.scratchRoot, "replaced");
+    const movedOriginal = path.join(f.scratchRoot, "original-stashed-by-fixture");
+    const originalLstat = fs.lstat;
+    let checks = 0;
+    const mocked = t.mock.method(fs, "lstat", async (entry, ...args) => {
+      const identity = await originalLstat(entry, ...args);
+      if (entry === scratch && ++checks === 2) {
+        const registration = remoteMain ? null : await readFile(path.join(scratch, ".git"));
+        await rename(scratch, movedOriginal);
+        await mkdir(scratch);
+        if (registration) await writeFile(path.join(scratch, ".git"), registration);
+        await writeFile(path.join(scratch, "foreign.txt"), "keep replacement");
+      }
+      return identity;
+    });
+    syncBuiltinESMExports();
+    t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+
+    const { sourceCleanupWarning, ...prepared } = await f.build("replaced");
+    assert.equal(checks, 2);
+    const [disposal] = (await readdir(f.scratchRoot)).filter(name => name.startsWith(".retire-"));
+    const replacement = path.join(f.scratchRoot, disposal ?? "", "replaced", "foreign.txt");
+    assert.equal(await readFile(replacement, "utf8"), "keep replacement");
+    assert.match(sourceCleanupWarning, /Build checkout no longer matches the created directory/u);
+    assert.equal(await readFile(path.join(movedOriginal, "AgentHub", "source.txt"), "utf8"), "selected commit");
+    assert.deepEqual(await f.build("replay"), prepared);
+    await f.assertNeighbors();
+  });
+}
