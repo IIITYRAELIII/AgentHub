@@ -120,6 +120,28 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
   --card-shadow: var(--sky-shadow);
 
   .settings-panel { background: var(--sky-facet), var(--bg); }
+
+  .chat-pane :is(.msg-body, .msg-reasoning, .turn-trace-reasoning) a:not(.inline-image-link) {
+    border-radius: 3px;
+    color: #065193;
+    font-weight: 600;
+    text-decoration: underline 1.5px #1574ba;
+    text-underline-offset: 0.18em;
+    box-decoration-break: clone;
+
+    &[data-agent-hub-task-reference] {
+      background: white;
+      border-radius: 5px;
+      padding: 1px 5px;
+      text-decoration: none;
+    }
+
+    &:hover:not(:focus-visible) {
+      outline: 1px solid #1574ba;
+      outline-offset: 2px;
+    }
+  }
+
   .task-board-view {
     --sky-gutter: #176bc2;
     column-gap: 0.6rem;

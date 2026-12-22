@@ -52,6 +52,50 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
   } finally { await browser.close(); }
 });
 
+test("Nexus Sky distinguishes chat Task links from file and web links without shifting text on hover", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../assets/web-app/", import.meta.url)));
+    const fixtureHistory = {
+      provider: "codex", streamId: "stream-a", threadId: "thread-a",
+      start: 0, end: 1, total: 1, messageTotal: 1, version: "link-styles",
+      items: [{ id: "links", completed: true, terminalRevision: 1, answer:
+        "[Task](agent-hub://task/11111111-1111-4111-8111-111111111111) [Report](https://example.com/) [File](<D:/Synthetic/file.png>)" }],
+    };
+    await openFixture(page, { surface: "web", themeRegistry, fixtureHistory });
+    const theme = page.locator("[data-theme-select]").first();
+    const links = page.locator('[data-chat-log] [data-turn-id="links"] .msg-body a');
+    const styles = () => links.evaluateAll(nodes => nodes.map(node => {
+      const style = getComputedStyle(node);
+      return [style.backgroundColor, style.textDecorationLine];
+    }));
+    await links.last().waitFor();
+    const dark = await styles();
+    await theme.selectOption("nexus-sky", { force: true });
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.mouse.move(0, 0);
+      await page.evaluate(() => document.fonts.ready);
+      assert.deepEqual(await styles(), [
+        ["rgb(255, 255, 255)", "none"],
+        ["rgba(0, 0, 0, 0)", "underline"],
+        ["rgba(0, 0, 0, 0)", "underline"],
+      ]);
+      for (const link of await links.all()) {
+        await link.scrollIntoViewIfNeeded();
+        const before = await link.boundingBox();
+        await link.hover();
+        assert.equal(await link.evaluate(node => getComputedStyle(node).outlineWidth), "1px");
+        assert.deepEqual(await link.boundingBox(), before);
+      }
+    }
+    await page.mouse.move(0, 0);
+    await theme.selectOption("nexus", { force: true });
+    assert.deepEqual(await styles(), dark);
+  } finally { await browser.close(); }
+});
+
 test("Nexus Sky navigation keeps the same geometry and type on every page", async () => {
   const browser = await launchBrowser();
   try {
