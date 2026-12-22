@@ -102,11 +102,16 @@ test("Nexus Sky navigation keeps the same geometry and type on every page", asyn
         assert.deepEqual(await bounds(), chat, `${view} at ${width}px`);
         assert.equal(await nav.evaluate(image), header, view + " navigation fill");
         if (view === "dashboard") {
-          const gap = await page.locator(".task-board-matrix-content").evaluate(matrix => {
-            const column = matrix.querySelector(".task-board-column-head").getBoundingClientRect();
-            const lane = matrix.querySelector(".task-board-lane-heading").getBoundingClientRect();
-            return lane.top - column.bottom;
+          const { gap, left, top } = await page.locator(".task-board-view").evaluate(board => {
+            const box = selector => board.querySelector(selector).getBoundingClientRect();
+            const toolbar = box(".task-board-toolbar");
+            const backlog = box(".is-backlog .task-board-column-head");
+            const column = box(".task-board-matrix-head .task-board-column-head");
+            const lane = box(".task-board-lane-heading");
+            return { gap: lane.top - column.bottom, left: backlog.left - toolbar.left, top: backlog.top - column.top };
           });
+          assert.equal(left, 0, `Backlog starts at the toolbar edge at ${width}px`);
+          assert.equal(top, 0, `Backlog aligns with the status headers at ${width}px`);
           assert.ok(gap > 0 && gap <= 12, `Workspace clears the column headers at ${width}px: ${gap}px`);
         }
         if (cards[view]) {
