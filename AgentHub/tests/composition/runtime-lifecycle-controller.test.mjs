@@ -52,6 +52,7 @@ test("Agent Hub bootstrap starts and stops every boundary without a real process
     installedRuntimeRoot: "test-runtime",
     retireLegacyUpdater: async root => events.push(["legacy-updater:retired", root]),
     handleDesktopControl: noOp,
+    pruneDesktopControlReceipts: async () => events.push("desktop:receipts-pruned"),
     runtimeCommandServer: {
       start: async () => events.push("runtime-command:start"),
     },
@@ -103,6 +104,9 @@ test("Agent Hub bootstrap starts and stops every boundary without a real process
   assert.equal(await bootstrap.startAgentHub(), "polling");
   assert.equal(await bootstrap.startAgentHub(), "polling");
   assert.equal(events.filter((item) => item === "desktop:start").length, 1);
+  assert.equal(events.filter((item) => item === "desktop:receipts-pruned").length, 1);
+  assert.ok(events.indexOf("desktop:receipts-pruned") < events.indexOf("mini-app:start"));
+  assert.ok(events.indexOf("desktop:receipts-pruned") < events.indexOf("desktop:start"));
   assert.equal(events.filter((item) => item[0] === "legacy-updater:retired").length, 1);
   assert.deepEqual(events[0], ["legacy-updater:retired", "test-runtime"]);
   assert.equal(events.filter((item) => item === "runtime-command:start").length, 1);

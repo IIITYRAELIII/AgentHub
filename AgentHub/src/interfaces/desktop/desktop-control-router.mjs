@@ -373,6 +373,7 @@ export function createDesktopControlRouter({
   return {
     handleDesktopControl,
     serializeDesktopMutation,
+    pruneDesktopControlReceipts: () => receipts?.pruneInterrupted?.(),
     forgetDesktopControl: (commandId) => receipts?.forget(commandId) ?? Promise.resolve(false),
     close: () => receipts?.close?.(),
   };

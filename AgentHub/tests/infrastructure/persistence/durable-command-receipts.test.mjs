@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { DurableCommandReceipts, commandFingerprint } from "../../../src/infrastructure/persistence/durable-command-receipts.mjs";
@@ -438,4 +440,61 @@ test("sqlite receipts reconcile an interrupted effect exactly once", async () =>
   await first.close();
   await restarted.close();
   await rm(root, { recursive: true, force: true });
+});
+
+test("sqlite startup prune removes only interrupted receipts of a known exited owner after legacy import", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-prune-interrupted-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "desktop-control-receipts.sqlite");
+  const legacyFile = path.join(root, "desktop-control-receipts.json");
+  const child = spawnSync(process.execPath, ["-e", ""], { timeout: 5_000, windowsHide: true });
+  assert.equal(child.status, 0);
+  assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
+  const interrupted = (id, pid, fields = {}) => ({
+    id, fingerprint: id, action: "deferred-input", phase: "effect-started",
+    effectOwner: { pid }, effectStartedAtMs: 1, createdAtMs: 1, updatedAtMs: 1, ...fields,
+  });
+  const protectedRecords = [
+    interrupted("live", process.pid),
+    interrupted("unknown", null),
+    interrupted("prepared-without-owner", null, { phase: "prepared" }),
+    interrupted("completed", child.pid, { phase: "completed", result: { accepted: true } }),
+    interrupted("reconciled", child.pid, { phase: "reconciled" }),
+    interrupted("failed", child.pid, { phase: "failed", error: "synthetic failure" }),
+    interrupted("feedback", child.pid, { action: "submit-bug-report" }),
+  ];
+  await writeFile(legacyFile, JSON.stringify({ version: 1, records: [
+    interrupted("exited", child.pid),
+    interrupted("prepared-by-exited", child.pid, { phase: "prepared" }),
+    ...protectedRecords,
+  ] }));
+  const list = () => {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      return db.prepare("SELECT id, phase FROM durable_command_receipts ORDER BY id").all()
+        .map(({ id, phase }) => [id, phase]);
+    } finally {
+      db.close();
+    }
+  };
+  const expected = protectedRecords.map(({ id, phase }) => [id, phase]).toSorted();
+  const options = { file, legacyFile, retainedAction: { action: "submit-bug-report" } };
+  const first = new SqliteDurableCommandReceipts(options);
+  try {
+    await first.pruneInterrupted();
+    assert.deepEqual(list(), expected);
+  } finally {
+    await first.close();
+  }
+  const second = new SqliteDurableCommandReceipts(options);
+  try {
+    await second.pruneInterrupted();
+    assert.deepEqual(list(), expected);
+    assert.deepEqual(await second.execute({
+      id: "completed", fingerprint: "completed", action: "deferred-input",
+      effect: () => assert.fail("Completed effect must not be rerun"),
+    }), { accepted: true });
+  } finally {
+    await second.close();
+  }
 });
