@@ -269,7 +269,6 @@ function restoredHistoricalSubagentBackfill(value) {
       }) : [],
     });
   }
-  if (restored.initialized && !restored.queue.length) restored.pending = false;
   return restored;
 }
 
@@ -870,7 +869,6 @@ export class CodexTerminalAudit {
     this.#historicalIdentityDelta = [];
     this.#replaceHistoricalIdentities = true;
     backfill.initialized = true;
-    if (!queue.length) backfill.pending = false;
     return true;
   }
 
@@ -883,10 +881,7 @@ export class CodexTerminalAudit {
     let handledTurns = 0;
     let changed = await this.#initializeHistoricalSubagentBackfill();
     const item = backfill.queue[0];
-    if (!item) {
-      backfill.pending = false;
-      return true;
-    }
+    if (!item) return true;
     const project = await this.#projectFor(item.thread);
     if (!project) {
       backfill.queue.shift();
@@ -939,7 +934,6 @@ export class CodexTerminalAudit {
       this.historicalScanCache.delete(cacheKey);
       backfill.queue.shift();
       backfill.completedFiles += 1;
-      if (!backfill.queue.length) backfill.pending = false;
       return true;
     }
     if (useBoundedHistoricalScan && typeof this.scanHistoricalFile === "function") {
@@ -1022,7 +1016,6 @@ export class CodexTerminalAudit {
       this.historicalScanCache.delete(cacheKey);
       backfill.queue.shift();
       backfill.completedFiles += 1;
-      if (!backfill.queue.length) backfill.pending = false;
       return true;
     }
     const result = normalizedLiveScanResult(await this.scanFile(item.thread.path, {
@@ -1060,7 +1053,6 @@ export class CodexTerminalAudit {
     if (item.offset >= info.size) {
       backfill.queue.shift();
       backfill.completedFiles += 1;
-      if (!backfill.queue.length) backfill.pending = false;
     }
     return changed;
   }
@@ -1077,12 +1069,6 @@ export class CodexTerminalAudit {
   async #checkpointHistoricalPass(changed, commandId) {
     if (changed || this.#historicalCheckpointPending) {
       this.#historicalCheckpointPending = Boolean(this.persistProgress);
-      // On replay the journal record may already be identical even though
-      // the process stopped before marking its deferred projection.
-      const backfill = this.historicalSubagentBackfill;
-      if (!backfill.pending && !backfill.projectionPending) {
-        backfill.projectionPending = await this.hasPendingHistoricalProjection();
-      }
       if (this.persistProgress) {
         await this.persistProgress({ commandId });
         this.#historicalCheckpointPending = false;
@@ -1112,6 +1098,13 @@ export class CodexTerminalAudit {
     let outcome = "failed";
     try {
       const changed = await this.#runHistoricalSubagentBackfill({ localOnlyAccounting });
+      if (changed && backfill.pending && !backfill.queue.length) {
+        // Replay can reuse an identical journal record with a pending projection.
+        // Until the readback settles, an unrelated save must keep the empty
+        // queue pending so a restart repeats the readback without rescanning files.
+        backfill.projectionPending ||= await this.hasPendingHistoricalProjection();
+        backfill.pending = false;
+      }
       const reconcileElapsedMs = Math.max(0, this.now() - startedAtMs);
       if (maintenanceOnly) {
         this.lastRun = {

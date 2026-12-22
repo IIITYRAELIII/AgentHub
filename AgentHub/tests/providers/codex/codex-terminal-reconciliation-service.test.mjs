@@ -374,7 +374,7 @@ test("historical and subagent audit flushes follow actual deferred mutations rat
   }
 });
 
-test("historical progress migrates inline IDs and resumes after a journal commit with a failed checkpoint", async (t) => {
+test("historical progress survives a failed checkpoint and a save during projection readback", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-codex-checkpoint-"));
   const journalFile = path.join(dataDir, "journal.sqlite");
   const makeJournal = () => createWorkLogUsageStore({
@@ -412,7 +412,7 @@ test("historical progress migrates inline IDs and resumes after a journal commit
   const commandTrace = new CommandTraceService({ store: { appendBestEffort: (span) => traces.push(span) } });
   let writes = 0;
   let flushes = 0;
-  const reopenAudit = async () => {
+  const reopenAudit = async (readProjectionPending = () => journal.hasPendingProjection()) => {
     const { service } = harness({
       workLogStore: journal,
       projectTurn: async (completion, message) => {
@@ -433,7 +433,7 @@ test("historical progress migrates inline IDs and resumes after a journal commit
       },
       commandTrace,
       persistProgress: (options) => coordinator.save(options),
-      hasPendingHistoricalProjection: () => journal.hasPendingProjection(),
+      hasPendingHistoricalProjection: readProjectionPending,
       flushHistoricalProjection: async () => {
         flushes += 1;
         assert.equal(await journal.hasPendingProjection(), true);
@@ -445,6 +445,13 @@ test("historical progress migrates inline IDs and resumes after a journal commit
     });
     audit.restore((await store.load()).value.codexTerminalAudit);
     return audit;
+  };
+  const restart = async (readProjectionPending) => {
+    await store.close();
+    await journal.close();
+    store = new RuntimeStateStore({ dataDir });
+    journal = makeJournal();
+    return reopenAudit(readProjectionPending);
   };
 
   let audit = await reopenAudit();
@@ -469,14 +476,39 @@ test("historical progress migrates inline IDs and resumes after a journal commit
     reader.exec("DROP TRIGGER reject_codex_checkpoint");
   } finally { reader.close(); }
 
-  await store.close();
-  await journal.close();
-  store = new RuntimeStateStore({ dataDir });
-  journal = makeJournal();
-  audit = await reopenAudit();
-  for (let pass = 0; pass < 6 && audit.hasPendingHistoricalMaintenance(); pass += 1) {
-    await audit.runHistoricalMaintenance();
+  const readStarted = Promise.withResolvers();
+  const readback = Promise.withResolvers();
+  audit = await restart(() => {
+    readStarted.resolve();
+    return readback.promise;
+  });
+  const replay = (async () => {
+    for (let pass = 0; pass < 6 && audit.hasPendingHistoricalMaintenance(); pass += 1) {
+      await audit.runHistoricalMaintenance();
+    }
+  })();
+  const interrupted = assert.rejects(replay, /interrupted projection readback/u);
+  try {
+    await Promise.race([
+      readStarted.promise,
+      replay.then(() => assert.fail("Expected a projection readback after replaying the last file")),
+    ]);
+    // This is an unrelated full save, while the historical pass has already
+    // advanced the final cursor but is still waiting on the journal.
+    await audit.persistProgress({ commandId: "parallel-full-save" });
+  } finally {
+    readback.reject(new Error("interrupted projection readback"));
+    await interrupted;
   }
+  const saved = (await store.load()).value.codexTerminalAudit.historicalSubagentBackfill;
+  assert.equal(saved.completedFiles, 2);
+  assert.deepEqual(saved.queue, []);
+  assert.equal(flushes, 0);
+  assert.equal(await journal.hasPendingProjection(), true);
+
+  audit = await restart();
+  assert.equal(await audit.runHistoricalMaintenance({ localOnlyAccounting: true }), true,
+    "the saved cursor must still admit projection recovery after restart");
   const settled = (await store.load()).value.codexTerminalAudit.historicalSubagentBackfill;
   assert.equal(settled.pending, false);
   assert.equal(settled.completedFiles, 2);
