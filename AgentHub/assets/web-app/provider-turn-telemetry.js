@@ -104,7 +104,7 @@
     tooltip.style.top = `${Math.max(12, top)}px`;
   }
 
-  function createController({ indicator, tooltip, tooltipText, dialog, summary, metrics, timeline, close }) {
+  function createController({ indicator, tooltip, tooltipText, dialog, summary, metrics, timeline, close, onOpen }) {
     if (!indicator || !tooltip || !dialog) return { update() {} };
     let current = null;
     let hideTimer = null;
@@ -142,6 +142,7 @@
 
     function showTooltip() {
       clearTimeout(hideTimer);
+      if (tooltip.hidden) onOpen?.();
       if (!current) return;
       if (tooltipText.textContent !== current.title) tooltipText.textContent = current.title;
       tooltip.hidden = false;
@@ -162,6 +163,7 @@
     }
 
     function openDialog() {
+      onOpen?.();
       if (!current) return;
       tooltip.dataset.visible = "false";
       tooltip.hidden = true;
@@ -187,6 +189,9 @@
     window.addEventListener("scroll", () => positionTooltip(indicator, tooltip), true);
 
     return {
+      get visible() {
+        return !tooltip.hidden || dialog.open;
+      },
       update(details, { clock = false } = {}) {
         const previousTitle = current?.title;
         current = details?.measurement ? details : null;

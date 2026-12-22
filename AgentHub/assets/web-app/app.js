@@ -287,6 +287,7 @@ const providerTurnTelemetry = window.AgentHubProviderTurnTelemetry?.createContro
   metrics: document.querySelector("[data-provider-turn-metrics]"),
   timeline: document.querySelector("[data-provider-turn-timeline]"),
   close: document.querySelector("[data-provider-turn-close]"),
+  onOpen: () => refreshProviderTurnDetails(Date.now()),
 }) ?? { update() {} };
 const streamHeaderModel = document.querySelector("[data-stream-header-model]");
 const streamHeaderModelSeparator = document.querySelector("[data-stream-header-model-separator]");
@@ -1915,6 +1916,7 @@ function refreshTaskDurations() {
   if (document.hidden) return;
   const now = Date.now();
   for (const target of visibleDurationTargets) refreshDurationTarget(target, now);
+  if (providerTurnTelemetry.visible) refreshProviderTurnDetails(now);
   const minute = Math.floor(now / 60_000);
   if (minute !== lastActivityRailRefreshMinute) {
     lastActivityRailRefreshMinute = minute;
@@ -7123,10 +7125,31 @@ function providerConnectionTitle(providerLabel, presentation, measurement) {
   return `${providerLabel} ↔ модель: ${presentation.label.toLowerCase()} · ${timing}`;
 }
 
-let streamHeaderClockTask = null;
+let streamHeaderTask = null;
 
 function refreshStreamHeaderDuration(_node, now) {
-  if (streamHeaderClockTask) renderStreamHeaderConnection(streamHeaderClockTask, now, { clock: true });
+  if (streamHeaderTask) renderStreamHeaderConnection(streamHeaderTask, now, { clock: true });
+}
+
+function refreshProviderTurnDetails(now) {
+  const task = streamHeaderTask;
+  if (task) updateProviderTurnDetails(task, providerResponseForTask(task, now), now, { clock: true });
+}
+
+function updateProviderTurnDetails(task, measurement, now, options) {
+  if (!measurement) {
+    providerTurnTelemetry.update(null);
+    return;
+  }
+  const providerLabel = task.agentLabel || providerLabels[task.provider] || "Агент";
+  const presentation = window.AgentHubConnectionQuality.modelResponseQuality(measurement);
+  providerTurnTelemetry.update({
+    task,
+    providerStart: cachedProviderStartForTask(task, measurement),
+    measurement,
+    presentation,
+    title: providerResponseTitle(task, measurement, presentation, providerLabel, now),
+  }, options);
 }
 
 function renderStreamHeaderConnection(task, now, { clock = false } = {}) {
@@ -7158,18 +7181,7 @@ function renderStreamHeaderConnection(task, now, { clock = false } = {}) {
   if (streamHeaderProviderConnectionRetry && streamHeaderProviderConnectionRetry.hidden !== !presentation.retry) {
     streamHeaderProviderConnectionRetry.hidden = !presentation.retry;
   }
-  if (measurement) {
-    const telemetryPresentation = window.AgentHubConnectionQuality.modelResponseQuality(measurement);
-    providerTurnTelemetry.update({
-      task,
-      providerStart: cachedProviderStartForTask(task, measurement),
-      measurement,
-      presentation: telemetryPresentation,
-      title: providerResponseTitle(task, measurement, telemetryPresentation, providerLabel, now),
-    }, { clock });
-  } else {
-    providerTurnTelemetry.update(null);
-  }
+  if (!clock) updateProviderTurnDetails(task, measurement, now);
   return measurement?.active === true;
 }
 
@@ -7184,8 +7196,8 @@ function renderStreamChatHeader(task, now = Date.now()) {
     streamHeaderWorkspace.title = workspaceName;
   }
   if (streamHeaderName) streamHeaderName.textContent = streamName;
+  streamHeaderTask = task;
   const hasClock = task && renderStreamHeaderConnection(task, now);
-  streamHeaderClockTask = hasClock ? task : null;
   trackDurationNodes(streamChatHeader, hasClock ? [streamHeaderProviderConnection] : [], refreshStreamHeaderDuration);
   if (!task) {
     providerTurnTelemetry.update(null);

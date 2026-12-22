@@ -211,3 +211,60 @@ test("a live clock follows the replaced preview and does not rebuild provider hi
     await browser.close();
   }
 });
+
+test("provider overlays keep the stall summary current on a completed selected turn", { timeout: 30000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
+    await clockFixture(page);
+    await page.evaluate(now => {
+      const [a, b] = window.__agentHubFixture.snapshot.tasks;
+      window.AgentHub.setTasks([
+        { ...a, id: "stream-a", provider: "codex", running: false, status: "ready", selected: true,
+          providerStart: { turnId: "completed", state: "completed", phase: "completed",
+            requestedAt: now - 60_000, acceptedAt: now - 59_000,
+            firstEventAt: now - 58_000, completedAtMs: now - 50_000 } },
+        { ...b, id: "stream-b", provider: "codex", running: true, status: "running", selected: false,
+          startedAt: new Date(now - 125_000).toISOString(),
+          providerStart: { turnId: "running", state: "working", phase: "working",
+            requestedAt: now - 125_000, acceptedAt: now - 124_000,
+            firstEventAt: now - 123_000, lastEventAtMs: now - 119_000 } },
+      ]);
+      window.AgentHub.setConnection("online");
+    }, epoch);
+    const indicator = page.locator("[data-provider-connection-quality]");
+    const tooltip = page.locator("[data-provider-turn-tooltip]");
+    const metrics = page.locator("[data-provider-turn-metrics]");
+    const stall = /Зависание: 1 из 1 активных потоков/u;
+    await indicator.hover();
+    await tooltip.waitFor({ state: "visible" });
+    assert.match(await tooltip.textContent(), /предыдущий ход/u);
+    assert.doesNotMatch(await tooltip.textContent(), stall);
+    const visible = await sample(page, epoch + 2_000);
+    assert.match(await tooltip.textContent(), stall);
+    assert.equal(visible.documentScans, 0);
+    assert.equal(visible.headerClockWrites, 0);
+    assert.equal(visible.activityRenders, 0);
+
+    // Rewind the controlled clock to cross the same boundary in the open dialog.
+    await sample(page, epoch);
+    await indicator.click();
+    await metrics.waitFor({ state: "visible" });
+    assert.doesNotMatch(await metrics.textContent(), stall);
+    const timeline = page.locator("[data-provider-turn-timeline]");
+    await timeline.evaluate(node => { window.oldTimelineItem = node.firstElementChild; });
+    await sample(page, epoch, "hide");
+    const hidden = await sample(page, epoch + 2_000);
+    assert.ok(Object.values(hidden).every(count => count === 0));
+    assert.doesNotMatch(await metrics.textContent(), stall);
+    const resumed = await sample(page, epoch + 2_000, "show");
+    assert.match(await metrics.textContent(), stall);
+    assert.equal(resumed.documentScans, 0);
+    assert.equal(resumed.headerClockWrites, 0);
+    assert.equal(resumed.activityRenders, 0);
+    assert.equal(await timeline.evaluate(node => node.firstElementChild === window.oldTimelineItem), true);
+    console.log(JSON.stringify({ providerStall: { visible, hidden, resumed } }));
+  } finally {
+    await browser.close();
+  }
+});
