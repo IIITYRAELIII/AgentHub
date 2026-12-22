@@ -111,8 +111,7 @@ function createMutationOwner(store, { scope, mutations, reads, managedEffects = 
         const value = Reflect.get(store, property, store);
         return typeof value === "function" ? value.bind(store) : value;
       }
-      if (typeof property === "string" && (READ_PROPERTIES.has(property)
-        || (scope === "task" && property === "databaseFile"))) {
+      if (typeof property === "string" && READ_PROPERTIES.has(property)) {
         return Reflect.get(store, property, store);
       }
       if (typeof property === "symbol" || property === "then") return undefined;
