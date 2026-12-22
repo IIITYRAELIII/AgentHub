@@ -97,26 +97,110 @@ html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
   .composer-input > textarea::placeholder, .composer-main > .icon-button { color: var(--text-muted); }
 }
 
+html:root[data-theme="nexus-sky"][data-view][data-surface] {
+  --text: #102e48;
+  --text-soft: #143550;
+  --text-muted: #254660;
+  --text-faint: #315570;
+  --sky-edge: #e1ffff;
+  --sky-facet: linear-gradient(115deg, #ddfafff5, #b8eaffec 47%, #aadfffe8 47.4%, #bedcffed);
+  --sky-shadow: inset 0 1px 0 white, inset 0 -2px 0 #3187c83d, 0 3px 9px #0a519335;
+  --nexus-panel-shadow: 0 5px 12px #10548350, inset 0 1px 0 #fff;
+  --shell-panel-border: 1px solid var(--sky-edge);
+  --dialog-header-fill: linear-gradient(125deg, #dbf9ffed, #a2defff5 54%, #b1cefff0);
+  --shell-view-switch-background: var(--dialog-header-fill);
+  --shell-control-background: var(--dialog-header-fill);
+  --dialog-tab-active-background: linear-gradient(120deg, #f9ffff, #ddfbff);
+  --dialog-tab-active-shadow: inset 0 0 0 1px #0587ba;
+  --dialog-bubble-user: linear-gradient(105deg, #aff2ff, #94ceff);
+  --dialog-bubble-agent: var(--sky-facet);
+  --card-bg: var(--sky-facet);
+  --card-bg-open: var(--sky-facet);
+  --card-shadow: var(--sky-shadow);
+
+  .settings-panel { background: var(--sky-facet), var(--bg); }
+  .task-board-view {
+    --sky-gutter: #176bc2;
+    column-gap: 0.6rem;
+  }
+  /* Frame the board without covering the animated scene behind the cards. */
+  .task-board-view::before {
+    content: "";
+    grid-area: 1 / 1 / -1 / -1;
+    border-radius: var(--radius-lg);
+    box-shadow: 0 0 0 4rem var(--sky-gutter);
+    pointer-events: none;
+  }
+  .task-board-sidebar {
+    background: transparent;
+    border: var(--shell-panel-border);
+    border-radius: var(--shell-panel-radius);
+    box-shadow: var(--nexus-panel-shadow), 0 0 0 0.6rem var(--sky-gutter);
+  }
+  .task-board-sidebar-head, .task-board-toolbar, .task-board-column-head,
+  .task-board-lane-heading, .journal-shell-head, .journal-ledger-head,
+  .context-rules-sections, .statistics-pager {
+    background: var(--dialog-header-fill);
+    border-color: var(--sky-edge);
+  }
+  .task-board-toolbar { border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+  .task-board-sidebar-head, .task-board-toolbar {
+    display: flex;
+    align-items: center;
+    min-height: 3.75rem;
+  }
+  .task-board-sidebar-head { padding-inline: 0.9rem; border-bottom: 1px solid var(--sky-edge); }
+  .task-board-column.is-backlog:not(.is-dragover) { background: transparent; }
+  .current-limits-head h2 { color: var(--text-muted); }
+  .server-health-card { border-color: var(--sky-edge); }
+  .task-board-columns {
+    border: var(--shell-panel-border);
+    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+    box-shadow: var(--nexus-panel-shadow);
+  }
+  .task-board-lane-heading { border-radius: var(--radius-sm); }
+  .task-board-view:not(.is-status-view) .task-board-column-list {
+    gap: 0.6rem;
+    padding-block: 0.6rem;
+  }
+  .task-board-scope-control {
+    background: var(--dialog-tab-active-background);
+    border: 1px solid var(--accent-line);
+    border-radius: var(--radius-md);
+    color: var(--text);
+  }
+  .task-board-lane-create, .task-board-empty { background: #cff3ffe8; color: var(--text); }
+  .journal-shell-head, .context-rules-sections, .statistics-pager {
+    padding: 0.55rem 0.75rem;
+    border-radius: var(--radius-md);
+    box-shadow: var(--sky-shadow);
+  }
+  .journal details[data-journal-ledger-row]:not([open]) { background: transparent; }
+  .task-board-sidebar .task-workspace-item, .task-board-columns .board-task-card,
+  .page-settings, .journal-ledger, .server-card, .statistics-card, .current-limits-card {
+    background: var(--sky-facet);
+    border-color: var(--sky-edge);
+    box-shadow: var(--sky-shadow);
+  }
+  .task-board-columns .board-task-card {
+    background-color: var(--bg);
+    border: var(--shell-panel-border);
+    border-radius: var(--radius-md);
+  }
+  .task-board-columns .board-task-card:hover, .task-board-scope:hover { border-color: var(--accent-line); }
+  .task-board-columns .board-task-card:is(.is-selected, :focus-visible),
+  .task-board-scope[aria-current="page"], .statistics-pager-tab[aria-selected="true"],
+  .context-rules-sections button[aria-pressed="true"], .journal-grouping-tabs button[aria-pressed="true"] {
+    background: var(--dialog-tab-active-background);
+    border-color: #0587ba;
+    box-shadow: var(--dialog-tab-active-shadow);
+  }
+}
+
 @media (min-width: 860px) {
   html:root[data-theme="nexus-sky"][data-view="chat"][data-surface="desktop"] {
-    --text: #102e48;
-    --text-soft: #143550;
-    --text-muted: #254660;
-    --text-faint: #315570;
-    --sky-edge: #e1ffff;
-    --sky-facet: linear-gradient(115deg, #ddfafff5, #b8eaffec 47%, #aadfffe8 47.4%, #bedcffed);
-    --sky-shadow: inset 0 1px 0 white, inset 0 -2px 0 #3187c83d, 0 3px 9px #0a519335;
-    --nexus-panel-shadow: 0 5px 12px #10548350, inset 0 1px 0 #fff;
-    --shell-panel-border: 1px solid var(--sky-edge);
     --dialog-canvas: transparent;
-    --dialog-header-fill: linear-gradient(125deg, #dbf9ffed, #a2defff5 54%, #b1cefff0);
-    --shell-view-switch-background: var(--dialog-header-fill);
-    --shell-control-background: var(--dialog-header-fill);
     --dialog-tab-background: transparent;
-    --dialog-tab-active-background: linear-gradient(120deg, #f9ffff, #ddfbff);
-    --dialog-tab-active-shadow: inset 0 0 0 1px #0587ba;
-    --dialog-bubble-user: linear-gradient(105deg, #aff2ff, #94ceff);
-    --dialog-bubble-agent: var(--sky-facet);
 
     .task-rail, .activity-rail, .chat { background: transparent; }
     .task-rail-head, .activity-rail-head, .stream-tabs { border-bottom-color: var(--sky-edge) !important; }
@@ -128,6 +212,13 @@ html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
       color: #12344f;
     }
     .activity-section-head { margin: 4px 6px; }
+    .activity-stream-empty, .workspace-task-empty {
+      background: #cff3ffe8;
+      border-radius: var(--radius-sm);
+      margin-inline: 6px;
+    }
+    .activity-streams:first-child > .activity-section-head { margin-top: var(--task-section-inset); }
+    .activity-recent-streams:not([data-section-collapsed]) { min-height: calc(var(--activity-heading-height) + 9px); }
     .task-workspace-name, .activity-rail header, .activity-section-head, .activity-stream-empty, .workspace-task-empty {
       text-shadow: none;
     }

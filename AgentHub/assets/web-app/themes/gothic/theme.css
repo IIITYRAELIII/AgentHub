@@ -786,7 +786,7 @@ html[data-theme="gothic"] body::before {
     border-radius: 0 !important;
     box-shadow: none !important;
     gap: var(--shell-view-switch-gap) !important;
-    left: 50% !important;
+    left: 50vw !important;
     margin-left: 0 !important;
     padding: 0 !important;
     position: absolute !important;
@@ -863,7 +863,7 @@ html[data-theme="gothic"] body::before {
     gap: 0.2rem !important;
     margin: 0 !important;
     position: absolute !important;
-    right: var(--gothic-header-edge-inset, 2.45rem) !important;
+    right: calc(var(--gothic-header-edge-inset, 2.45rem) - var(--header-scrollbar)) !important;
     top: 50% !important;
     transform: translateY(-50%);
     width: auto !important;

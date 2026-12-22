@@ -84,7 +84,8 @@ html[data-theme="bespin"] {
     inset 0 1px 0 rgb(255 255 255 / 88%),
     0 18px 42px -32px rgb(85 51 32 / 62%);
 
-  --shell-header-padding: 0.45rem var(--bespin-panel-gap) 0.28rem;
+  --shell-header-outer-inset: var(--bespin-panel-gap);
+  --shell-header-padding: 0.45rem var(--shell-header-outer-inset) 0.28rem;
   --shell-header-padding-left: 0.85rem;
   --shell-header-padding-right: 0.85rem;
   --shell-workspace-padding-top: 0.28rem;
