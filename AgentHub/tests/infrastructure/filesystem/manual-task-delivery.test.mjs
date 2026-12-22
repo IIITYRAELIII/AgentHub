@@ -16,7 +16,7 @@ import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-boa
 import { DesktopTaskBoardController } from "../../../src/interfaces/desktop/desktop-task-board-controller.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { HubMcpService } from "../../../src/application/hub-mcp-service.mjs";
-import { DesktopControlServer, readDesktopControlEndpoint, desktopControlEndpointFile, desktopControlSecretFile } from "../../../src/infrastructure/process/desktop-control.mjs";
+import { callDesktopControl, DesktopControlServer, readDesktopControlEndpoint, desktopControlEndpointFile, desktopControlSecretFile } from "../../../src/infrastructure/process/desktop-control.mjs";
 import { runtimeStatus } from "../../../src/runtime/runtime-manager.mjs";
 import { mergeSelectedResults } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
@@ -614,6 +614,32 @@ test("manual delivery follows the installed release across retention and formatt
   await assert.rejects(assertCurrent(), /changed during verification/u);
 });
 
+
+test("manual delivery rechecks the selected release after signed Ready", async t => {
+  const f = await fixture(t);
+  const pointer = path.join(f.runtimeRoot, "current.json");
+  let recheck;
+  let nextPointer;
+  await f.read({
+    onVerified: check => { recheck = check; },
+    status: async options => {
+      const current = JSON.parse(await readFile(pointer, "utf8")).current;
+      return { ...await f.ports.status(options), current };
+    },
+    probe: async (...args) => {
+      const result = await callDesktopControl(...args);
+      if (nextPointer) {
+        await writeFile(pointer + ".new", JSON.stringify(nextPointer, null, 2));
+        await rename(pointer + ".new", pointer);
+      }
+      return result;
+    },
+  });
+  nextPointer = { runtimeRetention: { retired: [] }, current: "manual" };
+  await recheck();
+  nextPointer = { current: "replacement" };
+  await assert.rejects(recheck(), /Manual delivery changed during verification/u);
+});
 
 test("manual delivery proof refuses an installed write with unchanged size and restored mtime", async t => {
   const f = await fixture(t), file = path.join(f.runtimeRoot, "releases/manual/app.mjs");

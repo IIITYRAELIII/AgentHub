@@ -189,9 +189,11 @@ export async function readManualTaskDelivery({ runtimeRoot, input, git, resultCo
     await git(["merge-base", "--is-ancestor", result, input.revision]);
   }
   const assertCurrent = async () => {
-    if (!(await readFile(manifestPath)).equals(manifestRaw) || (await readPointer()).current !== input.releaseId
+    if (!(await readFile(manifestPath)).equals(manifestRaw)
         || JSON.stringify(await inspect()) !== JSON.stringify(running)) throw Error("Manual delivery changed during verification");
     await observedFiles?.();
+    // Check selection after the Ready and file probes. Retention may replace the pointer.
+    if ((await readPointer()).current !== input.releaseId) throw Error("Manual delivery changed during verification");
   };
   await assertCurrent();
   onVerified?.(assertCurrent);
