@@ -450,6 +450,7 @@ export function createExecutionBootstrapPhase({
       void upgradePanelAfterLocalLaunch({ runtimeRoot: runtimeCommandRoot }).catch(error => {
         console.error("Cannot upgrade the local management panel:", error.message);
       });
+      runtime.startRuntimeTimers();
       try {
         const health = await api.handleDesktopControl({ action: "runtime-health", params: {} });
         await settlePreApplyInstallerRecovery({
@@ -460,7 +461,6 @@ export function createExecutionBootstrapPhase({
       } catch (error) {
         console.error("Cannot settle installer recovery:", error.message);
       }
-      return runtime.startRuntimeTimers();
     },
     registerTelegramCommands: ({ signal } = {}) => clients.telegram("setMyCommands", {
       commands: settings.botCommands,

@@ -755,6 +755,15 @@ measure local disposition and Ready/new input without message content.
   completion authority. A newer branch can reach Ready while an older original
   remains UNKNOWN. Queued commands are admitted once under their original
   `clientUserMessageId`.
+- Every new Hub instance captures its active installer original, if any, at
+  startup before exposing turn admission. That original and its later
+  revisions do not fence the new instance's turns or context maintenance.
+  Native health and the queue's restart-wait display use the current runtime's
+  admission state. Startup's normal queue wake retains FIFO, user pauses and
+  deduplication. The installer record and its independent recovery and
+  stopped-writer checks keep their authority. Installer operations admitted
+  during the current instance still use the existing cutover fence.
+  See ADR-HUB-799.
 - When replacement fails and the previous runtime restores ownership and its
   services, recovery settles that exact persisted restart as failed before
   clearing its request and publishing readiness. The restored runtime marks

@@ -7,7 +7,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   let bootstrapInput;
   let runtimeInput;
   let telegramInput;
-  const resources = { id: "one-resource-registry" };
+  const resources = { id: "one-resource-registry", register() {} };
   const runs = new Map();
   const turnEndDelivery = { startProjectionRecovery() {}, stopProjectionRecovery() {} };
   const sends = [];
@@ -15,9 +15,14 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
     installerCutover: { admissionClosed: false } };
   const bootstrap = boundPort();
   const usageMigration = Promise.withResolvers();
+  const installerRecovery = Promise.withResolvers();
+  const installerRecoveryEntered = Promise.withResolvers();
   const { createExecutionBootstrapPhase } = await importCompositionWithPorts(
     new URL("../../src/composition/execution-bootstrap-phase-composition.mjs", import.meta.url), {
-      "../application/installer-cutover.mjs": { settlePreApplyInstallerRecovery: async () => {} },
+      "../application/installer-cutover.mjs": { settlePreApplyInstallerRecovery: async () => {
+        installerRecoveryEntered.resolve();
+        return installerRecovery.promise;
+      } },
       "../runtime/local-window-panel-upgrade.mjs": { upgradePanelAfterLocalLaunch: async () => {} },
       "./runtime-orchestration-composition.mjs": { createRuntimeOrchestrationComposition: (input) => {
         runtimeInput = input;
@@ -104,7 +109,13 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   } }]);
   await bootstrapInput.prepareStartupCommandAdmission({ startupTraceId: "startup" });
   assert.deepEqual(events.at(-1), ["admission", "startup"]);
-  await bootstrapInput.startRuntimeTimers();
-  assert.deepEqual(events.slice(-2), [["usage-migration", "startup-id"], ["timers"]]);
-  usageMigration.resolve();
+  const startupTimers = bootstrapInput.startRuntimeTimers();
+  try {
+    await installerRecoveryEntered.promise;
+    assert.deepEqual(events.slice(-2), [["usage-migration", "startup-id"], ["timers"]]);
+  } finally {
+    installerRecovery.resolve();
+    usageMigration.resolve();
+    await startupTimers;
+  }
 });

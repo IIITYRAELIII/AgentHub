@@ -15,7 +15,7 @@ import { StreamMessagePinService } from "../application/stream-message-pin-servi
 import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-directory-picker-service.mjs";
 import { runRuntimeMaintenanceCheckpoint } from "../infrastructure/persistence/runtime-maintenance-checkpoint.mjs";
 import { runApprovedInstallerStorageCleanup } from "./storage-retention-composition.mjs";
-import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
+import { claimInstallerWaitCutover,
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 import { readArchivedCodexInputInWorker, readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
@@ -83,6 +83,8 @@ export function createDesktopShellComposition({
     queuedInputs,
     contextCompactions,
     maintenanceOperations,
+    installerCutover,
+    isRuntimeStopping,
     approvalController,
     taskDiffs,
     managedRunLifecycle,
@@ -217,6 +219,7 @@ export function createDesktopShellComposition({
       selectedTurnTarget,
       activeProject,
       restartRequest: () => hostState.restartRequest,
+      restartAdmissionClosed: isRuntimeStopping,
     },
     services: {
       preferences: (targetProvider) => agentPreferences.current(targetProvider),
@@ -641,13 +644,12 @@ export function createDesktopShellComposition({
   });
 
   const desktopActions = desktopCommands.desktopSnapshotActions;
-  const readInstallerOperation = () => installerCutoverOperation(maintenanceOperations, config.dataDir);
   const runtimeHealth = ({ includeInstallerWaitScope } = {}) => {
     const health = agentHubRuntimeHealth.snapshot();
     return {
       ...health,
       installerCutover: installerCutoverSnapshot({
-        operation: readInstallerOperation(),
+        operation: installerCutover.operation(),
         runtimeReady: health.ready && !hostState.stopping,
         runs: taskRuns.values().filter(taskRunIsActive),
         pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
@@ -720,11 +722,7 @@ export function createDesktopShellComposition({
       hasDeferredBacklog: (target) => deferredInputs.hasBacklog(target),
       isMaintenanceActive: (target) => streamContextMaintenance.isActive(target),
       isManagedMaintenanceActive: (target) => streamContextMaintenance.isManagedActive(target),
-      isRuntimeStopping: () => {
-        if (hostState.stopping) return true;
-        const operation = readInstallerOperation();
-        return Boolean(operation && installerAdmissionClosed(operation, agentHubRuntimeHealth.snapshot().ready));
-      },
+      isRuntimeStopping,
       scheduleDeferred: scheduleQueuedInput,
       setProgressStage: (...args) => taskProgress.setStage(...args),
       noteRunActivity: (...args) => taskProgress.noteActivity(...args),
@@ -838,6 +836,7 @@ export function createDesktopShellComposition({
       }, params),
       claimInstallerWaitCutover: params => claimInstallerWaitCutover({
         store: maintenanceOperations, dataDir: config.dataDir, observe: runtimeHealth,
+        readOperation: installerCutover.operation,
         isStopping: () => hostState.stopping || !desktopRunCoordinator,
       }, params),
       wakeRefusedInstallerWait: async ({ operationId }) => {
@@ -845,7 +844,8 @@ export function createDesktopShellComposition({
         await settlePreApplyInstallerRecovery({
           ...owner, health: runtimeHealth(), observe: runtimeHealth, operationId,
         });
-        return wakeRefusedInstallerWait({ ...owner, wake: wakeDeferredInputs }, operationId);
+        return wakeRefusedInstallerWait({ ...owner, wake: wakeDeferredInputs,
+          admissionClosed: isRuntimeStopping }, operationId);
       },
       retryStartup: retryAgentHubStartup,
       taskHistory: desktopReadSystem.desktopTaskHistory,

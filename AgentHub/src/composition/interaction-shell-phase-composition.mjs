@@ -249,6 +249,8 @@ export function createInteractionShellPhase({
       codexContextMaintenance: provider.codexContextMaintenance,
       streamContextMaintenance: provider.streamContextMaintenance,
       streamMaintenance: provider.streamMaintenance,
+      installerCutover: provider.installerCutover,
+      isRuntimeStopping: provider.isRuntimeStopping,
       usageSyncAuto: provider.usageSyncAuto,
       usageSyncRemoteConfigStore: infrastructure.workLogUsageRemoteConfigStore,
     },

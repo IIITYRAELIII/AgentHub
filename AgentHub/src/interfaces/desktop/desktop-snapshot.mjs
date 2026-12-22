@@ -51,10 +51,16 @@ function isConfirmedIntakeRejection(result) {
     : result.deliveryOutcome === "not-sent";
 }
 
-function deferredWaitProjection(item) {
+function queueConflictProjection(reason, restartAdmissionClosed) {
+  return reason === "runtime-restart" && !restartAdmissionClosed() ? "queue-backlog" : reason;
+}
+
+function deferredWaitProjection(item, restartAdmissionClosed) {
   const waitReason = item.waitReason ?? deferredLaunchWaitReason(item.lastError);
+  const currentWait = waitReason === "runtime-restart" && !restartAdmissionClosed() ? null : waitReason;
   return {
-    ...(waitReason ? { waitReason } : {}),
+    ...(currentWait ? { waitReason: currentWait } : {}),
+    conflictKind: queueConflictProjection(item.conflictKind, restartAdmissionClosed) ?? null,
     ...(item.manualOpenCodeSteer ? { manualOpenCodeSteer: true } : {}),
     lastError: waitReason ? null : item.lastError ?? null,
   };
@@ -160,8 +166,9 @@ function liveReceiptBody(receipt, display, identity, observedOrigin, sourceText)
   return { text: display.text, origin: compatible ? origin : null };
 }
 
-export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle = item?.taskTitle ?? null) {
-  const waitProjection = deferredWaitProjection(item);
+export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle = item?.taskTitle ?? null,
+  restartAdmissionClosed = () => true) {
+  const waitProjection = deferredWaitProjection(item, restartAdmissionClosed);
   return {
     id: item.id,
     state: item.manualAction === "steer" || item.manualOpenCodeSteer ? "steering" : "pending",
@@ -175,7 +182,6 @@ export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle
     ...deferredMessageProjection(item, deferred, receipts),
     annotations: deferred.responseAnnotations?.(item.input) ?? [],
     allowForce: item.allowForce === true,
-    conflictKind: item.conflictKind ?? null,
     ...(item.conflictKind === "message-steer"
       && (item.lastErrorCode === "ERR_PROVIDER_STEER_NOT_DELIVERED"
         || item.lastErrorCode === PROVIDER_STEER_UNSUPPORTED_ERROR_CODE)
@@ -355,7 +361,7 @@ export function createDesktopSnapshotFactory({
     }
   }
 
-  function desktopMessageReceiptSnapshot(requestedIds, background) {
+  function desktopMessageReceiptSnapshot(requestedIds, background, restartAdmissionClosed) {
     const addressed = requestedIds.map(id => receipts.forCommand?.(id)).filter(Boolean);
     const exactReceipts = new Map((receipts.recent?.() ?? []).slice(-100)
       .map(receipt => [receipt.clientUserMessageId, receipt]));
@@ -367,6 +373,7 @@ export function createDesktopSnapshotFactory({
       const result = receipt?.result;
       if (!provider || !threadId || !clientUserMessageId || !result
           || background?.({ provider, threadId, streamId: result.streamId })) return [];
+      const reason = queueConflictProjection(result.reason, restartAdmissionClosed);
       const displayText = String(result.displayText ?? "");
       const identity = { origin: result.origin, clientUserMessageId };
       // Older receipts stored the provider envelope in the display field.
@@ -406,13 +413,13 @@ export function createDesktopSnapshotFactory({
         unknown: result.unknown === true,
         attentionRequired: result.attentionRequired === true,
         paused: result.paused === true,
-        ...(typeof result.reason === "string" && result.reason ? { reason: result.reason } : {}),
+        ...(typeof reason === "string" && reason ? { reason } : {}),
         id: result.id ?? null,
         runId: result.runId ?? null,
         turnId: result.turnId ?? null,
         ...(result.steered === true && result.nativeMessageId ? { nativeMessageId: result.nativeMessageId } : {}),
         deliveredAt: result.deliveredAt ?? null,
-        message: result.message ?? null,
+        message: reason !== result.reason ? null : result.message ?? null,
         displayText: envelope?.text ?? displayText,
         // The receipt leaves this owner already confirmed: a raw stored origin
         // that its own message cannot confirm never reaches the client, so every
@@ -1073,7 +1080,9 @@ export function createDesktopSnapshotFactory({
     phaseStartedAt = monotonicNow();
     const { boardTasks, archivedWorkspaces, boardLayout } = boardState;
     const receiptStartedAt = monotonicNow();
-    const messageReceipts = desktopMessageReceiptSnapshot(requestedReceiptIds, background);
+    let blockedByRestart;
+    const restartAdmissionClosed = () => blockedByRestart ??= restart.admissionClosed?.() ?? true;
+    const messageReceipts = desktopMessageReceiptSnapshot(requestedReceiptIds, background, restartAdmissionClosed);
     snapshotTiming.messageReceiptProjectionMs = Math.round((monotonicNow() - receiptStartedAt) * 10) / 10;
     snapshotTiming.addressedMessageReceipts = requestedReceiptIds.length;
     const messagePins = (pins.snapshot?.() ?? []).filter(pin => !background?.(pin));
@@ -1172,7 +1181,7 @@ export function createDesktopSnapshotFactory({
       messagePins,
       deferredInputs: [
         ...deferred.pendingValues().filter(item => !background?.(item)).map((item) => (
-          deferredPendingInputSnapshot(item, deferred, receipts, deferredTaskTitle(item))
+          deferredPendingInputSnapshot(item, deferred, receipts, deferredTaskTitle(item), restartAdmissionClosed)
         )),
         ...queuedInputs.map((item) => ({
           id: item.id,
@@ -1191,9 +1200,8 @@ export function createDesktopSnapshotFactory({
           annotations: deferred.responseAnnotations?.(item.input) ?? [],
           allowForce: false,
           manualPaused: item.manualPaused === true,
-          conflictKind: item.conflictKind ?? null,
           ...(legacyIntakeHasBacklog(item) ? { waitReason: "queue-backlog" } : {}),
-          ...deferredWaitProjection(item),
+          ...deferredWaitProjection(item, restartAdmissionClosed),
           attempts: Number(item.attempts) || 0,
           queueOrder: Number.isFinite(Number(item.queueOrder)) ? Number(item.queueOrder) : null,
           createdAt: item.createdAt ?? null,

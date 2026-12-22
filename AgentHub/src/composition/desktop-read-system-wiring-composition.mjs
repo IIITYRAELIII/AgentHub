@@ -160,6 +160,7 @@ export function createDesktopReadSystemWiring({
       },
       restart: {
         request: state.restartRequest,
+        admissionClosed: state.restartAdmissionClosed,
         blockingRuns: services.restartBlockingRuns,
         failure: services.recentRestartFailure,
         compactionCount: services.compactionCount,
