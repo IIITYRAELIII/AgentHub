@@ -919,7 +919,7 @@
       if (!node || String(node.dataset?.messageContentSignature ?? "") !== signature) {
         const disclosureState = captureMarkdownDetailsState(node);
         const turnHistoryWasOpen = node?.querySelector?.("details[data-turn-history]")?.open;
-        node = createNode(spec, index);
+        node = createNode(spec, index, node);
         const turnHistory = node.querySelector?.("details[data-turn-history]");
         if (turnHistory && turnHistoryWasOpen) turnHistory.open = true;
         restoreMarkdownDetailsState(node, disclosureState);

@@ -164,6 +164,9 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     background: var(--dialog-header-fill);
     border-bottom: 0;
   }
+  .task-board-column-head {
+    background: linear-gradient(90deg, #dbf9ffed 12%, #a2defff5 59%, #b1cefff0) fixed;
+  }
   .task-board-sidebar-head, .task-board-lane-heading, .journal-shell-head, .journal-ledger-head,
   .context-rules-sections, .statistics-pager {
     background: var(--dialog-header-fill);

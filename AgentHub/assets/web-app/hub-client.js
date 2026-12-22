@@ -8338,16 +8338,18 @@ function workspaceImageUrl(localPath) {
 }
 
 agentHub.on("resource:inline-image", async ({ localPath, render }) => {
+  let source = null;
   try {
     await localSessionReady;
-    if (vscode && !await window.__agentHubDirectTransport?.available()) return;
-    // Keep the inline image separate from the viewer's URL. Opening it must
-    // revalidate access even while this image is still painted in the chat.
-    const { blob } = await attachmentBlob({ url: workspaceImageUrl(localPath) }, commandTrace.newId());
-    if (blob.type.startsWith("image/")) render(blob);
+    if (!vscode || await window.__agentHubDirectTransport?.available()) {
+      // Opening the viewer must revalidate access independently of this preview.
+      const { blob } = await attachmentBlob({ url: workspaceImageUrl(localPath) }, commandTrace.newId());
+      if (blob.type.startsWith("image/")) source = blob;
+    }
   } catch {
     // The original link remains available. An explicit open reports viewer errors.
   }
+  render(source);
 });
 
 agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void (async () => {

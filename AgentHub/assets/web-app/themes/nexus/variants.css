@@ -1,0 +1,244 @@
+/* The theme owns its palette. Background scenes and stream effects remain independent. */
+html[data-theme="nexus"][data-theme-variant="Sapphire"] {
+  --nx-plate: linear-gradient(116deg, #13538df8, #103b72f7 49%, #0e3369f5 49.6%, #122a59f5);
+  --nx-head: linear-gradient(115deg, #124d81, #12376c 58%, #1d3272);
+  --nx-strip: linear-gradient(120deg, #0d3056f9, #10244df7);
+  --nx-answer: linear-gradient(116deg, #0c3458fa, #0c294ff7 49%, #0d2648f7 49.3%, #112451fa);
+  --nx-ask: linear-gradient(115deg, #154b8a, #2c3e89 56%, #2b3781 56.4%, #323b88);
+  --nx-selected: linear-gradient(115deg, #0b7da8, #0862bd 53%, #104eae 54%, #244498);
+  --nx-compose: linear-gradient(116deg, #104f80fc, #0a3566fa 49%, #0b2f61fa 49.4%, #16295dfd);
+  --nx-rim: #4c94d3b3;
+  --nx-user-edge: #859dff;
+  --nx-panel: #59caff;
+  --nx-bright: #79f1ff;
+  --accent: #7ce6ff;
+  --nx-label: #c8efff;
+  --nx-gutter: linear-gradient(130deg, #052e50, #071e43 40%, #142454);
+  --nx-pill: #99f2ff;
+  --nx-ink: #002d4b;
+  --nx-selection-color: #085fae;
+  --nx-shade: inset 0 1px #b0faff31, inset 0 -2px #0720436b, 0 3px 10px #020f2c56;
+  --nx-glow: inset 0 1px #d2ffff65, 0 0 12px #00c8ff50;
+  --nx-band: linear-gradient(90deg, #116484 12%, #115097 49%, #233880 77%, #383977);
+}
+
+html[data-theme="nexus"][data-theme-variant="Graphite"] {
+  --nx-plate: #1a222f;
+  --nx-head: linear-gradient(100deg, #202936, #171f2a);
+  --nx-strip: #151d28;
+  --nx-answer: linear-gradient(110deg, #1d2735, #18202d);
+  --nx-ask: linear-gradient(105deg, #16393f, #193944);
+  --nx-selected: linear-gradient(105deg, #14494d, #193a43);
+  --nx-compose: linear-gradient(120deg, #202b37, #1a232e);
+  --nx-rim: #435064;
+  --nx-user-edge: #377272;
+  --nx-panel: #415066;
+  --nx-bright: #68ebd0;
+  --accent: #86fada;
+  --nx-label: #cedeec;
+  --nx-gutter: #0b0f16;
+  --nx-pill: #a2ffe4;
+  --nx-ink: #092b26;
+  --nx-selection-color: #116154;
+  --nx-shade: 0 2px 6px #01071345;
+  --nx-glow: inset 3px 0 #75fad9;
+  --text-soft: #e0e7f2;
+  --text-muted: #abbacb;
+  --text-faint: #9eafbf;
+  --nx-band: linear-gradient(90deg, #20434a 12%, #263748 55%, #32364e);
+}
+
+html[data-theme="nexus"][data-theme-variant="Aurora"] {
+  --nx-plate: linear-gradient(125deg, #2c2350f7, #191e45f9 68%, #15234cf9);
+  --nx-head: linear-gradient(112deg, #302657, #262049 48%, #172b52);
+  --nx-strip: linear-gradient(100deg, #271e48fc, #1a1b40fb);
+  --nx-answer: linear-gradient(125deg, #302049, #1a1c40 65%, #142d43);
+  --nx-ask: linear-gradient(103deg, #382461, #553784 70%, #41337c);
+  --nx-selected: linear-gradient(112deg, #6846a7, #4d3893 53%, #1c5073);
+  --nx-compose: radial-gradient(ellipse at 97% 120%, #08637d, transparent 63%), linear-gradient(112deg, #402865, #211c46 58%, #162644);
+  --nx-rim: #9482c282;
+  --nx-user-edge: #bb99fb;
+  --nx-panel: #8d82d5;
+  --nx-bright: #c3a0ff;
+  --accent: #88f5f6;
+  --nx-label: #e1d6ff;
+  --nx-gutter: linear-gradient(135deg, #102548, #17102d 47%, #301547);
+  --nx-pill: #dcc1ff;
+  --nx-ink: #321651;
+  --nx-selection-color: #6742a3;
+  --nx-shade: inset 0 1px #eedbff23, 0 4px 12px #0500164f;
+  --nx-glow: 0 0 16px #9562ff56, inset 0 1px #fbf5ff50;
+  --nx-band: linear-gradient(90deg, #622f7d 12%, #493182 45%, #313f84 69%, #125772);
+}
+
+html:root[data-theme="nexus"][data-theme-variant] {
+  --text: #f2f7ff;
+  --line: var(--nx-rim);
+  --line-strong: var(--nx-bright);
+  --accent-line: var(--nx-bright);
+  --selection: var(--nx-selection-color);
+  --dialog-header-fill: var(--nx-head);
+  --shell-view-switch-background: var(--nx-head);
+  --shell-control-background: var(--nx-plate);
+  --shell-panel-border: 1px solid var(--nx-panel);
+  --card-bg: var(--nx-plate);
+  --card-shadow: var(--nx-shade);
+  --dialog-bubble-agent: var(--nx-answer);
+  --dialog-bubble-user: var(--nx-ask);
+  --dialog-tab-active-background: var(--nx-selected);
+  --dialog-tab-active-shadow: inset 0 0 0 1px var(--nx-bright), var(--nx-glow);
+  --shell-tab-active-shadow: var(--nx-glow);
+  --shell-tab-active-color: #fff;
+  --nexus-ambient: var(--nx-gutter);
+  --nexus-panel-shadow: inset 0 1px 0 #ffffff15, 0 6px 16px #01061942;
+
+  &:not([data-theme-variant="Graphite"]) {
+    --text-soft: #e0eaff;
+    --text-muted: #b2c6e1;
+    --text-faint: #a2b9d6;
+  }
+
+  .settings-panel { background: var(--nx-answer), var(--bg); }
+  .journal-ledger, .server-card, .statistics-card, .current-limits-card, .page-settings {
+    background: var(--nx-plate);
+    border-color: var(--nx-rim);
+    box-shadow: var(--nx-shade);
+  }
+  .journal-shell-head, .context-rules-sections, .statistics-pager, .journal-ledger-head {
+    background: var(--nx-head);
+  }
+
+  .chat-pane :is(.msg-body, .msg-reasoning, .turn-trace-reasoning) a:not(.inline-image-link) {
+    font-weight: 600;
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    &[data-agent-hub-task-reference] {
+      background: var(--nx-pill);
+      color: var(--nx-ink);
+      border-radius: 6px;
+      padding: 1px 6px 2px;
+      text-decoration: none;
+      box-decoration-break: clone;
+    }
+    &:hover:not(:focus-visible) { outline: 1px solid var(--accent); outline-offset: 2px; }
+  }
+
+  &[data-view="chat"][data-surface] {
+    .stream-chat-header { background: var(--nx-strip); }
+    .msg-body { color: var(--text-soft); }
+    .msg-body strong, .stream-chat-identity, .stream-tab-title, .task-workspace-name { color: var(--text); }
+    .msg-user .msg-head, .msg-user .msg-meta { color: #eef2ff; text-shadow: 0 1px 4px #040919, 0 0 6px #03061a; }
+    .chat-log .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live, .msg-user-bubble {
+      box-shadow: var(--nx-shade);
+      border-color: var(--nx-rim);
+    }
+    .msg-user-bubble { border-color: var(--nx-user-edge); }
+    .composer {
+      background: var(--nx-compose);
+      border-color: var(--nx-panel);
+      backdrop-filter: none;
+      box-shadow: var(--nx-shade);
+    }
+    .composer:focus-within { border-color: var(--nx-bright); box-shadow: var(--nx-glow); }
+    .composer-send { background: var(--nx-selected); border-color: var(--nx-bright); }
+  }
+
+  @media (min-width: 860px) {
+    &[data-view="chat"][data-surface="desktop"] {
+      --dialog-canvas: transparent;
+      --dialog-tab-background: transparent;
+      .task-rail, .activity-rail, .chat { background: transparent; }
+      .task-rail::before, .activity-rail::before, .chat::before {
+        background-image: var(--nexus-panel-image);
+        background-size: cover;
+        background-attachment: fixed;
+      }
+      .activity-section-head, .workspace-task-section > header {
+        background: var(--nx-strip);
+        border-radius: 7px;
+        color: var(--nx-label);
+        box-shadow: inset 0 0 0 1px var(--nx-rim);
+        padding-inline: 7px;
+      }
+      .activity-section-head { margin: 4px 6px; }
+      .activity-streams:first-child > .activity-section-head { margin-top: var(--task-section-inset); }
+      .activity-recent-streams:not([data-section-collapsed]) { min-height: calc(var(--activity-heading-height) + 9px); }
+      .activity-stream-empty, .workspace-task-empty {
+        background: var(--nx-strip);
+        border-radius: 8px;
+        color: var(--text-muted);
+        margin: 0 6px;
+        padding: 8px;
+      }
+      .task-workspace-name, .activity-rail header, .activity-section-head, .workspace-task-empty, .activity-stream-empty {
+        text-shadow: none;
+      }
+      .activity-stream-item {
+        --shell-stream-tab-background: var(--nx-plate);
+        --shell-stream-tab-active-background: var(--nx-selected);
+        --shell-stream-tab-border: 1px solid var(--nx-rim);
+        --shell-stream-tab-shadow: var(--nx-shade);
+        --shell-stream-card-background: transparent;
+        --shell-stream-card-shadow: none;
+        --shell-stream-card-border: 1px solid transparent;
+        transition-property: border-color, color;
+      }
+      .activity-stream-item[data-current] .activity-run-frame { stroke: var(--nx-bright); }
+    }
+
+    .task-board-sidebar { background: transparent; border: var(--shell-panel-border); box-shadow: var(--nexus-panel-shadow); }
+    .task-board-sidebar-head, .task-board-toolbar { background: var(--nx-head); }
+    .task-board-toolbar { border-radius: 14px 14px 0 0; border-bottom: 0; }
+    .task-board-column.is-backlog:not(.is-dragover) { background: transparent; }
+    .is-grouped-view:not(.has-status-filter) .task-board-columns { border-inline-start: 0; }
+    .is-grouped-view .task-board-status-columns > .is-backlog { border-top: 0; border-inline-start: 0; border-radius: 0; }
+    .task-board-matrix-head { padding-bottom: 8px; background: var(--shell-header-background); }
+    .task-board-lane-heading { border-radius: 7px; background: var(--nx-strip); }
+    .task-board-columns .board-task-card { border-radius: 10px; }
+    .task-board-lane-create, .task-board-empty { background: var(--nx-strip); color: var(--text-soft); }
+  }
+
+  /* All columns, including the fixed backlog, sample the same viewport gradient. */
+  .task-board-column-head { background: var(--nx-band) fixed; border-bottom: 0; }
+  .task-board-columns .board-task-number { color: var(--accent); }
+  .task-workspace-item, .workspace-task-list .board-task-card, .task-board-columns .board-task-card, .task-board-scope {
+    background: var(--nx-plate);
+    border: 1px solid var(--nx-rim);
+    box-shadow: var(--nx-shade);
+    backdrop-filter: none;
+    &:hover { border-color: var(--nx-bright); }
+  }
+  .task-rail .task-workspace-item[data-selected], .task-board-scope.is-selected, .task-board-sidebar .task-workspace-item.is-selected {
+    background: var(--nx-selected);
+    border-color: var(--nx-bright);
+    box-shadow: var(--nx-glow);
+  }
+}
+
+html:root[data-theme="nexus"][data-theme-variant="Graphite"][data-view][data-surface] {
+  --shell-header-background: #101720;
+  body::after, .chat::before { filter: saturate(.58) brightness(.53); }
+  .task-board-sidebar, .task-rail, .activity-rail { background: #101721; }
+  .task-rail::before, .activity-rail::before { background-image: none; }
+  :is(.activity-rail, .task-rail, .app-header) .nexus-contour-light { display: none; }
+  .msg-agent, .msg-user-bubble, .composer { border-radius: 10px; }
+  .chat-log .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live { box-shadow: inset 3px 0 #72dcc9; }
+  .activity-section-head, .workspace-task-section > header { box-shadow: none; background: #202b39; }
+  .task-board-lane-heading { background: #253343; }
+}
+
+html:root[data-theme="nexus"][data-theme-variant="Aurora"][data-view][data-surface] {
+  .task-rail::before, .activity-rail::before, .chat::before { filter: hue-rotate(19deg) saturate(.9); }
+  .msg-agent { --nx-face: var(--nx-answer); }
+  .composer { --nx-face: var(--nx-compose); }
+  .msg-user-bubble { --nx-face: var(--nx-ask); }
+  .chat-log .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live, .composer, .msg-user-bubble {
+    border-color: transparent;
+    background: var(--nx-face) padding-box, linear-gradient(118deg, #d9acff, #6652ac 28%, #4c548f 66%, #59e8f4) border-box;
+    background-color: var(--bg);
+    box-shadow: 0 6px 22px #1d004a62;
+  }
+  .activity-stream-item[data-current] .activity-run-frame { stroke: #70f9fb; }
+  .task-board-lane-heading { background: linear-gradient(110deg, #492f6e, #292557 56%, #16395a); }
+}

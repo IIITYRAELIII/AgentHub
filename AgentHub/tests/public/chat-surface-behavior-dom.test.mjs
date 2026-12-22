@@ -42,6 +42,157 @@ async function withSurface(body, { mobile = false, beforeOpen = async () => {}, 
   }
 }
 
+test("inline images keep their decoded nodes and the reader's position during history and live updates", async () => {
+  await withSurface(async page => {
+    await page.evaluate(() => {
+      const api = window.AgentHub;
+      window.reads = 0;
+      api.on("resource:inline-image", ({ render }) => {
+        window.reads++;
+        render(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="640" height="340"/>'], { type: "image/svg+xml" }));
+      });
+      const text = '![One](</D:/Demo/one.png> "hub-result")\n\n![Two](</D:/Demo/two.png> "hub-result")\n\nLast line';
+      const common = { provider: "codex", threadId: "thread-a" };
+      window.publish = n => api.setMessages("stream-a", [
+        { ...common, id: "one", role: "agent", turnId: "one", text, activityCount: n, activities: [{ id: "a", text: "done" }] },
+        { ...common, id: "question", role: "user", turnId: "two", text: "Question" },
+      ]);
+      window.answer = (content, itemId = "answer") => api.setLive("stream-a", {
+        ...common, turnId: "two", itemId, projectionState: "active", operationKind: "user-turn", text: content,
+      });
+      window.publish(1);
+      window.answer("Starting");
+      window.scrollBox = document.querySelector("[data-chat-scroll]");
+      window.scrollBox.scrollTop = 0;
+    });
+    const history = page.locator("[data-chat-log] .inline-image-link img");
+    await history.nth(1).waitFor();
+    const settle = () => page.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    await page.evaluate(() => window.answer("Live answer ".repeat(260)));
+    await settle();
+    const last = page.getByText("Last line", { exact: true });
+    await last.evaluate(line => line.scrollIntoView({ block: "center" }));
+    await settle();
+    assert.ok(await last.evaluate(line => {
+      const rect = window.scrollBox.getBoundingClientRect();
+      const y = line.getBoundingClientRect().top;
+      return rect.top < y && y < rect.bottom;
+    }));
+    const y = (await last.boundingBox()).y;
+    await history.evaluateAll(nodes => { window.originalImages = nodes; });
+    await page.evaluate(() => { window.publish(2); window.publish(3); });
+    await settle();
+    assert.ok(await history.evaluateAll(nodes => nodes.length === 2 &&
+      nodes.every((node, i) => node === window.originalImages[i] && node.naturalWidth > 0)));
+    assert.equal(await page.evaluate(() => window.reads), 2);
+    assert.ok(Math.abs((await last.boundingBox()).y - y) < 1);
+    await page.evaluate(() => {
+      window.liveImage = '![One](</D:/Demo/one.png> "hub-result")';
+      window.answer(window.liveImage);
+      window.scrollBox.scrollTop = window.scrollBox.scrollHeight;
+    });
+    const live = page.locator("[data-live-body] .inline-image-link img");
+    await live.waitFor();
+    await live.evaluate(node => { window.previousLive = node; window.answer(window.liveImage + " appended"); });
+    assert.ok(await live.evaluate(node => node === window.previousLive && node !== window.originalImages[0]));
+    await page.evaluate(() => window.answer(window.liveImage.replace("one.png", "changed.png")));
+    assert.ok(await live.evaluate(node => node !== window.previousLive));
+    assert.equal(await page.evaluate(() => window.reads), 4);
+    await live.evaluate(node => {
+      window.previousLive = node;
+      window.answer(window.liveImage.replace("one.png", "changed.png"), "another-item");
+    });
+    assert.ok(await live.evaluate(node => node !== window.previousLive));
+    assert.equal(await page.evaluate(() => window.reads), 5);
+  });
+});
+
+test("a failed inline image stays clickable and can recover on redraw after a bad file or failed read", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = await openFixture(page, { surface: "web", localWeb: true });
+    await page.locator(".chat-log-empty").waitFor();
+    let attempts = 0;
+    await page.route("**/api/workspace-file?*", route => {
+      attempts++;
+      if (attempts === 1) return route.fulfill({ contentType: "image/png", body: "broken image" });
+      if (attempts === 2) return route.fulfill({ status: 404, body: "unavailable" });
+      return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="70"/>' });
+    });
+    await page.evaluate(() => {
+      const revoke = URL.revokeObjectURL;
+      URL.revokeObjectURL = url => {
+        revoke.call(URL, url);
+        URL.revokeObjectURL = revoke;
+        window.finishedDecode = true;
+      };
+      window.publish = activityCount => window.AgentHub.setMessages("stream-a", [{
+        id: "image", role: "agent", threadId: "thread-a", turnId: "image", activityCount,
+        text: '![Diagram](</D:/Demo/diagram.png> "hub-result")',
+      }]);
+      window.publish(1);
+    });
+    await page.waitForFunction(() => window.finishedDecode);
+    const link = page.getByRole("link", { name: "Diagram", exact: true });
+    assert.ok(await link.isVisible());
+    assert.equal(await link.locator("img").count(), 0);
+    const unavailable = page.waitForResponse(response => response.status() === 404 && response.url().includes("/api/workspace-file?"));
+    await page.evaluate(() => window.publish(2));
+    await (await unavailable).finished();
+    assert.ok(await link.isVisible());
+    await page.evaluate(() => window.publish(3));
+    await link.locator("img").waitFor();
+    assert.equal(await link.locator("img").evaluate(node => node.naturalWidth), 100);
+    await page.evaluate(() => window.publish(4));
+    assert.equal(await link.locator("img").evaluate(node => node.naturalWidth), 100);
+    assert.equal(attempts, 3);
+    assert.deepEqual(errors.filter(error => !/Failed to load resource: .*404/.test(error)), []);
+  } finally { await browser.close(); }
+});
+
+test("a pending image above the viewport can finish after a redraw without pushing the reader down", async () => {
+  await withSurface(async page => {
+    await page.evaluate(() => {
+      window.reads = 0;
+      window.AgentHub.on("resource:inline-image", ({ render }) => {
+        window.reads++;
+        window.finishImage = () => render(new Blob([
+          '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="340"/>',
+        ], { type: "image/svg+xml" }));
+      });
+      window.publish = n => window.AgentHub.setMessages("stream-a", [{
+        id: "image", role: "agent", threadId: "thread-a", turnId: "image", activityCount: n,
+        text: "![Loading](</D:/Demo/one.png>)\n\nMarker",
+      }]);
+      window.publish(1);
+    });
+    await page.waitForFunction(() => window.finishImage);
+    await page.evaluate(() => {
+      window.publish(2);
+      window.AgentHub.setLive("stream-a", {
+        provider: "codex", threadId: "thread-a", turnId: "next", itemId: "item",
+        projectionState: "active", operationKind: "user-turn", text: "Response ".repeat(600),
+      });
+    });
+    const scroll = page.locator("[data-chat-scroll]");
+    await page.waitForFunction(() => document.querySelector("[data-chat-scroll]").scrollTop > 200);
+    await scroll.hover();
+    await page.mouse.wheel(0, 170 - await scroll.evaluate(node => node.scrollTop));
+    await page.waitForFunction(() => Math.abs(document.querySelector("[data-chat-scroll]").scrollTop - 170) < 2);
+    const marker = page.getByText("Marker", { exact: true });
+    const y = (await marker.boundingBox()).y;
+    assert.ok(y < (await scroll.boundingBox()).y);
+    await page.evaluate(() => window.finishImage());
+    await page.locator(".inline-image-link img").waitFor();
+    assert.equal(await page.evaluate(() => window.reads), 1);
+    const after = (await marker.boundingBox()).y;
+    assert.ok(Math.abs(after - y) < 1, JSON.stringify({ y, after, top: await scroll.evaluate(node => node.scrollTop) }));
+  });
+});
+
 test("chat view distinguishes an unread history page from a loaded empty page and rendered content", { timeout: 30_000 }, async () => {
   await withSurface(async page => {
     const log = page.locator("[data-chat-log]");
