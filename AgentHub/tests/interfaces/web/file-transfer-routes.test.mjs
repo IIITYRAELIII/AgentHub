@@ -15,6 +15,7 @@ import { FileTransferRoutes } from "../../../src/interfaces/web/file-transfer-ro
 import { fileTransferPolicy, transferError, transferSessionSelector } from "../../../src/domain/file-transfer.mjs";
 import { FileTransferService } from "../../../src/infrastructure/filesystem/file-transfer-service.mjs";
 import { FileTransferStore } from "../../../src/infrastructure/persistence/file-transfer-store.mjs";
+import { compactTransferCapability } from "../../fixtures/file-transfer-link.mjs";
 
 const assetsDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../assets/web-app");
 const policy = Object.freeze({
@@ -293,7 +294,7 @@ test("real HTTP disconnect during activation aborts before output and releases t
   await realService.waitForPreparation(artifact.id);
   const share = await realService.createShare({ owner: "route-owner", artifactId: artifact.id,
     requestId: "route-share", ttlMs: 3_600_000 });
-  const [, kid, shareId, secret] = /#v1\.([^.]+)\.([^.]+)\.(.+)$/u.exec(share.url);
+  const { kid, shareId, secret } = compactTransferCapability(share.url);
   const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
   const publicJwk = await exportJWK(publicKey);
   const jkt = await calculateJwkThumbprint(publicJwk, "sha256");

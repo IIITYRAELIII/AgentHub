@@ -431,6 +431,13 @@ export class FileTransferService {
     return this.#store.cancelPreparation(String(owner), String(artifactId));
   }
 
+  #shareUrl({ kid, id }, secret) {
+    // In v2 an omitted kid always means transfer-v1, even after key rotation.
+    const keyPrefix = kid === "transfer-v1" ? "" : `${kid}.`;
+    const compactId = Buffer.from(id.replaceAll("-", ""), "hex").toString("base64url");
+    return `${this.#policy.publicBaseUrl}/transfer/#v2.${keyPrefix}${compactId}${secret}`;
+  }
+
   async createShare({ owner, artifactId, requestId, ttlMs, sourcePath = null, replayOnly = false }) {
     const ownerId = String(owner), artifactKey = String(artifactId), requestKey = String(requestId);
     const request = { owner: ownerId, artifactId: artifactKey, requestId: requestKey, ttlMs };
@@ -469,7 +476,7 @@ export class FileTransferService {
     delete result.requestId;
     delete result.secretHash;
     if (["preparing", "ready"].includes(result.state)) {
-      result.url = `${this.#policy.publicBaseUrl}/transfer/#v1.${share.kid}.${share.id}.${secret}`;
+      result.url = this.#shareUrl(share, secret);
     }
     return result;
   }
@@ -646,7 +653,7 @@ export class FileTransferService {
         const secret = derivedSecret(key, "share", String(owner), share.artifactId, share.requestId, ttlMs);
         const expected = transferMac(key, "share", secret);
         if (equalTransferDigest(expected, share.secretHash)) {
-          share = { ...share, url: `${this.#policy.publicBaseUrl}/transfer/#v1.${share.kid}.${share.id}.${secret}` };
+          share = { ...share, url: this.#shareUrl(share, secret) };
         }
       }
     }

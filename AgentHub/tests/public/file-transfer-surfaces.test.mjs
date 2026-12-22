@@ -275,7 +275,7 @@ async function recipientPage(browser, {
   inspectSequence = null, inspectTransportFailures = 0,
   claimTransportFailures = 0, claimCookieStored = false, claimHttpFailures = 0,
   claimHttpFailureStatus = 502,
-  downloadFails = false, planDelayMs = 0, colorScheme = "light", width = 390,
+  downloadFails = false, planDelayMs = 0, colorScheme = "light", width = 390, fragment = capability,
 } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 760 }, colorScheme });
   await context.addInitScript(({ webview, picker }) => {
@@ -353,7 +353,7 @@ async function recipientPage(browser, {
     } else await route.fulfill({ status: 410, contentType: "application/json", body: "{}" });
   });
   const page = await context.newPage();
-  await page.goto(`https://downloads.example.test/transfer/${capability}`);
+  await page.goto(`https://downloads.example.test/transfer/${fragment}`);
   return { context, page, calls, claimBodies, claimSessions,
     setInspectState(state) { forcedInspectState = state; } };
 }
@@ -371,6 +371,25 @@ test("recipient claims only after picker, local key setup and explicit Download"
     assert.equal(await page.evaluate(() => location.hash), "");
     await capture(page, "recipient-mobile-completed-390-light");
     await context.close();
+  });
+});
+
+test("compact links send the original UUID and full secret for both key forms", { timeout: 30_000 }, async () => {
+  await withBrowser(async (browser) => {
+    const [, , shareId, secret] = capability.split(".");
+    const encodedId = Buffer.from(shareId.replaceAll("-", ""), "hex").toString("base64url");
+    for (const [keyPrefix, kid] of [["", "transfer-v1"], ["rotated.", "rotated"]]) {
+      const { context, page, calls, claimBodies } = await recipientPage(browser, {
+        fragment: `#v2.${keyPrefix}${encodedId}${secret}`,
+      });
+      await page.getByRole("button", { name: "Скачать" }).click();
+      await page.getByRole("heading", { name: "Файл сохранён" }).waitFor();
+      assert.deepEqual(calls, ["inspect", "challenge", "claim", "plan", "download"]);
+      const [claim] = claimBodies;
+      assert.deepEqual({ kid: claim.kid, shareId: claim.shareId, secret: claim.secret }, { kid, shareId, secret });
+      assert.equal(await page.evaluate(() => location.hash), "");
+      await context.close();
+    }
   });
 });
 
