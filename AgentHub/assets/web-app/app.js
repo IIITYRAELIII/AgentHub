@@ -1847,6 +1847,7 @@ const liveDurationSelector = "[data-live-turn-duration][data-turn-started-at]";
 const durationTargetsByArea = new Map();
 const durationClocks = new Map();
 const visibleDurationTargets = new Set();
+// Edge contact is intersecting at ratio 0; also notify when pixels first enter.
 const durationObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
   const now = Date.now();
   for (const { target, isIntersecting, intersectionRatio } of entries) {
@@ -1858,7 +1859,7 @@ const durationObserver = typeof IntersectionObserver === "function" ? new Inters
       visibleDurationTargets.delete(target);
     }
   }
-}) : null;
+}, { threshold: [0, Number.EPSILON] }) : null;
 
 function trackDurationNodes(area, nodes, refresh, anchor = node => node) {
   const targets = new Set();
