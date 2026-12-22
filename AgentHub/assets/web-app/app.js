@@ -993,14 +993,10 @@ function applyBackgroundMotion(value, { persist = false } = {}) {
 function applyTheme(theme, { persist = false } = {}) {
   const candidate = themeAliases[theme] ?? theme;
   const selected = Object.hasOwn(themes, candidate) ? candidate : defaultTheme;
-  document.documentElement.dataset.theme = selected;
-  if (selected === "gothic") {
-    for (const background of Object.keys(deferredBackgroundAssets)) {
-      void preloadBackgroundAsset(background);
-    }
-  }
+  root.dataset.theme = selected;
   populateBackgroundOptions(selected);
   applyBackground(savedBackground(selected));
+  delete root.dataset.themePending;
   themeSelect.value = selected;
   themeColor.content = themes[selected];
   if (persist) {
@@ -4131,6 +4127,10 @@ function applyBackground(background, { persist = false } = {}) {
   void preloadBackgroundAsset(selected).then((loaded) => {
     if (requestId !== backgroundRequestId) return;
     if (loaded) { commitBackground(selected, persist); return; }
+    if (root.dataset.theme === "gothic" && !backgroundsForTheme("gothic").includes(root.dataset.background)) {
+      commitBackground("gothic", false);
+      return;
+    }
     delete root.dataset.backgroundLoading;
     if (backgroundSelect) backgroundSelect.value = root.dataset.background;
   });

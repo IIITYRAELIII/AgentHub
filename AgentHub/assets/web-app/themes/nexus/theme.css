@@ -173,6 +173,11 @@ html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .nexus-edge-glint {
   will-change: transform, opacity;
 }
 
+/* The HTML's default theme is provisional until the saved choice is applied. */
+html[data-theme="nexus"][data-theme-pending] {
+  --nexus-panel-image: none;
+}
+
 html:root:is([data-theme="nexus"], [data-theme="nexus-sky"]) body::after {
   background-color: #070b18 !important;
   background-image: var(--nexus-panel-image) !important;

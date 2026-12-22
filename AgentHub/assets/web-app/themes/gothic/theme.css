@@ -144,13 +144,19 @@ html[data-theme="gothic"] {
   --shell-stream-card-border-image: var(--gothic-iron-frame) 5% / 6px stretch;
 }
 
+/* Keep the placeholder while the selected scene loads on entry. If the harbor
+   is already committed, leave it visible while another scene loads. */
+html[data-theme="gothic"][data-background-loading="true"]:not([data-background="gothic"]) {
+  --gothic-scene-image: none;
+}
+
 html[data-theme="gothic"] body::after {
   background-color: #070909;
   background-image:
     linear-gradient(90deg, rgb(4 5 5 / 28%), transparent 32% 72%, rgb(4 4 4 / 8%)),
     linear-gradient(180deg, rgb(4 5 5 / 8%) 42%, rgb(2 3 3 / 56%)),
     radial-gradient(120% 94% at 50% 44%, transparent 34%, rgb(0 0 0 / 48%) 100%),
-    var(--gothic-image);
+    var(--gothic-scene-image, var(--gothic-image));
   background-position: center, center, center, 50% 50%;
   background-repeat: no-repeat;
   background-size: cover;
