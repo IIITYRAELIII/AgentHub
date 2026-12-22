@@ -69,6 +69,10 @@ export function configureRuntimeDatabase(database) {
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS runtime_codex_audit_identity_batches (
+      id INTEGER PRIMARY KEY,
+      identities_json TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS runtime_provider_model_default_receipts (
       command_id TEXT NOT NULL UNIQUE,
       provider TEXT NOT NULL,
@@ -175,6 +179,25 @@ function readMergedRuntimeState(database) {
   const value = selection && (!main || selection.updated_at >= main.updated_at)
     ? { ...state, ...parseStateRow(selection) } : state;
   return mergeDeferredIntake(value, readDeferredIntakeRows(database));
+}
+
+function readRestorableRuntimeState(database) {
+  database.exec("BEGIN");
+  try {
+    const state = readMergedRuntimeState(database);
+    const historical = state?.codexTerminalAudit?.historicalSubagentBackfill;
+    if (historical?.identitiesStoredSeparately === true) {
+      const identities = [];
+      const batches = database.prepare("SELECT identities_json FROM runtime_codex_audit_identity_batches ORDER BY id");
+      for (const row of batches.iterate()) {
+        for (const identity of JSON.parse(row.identities_json)) identities.push(identity);
+      }
+      historical.processedTurnIdentities = identities;
+    }
+    return state;
+  } finally {
+    database.exec("END");
+  }
 }
 
 class RuntimeStateWriter {
@@ -361,7 +384,7 @@ export class RuntimeStateStore {
   }
 
   async load() {
-    const legacyCurrent = readMergedRuntimeState(this.#database);
+    const legacyCurrent = readRestorableRuntimeState(this.#database);
     this.#messageCommands.migrateLegacy(legacyCurrent);
     await this.#snapshotWrites.run(() => this.#messageCommands.recoverComposerCancellations(legacyCurrent),
       { timeoutMs: 5_000 });
@@ -490,17 +513,27 @@ export class RuntimeStateStore {
 
   save(value, timing = null) {
     const sync = (phase, operation) => timing ? timing.sync(phase, operation) : operation();
+    const { historicalIdentityWrite, ...audit } = value?.codexTerminalAudit ?? {};
+    const snapshot = historicalIdentityWrite ? { ...value, codexTerminalAudit: audit } : value;
     let content;
+    let codexAuditIdentities;
     return this.#snapshotWrites.run(() => {
       if (content === undefined) {
-        sync("ledger", () => this.#messageCommands.projectSnapshot(value, timing?.ledger));
-        const compacted = sync("compaction", () => this.#messageCommands.withoutOwnedProjections(value));
+        sync("ledger", () => this.#messageCommands.projectSnapshot(snapshot, timing?.ledger));
+        const compacted = sync("compaction", () => this.#messageCommands.withoutOwnedProjections(snapshot));
+        if (historicalIdentityWrite) {
+          codexAuditIdentities = sync("codexAuditIdentitySerialization", () => ({
+            replace: historicalIdentityWrite.replace,
+            content: historicalIdentityWrite.identities.length
+              ? JSON.stringify(historicalIdentityWrite.identities) : "",
+          }));
+        }
         content = sync("serialization", () => JSON.stringify(compacted));
         if (timing && typeof content === "string") timing.serializedCodeUnits = content.length;
       }
       return this.#writerMutations.run(() => {
         this.#writer ??= new RuntimeStateWriter(this.#dataDir);
-        return this.#writer.request("save-state", { content }, timing);
+        return this.#writer.request("save-state", { content, codexAuditIdentities }, timing);
       }, {
         // The worker still owns its transaction retry and exact acknowledgment.
         retryContention: false,
@@ -512,6 +545,9 @@ export class RuntimeStateStore {
     }, {
       timeoutMs: 5_000,
       onTiming: timing && (({ queueWaitMs }) => { timing.snapshotQueueWaitMs = queueWaitMs; }),
+    }).then((result) => {
+      historicalIdentityWrite?.committed();
+      return result;
     });
   }
 

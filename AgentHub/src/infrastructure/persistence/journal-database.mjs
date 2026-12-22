@@ -737,6 +737,11 @@ export class JournalDatabase {
     return revisionOf(await this.#open());
   }
 
+  async hasPendingProjection() {
+    const database = await this.#open();
+    return Boolean(database.prepare("SELECT 1 FROM journal_projection_dirty LIMIT 1").get());
+  }
+
   // One SQLite snapshot fences all inputs after the asynchronous Workspace
   // callbacks. Facts or version-marker writes need not advance journal revision.
   async projectionReuseFence({ revision, factsRevision, factsGeneration,

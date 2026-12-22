@@ -442,7 +442,7 @@ export function createHubRuntimeSnapshot(context) {
     ...context.codexUsageTracker.snapshot(),
     codexTurnStarts: [...context.codexTurnStarts.entries()].slice(-500),
     codexHookReceipts: context.codexHookReceipts,
-    codexTerminalAudit: context.codexTerminalAudit.snapshot(),
+    codexTerminalAudit: context.codexTerminalAudit.snapshot({ forRuntimeStore: true }),
     statusMediaFileIds: [...context.statusMediaFileIds.entries()].slice(-50),
     restartRequest: context.restartRequest,
   };

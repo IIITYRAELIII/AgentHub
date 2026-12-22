@@ -438,6 +438,10 @@ export class WorkLogUsageStore {
     );
   }
 
+  hasPendingProjection() {
+    return this.#repository.enqueue(() => this.#repository.hasPendingProjection(), { load: false, pointRead: true });
+  }
+
   async ensureTurnUsageFact(identity, { traceCommandId = "" } = {}) {
     if (!this.#usageSyncStore?.importSnapshot) return { supported: false, added: 0, updated: 0 };
     const span = this.#startJournalSpan(traceCommandId, "journal-usage-fact-record-read", {});

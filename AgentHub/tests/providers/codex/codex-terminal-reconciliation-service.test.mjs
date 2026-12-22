@@ -3,12 +3,15 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 
 import { CodexTerminalReconciliationService } from "../../../src/providers/codex/codex-terminal-reconciliation-service.mjs";
 import { codexTurnUsageFromJsonl } from "../../../src/providers/codex/codex-turn-usage.mjs";
 import { createRunAccountingComposition } from "../../../src/composition/run-accounting-composition.mjs";
 import { RunJournalService } from "../../../src/application/run-journal-service.mjs";
+import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
+import { HubRuntimeStateCoordinator } from "../../../src/application/hub-runtime-state-coordinator.mjs";
 import { createWorkLogUsageStore } from "../../../src/application/work-log-usage-store.mjs";
 import { CodexTerminalAudit } from "../../../src/providers/codex/codex-terminal-audit.mjs";
 import { scanCodexHistoricalRollout } from "../../../src/providers/codex/codex-turn-usage.mjs";
@@ -16,6 +19,9 @@ import { MaintenanceOperationStore } from "../../../src/infrastructure/persisten
 import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
 import { TurnEndDeliveryService } from "../../../src/application/turn-end-delivery-service.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { RuntimeStateStore, runtimeDatabasePath } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { WorkLogUsageRepository } from "../../../src/infrastructure/persistence/work-log-usage-repository.mjs";
+import { WorkLogUsageSyncWorkerStore } from "../../../src/runtime/work-log-usage-sync-worker-client.mjs";
 
 function usage(overrides = {}) {
   return {
@@ -366,6 +372,130 @@ test("historical and subagent audit flushes follow actual deferred mutations rat
       assert.equal(calls.some(([name]) => name === "deliver"), false, kind);
     }
   }
+});
+
+test("historical progress migrates inline IDs and resumes after a journal commit with a failed checkpoint", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-codex-checkpoint-"));
+  const journalFile = path.join(dataDir, "journal.sqlite");
+  const makeJournal = () => createWorkLogUsageStore({
+    defaultProjectRoot: dataDir,
+    ledgerFile: path.join(dataDir, "journal.json"),
+    databaseFile: journalFile,
+    repositoryFactory: (options) => new WorkLogUsageRepository(options),
+    usageSyncStore: new WorkLogUsageSyncWorkerStore({ databaseFile: journalFile }),
+  });
+  let store = new RuntimeStateStore({ dataDir });
+  let journal = makeJournal();
+  t.after(async () => {
+    await store.close();
+    await journal.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const selectedProject = { path: dataDir };
+  const otherRollout = { ...thread, path: "other-rollout.jsonl" };
+  const initial = new CodexTerminalAudit({}).snapshot();
+  const legacyIds = [`${thread.id}\0already-processed`];
+  await store.save({
+    codexTerminalAudit: {
+      ...initial,
+      historicalSubagentBackfill: {
+        pending: true, initialized: true, prepared: true, processedTurns: 1, totalFiles: 2,
+        processedTurnIdentities: legacyIds,
+        queue: [thread, otherRollout].map((candidate) => ({ thread: candidate, offset: 0, size: 100 })),
+      },
+    },
+  });
+
+  const attempts = [];
+  const traces = [];
+  const commandTrace = new CommandTraceService({ store: { appendBestEffort: (span) => traces.push(span) } });
+  let writes = 0;
+  let flushes = 0;
+  const reopenAudit = async () => {
+    const { service } = harness({
+      workLogStore: journal,
+      projectTurn: async (completion, message) => {
+        writes += 1;
+        return await journal.recordAutomaticAndProject({ ...completion, ...message });
+      },
+    });
+    const audit = new CodexTerminalAudit({
+      resolveProject: async () => selectedProject,
+      statFile: async () => ({ size: 100 }),
+      scanHistoricalFile: async () => ({
+        turns: ["already-processed", "committed-before-checkpoint"].map((turnId) => ({ ...usage(), turnId })),
+      }),
+      historicalTurnsPerRun: 2,
+      reconcile: async (...args) => {
+        attempts.push(args[2].turnId);
+        return service.reconcile(...args);
+      },
+      commandTrace,
+      persistProgress: (options) => coordinator.save(options),
+      hasPendingHistoricalProjection: () => journal.hasPendingProjection(),
+      flushHistoricalProjection: async () => {
+        flushes += 1;
+        assert.equal(await journal.hasPendingProjection(), true);
+        await journal.project(null, { projectRoot: selectedProject.path });
+      },
+    });
+    const coordinator = new HubRuntimeStateCoordinator({
+      store, commandTrace, createSnapshot: () => ({ codexTerminalAudit: audit.snapshot({ forRuntimeStore: true }) }),
+    });
+    audit.restore((await store.load()).value.codexTerminalAudit);
+    return audit;
+  };
+
+  let audit = await reopenAudit();
+  // Commit the old inline identities once, leaving the old cursor unchanged.
+  await audit.persistProgress();
+  let reader = new DatabaseSync(runtimeDatabasePath(dataDir));
+  try {
+    reader.exec(`
+      CREATE TRIGGER reject_codex_checkpoint BEFORE UPDATE ON runtime_state
+      WHEN old.key = 'main' BEGIN SELECT RAISE(ABORT, 'interrupted audit checkpoint'); END
+    `);
+    await assert.rejects(audit.runHistoricalMaintenance(), /interrupted audit checkpoint/u);
+    const failedSave = traces.find((span) => span.stage === "runtime-state-save" && span.outcome === "failed");
+    assert.ok(failedSave);
+    assert.ok(traces.some((span) => span.stage === "codex-historical-audit"
+      && span.outcome === "failed" && span.commandId === failedSave.commandId));
+    assert.equal(writes, 1);
+    assert.equal(flushes, 0);
+    assert.equal(await journal.hasPendingProjection(), true);
+    assert.deepEqual((await store.load()).value.codexTerminalAudit.historicalSubagentBackfill.processedTurnIdentities,
+      legacyIds, "a rolled-back checkpoint must not retain its new identity batch");
+    reader.exec("DROP TRIGGER reject_codex_checkpoint");
+  } finally { reader.close(); }
+
+  await store.close();
+  await journal.close();
+  store = new RuntimeStateStore({ dataDir });
+  journal = makeJournal();
+  audit = await reopenAudit();
+  for (let pass = 0; pass < 6 && audit.hasPendingHistoricalMaintenance(); pass += 1) {
+    await audit.runHistoricalMaintenance();
+  }
+  const settled = (await store.load()).value.codexTerminalAudit.historicalSubagentBackfill;
+  assert.equal(settled.pending, false);
+  assert.equal(settled.completedFiles, 2);
+  assert.equal(settled.processedTurns, 2);
+  assert.deepEqual(settled.processedTurnIdentities, [...legacyIds, `${thread.id}\0committed-before-checkpoint`]);
+  assert.deepEqual(attempts, ["committed-before-checkpoint", "committed-before-checkpoint"]);
+  assert.equal(writes, 1, "the resumed reconciliation must reuse the identical journal record");
+  assert.equal(flushes, 1, "deferred projection must survive the interrupted runtime checkpoint");
+  assert.equal(await journal.hasPendingProjection(), false);
+  assert.equal(await audit.runHistoricalMaintenance(), false);
+
+  reader = new DatabaseSync(runtimeDatabasePath(dataDir), { readOnly: true });
+  try {
+    const { value_json } = reader.prepare("SELECT value_json FROM runtime_state WHERE key = 'main'").get();
+    assert.equal(JSON.parse(value_json).codexTerminalAudit.historicalSubagentBackfill.processedTurnIdentities, undefined);
+    const batches = reader.prepare("SELECT identities_json FROM runtime_codex_audit_identity_batches ORDER BY id").all();
+    assert.deepEqual(batches.map((row) => JSON.parse(row.identities_json)),
+      [legacyIds, [`${thread.id}\0committed-before-checkpoint`]]);
+  } finally { reader.close(); }
 });
 
 test("fresh audit terminal still saves and delivers its notification when projection deferral is requested", async () => {
