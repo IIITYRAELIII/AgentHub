@@ -1477,7 +1477,11 @@ for (const provider of ["opencode", "codex"]) {
     const neighbor = { id: "manual-turn", prompt: envelope, completed: true, messages: [manualUser] };
     const { desktopTaskHistory, state } = fixture({
       run: null, activeProvider: provider, readTurn: async ({ turnId }) => turnId === start.id ? structuredClone(start) : null,
-      receipts: { forCommand: id => id === clientUserMessageId ? receipt : null },
+      receipts: {
+        forCommand: id => id === clientUserMessageId ? receipt : null,
+        forMessage: key => key.provider === provider && key.threadId === binding.threadId
+          && key.clientUserMessageId === clientUserMessageId ? receipt : null,
+      },
     });
     state.entries[0].provider = provider;
     state.history = [start, neighbor];
@@ -1503,6 +1507,19 @@ for (const provider of ["opencode", "codex"]) {
     assert.equal(retained.items[1].promptOrigin, undefined);
     const addressed = await loadHistory({ limit: 1, focusTurnId: start.id });
     check(addressed.focusedItem);
+
+    const steerText = request || "Later steer";
+    start.messages = [
+      { ...startUser, text: request, origin, attachments: [reference], turnUserSlot: "root" },
+      manualUser,
+      { role: "user", itemId: "late-steer", clientUserMessageId: "steer", turnUserSlot: "steer", text: steerText },
+    ];
+    const clean = await loadHistory({ limit: 1, focusTurnId: start.id });
+    check(clean.focusedItem);
+    const steer = clean.focusedItem.messages.find(message => message.itemId === "late-steer");
+    assert.equal(steer.text, steerText);
+    assert.equal(steer.origin, undefined);
+    assert.deepEqual(steer.attachments, []);
 
     // A cold page can have the exact stored turn without its child messages.
     // The focused read must still present the same command and its Task card.

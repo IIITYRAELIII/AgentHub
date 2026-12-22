@@ -37,6 +37,7 @@ import {
   normalizeInterstreamClientUserMessageId,
   normalizeInterstreamOrigin,
   sameAuditedInterstreamOrigin,
+  sameInterstreamOrigin,
   trustedAuditedInterstreamBodyDetails,
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
@@ -1811,13 +1812,18 @@ export function createDesktopTaskHistoryFactory({
                   .find((source) => Array.isArray(source) && source.length) ?? [];
               const sourceText = String(message?.text ?? "");
               const displayIdentity = { provider: itemProvider, threadId: itemThreadId, clientUserMessageId };
-              const assignment = role === "user" && clientUserMessageId && message.turnUserSlot !== "steer"
+              const messageOrigin = message.origin ?? message.messageOrigin;
+              // The stored root may already be stripped of the Start wrapper.
+              // Its exact command can retain the verified presentation from the turn.
+              const retainedAssignment = ownsRootAttachments && promptAssignment
+                && (!messageOrigin || sameInterstreamOrigin(messageOrigin, promptAssignment.origin))
+                && (!sourceText || sourceText === promptAssignment.text) ? promptAssignment : null;
+              const assignment = retainedAssignment ?? (role === "user" && clientUserMessageId && message.turnUserSlot !== "steer"
                 ? dashboardStartPrompt(sourceText, {
                   ...displayIdentity, turnId: item.id,
-                  messageOrigin: message.origin ?? message.messageOrigin
-                    ?? (ownsRootAttachments ? promptAssignment?.origin : null),
+                  messageOrigin: messageOrigin ?? (ownsRootAttachments ? promptAssignment?.origin : null),
                 }, () => receipt ?? receipts.forCommand?.(clientUserMessageId))
-                : null;
+                : null);
               const promptTaskReferences = role === "user" && !Array.isArray(acceptedAttachments)
                 ? userTaskReferencePromptDetails(sourceText)?.references ?? []
                 : [];

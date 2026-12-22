@@ -44,6 +44,8 @@ for (const provider of ["opencode", "codex"]) {
           ? { provider, threadId, clientUserMessageId, result: { turnId: identity.turnId, runId: "start-run",
             origin, displayText: "Task: Example", attachments: [], steered: false } }
           : null,
+        forMessage: key => key.provider === provider && key.threadId === threadId
+          ? receipts.forCommand(key.clientUserMessageId) : null,
       };
       const { desktopRunSnapshot } = createDesktopSnapshotFactory({
         receipts, runs: { titleFor: () => "Example" },
@@ -108,7 +110,7 @@ for (const provider of ["opencode", "codex"]) {
           cards: first.cards,
           raw: /agent-hub-stream-message|My request|Attached Agent Hub Tasks/u.test(first.body),
         }, { author, cards: 1, raw: false });
-        if (request) assert.ok(first.body.includes(request));
+        assert.equal(first.body.trim(), request);
         assert.deepEqual(duplicates, []);
       };
       await checkFirstFrame();
@@ -134,8 +136,9 @@ for (const provider of ["opencode", "codex"]) {
       assert.equal(await start.locator(".msg-author").textContent(), author);
       assert.equal(await start.locator(".attachment-task-reference").count(), 1);
 
+      const cleanRoot = { ...startUser, text: request, attachments: [reference], turnUserSlot: "root" };
       await store.recordHistory(task, [{ id: identity.turnId, prompt, completedAt, completed: true,
-        answer: "Ready", messages: [startUser] },
+        answer: "Ready", messages: [cleanRoot] },
       { id: "literal-turn", prompt, completedAt, completed: true, answer: "Ready", messages: [literal] }]);
       const idle = structuredClone(initial);
       idle.version = "completed-start";
@@ -145,7 +148,12 @@ for (const provider of ["opencode", "codex"]) {
       const opened = page.waitForResponse(response => response.request().method() === "POST"
         && new URL(response.url()).pathname === "/api/control"
         && response.request().postDataJSON()?.action === "open-turn");
-      await Promise.all([opened, page.evaluate(hash => { location.hash = hash; }, address)]);
+      const [response] = await Promise.all([opened, page.evaluate(hash => { location.hash = hash; }, address)]);
+      const { result } = await response.json();
+      const addressed = result.history.focusedItem.messages.filter(message => message.role === "user");
+      assert.deepEqual(addressed.map(({ clientUserMessageId: id, text: body, attachments }) => (
+        { id, body, tasks: attachments.map(attachment => attachment.taskId) }
+      )), [{ id: clientUserMessageId, body: request, tasks: ["attached-task"] }]);
       await start.locator(".attachment-task-reference").waitFor();
       await page.reload();
       await checkFirstFrame();
