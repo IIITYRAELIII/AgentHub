@@ -142,7 +142,7 @@ class RuntimeExecutor {
       compileMs: this.sequence === 1 ? this.compileMs : 0, roundTripMs: Math.max(0, performance.now() - this.requestAt), native };
   }
 
-  async execute(source, executable, environment, validate, onClose, backup) {
+  async execute(source, executable, environment, validate, { onClose, backup, dispatch }) {
     this.onClose = onClose;
     if (this.closing || this.fault) { await this.closed; throw this.fault ?? Error("sealed-runtime-producer-closed"); }
     await this.ready;
@@ -151,8 +151,12 @@ class RuntimeExecutor {
     if (source !== this.source || executable !== this.executable || fresh.identity !== this.proof.identity || fresh.sha256 !== this.proof.sha256) {
       this.fault = Error("sealed-runtime-producer-source-changed"); await this.close(); throw this.fault;
     }
+    if (dispatch) await dispatch.assertOwned();
     if (this.closing || this.fault) { await this.closed; throw this.fault ?? Error("sealed-runtime-producer-closed"); }
     if (this.pending) throw Error("sealed-runtime-concurrent-batch-refused");
+    // Nothing asynchronous follows the owner's last stop observation before
+    // the request is written. A deferred batch consumes no producer sequence.
+    if (dispatch?.isStopping()) return { status: "deferred" };
     const sequence = ++this.sequence;
     const result = new Promise((resolve, reject) => { this.pending = { sequence, validate, resolve, reject }; });
     this.drained = result.then(() => {}, () => {});
@@ -161,7 +165,7 @@ class RuntimeExecutor {
       root: environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, binding: environment.AGENT_HUB_RUNTIME_RETIRE_BINDING,
       partial: environment.AGENT_HUB_RUNTIME_RETIRE_PARTIAL, cache: environment.AGENT_HUB_RUNTIME_RETIRE_CACHE,
       ...(this.kind === "capture" ? { capture: environment.AGENT_HUB_CAPTURE_INPUT } : {}),
-      ...(this.kind === "backup" ? { backup } : {}) }) + "\n");
+      ...(this.kind === "backup" ? { backup: backup.entry } : {}) }) + "\n");
     return result;
   }
 
@@ -204,16 +208,16 @@ export async function withSealedRuntimeExecutor(operation, { privateScope = fals
   });
 }
 
-export function executeScopedRuntimeRetirement(source, executable, environment, validate) {
-  return executeScopedRetirement("runtime", source, executable, environment, validate);
+export function executeScopedRuntimeRetirement(source, executable, environment, validate, dispatch) {
+  return executeScopedRetirement("runtime", source, executable, environment, validate, { dispatch });
 }
 
 export function executeScopedCaptureRetirement(source, executable, environment, validate, onClose) {
-  return executeScopedRetirement("capture", source, executable, environment, validate, onClose);
+  return executeScopedRetirement("capture", source, executable, environment, validate, { onClose });
 }
 
 export function executeScopedBackupDeletion(source, executable, environment, operationId, entry, validate) {
-  return executeScopedRetirement("backup", source, executable, environment, validate, null, { operationId, entry });
+  return executeScopedRetirement("backup", source, executable, environment, validate, { backup: { operationId, entry } });
 }
 
 export function scopedBackupDeletionFaulted(operationId) {
@@ -230,13 +234,13 @@ export function acknowledgeScopedBackupDeletionFault(operationId, error) {
   }
 }
 
-function executeScopedRetirement(kind, source, executable, environment, validate, onClose, backup) {
+function executeScopedRetirement(kind, source, executable, environment, validate, options) {
   const scope = scopes.getStore();
   if (!scope) return null;
   if (scope.closing) return Promise.reject(Error("sealed-runtime-producer-closed"));
   if (scope.busy) return Promise.reject(Error("sealed-runtime-concurrent-batch-refused"));
   const capture = kind === "capture" ? JSON.parse(environment.AGENT_HUB_CAPTURE_INPUT) : null;
-  const key = kind === "backup" ? backupDeletionKey(backup.operationId)
+  const key = kind === "backup" ? backupDeletionKey(options.backup.operationId)
     : kind === "capture" ? JSON.stringify([kind, capture.root, capture.plan, capture.sha256, capture.explicitDisposal === true])
     : JSON.stringify([kind, environment.AGENT_HUB_RUNTIME_RETIRE_ROOT, environment.AGENT_HUB_RUNTIME_RETIRE_BINDING]);
   if (scope.failedKeys.has(key)) return Promise.reject(scope.failedKeys.get(key));
@@ -250,7 +254,7 @@ function executeScopedRetirement(kind, source, executable, environment, validate
     if (scope.worker && scope.key !== key) { await (await scope.worker).close(); scope.worker = null; }
     scope.key = key;
     scope.worker ??= producer.proof.then(proof => new RuntimeExecutor(source, executable, proof, environment, kind));
-    return (await scope.worker).execute(source, executable, environment, validate, onClose, backup?.entry);
+    return (await scope.worker).execute(source, executable, environment, validate, options);
   })().catch(error => { scope.failedKeys.set(key, error); throw error; }).finally(() => { scope.busy = false; });
   scope.execution = execution.then(() => {}, () => {});
   return execution;

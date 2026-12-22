@@ -34,6 +34,8 @@ Automatic runtime-package retirement can proceed during ordinary turns.
 The retention pass keeps the paused owner's cursor and checkpoints discovery
 for permitted owners further in the order. The same pass budget and original
 operation ledger apply. The actual runtime owner uses the existing package
-pins, Local Window and installation leases, and the fresh stop and installer
-cutover fence before admitting a native batch. Shutdown joins a batch that
-has already started.
+pins, Local Window and installation leases. The native producer rechecks the
+owner's leases and stop or cutover state after preparation, immediately before
+dispatch. A deferred batch retains its original. While the installer fence is
+closed, the Ready Hub keeps the automatic retry. Shutdown cancels the timer
+and joins a batch that has already started.

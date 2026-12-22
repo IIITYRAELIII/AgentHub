@@ -251,11 +251,15 @@ export class StorageRetentionService {
     const productiveBackups = new Set();
     const context = structuredClone(await this.#during("context", () => this.readContext()));
     const allowsActiveTurns = owner => !approved && owner.backgroundWhileBusy === true;
-    const runtimeAvailable = current => current?.ready && !current.isolated && current.releaseId === context.releaseId
+    const runtimeAvailable = current => current?.ready && !current.isolated && !current.cutoverBlocked
+      && current.releaseId === context.releaseId
       && !(this.#closed || this.isStopping());
     const available = (current, owner) => runtimeAvailable(current) && (!current.busy || allowsActiveTurns(owner));
     if (!context?.ready || !context?.releaseId || context.isolated || (this.#closed || this.isStopping())) {
       return this.#last = { state: "deferred", reason: "runtime-not-ready-or-isolated", retry: Boolean(context?.releaseId && !context?.isolated) };
+    }
+    if (context.cutoverBlocked) {
+      return this.#last = { state: "deferred", reason: "installer-cutover", retry: true };
     }
     if (context.busy && !this.owners.some(allowsActiveTurns)) {
       return this.#last = { state: "deferred", reason: "active-turns", retry: true };

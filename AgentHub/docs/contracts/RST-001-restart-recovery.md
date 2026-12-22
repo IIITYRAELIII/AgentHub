@@ -425,9 +425,10 @@ A manual restart checks the current storage-retention pass before entering
 cutover. If a pass is still active, the original restart settles as a pre-cutover
 failure, input stays open, and the pass keeps its lease and original intent. The restart trace
 identifies the phase that was in progress without recording its binding or paths.
-Once cutover starts, storage retention cannot start another pass. Shutdown stops
-new admission and drains the actual effect before closing stores or releasing the
-instance lock; a timeout does not prove the child stopped. Policy v1 owns
+Once installer cutover starts, storage retention defers effect admission and
+keeps its automatic retry for a still-Ready runtime. Shutdown cancels future
+passes and drains the actual effect before closing stores or releasing the
+instance lock. A timeout does not prove the child stopped. Policy v1 owns
 redundant completed/published native merge transports. Policy v2 adds only
 explicitly retired runtime bodies with exact current-pointer custody, fresh
 current/rollback/running/prepared/source pins and original child identity. The
@@ -463,7 +464,10 @@ durable admission recording the missing operation ID. The old row is never
 recreated. An existing original always stays on its own reconciliation path.
 See ADR-HUB-796-runtime-retirement-recovery.
 An active lease may reuse its verified runtime native producer between batches,
-without retaining target handles or target verification. Each reply identifies
+without retaining target handles or target verification. After producer readiness
+and source verification, the runtime owner rechecks its leases and stop or cutover
+fence at dispatch. A deferred batch keeps the original and uses no producer sequence.
+Each reply identifies
 one invocation; it is not a maintenance original, retry or replacement ID.
 Missing/invalid replies remain unknown and join the real child before rejection.
 A failed binding cannot restart within that scope, including after another

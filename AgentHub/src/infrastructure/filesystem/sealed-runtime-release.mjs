@@ -24,7 +24,7 @@ function nativeResult(stdout) {
 }
 
 /** Caller owns fresh runtime pins, the lease and original pruning admission. */
-export function retireSealedRuntimeRelease(target, binding, { allowPartial = false, verifiedCache = null } = {}) {
+export function retireSealedRuntimeRelease(target, binding, { allowPartial = false, verifiedCache = null, dispatch } = {}) {
   if (typeof target !== "string" || target.includes("\0") || !path.win32.isAbsolute(target)
       || /^[\\/]{2}[?.][\\/]/u.test(target)
       || path.win32.dirname(path.win32.normalize(target)) === path.win32.normalize(target)
@@ -53,5 +53,5 @@ export function retireSealedRuntimeRelease(target, binding, { allowPartial = fal
   const executable = trustedWindowsPowerShellPath(process.env);
   // Unscoped callers get a joined one-batch lifetime. The actual installation
   // and foreground maintenance leases share a producer across admitted batches.
-  return withSealedRuntimeExecutor(() => executeScopedRuntimeRetirement(source, executable, environment, nativeResult));
+  return withSealedRuntimeExecutor(() => executeScopedRuntimeRetirement(source, executable, environment, nativeResult, dispatch));
 }

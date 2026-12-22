@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
@@ -432,6 +433,44 @@ test("foreground stop joins before lease release and late source pin still refus
     assert.equal((await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired[0].operationId, originalId);
     assert.ok(await readFile(path.join(f.body, "runtime-manifest.json")));
   } finally { observed.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("cutover on the final producer source read prevents native dispatch and resumes the same original", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows custody");
+  const f = await fixture(t);
+  let stopping = false, sourceReads = 0;
+  f.owner.isStopping = () => stopping;
+  const producers = [], spawn = childProcess.spawn, read = fs.readFile;
+  const source = fileURLToPath(new URL("../../../src/infrastructure/filesystem/sealed-runtime-release.cs", import.meta.url));
+  const observeSpawn = t.mock.method(childProcess, "spawn", (...args) => {
+    const child = spawn(...args);
+    if (args[2]?.env?.AGENT_HUB_RUNTIME_RETIRE_SOURCE === source) {
+      const observed = { closed: false };
+      producers.push(observed);
+      child.once("close", () => { observed.closed = true; });
+    }
+    return child;
+  });
+  const hold = t.mock.method(fs, "readFile", async (file, ...args) => {
+    const bytes = await read(file, ...args);
+    if (file === source && ++sourceReads === 2) {
+      assert.equal(producers.length, 1, "the producer has already started");
+      stopping = true;
+    }
+    return bytes;
+  });
+  syncBuiltinESMExports();
+  try { await f.service.runOnce(); }
+  finally { hold.mock.restore(); observeSpawn.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(sourceReads, 2);
+  assert.deepEqual(producers, [{ closed: true }], "the idle producer joins at scope exit");
+  assert.ok(await readFile(path.join(f.body, "assets/000.txt")), "no native batch reached the artifact");
+  const { operationId } = (await readRuntimePointer(f.runtimeRoot)).runtimeRetention.retired[0];
+  assert.equal(f.store.getReadonly(operationId).metadata.lastObservation.reason, "runtime-owner-stopping");
+  stopping = false;
+  assert.equal((await f.service.runOnce()).removed, 1);
+  assert.equal(f.store.getReadonly(operationId).metadata.result.status, "removed");
+  await assert.rejects(lstat(f.body), { code: "ENOENT" });
 });
 
 test("lost native completion reply reconciles exact absence without a second deletion", async t => {

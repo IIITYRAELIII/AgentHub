@@ -280,7 +280,9 @@ export class RuntimeReleaseRetention {
       }
       await lease.assertOwned();
       if (this.isStopping()) return { status: "unknown", reason: "runtime-owner-stopping" };
-      const result = await this.retire(root, binding, { allowPartial: Boolean(orphanedOperationId) || (reconcile && wasPruning), verifiedCache });
+      const result = await this.retire(root, binding, { allowPartial: Boolean(orphanedOperationId) || (reconcile && wasPruning),
+        verifiedCache, dispatch: { assertOwned: () => lease.assertOwned(), isStopping: () => this.isStopping() } });
+      if (result?.status === "deferred") return { status: "unknown", reason: "runtime-owner-stopping" };
       const info = await statfs(this.runtimeRoot, { bigint: true });
       const after = info.bavail * info.bsize;
       if (!["complete", "partial"].includes(result?.status) || !Number.isSafeInteger(result.files) || result.files < 0
