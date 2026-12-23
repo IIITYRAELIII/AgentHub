@@ -6,6 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { HubMcpService } from "../../../src/application/hub-mcp-service.mjs";
+import { AsyncUserQuestionService } from "../../../src/application/async-user-question-service.mjs";
+import { AsyncUserQuestionStore } from "../../../src/infrastructure/persistence/async-user-question-store.mjs";
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { WorkLogUsageStore } from "../../../src/application/work-log-usage-store.mjs";
 import { DesktopSystemService } from "../../../src/interfaces/desktop/desktop-system-service.mjs";
@@ -123,10 +125,82 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     return result.structuredContent;
   }
+  await t.test("hub_dialog uses the caller Stream, replays once and delivers through the question owner", async () => {
+    const store = new AsyncUserQuestionStore({ dataDir: root });
+    await store.load();
+    const service = new AsyncUserQuestionService({ store });
+    hub.setDialogOpener(params => service.openDialog(params));
+    const rpc = async (method, params) => {
+      const response = await fetch(url, { method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }) });
+      return (await response.json()).result;
+    };
+    const tool = (await rpc("tools/list", {})).tools.find(item => item.name === "hub_dialog");
+    assert.deepEqual(tool.inputSchema.required, ["context_token", "request_id", "title", "questions"]);
+    const args = { context_token, request_id: "dialog-1", title: "Музыка",
+      text: "Собираю плейлист.\nВыбери жанр.", questions: [
+        { title: "Что слушаем?", options: ["Джаз", "Рок"] }, { title: "Какую группу добавить?" },
+      ] };
+    const open = patch => rpc("tools/call", { name: "hub_dialog", arguments: { ...args, ...patch } });
+    const receipt = await open({});
+    assert.equal(receipt.isError, false, receipt.content[0].text);
+    const { id } = receipt.structuredContent;
+    assert.equal(receipt.structuredContent.streamId, stream.id);
+    assert.equal((await open({})).structuredContent.id, id);
+    assert.equal((await open({ title: "Другая тема" })).isError, true);
+    assert.equal((await open({ context_token: "bad-token" })).isError, true);
+    assert.equal((await open({ request_id: "empty", questions: [] })).isError, true);
+    assert.equal((await open({ request_id: "undeliverable", text: "а".repeat(100_000) })).isError, true);
+    assert.equal(service.snapshot().length, 1);
+    const reopened = new AsyncUserQuestionStore({ dataDir: root });
+    await reopened.load();
+    const sent = [];
+    const next = new AsyncUserQuestionService({ store: reopened,
+      resolveTarget: async streamId => ({ provider: "codex", threadId: "rotated", streamId }),
+      sendAnswer: async params => { sent.push(params); return { accepted: true }; } });
+    const [question] = next.snapshot();
+    assert.equal(question.kind, "async-user-input");
+    assert.equal(question.key, id);
+    assert.equal(question.dialog.title, args.title);
+    assert.equal(question.text, args.text);
+    assert.equal(question.streamId, stream.id);
+    const answers = { "0": ["Рок"], "1": ["ДДТ"] };
+    await next.resolve(id, "submit", { answers });
+    await next.resolve(id, "submit", { answers });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].threadId, "rotated");
+    assert.equal(sent[0].followUpMode, "steer");
+    assert.match(sent[0].displayText, /Музыка[\s\S]+Что слушаем\?\nОтвет: Рок[\s\S]+Ответ: ДДТ/u);
+    assert.ok(sent[0].text.includes("dialog-1"));
+    assert.equal(next.snapshot().length, 0);
+    const free = await open({ request_id: "dialog-2", text: "", questions: [{ title: "Любимая песня?" }] });
+    await next.resolve(free.structuredContent.id, "decline");
+    assert.equal(next.snapshot().length, 0);
+    assert.equal(sent.length, 1);
+
+    hub.setDialogOpener(params => next.openDialog(params));
+    const option = "Подробный вариант. ".repeat(100).trimEnd();
+    const questions = [{ title: "Первый?", options: ["Да", option] },
+      { title: "Второй?", options: [option, "Нет"] }, { title: "Комментарий?" }];
+    const proposal = (request_id, size) => open({ request_id, text: "а".repeat(size), questions });
+    // Either long option alone fits. Both can be selected in the same reply.
+    const oversized = await proposal("dialog-options", 97_000);
+    assert.equal(oversized.isError, true);
+    assert.match(oversized.content[0].text, /общий лимит сообщения/u);
+    assert.equal(next.snapshot().length, 0);
+    const accepted = await proposal("dialog-options-shorter", 96_000);
+    assert.equal(accepted.isError, false, accepted.content[0].text);
+    await next.resolve(accepted.structuredContent.id, "submit",
+      { answers: { "0": [option], "1": [option], "2": ["я"] } });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].text.split(option).length, 3);
+    assert.equal(next.snapshot().length, 0);
+  });
   await t.test("rule links return the current saved revision without expanding instructions", async () => {
     const link = "https://hub.example/#/context/rule/builtin-task-requirements";
     const original = await call("hub_rule_read", { link });
     assert.equal(original.name, "Требования к задаче");
+    assert.ok(original.content.includes("hub_dialog"));
     assert.ok(original.content.includes("functions.request_user_input_async"));
     const content = "Сначала открой #/context/rule/builtin-task-specification";
     await catalog.saveContextSharedRule({ ruleId: original.id, expectedRevision: original.revision, name: "Новый заголовок", content });
@@ -135,6 +209,7 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(edited.revision, 2);
     const specification = await call("hub_rule_read", { link: "#/context/rule/builtin-task-specification" });
     assert.equal(specification.name, "Постановка задачи");
+    assert.ok(specification.content.includes("hub_dialog"));
     assert.ok(specification.content.includes("functions.request_user_input_async"));
     assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
     for (const ruleId of ["review", "review.v2", "review.v2!'()* /тест"]) {

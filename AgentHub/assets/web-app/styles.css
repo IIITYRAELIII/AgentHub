@@ -8959,11 +8959,11 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   max-width: none;
 }
 
-.approvals:has(.approval-agreement) {
+.approvals:has(.approval-dialog) {
   max-height: 60dvh;
 }
 
-.approval-agreement {
+.approval-dialog {
   min-width: 0;
   background: var(--surface-1);
   border-color: var(--accent);
@@ -8971,22 +8971,22 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   overflow-wrap: anywhere;
 }
 
-.approval-agreement .approval-head {
+.approval-dialog .approval-head {
   display: grid;
   gap: .3rem;
 }
 
-.approval-agreement .approval-kind {
+.approval-dialog .approval-kind {
   color: var(--accent);
 }
 
-.approval-agreement .approval-text {
+.approval-dialog .approval-text {
   font: inherit;
   font-size: .88rem;
   line-height: 1.5;
 }
 
-.approval-agreement .approval-question {
+.approval-dialog .approval-question {
   display: flex;
   flex-wrap: wrap;
   min-width: 0;
@@ -8997,13 +8997,13 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   margin: .8rem 0;
 }
 
-.approval-agreement legend {
+.approval-dialog legend {
   padding: 0 .6rem 0 0;
   font-size: .84rem;
   white-space: pre-wrap;
 }
 
-.approval-agreement .approval-choice {
+.approval-dialog .approval-choice {
   align-items: center;
   min-width: 0;
   background: var(--surface-0);
@@ -9014,18 +9014,18 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   accent-color: var(--accent);
 }
 
-.approval-agreement .approval-choice:has(:checked) {
+.approval-dialog .approval-choice:has(:checked) {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--surface-0));
 }
 
-.approval-agreement .approval-input {
+.approval-dialog .approval-input {
   flex: 1 1 9rem;
   min-width: 0;
   font-size: .82rem;
 }
 
-.approval-agreement .approval-actions {
+.approval-dialog .approval-actions {
   justify-content: space-between;
 }
 

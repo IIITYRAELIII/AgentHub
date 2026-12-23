@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { asyncQuestionFromItem } from "../../src/application/async-user-question-service.mjs";
+import { mkdtemp, rm } from "node:fs/promises";
+import path from "node:path";
+import os from "node:os";
+import { AsyncUserQuestionService, asyncQuestionFromItem } from "../../src/application/async-user-question-service.mjs";
+import { AsyncUserQuestionStore } from "../../src/infrastructure/persistence/async-user-question-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
 
 function question(key, streamId, overrides = {}) {
@@ -9,6 +13,54 @@ function question(key, streamId, overrides = {}) {
     questions: [{ id: "0", header: "Профиль", question: "Какой профиль использовать?",
       options: [{ label: "Первый", description: "" }, { label: "Второй", description: "" }] }], ...overrides };
 }
+
+for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and clears the Stream indicator at " + width, { timeout: 30000 }, async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-dialog-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new AsyncUserQuestionStore({ dataDir });
+  await store.load();
+  const sent = [];
+  const target = { provider: "opencode", streamId: "stream-a", threadId: "thread-a" };
+  const service = new AsyncUserQuestionService({ store, resolveTarget: async () => target,
+    sendAnswer: async params => { sent.push(params); return { accepted: true }; } });
+  const { id } = await service.openDialog({ ...target, requestId: "music", title: "Музыка для поездки",
+    text: "Соберу плейлист на два часа.\nМожно выбрать жанр или предложить свой.",
+    questions: [{ title: "Что слушаем?", options: ["Джаз", "Рок", "Электроника"] }, { title: "Кого добавить?" }] });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const mobile = width === 390;
+  const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
+  page.setDefaultTimeout(5000);
+  const initial = snapshot();
+  initial.pendingApprovals = service.snapshot();
+  const errors = await openFixture(page, { fixtureSnapshot: initial, surface: "web",
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "resolve-approval") return route.fallback();
+      const result = await service.resolve(params.key, params.decision, params);
+      await route.fulfill({ json: { ok: true, result } });
+    }) });
+  if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  const card = page.locator("[data-approvals] .approval-dialog");
+  await card.waitFor();
+  assert.equal(await card.getAttribute("data-approval-id"), id);
+  assert.equal(await card.locator(".approval-kind").textContent(), "Диалог");
+  assert.equal(await card.getByRole("button", { name: "Закрыть диалог" }).isVisible(), true);
+  assert.equal(await card.locator(".approval-text").innerText(), initial.pendingApprovals[0].text);
+  assert.equal(await card.locator(".approval-head strong").textContent(), "Музыка для поездки");
+  assert.deepEqual(await card.locator("legend").allTextContents(), ["Что слушаем?", "Кого добавить?"]);
+  const icon = page.locator('[data-stream-tabs-track] [data-stream-tab-id="stream-a"] [aria-label="Открытый вопрос"]');
+  if (!mobile) await icon.waitFor();
+  await card.getByLabel("Рок").check();
+  await card.getByPlaceholder("Свой ответ").last().fill("ДДТ");
+  assert.equal(sent.length, 0);
+  await card.getByRole("button", { name: "Отправить ответ" }).click();
+  await card.waitFor({ state: "detached" });
+  if (!mobile) await icon.waitFor({ state: "detached" });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].displayText, /Что слушаем\?\nОтвет: Рок[\s\S]+Кого добавить\?\nОтвет: ДДТ/u);
+  assert.deepEqual(errors, []);
+});
 
 for (const width of [1280, 390]) test("chat agreement keeps the exact question and delivers point answers at " + width, { timeout: 30000 }, async t => {
   const browser = await launchBrowser();
@@ -24,7 +76,7 @@ for (const width of [1280, 390]) test("chat agreement keeps the exact question a
   initial.pendingApprovals = [request];
   const errors = await openFixture(page, { fixtureSnapshot: initial, surface: width === 390 ? "web" : "vscode" });
   if (width === 390) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
-  const card = page.locator("[data-approvals] .approval-agreement");
+  const card = page.locator("[data-approvals] .approval-dialog");
   await card.waitFor();
   assert.equal(await card.locator(".approval-text").innerText(), body);
   assert.equal(await card.locator(":checked").count(), 0);
