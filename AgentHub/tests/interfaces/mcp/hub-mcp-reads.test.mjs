@@ -202,6 +202,7 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(original.name, "Требования к задаче");
     assert.ok(original.content.includes("hub_dialog"));
     assert.ok(original.content.includes("functions.request_user_input_async"));
+    assert.ok(original.content.includes("только согласованный текст в поле requirements"));
     const content = "Сначала открой #/context/rule/builtin-task-specification";
     await catalog.saveContextSharedRule({ ruleId: original.id, expectedRevision: original.revision, name: "Новый заголовок", content });
     const edited = await call("hub_rule_read", { link });
@@ -211,6 +212,12 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(specification.name, "Постановка задачи");
     assert.ok(specification.content.includes("hub_dialog"));
     assert.ok(specification.content.includes("functions.request_user_input_async"));
+    assert.ok(specification.content.includes("только согласованную постановку в поле specification"));
+    assert.ok(specification.content.includes("продолжай всё, что не зависит от его решения"));
+    assert.ok(specification.content.includes("Не объявляй задачу выполненной, пока вопрос не решён"));
+    for (const rule of [original, specification]) {
+      assert.ok(rule.content.includes("Пользователь имеет право переопределить это правило"));
+    }
     assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
     for (const ruleId of ["review", "review.v2", "review.v2!'()* /тест"]) {
       const content = "Свободный текст " + ruleId;
