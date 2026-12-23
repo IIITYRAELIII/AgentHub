@@ -212,7 +212,8 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   assert.match((await preview(stream.id)).content, /Текст с областью/u);
   assert.doesNotMatch((await preview(other.id)).content, /Текст с областью/u);
 
-  const linkOnly = { ...desired, scope: "link", expectedRevision: 2 };
+  const atLimit = desired.content + "Я".repeat((32 * 1024 - Buffer.byteLength(desired.content)) / 2);
+  const linkOnly = { ...desired, scope: "link", expectedRevision: 2, content: atLimit + "!" };
   const disconnect = await catalog.saveContextSharedRule(linkOnly);
   assert.deepEqual(disconnect.conflicts.map(path => path.at(-1).id), [parent.scopeId]);
   assert.match((await preview(stream.id)).content, /Текст с областью/u);
@@ -225,6 +226,7 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   upgraded.close();
   await upgraded.load();
   assert.equal(catalog.contextSharedRule(scopeRuleId).scope, "link");
+  assert.equal(catalog.contextSharedRule(scopeRuleId).content, linkOnly.content);
   assert.equal(catalog.contextSharedRule(requirements.id).content, edit.content);
   for (const scope of [parent, workspaceScope, streamScope]) {
     const result = catalog.contextRuleTarget({ ...scope, includeLibrary: true });
@@ -237,7 +239,14 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   await catalog.saveContextSharedRule({ ruleId: requirements.id, expectedRevision: 2, restore: true });
   assert.equal(catalog.contextSharedRule(requirements.id).content, requirements.content);
   assert.equal(catalog.contextSharedRule(requirements.id).scope, "link");
-  await catalog.saveContextSharedRule({ ...desired, expectedRevision: 3 });
+  for (const scope of ["all", "workspace", "stream"]) {
+    await assert.rejects(catalog.saveContextSharedRule({ ...linkOnly, expectedRevision: 3, scope }), /32768 UTF-8 bytes/u);
+  }
+  const retained = catalog.contextSharedRule(scopeRuleId);
+  assert.equal(retained.scope, "link");
+  assert.equal(retained.revision, 3);
+  assert.equal(retained.content, linkOnly.content);
+  await catalog.saveContextSharedRule({ ...desired, expectedRevision: 3, content: atLimit });
   assert.ok(catalog.contextRuleTarget({ ...parent, includeLibrary: true }).rules.some(rule => rule.id === scopeRuleId));
   assert.ok(!catalog.contextRuleTarget(parent).target.links.some(rule => rule.id === scopeRuleId));
 

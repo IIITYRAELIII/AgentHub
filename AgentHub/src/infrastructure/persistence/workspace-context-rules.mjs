@@ -35,9 +35,9 @@ export class FolderRulesConflict extends Error {
   }
 }
 
-export function developerRuleContent(value) {
+export function developerRuleContent(value, scope = "all") {
   const content = String(value ?? "");
-  if (Buffer.byteLength(content, "utf8") > DEVELOPER_RULES_MAX_BYTES) {
+  if (scope !== "link" && Buffer.byteLength(content, "utf8") > DEVELOPER_RULES_MAX_BYTES) {
     throw new Error(`developer rules exceed ${DEVELOPER_RULES_MAX_BYTES} UTF-8 bytes`);
   }
   return content;
@@ -180,13 +180,13 @@ export class WorkspaceContextRules {
     if (restore && !policy) throw new Error("Стандартное правило не найдено.");
     const title = String(restore ? policy.name : name ?? "").trim();
     if (!title || title.length > 160) throw new Error("Укажи название правила до 160 символов.");
-    const value = developerRuleContent(restore ? policy.content : content);
-    if (!value.trim()) throw new Error("Введи текст правила.");
     const nextScope = restore ? policy.scope : scope ?? current?.scope ?? "all";
     if (!["all", "workspace", "stream", "link"].includes(nextScope) || (policy?.scopeLocked && nextScope !== policy.scope)
         || (nextScope === "link" && policy?.setting)) {
       throw new Error("Эту область подключения нельзя выбрать.");
     }
+    const value = developerRuleContent(restore ? policy.content : content, nextScope);
+    if (!value.trim()) throw new Error("Введи текст правила.");
     const links = current?.scope === nextScope || nextScope === "all" ? [] : [
       ...this.database.prepare(`
         SELECT scope_type AS scopeType, scope_id AS id FROM hub_context_rule_links
