@@ -127,12 +127,15 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     const link = "https://hub.example/#/context/rule/builtin-task-requirements";
     const original = await call("hub_rule_read", { link });
     assert.equal(original.name, "Требования к задаче");
+    assert.ok(original.content.includes("functions.request_user_input_async"));
     const content = "Сначала открой #/context/rule/builtin-task-specification";
     await catalog.saveContextSharedRule({ ruleId: original.id, expectedRevision: original.revision, name: "Новый заголовок", content });
     const edited = await call("hub_rule_read", { link });
     assert.equal(edited.content, content);
     assert.equal(edited.revision, 2);
-    assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-task-specification" })).name, "Постановка задачи");
+    const specification = await call("hub_rule_read", { link: "#/context/rule/builtin-task-specification" });
+    assert.equal(specification.name, "Постановка задачи");
+    assert.ok(specification.content.includes("functions.request_user_input_async"));
     assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
     const ruleId = "ordinary-rule";
     await catalog.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Обычное", content: "Свободный текст" });
