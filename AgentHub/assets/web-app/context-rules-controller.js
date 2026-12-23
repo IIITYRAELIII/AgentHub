@@ -462,8 +462,14 @@
     }
     function renderReferences(input, host) {
       const ids = new Set();
-      for (const match of input.value.matchAll(/#\/context\/rule\/([\w%~-]+)/gu)) {
-        try { ids.add(decodeURIComponent(match[1])); } catch { /* Still typing a URL. */ }
+      // Take the whole route segment. Even punctuation left by encodeURIComponent
+      // can distinguish two rules. Strip only a matching wrapper around the URL.
+      const wrappers = { "(": ")", "<": ">", '"': '"', "'": "'", "`": "`" };
+      const links = /(?:([(<"'`])(?:https?:\/\/[^#\s]*)?)?#\/context\/rule\/([^/?#\s]+)(?=\s|$)/gu;
+      for (const [, opening, segment] of input.value.matchAll(links)) {
+        const closing = opening ? segment.lastIndexOf(wrappers[opening]) : -1;
+        const encoded = closing >= 0 && /^[.,;:!?]*$/u.test(segment.slice(closing + 1)) ? segment.slice(0, closing) : segment;
+        try { ids.add(decodeURIComponent(encoded)); } catch { /* Still typing a URL. */ }
       }
       host.replaceChildren(...(catalog?.rules ?? []).filter(rule => ids.has(rule.id))
         .map(rule => button("Открыть " + rule.name, () => void openLinkedRule(rule.id), "chip-button ghost")));

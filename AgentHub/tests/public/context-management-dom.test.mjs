@@ -431,6 +431,37 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.deepEqual(errors, []);
 });
 
+test("pasted rule links open the exact copied ID even when a shorter rule exists", async t => {
+  const { open, store } = await contextFixture(t);
+  for (const id of ["review", "review.v2", "review.v2!'()* /тест"]) {
+    await store.saveContextSharedRule({ ruleId: id, name: id, content: "Текст " + id, expectedRevision: 0 });
+  }
+  const { page, view, errors } = await open(false);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  const editor = view.locator("[data-context-shared]");
+  const input = editor.locator("textarea");
+  const buttons = editor.locator(".context-rule-references button");
+  for (const id of ["review.v2", "review.v2!'()* /тест"]) {
+    const url = "http://127.0.0.1/#/context/rule/" + encodeURIComponent(id);
+    await page.goto(url);
+    await page.waitForFunction(value => document.querySelector("[data-context-shared] textarea").value === value, "Текст " + id);
+    await view.locator("[data-context-copy-link]").click();
+    const link = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(link, url);
+    await view.locator("[data-context-library]").getByRole("button", { name: /Требования к задаче/u }).click();
+    await view.getByRole("heading", { name: "Требования к задаче" }).waitFor();
+    await input.fill("Открой " + link);
+    assert.deepEqual(await buttons.allTextContents(), ["Открыть " + id]);
+    await input.fill(link + ".missing " + link + "/extra " + link + "%");
+    assert.equal(await buttons.count(), 0);
+    await input.fill("Открой [правило](" + link + ").");
+    assert.deepEqual(await buttons.allTextContents(), ["Открыть " + id]);
+    await buttons.click();
+    await page.waitForFunction(value => document.querySelector("[data-context-shared] textarea").value === value, "Текст " + id);
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("saved instruction links open on mobile and from another rule, and only the owner sees the Task action", { timeout: 35_000 }, async t => {
   const { open, store, handlers } = await contextFixture(t);
   const { page, view, errors } = await open(false);

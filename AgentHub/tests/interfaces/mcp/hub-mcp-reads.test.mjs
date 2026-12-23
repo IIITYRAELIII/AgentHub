@@ -137,9 +137,12 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(specification.name, "Постановка задачи");
     assert.ok(specification.content.includes("functions.request_user_input_async"));
     assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
-    const ruleId = "ordinary-rule";
-    await catalog.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Обычное", content: "Свободный текст" });
-    assert.equal((await call("hub_rule_read", { link: "#/context/rule/ordinary-rule" })).content, "Свободный текст");
+    for (const ruleId of ["review", "review.v2", "review.v2!'()* /тест"]) {
+      const content = "Свободный текст " + ruleId;
+      await catalog.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Обычное", content });
+      assert.equal((await call("hub_rule_read", { link: "#/context/rule/" + encodeURIComponent(ruleId) })).content, content);
+    }
+    await call("hub_rule_read", { link: "#/context/rule/review.v2.missing" }, /не найдено/u);
     await call("hub_rule_read", { link: "#/context/rule/missing" }, /не найдено/u);
     await call("hub_rule_read", { link: "https://hub.example/" }, /ссылку/u);
   });
