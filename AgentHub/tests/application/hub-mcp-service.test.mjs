@@ -1585,57 +1585,50 @@ test("Task create validation stores a failed receipt without entering the Task o
   }
 });
 
-test("Task agreement via MCP drafts exact versions, reserves user decisions and gates Claim", async context => {
+test("agreed Task texts can be written independently through MCP and survive restart", async context => {
   const { service, token, workspaceCatalog } = await fixture(context);
-  const directory = await mkdtemp(path.join(os.tmpdir(), "agreement-mcp-"));
+  const directory = await mkdtemp(path.join(os.tmpdir(), "task-texts-mcp-"));
   const databaseFile = path.join(directory, "board.sqlite");
   let store = new TaskBoardStore({ databaseFile });
   context.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
-  const board = service.taskBoard = new TaskBoardService({ store, workspaceCatalog });
-  const created = await service.call("hub_task_create", {
-    context_token: token, request_id: "agreement-new", title: "Задача", description: "Описание",
-    requirements: "Цель", questions: [{ question: "Как?", options: ["А", "Б"], answer: "А" }],
+  service.taskBoard = new TaskBoardService({ store, workspaceCatalog });
+  const call = (name, args) => service.call(name, { context_token: token, ...args });
+  const blank = await call("hub_task_create", {
+    request_id: "blank", title: "Задача", description: "Исходное поручение",
   });
-  const id = created.id;
-  const read = () => service.call("hub_task_get", { task_id: id, context_token: token });
-  const edit = (task, action, section, extra = {}) => board.update({ id, agreementChange: {
-    expectedRevision: task.revision, version: task.agreement[section].version, action, section, ...extra,
-  } });
-  assert.equal(created.agreement.requirements.questions[0].answer, null);
-  await assert.rejects(service.call("hub_task_claim", { task_id: id, context_token: token, request_id: "blocked-claim" }), /требования/u);
-  await assert.rejects(async () => edit(created, "approve", "requirements"), /все вопросы/u);
-  const answered = await edit(created, "answer", "requirements", { index: 0, answer: "Б" });
-  await assert.rejects(async () => edit(created, "approve", "requirements"), /изменилась/u);
-  const approved = await edit(answered, "approve", "requirements");
-  assert.equal(approved.agreement.stage, "specification");
-  await assert.rejects(service.call("hub_task_claim", { task_id: id, context_token: token, request_id: "analysis-claim" }), /постановку/u);
-  const input = { context_token: token, task_id: id, request_id: "agreement-spec",
-    expected_task_revision: approved.revision, specification: "Решение", questions: [] };
-  const draft = await service.call("hub_task_update", input);
-  assert.deepEqual(await service.call("hub_task_update", input), draft);
-  assert.equal(draft.agreement.specification.approvedAt, null);
-  assert.throws(() => store.beginLifecycleTransition(id, {
-    operationId: "test-before-agreement", targetWorkflowStatus: "testing", expectedRevision: draft.revision,
-  }), /постановку/u);
-  const ready = await edit(draft, "approve", "specification");
-  assert.equal(ready.agreement.stage, "implementation");
-  await assert.rejects(async () => edit(ready, "draft", "specification", { text: "Замена" }), /причину/u);
-  const changed = await edit(ready, "draft", "specification", { text: "Замена", reason: "Новый API" });
-  assert.equal(changed.agreement.specification.previous.text, "Решение");
-  assert.equal(changed.agreement.stage, "specification");
-  const again = await edit(changed, "approve", "specification");
-  const revision = await edit(again, "draft", "requirements", { text: "Новая цель", reason: "Уточнение" });
-  assert.equal(revision.agreement.specification.approvedAt, null);
-  assert.equal(revision.agreement.requirements.questions[0].answer, "Б");
-  assert.equal(revision.agreement.requirements.version, 2);
+  assert.equal(blank.requirements, "");
+  assert.equal(blank.specification, "");
+  const task = await call("hub_task_create", {
+    request_id: "agreed", title: "Задача", description: "Описание", requirements: "Результат\nУсловия",
+  });
+  const task_id = task.id;
+  assert.equal(task.requirements, "Результат\nУсловия");
+  assert.equal(task.specification, "");
+  const original = store.task(task_id);
+  const update = { task_id, request_id: "plan", specification: "Реализация\nПроверка" };
+  const planned = await call("hub_task_update", update);
+  assert.deepEqual(await call("hub_task_update", update), planned);
+  assert.equal(planned.requirements, task.requirements);
+  assert.equal(planned.specification, update.specification);
+  assert.equal(planned.revision, task.revision + 1);
+  assert.equal(store.task(task_id).correctedText, original.correctedText);
+  assert.equal(store.task(task_id).description, original.description);
+  assert.equal(store.task(task_id).rawText, original.rawText);
+  await call("hub_task_update", { task_id, request_id: "title", title: "Новое название" });
+  const requirements = "Уточнённые требования\n".repeat(1500).trim();
+  await call("hub_task_update", { task_id, request_id: "requirements", requirements });
   store.close();
   store = new TaskBoardStore({ databaseFile });
   service.taskBoard = new TaskBoardService({ store, workspaceCatalog });
-  const actual = await read();
-  assert.deepEqual(actual.agreement, revision.agreement);
-  assert.equal(actual.description, created.description);
-  assert.equal(actual.description, "Задача\n\nОписание");
-  assert.equal(store.list({ compactPresentation: true, includeDetails: false })[0].agreement, undefined);
+  const saved = await call("hub_task_get", { task_id });
+  assert.equal(saved.requirements, requirements);
+  assert.equal(saved.specification, update.specification);
+  assert.equal(saved.title, "Новое название");
+  assert.equal(saved.description, original.description);
+  assert.equal(saved.agreement, undefined);
+  const cleared = await call("hub_task_update", { task_id, request_id: "clear", specification: "" });
+  assert.equal(cleared.specification, "");
+  assert.equal(cleared.requirements, requirements);
 });
 
 test("long Task descriptions survive MCP update, exact read, replay and SQLite reopen", async (context) => {

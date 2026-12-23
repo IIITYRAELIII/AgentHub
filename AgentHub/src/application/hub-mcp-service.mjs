@@ -13,7 +13,6 @@ import { rejectedTaskStartCommand, rejectedTaskStartDestination, rejectedTaskSta
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 import { normalizedInitialNativeTest, TaskRebaseRejectedError } from "../domain/task-git-reference.mjs";
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
-import { assertTaskStage } from "../domain/task-agreement.mjs";
 import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../domain/history-page-visibility.mjs";
@@ -432,11 +431,9 @@ function messageRead(scope, { itemId, role, text, turnThreadId }, offset) {
     address: historyAddress({ ...scope, turnThreadId, itemId, role }), nextOffset: end < text.length ? end : null };
 }
 
-const taskQuestions = {
-  type: "array", description: "Unresolved choices for the user. Only the user can answer and approve in the Task card.",
-  items: { type: "object", properties: {
-    question: { type: "string" }, options: { type: "array", items: { type: "string" } },
-  }, required: ["question", "options"], additionalProperties: false },
+const agreedTaskTexts = {
+  requirements: { type: "string", description: "Only final requirements agreed in chat. Read #/context/rule/builtin-task-requirements via hub_rule_read." },
+  specification: { type: "string", description: "Only the final implementation plan agreed in chat. Read #/context/rule/builtin-task-specification via hub_rule_read." },
 };
 
 function compactTask(task) {
@@ -445,7 +442,8 @@ function compactTask(task) {
     taskNumber: task.taskNumber,
     title: task.title,
     description: task.description,
-    ...(task.agreement ? { agreement: task.agreement } : {}),
+    requirements: task.requirements ?? "",
+    specification: task.specification ?? "",
     text: task.text,
     bucket: task.bucket,
     status: task.status,
@@ -867,19 +865,14 @@ export class HubMcpService {
       tool("hub_task_create", "Create a Dashboard task in any existing Workspace with workflow status New and without automatic triage. If the target Workspace has the release workflow enabled, ask yourself before calling: Have I reviewed all its Tasks, including Done and archived Tasks, checked their requirements and actual results, and accounted for prior work and known regressions? What can I reuse, what behavior should I preserve and verify, and is there an unfinished Task I should continue? If a new Task is needed, link the related completed Tasks and explain what remains to be done.", {
         workspace_id: { type: "string", description: "Defaults to the caller Workspace." },
         title: { type: "string", maxLength: TASK_TITLE_MAX_LENGTH },
-        requirements: { type: "string", description: "Full draft. First read #/context/rule/builtin-task-requirements with hub_rule_read." },
-        questions: taskQuestions,
+        ...agreedTaskTexts,
         description: {
           type: "string", default: "",
         },
       }, ["title"]),
-      tool("hub_task_update", "Edit Task metadata or draft one agreement section separately with expected_task_revision. Read the corresponding rule via hub_rule_read before drafting. For questions use functions.request_user_input_async. Approval belongs to the user.", {
+      tool("hub_task_update", "Update a Dashboard task by id. Discuss questions and choices in chat. Save only agreed texts in requirements and specification. Omitted fields are preserved.", {
         task_id: { type: "string" },
-        expected_task_revision: { type: "integer", minimum: 1 },
-        requirements: { type: "string", description: "#/context/rule/builtin-task-requirements" },
-        specification: { type: "string", description: "#/context/rule/builtin-task-specification" },
-        questions: taskQuestions,
-        change_reason: { type: "string", description: "Reason for departing from an approved version." },
+        ...agreedTaskTexts,
         task_number: { type: "string" },
         title: { type: "string", maxLength: TASK_TITLE_MAX_LENGTH },
         description: { type: "string" },
@@ -915,7 +908,7 @@ export class HubMcpService {
         workspace_id: { type: "string", description: "Destination Workspace when destination=workspace; defaults to the caller Workspace." },
         before_task_id: { type: "string" },
       }, ["task_id", "destination"]),
-      tool("hub_task_start", "Send a Dashboard task into a Stream. For versioned Tasks the user approves requirements first. Until specification approval, Start sends an analysis request without an implementation checkout.", {
+      tool("hub_task_start", "Send a Dashboard task into an existing or new Stream through the normal Hub queue, then mark it started.", {
         task_id: { type: "string" },
         workspace_id: { type: "string", description: "Workspace for new_stream_name, or consistency check for stream_id." },
         stream_id: { type: "string", description: "Existing Stream ID. Defaults to the current assignment for a pending handoff, otherwise the caller Stream." },
@@ -941,7 +934,7 @@ export class HubMcpService {
         expected_task_revision: { type: "integer", minimum: 1 },
         confirm_cancel: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id", "launch_request_id", "expected_task_revision"]),
-      tool("hub_task_claim", "Bind a Dashboard Task to the exact current provider turn, assign its Git worktree, and make the current Stream its executor. For versioned Tasks wait for agreement.stage=implementation. Continue this turn in gitWorkspace.projectRoot: use it as the shell workdir and base for file paths. Legacy OpenCode can still return requiresWorktreeStart when it cannot use the worktree in place.", {
+      tool("hub_task_claim", "Bind a Dashboard Task to the exact current provider turn, assign its Git worktree, and make the current Stream its executor. Continue this turn in gitWorkspace.projectRoot: use it as the shell workdir and base for file paths. Legacy OpenCode can still return requiresWorktreeStart when it cannot use the worktree in place.", {
         task_id: { type: "string" },
         dependency_mode: { type: "string", enum: ["skip", "ensure", "verify"], description: "Default skip: prepare only Git. Before running dependency-dependent tests/builds use ensure; use verify for suspected dependency damage. Existing matching dependencies are reused." },
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
@@ -1974,14 +1967,13 @@ export class HubMcpService {
     return task;
   }
 
-  async #createTask(context, { workspace_id: workspaceId = null, title, description = "", requirements, questions } = {}) {
+  async #createTask(context, { workspace_id: workspaceId = null, title, description = "", requirements, specification } = {}) {
     const targetWorkspace = this.#workspace(context, workspaceId);
     const { text } = validatedTaskInput(title, description, { combined: true });
     const created = await this.taskBoard.create({
       text,
       source: "hub-mcp",
-      requirements: requirements ?? (String(description ?? "").trim() || title),
-      questions,
+      requirements, specification,
       sourceDetails: {
         mcpWorkspaceId: targetWorkspace.id,
         mcpCallerWorkspaceId: context.workspaceId,
@@ -1993,25 +1985,15 @@ export class HubMcpService {
     return compactTask(created);
   }
 
-  async #updateTask(context, { task_id: taskId, task_number: taskNumber, title, description,
-    requirements, specification, questions, change_reason: reason, expected_task_revision: expectedRevision } = {}) {
+  async #updateTask(context, { task_id: taskId, task_number: taskNumber, title, description, requirements, specification } = {}) {
     const current = this.#task(context, taskId);
-    if ([requirements, specification, questions, reason, expectedRevision].some(value => value !== undefined)) {
-      if ((requirements === undefined) === (specification === undefined) ||
-        [title, description, taskNumber].some(value => value !== undefined) || !Number.isInteger(expectedRevision)) {
-        throw new TaskInputValidationError("Передай отдельно requirements или specification и expected_task_revision");
-      }
-      const section = requirements === undefined ? "specification" : "requirements";
-      return compactTask(await this.taskBoard.update({ id: current.id, agreementChange: {
-        action: "draft", section, text: requirements ?? specification, questions, reason, expectedRevision,
-      } }));
-    }
     const next = validatedTaskInput(title ?? current.title, description ?? current.description);
     return compactTask(await this.taskBoard.update({
       id: current.id,
       taskNumber: taskNumber == null ? undefined : requiredText(taskNumber, "task number", 80),
-      title: next.title,
-      description: next.description,
+      title: title === undefined ? undefined : next.title,
+      description: description === undefined ? undefined : next.description,
+      requirements, specification,
     }));
   }
 
@@ -2299,14 +2281,12 @@ export class HubMcpService {
   async #claimTask(context, args = {}, { committedReadbackOnly = false } = {}) {
     const { task_id: taskId, request_id: operationId, dependency_mode: dependencyMode = "skip", dependency_override_reason: dependencyOverrideReason = null } = args;
     const task = this.#task(context, taskId);
-    assertTaskStage(task, true);
     const namespace = this.workspaceCatalog.claimCustodyNamespaceForTask?.(taskId);
     const active = this.#currentRun(context);
     const assertCurrentRun = namespace ? this.#claimRunValidator(context, active) : null;
     if (task.status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
     if (args.forward_custody_request_id) return this.#consumeClaimCustody(context, args, { committedReadbackOnly });
     const assertAssignedCustody = current => {
-      assertTaskStage(current, true);
       if (!current.assignedStartPending) return;
       if (current.streamId !== context.streamId) throw new TaskInputValidationError("Task ownership was transferred to another Stream");
       if (this.#claimExecutorBusyReason({ streamId: current.startHandoffStreamId }, context.streamId)) {

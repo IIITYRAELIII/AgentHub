@@ -1015,7 +1015,22 @@
             <select data-task-card-status aria-label="Статус задачи"></select>
           </label>
         </div>
-        <div data-task-agreement></div>
+        <div class="task-agreed-text">
+          <strong id="task-requirements-label">Требования</strong>
+          <div data-task-preview-requirements role="region" aria-labelledby="task-requirements-label" tabindex="0"></div>
+        </div>
+        <label class="task-card-edit-field">
+          <span>Требования</span>
+          <textarea rows="4" data-task-card-requirements></textarea>
+        </label>
+        <div class="task-agreed-text">
+          <strong id="task-specification-label">Постановка</strong>
+          <div data-task-preview-specification role="region" aria-labelledby="task-specification-label" tabindex="0"></div>
+        </div>
+        <label class="task-card-edit-field">
+          <span>Постановка</span>
+          <textarea rows="4" data-task-card-specification></textarea>
+        </label>
         <div class="task-card-preview-description">
           <strong id="task-card-description-label">Описание</strong>
           <div id="task-card-description-preview" class="task-card-description-text" data-task-preview-description tabindex="0"

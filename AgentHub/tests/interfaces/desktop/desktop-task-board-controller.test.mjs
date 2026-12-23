@@ -545,23 +545,15 @@ test("default Desktop launcher admits real TaskBoardService starts for existing 
       } };
     },
     sendMessage: async (params) => {
-      effects.push(["delivery", params.streamId, params]);
+      effects.push(["delivery", params.streamId]);
       return { accepted: true, id: `delivery-${params.streamId}` };
     },
     snapshot: async () => ({ boardTasks: await taskBoard.snapshot() }),
   });
 
   const existingTask = await taskBoard.create({
-    text: "Existing Stream start", source: "hub", bucket: "workspace", workspaceId: workspace.id,
+    text: "Existing Stream start", bucket: "workspace", workspaceId: workspace.id,
   });
-  const approve = (task, section) => taskBoard.update({ id: task.id, agreementChange: {
-    action: "approve", section, version: task.agreement[section].version, expectedRevision: task.revision,
-  } });
-  await assert.rejects(controller.start({
-    id: existingTask.id, workspaceId: workspace.id, streamId: existingStream.id, launchRequestId: "before-approval",
-  }), /согласуй требования/u);
-  assert.deepEqual(effects, []);
-  await approve(existingTask, "requirements");
   await controller.start({
     id: existingTask.id,
     workspaceId: workspace.id,
@@ -572,25 +564,10 @@ test("default Desktop launcher admits real TaskBoardService starts for existing 
   assert.equal(existingStarted.status, "started");
   assert.equal(existingStarted.startEffectState, "completed");
   assert.equal(existingStarted.startEffectOwnerId, null);
-  assert.equal(effects[1][2].taskReferences[0].intent, "context");
-  assert.match(effects[1][2].text, /builtin-task-specification/u);
-  const analysis = await taskBoard.update({ id: existingTask.id, agreementChange: {
-    action: "draft", section: "specification", text: "Решение", expectedRevision: existingStarted.revision,
-  } });
-  const implementation = await approve(analysis, "specification");
-  assert.equal(implementation.assignedStartPending, true);
-  await controller.start({ id: existingTask.id, workspaceId: workspace.id, streamId: existingStream.id,
-    launchRequestId: "desktop-implementation", expectedRevision: implementation.revision });
-  assert.equal(effects[3][2].taskReferences[0].intent, "start");
 
   const newTask = await taskBoard.create({
-    text: "New Stream start", source: "hub", bucket: "workspace", workspaceId: workspace.id,
+    text: "New Stream start", bucket: "workspace", workspaceId: workspace.id,
   });
-  const reviewed = await approve(newTask, "requirements");
-  const drafted = await taskBoard.update({ id: newTask.id, agreementChange: {
-    action: "draft", section: "specification", text: "Implement", expectedRevision: reviewed.revision,
-  } });
-  await approve(drafted, "specification");
   await controller.start({
     id: newTask.id,
     workspaceId: workspace.id,
@@ -604,6 +581,6 @@ test("default Desktop launcher admits real TaskBoardService starts for existing 
   assert.equal(newStarted.startEffectOwnerId, null);
   assert.ok(workspaceCatalog.stream(newStarted.streamId));
   assert.deepEqual(effects.map(([type]) => type), [
-    "task.select", "delivery", "task.select", "delivery", "task.create", "delivery",
+    "task.select", "delivery", "task.create", "delivery",
   ]);
 });

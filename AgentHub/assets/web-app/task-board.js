@@ -1179,6 +1179,11 @@
   const taskCardEditor = document.querySelector("[data-task-card-editor]");
   const taskCardTitle = document.querySelector("[data-task-card-title]");
   const taskCardDescription = document.querySelector("[data-task-card-description]");
+  const taskTexts = ["requirements", "specification"].map(key => ({
+    key,
+    preview: document.querySelector("[data-task-preview-" + key + "]"),
+    editor: document.querySelector("[data-task-card-" + key + "]"),
+  }));
   const taskCardTitleSizer = createAutoGrowTextarea({ textarea: taskCardTitle });
   const taskCardDescriptionSizer = createAutoGrowTextarea({ textarea: taskCardDescription });
   const taskCardContent = document.querySelector(".task-card-content");
@@ -1887,7 +1892,6 @@
   }
 
   function closeTaskCard() {
-    agreementEditor = null;
     taskDetailsOpening += 1;
     taskCardOpeningTrace = null;
     openTaskDetails.clear();
@@ -2160,11 +2164,6 @@
 
   function renderTaskCardSaving(taskId) {
     const saving = state.savingTaskId === taskId;
-    for (const control of agreementPanel?.querySelectorAll("button, textarea") ?? []) {
-      control.disabled = saving || Boolean(agreementEditor && !agreementEditor.body.contains(control));
-    }
-    const edit = taskCardEditor?.querySelector("[data-task-card-edit-toggle]");
-    if (edit) edit.disabled = saving || Boolean(agreementEditor);
     const task = state.tasks.find(item => item.id === taskId);
     const presentationPending = task?.presentationDeferred
       && !(openTaskDetails.get(taskId)?.revision === task.detailsRevision && openTaskDetails.get(taskId)?.task);
@@ -2173,6 +2172,7 @@
     const savingChecklist = state.pendingChecklistActions.has(taskId);
     if (taskCardTitle) taskCardTitle.disabled = saving || presentationPending;
     if (taskCardDescription) taskCardDescription.disabled = saving || presentationPending;
+    for (const { editor } of taskTexts) if (editor) editor.disabled = saving || presentationPending;
     if (taskCardStatus) taskCardStatus.disabled = savingStatus;
     if (taskChecklistAddInput) taskChecklistAddInput.disabled = savingChecklist;
     if (taskChecklistAddButton) {
@@ -2255,146 +2255,6 @@
     emit("read", { id: task.id, ...request, clientTraceId: taskCardOpeningTrace?.id });
   }
 
-  const agreementPanel = document.querySelector("[data-task-agreement]");
-  let agreementEditor = null;
-  let savingAgreement = null;
-
-  function agreementButton(text, onclick, primary = false) {
-    return node("button", { type: "button", class: primary ? "board-task-primary" : "task-card-action-button", text, onclick });
-  }
-
-  function saveAgreement(task, section, change) {
-    if (state.savingTaskId || state.openTaskId !== task.id) return;
-    state.savingTaskId = savingAgreement = task.id;
-    renderTaskCardSaving(task.id);
-    emit("update", { id: task.id, agreementChange: { section, expectedRevision: task.revision, ...change } });
-  }
-
-  function editAgreement(task, section, label, doc, body) {
-    const field = (name, value, rows) => {
-      const area = node("textarea", { "aria-label": name, placeholder: name, rows });
-      area.value = value;
-      return area;
-    };
-    const text = field(label, doc.text, 7);
-    const reason = field("Причина изменения", doc.approvedAt ? "" : doc.reason ?? "", 2);
-    const questions = node("div");
-    function addQuestion(item = {}) {
-      const prompt = field("Вопрос", item.question ?? "", 2);
-      const options = field("Варианты ответа, по одному в строке", (item.options ?? []).join("\n"), 3);
-      const row = node("div", { class: "task-agreement-question" }, [prompt, options,
-        agreementButton("Удалить вопрос", () => row.remove())]);
-      questions.append(row);
-    }
-    doc.questions.forEach(addQuestion);
-    const save = () => saveAgreement(task, section, {
-      action: "draft", text: text.value, reason: reason.value,
-      questions: Array.from(questions.children, row => {
-        const [prompt, options] = row.querySelectorAll("textarea");
-        return { question: prompt.value, options: options.value.split("\n").filter(value => value.trim()) };
-      }),
-    });
-    const cancel = () => { agreementEditor = null; renderOpenTaskCard(); };
-    agreementEditor = { id: task.id, revision: task.revision, body };
-    body.replaceChildren(text);
-    if (doc.approvedAt || doc.previous) body.append(reason);
-    if (doc.approvedAt && section === "requirements") {
-      body.append(node("p", { text: "Изменение требований потребует повторного согласования постановки." }));
-    }
-    body.append(questions, node("div", { class: "task-agreement-actions" }, [
-      agreementButton("Добавить вопрос", () => addQuestion()),
-      agreementButton("Сохранить версию", save, true), agreementButton("Отмена", cancel),
-    ]));
-    renderTaskCardSaving(task.id);
-    text.focus();
-  }
-
-  function renderAgreement(task) {
-    if (!agreementPanel) return;
-    if (agreementEditor?.id === task.id) {
-      if (task.revision !== agreementEditor.revision && !savingAgreement && !agreementEditor.body.querySelector("[role=alert]")) {
-        agreementEditor.body.prepend(node("p", { role: "alert",
-          text: "Карточка изменилась. Скопируй правки и нажми Отмена, чтобы увидеть новую версию." }));
-      }
-      return;
-    }
-    agreementEditor = null;
-    if (task.presentationDeferred) {
-      agreementPanel.replaceChildren();
-      return;
-    }
-    const locked = task.status === "done" || task.workflowStatus === "done";
-    const sections = [];
-    for (const [section, label] of [["requirements", "Требования"], ["specification", "Постановка"]]) {
-      const doc = task.agreement?.[section] ?? { text: "", version: 0, questions: [] };
-      const ready = section === "requirements" || task.agreement?.requirements.approvedAt;
-      const status = !doc.version ? "Не заполнено" : "v" + doc.version + (doc.approvedAt ? " · Согласовано" : " · Черновик");
-      const summary = node("summary", { text: label }, [node("span", {
-        text: status, class: doc.approvedAt ? "is-approved" : "",
-      })]);
-      const body = node("div", { class: "task-agreement-body" });
-      const block = node("details", { "data-agreement-section": section }, [summary, body]);
-      const prior = agreementPanel.querySelector('[data-agreement-section="' + section + '"]');
-      block.open = prior?.dataset.taskId === task.id && prior.dataset.status === status
-        && prior.dataset.stage === task.agreement?.stage
-        ? prior.open : task.agreement?.stage === section;
-      block.dataset.taskId = task.id;
-      block.dataset.status = status;
-      if (task.agreement) block.dataset.stage = task.agreement.stage;
-      if (doc.previous) {
-        body.append(node("p", { text: "Причина изменения — " + doc.reason }),
-          node("details", {}, [node("summary", { text: "Согласованная версия v" + doc.previous.version }),
-            node("p", { text: doc.previous.text }),
-            ...doc.previous.questions.map(q => node("p", { text: q.question + " — " + q.answer }))]));
-      }
-      if (doc.text) body.append(node("p", { text: doc.text }));
-      else if (!ready) body.append(node("p", { text: "Сначала согласуй требования." }));
-      doc.questions.forEach((q, index) => {
-        const row = node("div", { class: "task-agreement-question" }, [node("strong", { text: q.question })]);
-        if (q.answer) row.append(node("p", { text: "Решение — " + q.answer }));
-        if (ready && !locked && !doc.approvedAt) {
-          const answer = value => {
-            if (value?.trim()) saveAgreement(task, section, { action: "answer", version: doc.version, index, answer: value });
-          };
-          const choices = q.options.map(value => {
-            const button = agreementButton(value, () => answer(value));
-            button.setAttribute("aria-pressed", String(value === q.answer));
-            return button;
-          });
-          choices.push(agreementButton("Свой ответ", () => {
-            const field = node("textarea", { rows: 2, "aria-label": "Свой ответ" });
-            field.value = q.answer ?? "";
-            const custom = node("div", { class: "task-agreement-actions" }, [field,
-              agreementButton("Сохранить ответ", () => answer(field.value)), agreementButton("Отмена", () => {
-                agreementEditor = null;
-                renderOpenTaskCard();
-              })]);
-            row.lastElementChild.replaceWith(custom);
-            agreementEditor = { id: task.id, revision: task.revision, body: custom };
-            renderTaskCardSaving(task.id);
-            field.focus();
-          }));
-          row.append(node("div", { class: "task-agreement-actions" }, choices));
-        }
-        body.append(row);
-      });
-      if (ready && !locked) {
-        const actions = node("div", { class: "task-agreement-actions" });
-        actions.append(agreementButton(doc.version ? "Изменить текст" : "Заполнить", () => {
-          if (!agreementEditor) editAgreement(task, section, label, doc, body);
-        }));
-        if (doc.text && !doc.approvedAt) {
-          if (doc.questions.every(q => q.answer)) actions.append(agreementButton("Согласовать v" + doc.version,
-            () => saveAgreement(task, section, { action: "approve", version: doc.version }), true));
-          else actions.append(node("span", { text: "Ответь на все вопросы для согласования" }));
-        }
-        body.append(actions);
-      }
-      sections.push(block);
-    }
-    agreementPanel.replaceChildren(...sections);
-  }
-
   function renderOpenTaskCard() {
     if (!taskCardModal) return;
     let task = state.tasks.find((item) => item.id === state.openTaskId);
@@ -2412,7 +2272,20 @@
       previewNumber.hidden = !previewNumber.textContent;
     }
     if (previewTitle) previewTitle.textContent = task.title || task.text;
-    renderAgreement(task);
+    for (const { key, preview, editor } of taskTexts) {
+      const value = task[key] ?? "";
+      if (preview) {
+        const text = task.presentationDeferred ? "Загрузка…" : value || "—";
+        if (preview.textContent !== text) {
+          preview.textContent = text;
+          preview.scrollTop = 0;
+        }
+        preview.toggleAttribute("data-empty", !value);
+      }
+      if (editor && (state.editingTaskId !== task.id || !state.editDirty || editor.value === editor.defaultValue)) {
+        editor.defaultValue = editor.value = value;
+      }
+    }
     if (taskPreviewDescription) {
       const description = task.presentationDeferred
         ? task.descriptionPreview || "Загружаю описание…"
@@ -2535,11 +2408,9 @@
       operations.push(node("li", {}, entry));
     }
     if (task.bucket === "workspace") {
-      const needsRequirements = task.agreement?.stage === "requirements" || task.presentationDeferred;
-      if (!needsRequirements && task.assignedStartPending && task.streamId && task.status !== "done" && task.workflowStatus !== "done") {
+      if (task.assignedStartPending && task.streamId && task.status !== "done" && task.workflowStatus !== "done") {
         actions.push(node("button", {
-          type: "button", class: "task-card-action-button", text: task.agreement?.stage === "implementation"
-            ? "Начать реализацию" : "Запустить в назначенном Stream",
+          type: "button", class: "task-card-action-button", text: "Запустить в назначенном Stream",
           onclick: () => {
             closeTaskCard();
             emit("start", {
@@ -2556,9 +2427,7 @@
       actions.push(node("button", {
         type: "button",
         class: "task-card-action-button",
-        disabled: needsRequirements ? "" : null,
-        text: taskUsesReassignment(task) ? "Переназначить…" : task.agreement?.stage === "specification"
-          ? "Передать на анализ" : "Начать работу",
+        text: taskUsesReassignment(task) ? "Переназначить…" : "Начать работу",
         onclick: () => { closeTaskCard(); openStart(task); },
       }));
     }
@@ -3661,7 +3530,8 @@
     scheduleTaskCardEditorSizing();
   });
   taskCardEditor?.addEventListener("input", (event) => {
-    if (event.target !== taskCardTitle && event.target !== taskCardDescription) return;
+    if (event.target !== taskCardTitle && event.target !== taskCardDescription &&
+      !taskTexts.some(field => field.editor === event.target)) return;
     state.editDirty = true;
     scheduleTaskCardEditorSizing();
   });
@@ -3723,10 +3593,14 @@
     if (state.savingTaskId === task.id) return;
     state.savingTaskId = task.id;
     renderTaskCardSaving(task.id);
-    emit("update", taskPresentationUpdate(task, {
+    const update = taskPresentationUpdate(task, {
       title,
       description: taskCardDescription.value,
-    }));
+    });
+    for (const { key, editor } of taskTexts) {
+      if (editor && editor.value !== editor.defaultValue) update[key] = editor.value;
+    }
+    emit("update", update);
   });
   modalOverlays?.installDismissibleOverlay({
     dialog: taskCardModal,
@@ -3911,12 +3785,6 @@
       }
       if (type === "update" && state.savingTaskId === id) {
         state.savingTaskId = null;
-        if (savingAgreement === id) {
-          savingAgreement = null;
-          if (succeeded && agreementEditor?.id === id) agreementEditor = null;
-          renderOpenTaskCard();
-          return;
-        }
         if (succeeded) {
           state.editDirty = false;
           renderOpenTaskCard();

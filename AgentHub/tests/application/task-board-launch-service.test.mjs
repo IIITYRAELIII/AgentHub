@@ -161,21 +161,6 @@ function fixture({ interruptAfterCreate = false, gitWorktree = false, started = 
   return { launch, task, calls, streams, threads };
 }
 
-test("Task agreement admits analysis without preparing an implementation checkout", async () => {
-  const { launch, calls, task } = fixture({ gitWorktree: true });
-  const request = { id: task.id, workspaceId: "workspace-1", streamName: "Analysis",
-    provider: "codex", launchRequestId: "agreement-launch" };
-  task.agreement = { stage: "requirements" };
-  await assert.rejects(launch.start(request), /согласуй требования/u);
-  assert.deepEqual(calls, []);
-  task.agreement.stage = "specification";
-  await launch.start({ ...request, launchRequestId: "analysis-launch" });
-  assert.equal(calls.some(([kind]) => kind === "git-worktree"), false);
-  const message = calls.find(([kind]) => kind === "send")[1];
-  assert.equal(message.taskReferences[0].intent, "context");
-  assert.match(message.text, /hub_rule_read/u);
-});
-
 test("TaskBoardLaunchService starts a Task in its dedicated Git worktree", async () => {
   const { launch, calls } = fixture({ gitWorktree: true });
   await launch.start({

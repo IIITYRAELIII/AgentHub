@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { asyncQuestionFromItem } from "../../src/application/async-user-question-service.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
 
 function question(key, streamId, overrides = {}) {
@@ -8,6 +9,43 @@ function question(key, streamId, overrides = {}) {
     questions: [{ id: "0", header: "Профиль", question: "Какой профиль использовать?",
       options: [{ label: "Первый", description: "" }, { label: "Второй", description: "" }] }], ...overrides };
 }
+
+for (const width of [1280, 390]) test("chat agreement keeps the exact question and delivers point answers at " + width, { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: width === 390, hasTouch: width === 390 });
+  page.setDefaultTimeout(5000);
+  const initial = snapshot();
+  const body = "Выгружать в CSV только строки, видимые после фильтрации.\nСохранять порядок колонок из отчёта.";
+  const request = asyncQuestionFromItem({ type: "agentMessage", id: "proposal", questions: [
+    { title: "Как разделять колонки?", options: ["Точка с запятой", "Запятая"] },
+    { title: "Согласование: Экспорт отчёта\n" + body, options: ["Согласовать", "Доработать"] },
+  ] }, { streamId: "stream-a", threadId: "thread-a", turnId: "turn-a" });
+  initial.pendingApprovals = [request];
+  const errors = await openFixture(page, { fixtureSnapshot: initial, surface: width === 390 ? "web" : "vscode" });
+  if (width === 390) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  const card = page.locator("[data-approvals] .approval-agreement");
+  await card.waitFor();
+  assert.equal(await card.locator(".approval-text").innerText(), body);
+  assert.equal(await card.locator(":checked").count(), 0);
+  assert.equal(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  await card.getByLabel("Точка с запятой").check();
+  const other = card.getByPlaceholder("Свой ответ").first();
+  await other.fill("Табуляция");
+  assert.equal(await card.locator(":checked").count(), 0);
+  if (width === 1280) await applyFixtureSnapshot(page, { ...initial, version: "refresh-before-decision" });
+  assert.equal(await other.inputValue(), "Табуляция");
+  if (width === 390) await card.getByLabel("Запятая").check();
+  const decision = width === 390 ? "Согласовать" : "Доработать";
+  await card.getByLabel(decision).check();
+  assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
+  await card.getByRole("button", { name: "Отправить решение" }).click();
+  await page.waitForFunction(() => window.__agentHubFixture.log.some(entry => entry.action === "resolve-approval"));
+  const [submitted] = await bridgeCalls(page, "resolve-approval");
+  assert.equal(submitted.params.key, request.key);
+  assert.deepEqual(submitted.params.answers, { "0": [width === 390 ? "Запятая" : "Табуляция"], "1": [decision] });
+  assert.deepEqual(errors, []);
+});
 
 test("async question cards retain drafts, follow Stream selection and retry only frozen answers", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();

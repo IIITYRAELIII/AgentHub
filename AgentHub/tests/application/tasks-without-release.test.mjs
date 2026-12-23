@@ -58,9 +58,6 @@ test('Tasks keep CRUD, checklist, managed claim, native Test and Await without a
  await call('hub_task_update',{request_id:'edit',task_id:created.id,title:'Task result edited'});
  let current=taskBoard.task(created.id);
  await call('hub_task_checklist_update',{request_id:'checklist',task_id:created.id,expected_task_revision:current.revision,operation:'add',text:'retained item'});
- current=await taskBoard.update({id:created.id,agreementChange:{action:'approve',section:'requirements',version:1,expectedRevision:taskBoard.task(created.id).revision}});
- current=await taskBoard.update({id:created.id,agreementChange:{action:'draft',section:'specification',text:'Write the task result',expectedRevision:current.revision}});
- await taskBoard.update({id:created.id,agreementChange:{action:'approve',section:'specification',version:1,expectedRevision:current.revision}});
  const claimed=await call('hub_task_claim',{request_id:'claim',task_id:created.id,dependency_mode:'skip'});
  const managed=claimed.gitWorkspace.projectRoot;
  await writeFile(path.join(managed,'task.txt'),'own task result\n');await git(managed,'add','.');

@@ -5,6 +5,17 @@
     return trigger?.closest?.(".approval") ?? null;
   }
 
+  // Keep the original question ids and titles for delivery and history.
+  function agreementView(approval) {
+    if (approval.kind !== "async-user-input" || !Array.isArray(approval.questions)) return null;
+    const decision = approval.questions.at(-1);
+    if (decision?.options?.length !== 2 || decision.options[0]?.label !== "Согласовать"
+      || decision.options[1]?.label !== "Доработать") return null;
+    const match = /^Согласование:[ \t]*([^\r\n]+)\r?\n([\s\S]+)$/u.exec(decision.question);
+    if (!match?.[1].trim() || !match[2].trim()) return null;
+    return { title: match[1].trim(), body: match[2].trim(), decision };
+  }
+
   function collectAnswers(trigger) {
     const answers = {};
     const approval = approvalContainer(trigger);
@@ -79,6 +90,6 @@
   }
 
   window.AgentHubApprovalForm = Object.freeze({
-    approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
+    agreementView, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
   });
 })();

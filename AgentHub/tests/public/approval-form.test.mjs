@@ -24,6 +24,21 @@ function question(id, { selected = "", other = "" } = {}) {
   };
 }
 
+test("a standalone agreement needs an explicit heading, text and decision choices", async () => {
+  const { agreementView } = await approvalFormApi();
+  const decision = { id: "4", question: "Согласование: Постановка\r\nСтрока 1\nСтрока 2",
+    options: [{ label: "Согласовать" }, { label: "Доработать" }] };
+  const card = { kind: "async-user-input", questions: [decision] };
+  const view = agreementView(card);
+  assert.equal(view.decision, decision);
+  assert.equal(view.body, "Строка 1\nСтрока 2");
+  assert.equal(view.title, "Постановка");
+  assert.equal(agreementView({ ...card, kind: "user-input" }), null);
+  for (const change of [{ question: "Согласование: без текста" }, { question: "Обычный вопрос" }, { options: [] }]) {
+    assert.equal(agreementView({ ...card, questions: [{ ...decision, ...change }] }), null);
+  }
+});
+
 test("Plan clarification answers are collected from the approval card around the submit button", async () => {
   const { collectAnswers } = await approvalFormApi();
   const fields = [
