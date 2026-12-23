@@ -249,6 +249,10 @@ export class TaskBoardService {
     return projectTaskBoardLayout(this.store, taskBoardColumnOrder(this.store, workspaces));
   }
 
+  ruleChangeCard() {
+    return this.store.ruleChangeCard();
+  }
+
   create(payload = {}) {
     const normalizedBucket = normalizedTaskBucket(payload.bucket ?? (payload.workspaceId ? "workspace" : "backlog"));
     const workspace = normalizedBucket === "workspace" ? this.workspaceCatalog.workspace(payload.workspaceId) : null;
@@ -262,6 +266,7 @@ export class TaskBoardService {
       taskPrefix: workspaceTaskPrefix(workspace?.settings),
     });
     return this.#resolved(created, (task) => {
+      if (task.ruleTaskAction === "updated") return this.#withEvent(task, "task.updated");
       if (task.triageStatus === "pending") this.scheduleTriage(task.id);
       return task;
     });

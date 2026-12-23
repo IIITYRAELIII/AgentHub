@@ -525,6 +525,7 @@ test("saved instruction links open on mobile and from another rule, and only the
   const task = view.locator("[data-context-rule-task]");
   await view.locator("[data-context-new-rule]").click();
   assert.equal(await task.isVisible(), false);
+  assert.equal(await view.locator("[data-context-rule-task-link]").isVisible(), false);
   const editor = view.locator("[data-context-shared]");
   const copy = view.locator("[data-context-copy-link]");
   await editor.locator("input[name=name]").fill("Ссылка");
@@ -546,17 +547,33 @@ test("saved instruction links open on mobile and from another rule, and only the
   const initial = await editor.locator("textarea").inputValue();
   await editor.locator("textarea").fill("Открой " + link);
   const read = handlers["read-context-rules"];
-  handlers["read-context-rules"] = params => ({ ...read(params), canCreateRuleTask: true });
+  let bound = null;
+  handlers["read-context-rules"] = params => ({ ...read(params), canCreateRuleTask: true, ruleChangeCard: bound });
   let created;
   handlers["board-task-create"] = params => {
     created = params;
-    return { ...snapshot(), lifecycleResult: { taskNumber: "HUB-1" } };
+    const ruleTaskAction = bound ? "updated" : "created";
+    bound = { id: "rule-task", taskNumber: "HUB-1", title: "Правки правил", description: "Дельта правил",
+      status: "open", workflowStatus: "new", bucket: "workspace", workspaceId: "workspace-1", revision: 1,
+      attachments: [], checklist: [] };
+    return { ...snapshot(), version: "rules-" + ruleTaskAction, boardTasks: [bound], lifecycleResult: { ...bound, ruleTaskAction } };
   };
   await editor.getByRole("button", { name: "Сохранить" }).click();
   await task.click();
   await view.getByText("Создана задача HUB-1 в Agent HUB.").waitFor();
   assert.equal(created.contextRuleChanges, true);
   assert.equal(created.text, undefined);
+  const taskLink = view.getByRole("link", { name: "HUB-1" });
+  assert.equal(await taskLink.getAttribute("href"), "agent-hub://task/rule-task");
+  assert.equal(await task.textContent(), "Обновить задачу");
+  await task.click();
+  await view.getByText("Обновлена задача HUB-1.").waitFor();
+  await taskLink.click();
+  const modal = page.locator("[data-task-card-modal]");
+  await modal.waitFor({ state: "visible" });
+  assert.equal(await modal.locator("[data-task-preview-title]").textContent(), "Правки правил");
+  assert.equal(await modal.locator("[data-task-preview-number]").textContent(), "HUB-1");
+  await modal.locator("[data-task-card-close]").click();
   await editor.getByRole("button", { name: "Открыть Ссылка" }).click();
   await page.waitForFunction(text => document.querySelector("[data-context-shared] textarea").value === text, instruction);
   await view.locator("[data-context-library]").getByRole("button", { name: /Task Requirements/u }).click();
@@ -568,6 +585,27 @@ test("saved instruction links open on mobile and from another rule, and only the
   await mobile.page.reload();
   await mobile.view.locator("[data-context-copy-link]").waitFor();
   assert.equal(await mobile.view.locator("[data-context-shared] textarea").inputValue(), instruction);
+  await mobile.view.getByRole("button", { name: "Обновить задачу" }).waitFor();
+  const mobileLink = mobile.view.getByRole("link", { name: "HUB-1" });
+  assert.equal(await mobileLink.getAttribute("href"), "agent-hub://task/rule-task");
+  await mobile.page.evaluate(card => {
+    const data = window.__agentHubFixture.snapshot;
+    data.version = "after-rename";
+    data.boardTasks = [card];
+  }, { ...bound, title: "Новый заголовок" });
+  await mobileLink.tap();
+  await mobile.page.locator("[data-task-card-modal]").waitFor({ state: "visible" });
+  assert.equal(await mobile.page.locator("[data-task-preview-title]").textContent(), "Новый заголовок");
+  handlers["board-task-complete"] = ({ id }) => {
+    assert.equal(id, bound.id);
+    const closed = { ...bound, status: "done" };
+    bound = null;
+    return { ...snapshot(), version: "after-close", boardTasks: [closed] };
+  };
+  await mobile.page.locator("[data-task-archive-trigger]").tap();
+  await mobile.view.getByRole("button", { name: "Создать задачу с изменениями" }).waitFor();
+  assert.equal(await mobileLink.count(), 0);
+  assert.equal(await mobile.view.locator("[data-context-rule-task-link]").isVisible(), false);
   assert.equal(await mobile.view.evaluate(el => el.scrollWidth <= el.clientWidth), true);
   assert.deepEqual([...errors, ...mobile.errors], []);
 });

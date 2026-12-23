@@ -1,4 +1,5 @@
 import { PREDEFINED_CONTEXT_RULES } from "../domain/workspace-task-workflow.mjs";
+import { withRuleDelta } from "../domain/context-rule-task.mjs";
 
 // Same numeric IIITYRAELIII/AgentHub owner as the source publication baseline.
 const repositoryOwnerId = 95281881;
@@ -48,9 +49,11 @@ export function ruleChangesTask(catalog) {
       fieldDelta("Область подключения", original.scope, saved.scope)].filter(Boolean);
     if (delta.length) changes.push([`## ${original.name} (${original.id})`, ...delta].join("\n\n"));
   }
-  if (!changes.length) throw new Error("Сохранённые правила совпадают со встроенными.");
+  const ruleDelta = changes.join("\n\n").replace(/\r\n?/gu, "\n");
+  const intro = "Обновить предопределённые правила\n\nПеренести сохранённые изменения во встроенные правила Agent Hub.";
   return {
     workspaceId: targets[0].id,
-    text: ["Обновить предопределённые правила", "Перенести сохранённые изменения во встроенные правила Agent Hub.", ...changes].join("\n\n"),
+    ruleDelta,
+    text: withRuleDelta(intro, ruleDelta).description,
   };
 }

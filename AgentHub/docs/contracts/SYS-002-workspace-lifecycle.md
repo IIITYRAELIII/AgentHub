@@ -218,9 +218,11 @@ authored there. The 32 KiB UTF-8 limit applies to assignable rules. Saving
 a link-only rule skips that limit. Switching it to an assignable scope checks
 the submitted text before changing the saved rule or its connections.
 A link in another rule stays literal. The connected repository
-owner can collect changes to all seven predefined entries in one new Dashboard
-Task without publishing them. See
-[ADR-HUB-805](../decisions/ADR-HUB-805-rule-links.md).
+owner can collect changes to all seven predefined entries in one Dashboard
+Task without publishing them. Context links to the active card by ID. Explicit
+refresh replaces only its generated block. Close, Delete or Done ends the
+binding. See [ADR-HUB-805](../decisions/ADR-HUB-805-rule-links.md) and
+[ADR-HUB-805-card](../decisions/ADR-HUB-805-rule-change-card.md).
 
 The folder editor can submit its rule draft with the normal checked folder
 update. The owner commits metadata, changed text, exact connection changes and

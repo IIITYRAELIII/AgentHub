@@ -3932,6 +3932,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       appliedSnapshotGeneration += 1;
     }
     lastSnapshot = snapshot;
+    contextRules?.syncRuleTask(snapshot.boardTasks, previousSnapshot?.boardTasks);
     if (answerNoticesEnabled && (snapshot.tasks !== previousSnapshot?.tasks
       || snapshot.pendingApprovals !== previousSnapshot?.pendingApprovals)) observeReadyAnswers(snapshot);
     if (acknowledgedQueueRemovals.size && Array.isArray(snapshot.deferredInputs)) {
@@ -9203,7 +9204,13 @@ const contextRules = contextRulesView && window.AgentHubContextRules.create(cont
     void runAction(async () => applySnapshot(await control("snapshot")));
   }
   return result;
-}, hubErrorMessage, text => copyClipboardText({ text, successMessage: "Ссылка на правило скопирована" }));
+}, hubErrorMessage, text => copyClipboardText({ text, successMessage: "Ссылка на правило скопирована" }), async taskId => {
+  // Another window may have created the card after our last board snapshot.
+  const present = () => lastSnapshot?.boardTasks?.some(task => task.id === taskId);
+  if (!present()) applySnapshot(await control("snapshot"));
+  if (!present()) throw new Error("Связанная задача больше недоступна.");
+  window.AgentHubTaskReferences.open({ taskId });
+});
 agentHub.on("context:shown", () => void contextRules?.activate());
 agentHub.on("context-rule:open", ({ hash }) => {
   // Returning to chat via the tab can leave the rule hash in the address bar.

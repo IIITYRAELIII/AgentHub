@@ -79,6 +79,15 @@ export class DesktopTaskBoardController {
     }) };
   }
 
+  saveRuleChanges({ workspaceId, text, ruleDelta }, operationId) {
+    if (!ruleDelta && !this.taskBoard.ruleChangeCard()) throw new Error("Сохранённые правила совпадают со встроенными.");
+    const save = () => this.taskBoard.create({ workspaceId, text, ruleDelta, source: "hub", bucket: "workspace" });
+    if (!this.hubMcpService) return this.#mutate(save);
+    return this.hubMcpService.runDesktopTaskOperation({ workspaceId }, operationId, null, save, {
+      receiptOnly: true, toolName: "hub_task_create", parameters: { workspace_id: workspaceId, contextRuleChanges: true },
+    });
+  }
+
   create(params, context = {}) {
     if (context.taskOperationReceipt && this.hubMcpService) {
       if (!this.workspaceCatalog.workspace(params.workspaceId)) throw new Error("Workspace не найден");
