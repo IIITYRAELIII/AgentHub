@@ -8647,12 +8647,15 @@ agentHub.on("resource:copy-path", ({ resource }) => runAction(async () => {
   agentHub.toast("Путь скопирован в буфер обмена");
 }));
 
-agentHub.on("clipboard:write", ({ text, successMessage }) => runAction(async () => {
-  const value = String(text ?? "");
-  if (vscode) await bridgeCall("copy-text", { text: value });
-  else await navigator.clipboard.writeText(value);
-  agentHub.toast(String(successMessage ?? "").trim() || "Скопировано в буфер обмена");
-}));
+function copyClipboardText({ text, successMessage }) {
+  return runAction(async () => {
+    const value = String(text ?? "");
+    if (vscode) await bridgeCall("copy-text", { text: value });
+    else await navigator.clipboard.writeText(value);
+    agentHub.toast(String(successMessage ?? "").trim() || "Скопировано в буфер обмена");
+  });
+}
+agentHub.on("clipboard:write", copyClipboardText);
 
 agentHub.on("resource:copy-object", ({ resource }) => runAction(async () => {
   const localPath = String(resource?.localPath ?? "").trim();
@@ -9195,17 +9198,19 @@ agentHub.on("context-card:open", detail => void cardRuleLists[detail.scopeType]?
 const contextRulesView = document.querySelector("[data-context-rules-view]");
 const contextRules = contextRulesView && window.AgentHubContextRules.create(contextRulesView, async (action, params) => {
   const result = await control(action, params);
+  if (action === "board-task-create") applySnapshot(result);
   if (action === "save-context-rules" && params.ruleId?.startsWith("builtin-") && !result.conflicts) {
     void runAction(async () => applySnapshot(await control("snapshot")));
   }
   return result;
-}, hubErrorMessage);
+}, hubErrorMessage, text => copyClipboardText({ text, successMessage: "Ссылка на правило скопирована" }));
 agentHub.on("context:shown", () => void contextRules?.activate());
 
 document.addEventListener("agenthub:root-agents-read", () => void (async () => {
   const editor = window.AgentHubRootAgentsEditor;
   try {
     editor?.setDocument(await control("read-root-agents"));
+    contextRules?.refreshReferences();
   } catch (error) {
     editor?.setError(hubErrorMessage(error));
     agentHub.toast(hubErrorMessage(error));
@@ -9218,6 +9223,7 @@ document.addEventListener("agenthub:pre-turn-instructions-read", (event) => void
     const snapshot = await control("read-pre-turn-instructions");
     if (guideVisit) editor?.finishGuideRead(guideVisit, { snapshot });
     else editor?.setGlobalDocument(snapshot.global);
+    contextRules?.refreshReferences();
   } catch (error) {
     const message = hubErrorMessage(error);
     if (guideVisit) editor?.finishGuideRead(guideVisit, { error: message });
@@ -9564,6 +9570,12 @@ async function openRoute() {
   } catch {
     beginNavigation();
     return false;
+  }
+  if (parts.length === 3 && parts[0] === "context" && parts[1] === "rule" && parts[2]) {
+    beginNavigation();
+    agentHub.showContextEditor();
+    await contextRules.activate(parts[2]);
+    return true;
   }
   if (parts[0] !== "chat" || !parts[1] || !parts[2]) {
     beginNavigation();

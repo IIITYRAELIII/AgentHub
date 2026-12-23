@@ -1,9 +1,12 @@
 import { commandFingerprint } from "../../domain/command-fingerprint.mjs";
-import { CONTEXT_POLICY_RULES, contextRuleAllowsScope } from "../../domain/workspace-task-workflow.mjs";
+import { CONTEXT_POLICY_RULES, PREDEFINED_CONTEXT_RULES, contextRuleAllowsScope } from "../../domain/workspace-task-workflow.mjs";
 
 export const DEVELOPER_RULES_MAX_BYTES = 32 * 1024;
 
 const policyById = new Map(CONTEXT_POLICY_RULES.map(policy => [policy.id, policy]));
+const defaultsById = new Map(PREDEFINED_CONTEXT_RULES.map(rule => [rule.id, rule]));
+// Keep the existing SQLite scope constraint and foreign keys intact on upgrade.
+const projectedScope = "CASE WHEN link_only THEN 'link' ELSE scope END AS scope";
 const policyPlaceholders = CONTEXT_POLICY_RULES.map(() => "?").join(", ");
 
 export function folderContextPolicyEnabled(database, folderName, ruleId) {
@@ -21,7 +24,7 @@ export function workspaceReleaseWorkflowEnabled(database, settings) {
 
 function projectRule(rule) {
   if (!rule) return rule;
-  const policy = policyById.get(rule.id);
+  const policy = defaultsById.get(rule.id);
   return { ...rule, predefined: Boolean(policy), scopeLocked: policy?.scopeLocked === true };
 }
 
@@ -80,13 +83,19 @@ export function configureWorkspaceContextRules(database) {
       DELETE FROM hub_context_folder_rules WHERE folder_id=OLD.id;
     END;
   `);
-  if (!database.prepare("PRAGMA table_info(hub_context_shared_rules)").all().some(column => column.name === "scope")) {
+  const columns = database.prepare("PRAGMA table_info(hub_context_shared_rules)").all().map(column => column.name);
+  if (!columns.includes("scope")) {
     database.exec("ALTER TABLE hub_context_shared_rules ADD COLUMN scope TEXT NOT NULL DEFAULT 'all' CHECK (scope IN ('all', 'workspace', 'stream'))");
   }
+  if (!columns.includes("link_only")) {
+    database.exec("ALTER TABLE hub_context_shared_rules ADD COLUMN link_only INTEGER NOT NULL DEFAULT 0");
+  }
   const provision = database.prepare(`
-    INSERT OR IGNORE INTO hub_context_shared_rules(id, revision, name, content, scope) VALUES (?, 1, ?, ?, ?)
+    INSERT OR IGNORE INTO hub_context_shared_rules(id, revision, name, content, scope, link_only) VALUES (?, 1, ?, ?, ?, ?)
   `);
-  for (const policy of CONTEXT_POLICY_RULES) provision.run(policy.id, policy.name, policy.content, policy.scope);
+  for (const rule of PREDEFINED_CONTEXT_RULES) {
+    provision.run(rule.id, rule.name, rule.content, rule.scope === "link" ? "all" : rule.scope, Number(rule.scope === "link"));
+  }
 
   const migration = "context_role_names_v1";
   if (!database.prepare("SELECT 1 FROM hub_workspace_catalog_meta WHERE key=?").get(migration)) {
@@ -148,13 +157,13 @@ export class WorkspaceContextRules {
   }
 
   sharedRules() {
-    const rows = this.database.prepare("SELECT id, name, revision, scope FROM hub_context_shared_rules ORDER BY name, id").all();
-    const builtIns = new Map(rows.filter(row => policyById.has(row.id)).map(row => [row.id, row]));
-    return [...CONTEXT_POLICY_RULES.map(policy => builtIns.get(policy.id)), ...rows.filter(row => !policyById.has(row.id))].map(projectRule);
+    const rows = this.database.prepare(`SELECT id, name, revision, ${projectedScope} FROM hub_context_shared_rules ORDER BY name, id`).all();
+    const byId = new Map(rows.map(row => [row.id, row]));
+    return [...PREDEFINED_CONTEXT_RULES.map(rule => byId.get(rule.id)), ...rows.filter(row => !defaultsById.has(row.id))].map(projectRule);
   }
 
   sharedRule(id) {
-    return projectRule(this.database.prepare("SELECT id, name, content, revision, scope FROM hub_context_shared_rules WHERE id=?").get(id));
+    return projectRule(this.database.prepare(`SELECT id, name, content, revision, ${projectedScope} FROM hub_context_shared_rules WHERE id=?`).get(id));
   }
 
   predefinedRules({ includeContent = false } = {}) {
@@ -166,7 +175,7 @@ export class WorkspaceContextRules {
 
   saveSharedRule(id, { name, content, scope, restore, expectedRevision, confirmation }, directPolicies = []) {
     const current = this.sharedRule(id);
-    const policy = policyById.get(id);
+    const policy = defaultsById.get(id);
     requireRuleRevision(current, expectedRevision);
     if (restore && !policy) throw new Error("Стандартное правило не найдено.");
     const title = String(restore ? policy.name : name ?? "").trim();
@@ -174,7 +183,8 @@ export class WorkspaceContextRules {
     const value = developerRuleContent(restore ? policy.content : content);
     if (!value.trim()) throw new Error("Введи текст правила.");
     const nextScope = restore ? policy.scope : scope ?? current?.scope ?? "all";
-    if (!["all", "workspace", "stream"].includes(nextScope) || (policy?.scopeLocked && nextScope !== policy.scope)) {
+    if (!["all", "workspace", "stream", "link"].includes(nextScope) || (policy?.scopeLocked && nextScope !== policy.scope)
+        || (nextScope === "link" && policy?.setting)) {
       throw new Error("Эту область подключения нельзя выбрать.");
     }
     const links = current?.scope === nextScope || nextScope === "all" ? [] : [
@@ -195,9 +205,10 @@ export class WorkspaceContextRules {
     if (current?.name === title && current.content === value && current.scope === nextScope) return { id, revision: current.revision };
     const revision = (current?.revision ?? 0) + 1;
     this.database.prepare(`
-      INSERT INTO hub_context_shared_rules(id, name, content, revision, scope) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET name=excluded.name, content=excluded.content, revision=excluded.revision, scope=excluded.scope
-    `).run(id, title, value, revision, nextScope);
+      INSERT INTO hub_context_shared_rules(id, name, content, revision, scope, link_only) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name, content=excluded.content, revision=excluded.revision,
+        scope=excluded.scope, link_only=excluded.link_only
+    `).run(id, title, value, revision, nextScope === "link" ? "all" : nextScope, Number(nextScope === "link"));
     return { id, revision };
   }
 
@@ -205,7 +216,7 @@ export class WorkspaceContextRules {
     return this.database.prepare(`
       SELECT rule.id, rule.name${includeContent ? ", rule.content" : ""} FROM hub_context_rule_links AS link
       JOIN hub_context_shared_rules AS rule ON rule.id=link.rule_id
-      WHERE link.scope_type=? AND link.scope_id=? ORDER BY link.position
+      WHERE link.scope_type=? AND link.scope_id=? AND rule.link_only=0 ORDER BY link.position
     `).all(scopeType, scopeId);
   }
 

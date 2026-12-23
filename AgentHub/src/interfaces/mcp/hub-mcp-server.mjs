@@ -9,7 +9,7 @@ const DEFAULT_CLIENT_TOOL_TIMEOUT_SECONDS = 75;
 const REQUEST_TIMEOUT_ERROR_CODE = -32001;
 const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const TRACED_READS = new Set(["hub_stream_history", "hub_stream_history_page", "hub_stream_history_read",
-  "hub_task_get", "hub_tasks_list", "hub_tasks_search", "hub_messages_search"]);
+  "hub_task_get", "hub_tasks_list", "hub_tasks_search", "hub_messages_search", "hub_rule_read"]);
 
 function requestTimeoutMessage(timeoutMs) {
   const duration = timeoutMs % 1_000 === 0

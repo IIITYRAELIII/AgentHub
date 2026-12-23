@@ -16808,6 +16808,9 @@ const AgentHub = {
     selectTaskFromUi(target.id);
     return true;
   },
+  showContextEditor() {
+    setView("context", { activate: false });
+  },
   showSelectedTask() {
     setView("chat");
     setPane("chat");

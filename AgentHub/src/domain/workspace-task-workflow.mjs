@@ -92,7 +92,22 @@ export const CONTEXT_POLICY_RULES = Object.freeze([
   { id: "builtin-team-lead", setting: "teamLead", name: "Роль: Тим-лид", content: TEAM_LEAD_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
 ]);
 
+// Library defaults without a policy setting. They never participate in inheritance.
+export const CONTEXT_LINK_RULES = Object.freeze([
+  {
+    id: "builtin-task-requirements", name: "Требования к задаче", scope: "link", scopeLocked: true,
+    content: "Собери поручение пользователя и его уточнения. Подробно опиши ожидаемое поведение, важные сценарии, заданные условия и ограничения. Отдельно вынеси каждую неоднозначность, покажи варианты и спроси, какой верен. После ответов покажи пользователю полный актуальный текст требований и получи явное подтверждение этой версии. Только после этого передай задачу исполнителю для анализа.",
+  },
+  {
+    id: "builtin-task-specification", name: "Постановка задачи", scope: "link", scopeLocked: true,
+    content: "Прочитай утверждённые требования. До реализации изучи текущее поведение, предложи способ реализации и опиши, какие механизмы нужно использовать или менять. Явно запиши ограничения, блокировки, оставшиеся спорные трактовки и варианты. Предложи пользователю выбрать решение по каждому спорному пункту и согласовать текущую постановку целиком. Приступай к реализации после подтверждения. Если по ходу работы согласованное решение оказалось неприменимо или нужно отступление, покажи конкретное изменение, причину и варианты. Согласуй затронутые пункты до применения отступления.",
+  },
+]);
+
+export const PREDEFINED_CONTEXT_RULES = Object.freeze([...CONTEXT_POLICY_RULES, ...CONTEXT_LINK_RULES]);
+
 export function contextRuleAllowsScope(scope, scopeType) {
+  if (scope === "link") return false;
   return scope === "all" || (scope === "stream" ? scopeType === "stream" : scope === "workspace" && scopeType !== "stream");
 }
 

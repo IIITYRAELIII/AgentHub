@@ -197,7 +197,8 @@ commands remain valid. Context Management edits those same records with an
 expected revision. Shared rules retain their identities across edits, and
 association changes affect one exact rule and scope.
 
-The four predefined rules have stable identities and precede authored rules
+The four predefined policies and two predefined link-only instructions
+have stable identities and precede authored rules
 in the library. Their names and text can be edited or restored. Scope
 restrictions apply to direct connections. Narrowing the scope and detaching
 incompatible direct connections require confirmation of the exact connection
@@ -205,6 +206,14 @@ set and commit in one transaction. Existing inherited connections stay active.
 Folder and Workspace release workflow and auto-review propagate downward.
 An inherited switch is read-only at lower levels. See
 [ADR-HUB-743](../decisions/ADR-HUB-743-context-management.md).
+
+Every saved library entry has a stable editor link. Explicit MCP reads by link
+resolve its latest saved text and revision. Link-only rules are absent from
+connection choices, preview and dispatch unless their text was separately
+authored there. A link in another rule stays literal. The connected repository
+owner can collect changes to all six predefined entries in one new Dashboard
+Task without publishing them. See
+[ADR-HUB-805](../decisions/ADR-HUB-805-rule-links.md).
 
 The folder editor can submit its rule draft with the normal checked folder
 update. The owner commits metadata, changed text, exact connection changes and

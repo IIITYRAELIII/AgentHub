@@ -834,7 +834,10 @@ export class HubMcpService {
         },
         confirm_send: { type: "boolean", description: "Legacy confirmation field." },
       }, ["stream_id", "text"]),
-      tool("hub_rules_get", "Read effective Workspace and Stream developer rules for any Stream.", {
+      tool("hub_rule_read", "Read any saved Agent Hub library rule, predefined or custom, from its #/context/rule/ link. Pass the whole link.", {
+        link: { type: "string", description: "Copied Hub rule URL or its #/context/rule/ fragment." },
+      }, ["link"]),
+      tool("hub_rules_get", "Read effective Folder, Workspace and Stream developer rules for any Stream.", {
         stream_id: { type: "string", description: "Defaults to the caller Stream." },
       }),
       tool("hub_workspace_rules_update", "Replace developer rules for any existing Workspace.", {
@@ -1684,6 +1687,12 @@ export class HubMcpService {
         return this.#searchTasks(context, args);
       case "hub_stream_message_send":
         return this.#sendStreamMessage(context, args);
+      case "hub_rule_read": {
+        const match = /^(?:https?:\/\/[^#\s]+)?#\/context\/rule\/([^/?#\s]+)$/iu.exec(String(args.link ?? "").trim());
+        if (!match) throw new Error("Укажи ссылку на инструкцию Hub.");
+        const rule = this.workspaceCatalog.contextSharedRule(decodeURIComponent(match[1]));
+        return { id: rule.id, name: rule.name, revision: rule.revision, content: rule.content };
+      }
       case "hub_rules_get":
         return this.workspaceCatalog.developerRulesForStream(
           this.#streamTarget(context, args).stream.id,

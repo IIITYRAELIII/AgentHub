@@ -28,7 +28,7 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   gap: 0.5rem;
 }
 .context-rules-head { justify-content: space-between; }
-.context-rules-heading { display: flex; align-items: center; gap: 0.5rem; }
+.context-rules-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .context-rules-help {
   box-sizing: border-box;
   width: min(36rem, calc(100vw - 2rem));
@@ -173,7 +173,8 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   white-space: normal;
 }
 .context-policy-switches { display: flex; gap: 0.75rem; margin: 0.75rem 0; }
-.context-rules-view .context-policy-switches .setting-switch {
+.context-rules-view .context-policy-switches .setting-switch[hidden] { display: none; }
+.context-rules-view .context-policy-switches .setting-switch:not([hidden]) {
   display: flex;
   gap: 0.4rem;
   justify-content: flex-start;
@@ -183,6 +184,14 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
 .context-rules-view .context-rules-list .setting-switch { display: flex; min-height: 2rem; }
 .context-rule-policy .setting-switch { flex: 1; overflow-wrap: anywhere; }
 .context-policy-switches .switch-track { flex: 0 0 var(--switch-track-width); }
+.context-rules-view [data-context-rule-task] { max-width: 100%; white-space: normal; }
+.context-rules-view [data-context-rule-task-status]:empty { display: none; }
+.context-rule-references { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-block: 0.5rem; }
+.context-rule-references:empty { display: none; }
+.context-rule-references button { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .context-policy-switches:has(label:not([hidden]) [name="linkOnly"]) { flex-wrap: wrap; }
+}
 .context-rule-confirm { color: var(--text); width: min(32rem, calc(100% - 2rem)); max-height: 80dvh; }
 .context-rule-confirm::backdrop { background: rgb(0 0 0 / 55%); }
 .context-rule-confirm li { overflow-wrap: anywhere; }

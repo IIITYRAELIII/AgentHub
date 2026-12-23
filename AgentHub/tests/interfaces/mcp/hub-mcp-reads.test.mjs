@@ -123,6 +123,23 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
     return result.structuredContent;
   }
+  await t.test("rule links return the current saved revision without expanding instructions", async () => {
+    const link = "https://hub.example/#/context/rule/builtin-task-requirements";
+    const original = await call("hub_rule_read", { link });
+    assert.equal(original.name, "Требования к задаче");
+    const content = "Сначала открой #/context/rule/builtin-task-specification";
+    await catalog.saveContextSharedRule({ ruleId: original.id, expectedRevision: original.revision, name: "Новый заголовок", content });
+    const edited = await call("hub_rule_read", { link });
+    assert.equal(edited.content, content);
+    assert.equal(edited.revision, 2);
+    assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-task-specification" })).name, "Постановка задачи");
+    assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
+    const ruleId = "ordinary-rule";
+    await catalog.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Обычное", content: "Свободный текст" });
+    assert.equal((await call("hub_rule_read", { link: "#/context/rule/ordinary-rule" })).content, "Свободный текст");
+    await call("hub_rule_read", { link: "#/context/rule/missing" }, /не найдено/u);
+    await call("hub_rule_read", { link: "https://hub.example/" }, /ссылку/u);
+  });
   const legacy = await call("hub_stream_history", { limit: 3, include_body: false });
   assert.deepEqual(legacy.turns.map(turn => turn.turnId), ["live", "turn-74", "turn-73"]);
   assert.ok(legacy.cursor && legacy.revision && !Object.hasOwn(legacy.turns[0], "body"));
