@@ -8963,8 +8963,8 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   max-height: 60dvh;
 }
 
-.approvals:has(.dialog-passage) {
-  /* Opening a passage must not move its edge out from under the pointer. */
+.approvals:has(.dialog-question-title) {
+  /* The measured width must not depend on whether a title needs a toggle. */
   scrollbar-gutter: stable;
 }
 
@@ -8991,14 +8991,15 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   line-height: 1.5;
 }
 
-.dialog-body > * + * {
-  margin-top: .55em;
-}
-
-.dialog-paragraph {
+.dialog-question-title {
   display: block;
+  line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.approval-dialog legend:has(.dialog-passage) {
+  width: 100%;
 }
 
 .dialog-passage {
@@ -9035,14 +9036,14 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   box-shadow: inset 3px 0 var(--accent);
 }
 
-.dialog-body.measuring .dialog-passage {
+legend.measuring .dialog-passage {
   padding: 0;
 }
 
-.dialog-body:not(.measuring) .dialog-passage[aria-expanded="false"] .dialog-paragraph {
+legend:not(.measuring) .dialog-passage[aria-expanded="false"] .dialog-question-title {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 2;
   overflow: hidden;
 }
 
