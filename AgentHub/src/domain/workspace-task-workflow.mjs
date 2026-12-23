@@ -85,28 +85,49 @@ export function workspaceSettingsWithReleaseWorkflow(settings, enabled = false) 
   };
 }
 
-export const CONTEXT_POLICY_RULES = Object.freeze([
+const APPROVAL_QUESTIONS = [
+  "Use the Hub MCP tool hub_dialog for every question and approval. Put the topic in title, the full proposal in text, and the questions and answer options in questions. To confirm the entire version, end with a choice between \"Approve\" and \"Revise\". Use the user's language for the dialog. If hub_dialog is unavailable, use functions.request_user_input_async. If the answers change the proposal, present the revised text for approval again. Dismissing a question, leaving it unanswered, or keeping a preselected option without submitting does not count as approval.",
+  "The user may override this rule at their discretion.",
+].join("\n\n");
+
+// Link-only instructions never participate in inheritance.
+export const CONTEXT_LINK_RULES = Object.freeze([
+  {
+    id: "builtin-task-requirements", name: "Task Requirements", scope: "link", scopeLocked: true,
+    content: [
+      "Collect the user's request and clarifications. Describe the expected behavior, key scenarios, conditions, and constraints in detail. List each ambiguity separately, present the alternatives, and ask which interpretation is correct. After the user answers, show the full, up-to-date requirements and get explicit approval for that version. Keep the discussion in chat. Save only the approved text in the requirements field using hub_task_create or hub_task_update. Only then hand the task to the implementer for analysis.",
+      APPROVAL_QUESTIONS,
+    ].join("\n\n"),
+  },
+  {
+    id: "builtin-task-specification", name: "Task Specification", scope: "link", scopeLocked: true,
+    content: [
+      "Read the approved requirements. Before implementation, examine the current behavior, propose an approach, and describe which mechanisms to use or change. Identify constraints, blockers, remaining ambiguities, and possible solutions. Ask the user to choose a solution for each open issue and approve the specification as a whole. Keep the discussion in chat. After explicit approval, save only the approved specification in the specification field using hub_task_update and begin implementation.",
+      "If a new constraint arises during implementation or you need to deviate from the specification, immediately explain why, identify the affected points, and propose alternatives. While the user considers the options, continue all work that does not depend on their decision. Get approval for just the affected points, update the specification in the task, and then apply the change. Do not report the task as complete while the issue is unresolved.",
+      APPROVAL_QUESTIONS,
+    ].join("\n\n"),
+  },
+]);
+
+// Keep the original shared rule identity so saved edits, URLs and direct links survive promotion.
+export const SPEC_DRIVEN_DEVELOPMENT = Object.freeze({
+  id: "f07a611d-a98d-457c-8fea-75c0c407d173", name: "Spec-Driven Development", scope: "all", scopeLocked: false,
+  content: [
+    "When gathering or changing requirements, use hub_rule_read to read [Task Requirements](#/context/rule/builtin-task-requirements) and follow its instructions. Reuse approved requirements without asking again if they have not changed.",
+    "When taking on a task for implementation, use hub_rule_read to read [Task Specification](#/context/rule/builtin-task-specification) and follow its instructions. Once the specification is approved, reopen the discussion only if you need to deviate from it.",
+  ].join("\n\n"),
+});
+
+export const PREDEFINED_CONTEXT_RULES = Object.freeze([
   { id: "builtin-release-workflow", setting: RELEASE_WORKFLOW_SETTING, name: "Релизный процесс", content: RELEASE_WORKFLOW_DEVELOPER_RULES, scope: "workspace", scopeLocked: true },
+  SPEC_DRIVEN_DEVELOPMENT,
   { id: "builtin-auto-review", setting: "autoReviewEnabled", name: "Авто-ревью", content: AUTO_REVIEW_DEVELOPER_RULES, scope: "all", scopeLocked: false },
   { id: "builtin-release-manager", setting: "releaseManager", name: "Роль: Релиз-менеджер", content: RELEASE_MANAGER_RELEASE_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
   { id: "builtin-team-lead", setting: "teamLead", name: "Роль: Тим-лид", content: TEAM_LEAD_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
+  ...CONTEXT_LINK_RULES,
 ]);
 
-const APPROVAL_QUESTIONS = "Для вопросов и согласования используй инструмент Hub MCP hub_dialog. В title укажи тему, в text передай полный текст, в questions перечисли вопросы с вариантами ответа. Для подтверждения добавь последним вопросом итоговое решение с вариантами \"Согласовать\" и \"Доработать\". Если hub_dialog недоступен, используй functions.request_user_input_async. Дождись явного ответа пользователя в чате. Если ответы меняют текст, покажи исправленный вариант на согласование ещё раз. Открытие и закрытие диалога, отсутствие ответа и предварительно выбранный вариант не означают согласия.";
-
-// Library defaults without a policy setting. They never participate in inheritance.
-export const CONTEXT_LINK_RULES = Object.freeze([
-  {
-    id: "builtin-task-requirements", name: "Требования к задаче", scope: "link", scopeLocked: true,
-    content: "Собери поручение пользователя и его уточнения. Подробно опиши ожидаемое поведение, важные сценарии, заданные условия и ограничения. Отдельно вынеси каждую неоднозначность, покажи варианты и спроси, какой верен. После ответов покажи пользователю полный актуальный текст требований и получи явное подтверждение этой версии. Обсуждение и вопросы оставь в чате. После согласования запиши в поле requirements через hub_task_create или hub_task_update только итоговый текст требований. Затем передай задачу исполнителю для анализа.\n\n" + APPROVAL_QUESTIONS,
-  },
-  {
-    id: "builtin-task-specification", name: "Постановка задачи", scope: "link", scopeLocked: true,
-    content: "Прочитай утверждённые требования. До реализации изучи текущее поведение, предложи способ реализации и опиши, какие механизмы нужно использовать или менять. Явно запиши ограничения, блокировки, оставшиеся спорные трактовки и варианты. Предложи пользователю выбрать решение по каждому спорному пункту и согласовать текущую постановку целиком. Обсуждение и вопросы оставь в чате. После подтверждения запиши через hub_task_update в поле specification только итоговый текст постановки и приступай к реализации. Если по ходу работы согласованное решение оказалось неприменимо или нужно отступление, покажи конкретное изменение, причину и варианты. Согласуй затронутые пункты в чате, обнови итоговую постановку и только потом применяй отступление.\n\n" + APPROVAL_QUESTIONS,
-  },
-]);
-
-export const PREDEFINED_CONTEXT_RULES = Object.freeze([...CONTEXT_POLICY_RULES, ...CONTEXT_LINK_RULES]);
+export const CONTEXT_POLICY_RULES = Object.freeze(PREDEFINED_CONTEXT_RULES.filter(rule => rule.setting));
 
 export function contextRuleAllowsScope(scope, scopeType) {
   if (scope === "link") return false;

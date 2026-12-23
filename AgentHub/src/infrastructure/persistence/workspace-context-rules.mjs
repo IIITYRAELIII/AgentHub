@@ -198,7 +198,7 @@ export class WorkspaceContextRules {
       const token = commandFingerprint({ id, expectedRevision, title, value, nextScope, links });
       if (confirmation !== token) return { conflicts: links, confirmation: token };
       for (const link of links) {
-        if (link.scopeType !== "folder" && policy) this.setPolicySetting(link.scopeType, link.id, policy.setting, false);
+        if (link.scopeType !== "folder" && policy?.setting) this.setPolicySetting(link.scopeType, link.id, policy.setting, false);
         else this.setLink(link.scopeType, link.id, id, false);
       }
     }
@@ -213,11 +213,13 @@ export class WorkspaceContextRules {
   }
 
   linkedRules(scopeType, scopeId, { includeContent = true } = {}) {
-    return this.database.prepare(`
+    const rows = this.database.prepare(`
       SELECT rule.id, rule.name${includeContent ? ", rule.content" : ""} FROM hub_context_rule_links AS link
       JOIN hub_context_shared_rules AS rule ON rule.id=link.rule_id
       WHERE link.scope_type=? AND link.scope_id=? AND rule.link_only=0 ORDER BY link.position
     `).all(scopeType, scopeId);
+    // Inherited switches may be absent from the child's assignable library.
+    return includeContent ? rows : rows.map(rule => defaultsById.has(rule.id) ? projectRule(rule) : rule);
   }
 
   setPolicySetting(scopeType, id, setting, enabled) {

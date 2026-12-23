@@ -197,20 +197,31 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(next.snapshot().length, 0);
   });
   await t.test("rule links return the current saved revision without expanding instructions", async () => {
+    const entry = await call("hub_rule_read", { link: "#/context/rule/f07a611d-a98d-457c-8fea-75c0c407d173" });
+    assert.equal(entry.name, "Spec-Driven Development");
+    assert.ok(entry.content.includes("[Task Requirements](#/context/rule/builtin-task-requirements)"));
+    assert.ok(entry.content.includes("[Task Specification](#/context/rule/builtin-task-specification)"));
     const link = "https://hub.example/#/context/rule/builtin-task-requirements";
     const original = await call("hub_rule_read", { link });
-    assert.equal(original.name, "Требования к задаче");
+    assert.equal(original.name, "Task Requirements");
     assert.ok(original.content.includes("hub_dialog"));
     assert.ok(original.content.includes("functions.request_user_input_async"));
+    assert.ok(original.content.includes("only the approved text in the requirements field"));
     const content = "Сначала открой #/context/rule/builtin-task-specification";
     await catalog.saveContextSharedRule({ ruleId: original.id, expectedRevision: original.revision, name: "Новый заголовок", content });
     const edited = await call("hub_rule_read", { link });
     assert.equal(edited.content, content);
     assert.equal(edited.revision, 2);
     const specification = await call("hub_rule_read", { link: "#/context/rule/builtin-task-specification" });
-    assert.equal(specification.name, "Постановка задачи");
+    assert.equal(specification.name, "Task Specification");
     assert.ok(specification.content.includes("hub_dialog"));
     assert.ok(specification.content.includes("functions.request_user_input_async"));
+    assert.ok(specification.content.includes("only the approved specification in the specification field"));
+    assert.ok(specification.content.includes("continue all work that does not depend on their decision"));
+    assert.ok(specification.content.includes("Do not report the task as complete while the issue is unresolved"));
+    for (const rule of [original, specification]) {
+      assert.ok(rule.content.includes("The user may override this rule"));
+    }
     assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
     for (const ruleId of ["review", "review.v2", "review.v2!'()* /тест"]) {
       const content = "Свободный текст " + ruleId;

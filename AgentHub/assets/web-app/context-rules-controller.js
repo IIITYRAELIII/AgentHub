@@ -209,7 +209,16 @@
     }
 
     function renderTargetRules(result) {
-      const policies = result.target.policies.map(rule => {
+      const policies = result.target.policies;
+      const rows = orderedRules(policies, targetSharedRules(result)).map(rule => {
+        if (!policies.includes(rule)) {
+          const row = node("li");
+          const toggle = ruleSwitch(doc, rule.name, rule.enabled, Boolean(rule.source),
+            rule.source ? null : input => void saveLink(rule.id, input, rule.enabled), false);
+          if (rule.source) describeInheritedRule(toggle, rule.source);
+          row.append(ruleName(rule), toggle);
+          return row;
+        }
         const row = node("li");
         row.className = "context-rule-policy";
         const toggle = ruleSwitch(doc, rule.name, rule.enabled, rule.locked,
@@ -218,16 +227,8 @@
         row.append(toggle);
         return row;
       });
-      const shared = targetSharedRules(result).map(rule => {
-        const row = node("li");
-        const toggle = ruleSwitch(doc, rule.name, rule.enabled, Boolean(rule.source),
-          rule.source ? null : input => void saveLink(rule.id, input, rule.enabled), false);
-        if (rule.source) describeInheritedRule(toggle, rule.source);
-        row.append(ruleName(rule), toggle);
-        return row;
-      });
-      links.replaceChildren(...policies, ...shared);
-      if (!policies.length && !shared.length) links.append(node("li", "Доступных правил нет."));
+      links.replaceChildren(...rows);
+      if (!rows.length) links.append(node("li", "Доступных правил нет."));
     }
 
     async function openTarget(scope, { discard = false, preserveStatus = false } = {}) {
@@ -583,6 +584,12 @@
     return label;
   }
 
+  function orderedRules(policies, shared) {
+    const split = policies.findIndex(rule => rule.id === "builtin-release-workflow") + 1;
+    return [...policies.slice(0, split), ...shared.filter(rule => rule.predefined),
+      ...policies.slice(split), ...shared.filter(rule => !rule.predefined)];
+  }
+
   function targetSharedRules({ target, inherited, rules }) {
     const direct = new Set(target.links.map(rule => rule.id));
     const library = new Map(rules.map(rule => [rule.id, { ...rule, enabled: direct.has(rule.id) }]));
@@ -600,28 +607,33 @@
   function createCardRuleList(host, request, errorMessage) {
     const doc = host.ownerDocument;
     const dialog = host.closest("dialog");
+    const defaults = host.parentElement.querySelector("[data-predefined-rule-links]");
     let visit = 0;
     return async ({ scopeType, scopeId, ruleLinks }) => {
       const current = ++visit;
       host.replaceChildren();
       host.hidden = true;
+      defaults.replaceChildren();
+      defaults.hidden = true;
       if (!scopeId) return;
       try {
         const result = await request("read-context-rules", { scopeType, scopeId, includeLibrary: true });
         if (current !== visit || !dialog.open) return;
         const rules = targetSharedRules(result);
         for (const rule of rules) {
+          const group = rule.predefined ? defaults : host;
           if (rule.source) {
             const entry = ruleSwitch(doc, rule.name, true, true);
             describeInheritedRule(entry, rule.source);
-            host.append(entry);
+            group.append(entry);
           } else {
             const draft = { initial: rule.enabled, enabled: rule.enabled };
             ruleLinks.set(rule.id, draft);
-            host.append(ruleSwitch(doc, rule.name, rule.enabled, false, input => { draft.enabled = input.checked; }));
+            group.append(ruleSwitch(doc, rule.name, rule.enabled, false, input => { draft.enabled = input.checked; }));
           }
         }
-        host.hidden = !rules.length;
+        host.hidden = !host.childElementCount;
+        defaults.hidden = !defaults.childElementCount;
       } catch (error) {
         if (current !== visit || !dialog.open) return;
         const status = doc.createElement("p");
@@ -633,5 +645,5 @@
     };
   }
 
-  window.AgentHubContextRules = { create, createCardRuleList };
+  window.AgentHubContextRules = { create, createCardRuleList, orderedRules };
 })();

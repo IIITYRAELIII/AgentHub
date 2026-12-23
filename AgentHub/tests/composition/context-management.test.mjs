@@ -8,7 +8,7 @@ import test from "node:test";
 import { createWorkspaceCatalogMutationOwner } from "../../src/application/sqlite-mutation-owner.mjs";
 import { previewHubDeveloperInstructions, resolveHubDeveloperInstructions,
   resolveOpenCodeSystemInstructions } from "../../src/composition/hub-developer-instructions-composition.mjs";
-import { AUTO_REVIEW_DEVELOPER_RULES, PREDEFINED_CONTEXT_RULES, CONTEXT_LINK_RULES } from "../../src/domain/workspace-task-workflow.mjs";
+import { AUTO_REVIEW_DEVELOPER_RULES, PREDEFINED_CONTEXT_RULES, CONTEXT_LINK_RULES, SPEC_DRIVEN_DEVELOPMENT } from "../../src/domain/workspace-task-workflow.mjs";
 import { PreTurnInstructionStore } from "../../src/infrastructure/persistence/pre-turn-instruction-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { buildCodexApplicationContext } from "../../src/providers/codex/codex-settings.mjs";
@@ -218,7 +218,7 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   assert.match((await preview(stream.id)).content, /Текст с областью/u);
   await catalog.saveContextSharedRule({ ...linkOnly, confirmation: disconnect.confirmation });
   const [requirements, specification] = CONTEXT_LINK_RULES;
-  assert.deepEqual([requirements.name, specification.name], ["Требования к задаче", "Постановка задачи"]);
+  assert.deepEqual([requirements.name, specification.name], ["Task Requirements", "Task Specification"]);
   const edit = { ruleId: requirements.id, expectedRevision: 1, name: "Моя инструкция", content: "Изменённый текст инструкции" };
   await assert.rejects(catalog.saveContextSharedRule({ ...edit, scope: "all" }), /нельзя/u);
   await catalog.saveContextSharedRule(edit);
@@ -233,7 +233,7 @@ test("retained rules upgrade in place and folder context follows stable catalog 
       await assert.rejects(catalog.setContextRuleLink({ ...scope, ruleId, enabled: true }), /недоступно/u);
     }
   }
-  assert.doesNotMatch((await preview(stream.id)).content, /Текст с областью|Изменённый текст инструкции|Прочитай утверждённые требования/u);
+  assert.doesNotMatch((await preview(stream.id)).content, /Текст с областью|Изменённый текст инструкции|Read the approved requirements/u);
   await catalog.saveContextSharedRule({ ruleId: requirements.id, expectedRevision: 2, restore: true });
   assert.equal(catalog.contextSharedRule(requirements.id).content, requirements.content);
   assert.equal(catalog.contextSharedRule(requirements.id).scope, "link");
@@ -255,6 +255,50 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   await catalog.setContextRuleLink({ ...parent, ruleId: release, enabled: false });
   assert.equal(upgraded.workspace(workspace.id).settings.releaseWorkflowEnabled, false);
   assert.equal(upgraded.workspace(workspace.id).settings.workingDirectory, "D:/example");
+});
+
+test("Spec-Driven Development keeps the shared rule identity, edits and explicit links on upgrade", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-spec-development-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const store = new WorkspaceCatalogStore({ databaseFile });
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  await store.load();
+  const workspace = store.createWorkspace({ name: "Project" });
+  const stream = store.createStream({ workspaceId: workspace.id, name: "Work" });
+  const ruleId = "f07a611d-a98d-457c-8fea-75c0c407d173";
+  const target = { scopeType: "workspace", scopeId: workspace.id };
+  const effective = () => store.developerRulesForStream(stream.id).workspace?.content ?? "";
+  assert.equal(effective(), "");
+  assert.equal(store.contextSharedRule(ruleId).name, "Spec-Driven Development");
+  assert.equal(store.contextSharedRule(ruleId).predefined, true);
+  assert.ok(store.contextRuleTarget({ ...target, includeLibrary: true }).rules.some(rule => rule.id === ruleId));
+  store.close();
+
+  const db = new DatabaseSync(databaseFile);
+  db.prepare("UPDATE hub_context_shared_rules SET name=?, content=?, revision=7 WHERE id=?")
+    .run("Local name", "Local text", ruleId);
+  db.prepare("INSERT INTO hub_context_rule_links(scope_type, scope_id, rule_id) VALUES ('workspace', ?, ?)")
+    .run(workspace.id, ruleId);
+  db.close();
+  await store.load();
+  assert.equal(store.contextRulesCatalog().rules.filter(rule => rule.id === ruleId).length, 1);
+  assert.equal(store.contextSharedRule(ruleId).name, "Local name");
+  assert.equal(effective(), "Local text");
+  store.saveContextSharedRule({ ruleId, expectedRevision: 7, restore: true });
+  assert.equal(effective(), SPEC_DRIVEN_DEVELOPMENT.content);
+  for (const instruction of CONTEXT_LINK_RULES) {
+    assert.ok(effective().includes("#/context/rule/" + instruction.id));
+    assert.ok(!effective().includes(instruction.content));
+  }
+  const edit = { ruleId, name: "Custom", content: "Stream text", expectedRevision: 8, scope: "stream" };
+  const pending = store.saveContextSharedRule(edit);
+  assert.equal(pending.conflicts.length, 1);
+  assert.equal(effective(), SPEC_DRIVEN_DEVELOPMENT.content);
+  store.saveContextSharedRule({ ...edit, confirmation: pending.confirmation });
+  assert.equal(effective(), "");
+  assert.ok(!store.contextRuleTarget(target).target.links.some(rule => rule.id === ruleId));
+  store.setContextRuleLink({ scopeType: "stream", scopeId: stream.id, ruleId, enabled: true });
+  assert.equal(store.developerRulesForStream(stream.id).stream.content, "Stream text");
 });
 
 test("retained role rules get the new standard names without losing customizations", async t => {

@@ -3,6 +3,7 @@ import test from "node:test";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { claimCustodyFixture } from "../fixtures/claim-custody-public-fixture.mjs";
+import { SPEC_DRIVEN_DEVELOPMENT } from "../../src/domain/workspace-task-workflow.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
 import { importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
 
@@ -82,7 +83,8 @@ test("only the repository owner collects all saved defaults into one new Agent H
   const request = { contextRuleChanges: true, operationId: "all-defaults", text: "ignored", workspaceId: f.prior.workspaceId };
   assert.equal((await handlers.readContextRules({})).canCreateRuleTask, true);
   await assert.rejects(handlers.boardTaskCreate(request, local), /совпадают/u);
-  for (const [ruleId, content] of [["builtin-auto-review", "Изменения ревью"], ["builtin-task-requirements", "Уточнить всё"],
+  for (const [ruleId, content] of [[SPEC_DRIVEN_DEVELOPMENT.id, "Правка SDD"],
+    ["builtin-auto-review", "Изменения ревью"], ["builtin-task-requirements", "Уточнить всё"],
     ["builtin-task-specification", "Согласовать план"], ["custom-only", "Личные данные"]]) {
     await f.catalog.saveContextSharedRule({ ruleId, name: "Тест", content, expectedRevision: ruleId === "custom-only" ? 0 : 1 });
   }
@@ -100,7 +102,7 @@ test("only the repository owner collects all saved defaults into one new Agent H
   assert.equal(task.workspaceId, destination.id);
   assert.equal(task.workflowStatus, "new");
   assert.equal(task.streamId, null);
-  assert.match(task.description, /\+Изменения ревью[\s\S]*-Собери поручение[\s\S]*\+Уточнить всё[\s\S]*\+Согласовать план/u);
+  assert.match(task.description, /\+Правка SDD[\s\S]*\+Изменения ревью[\s\S]*-Collect the user[\s\S]*\+Уточнить всё[\s\S]*\+Согласовать план/u);
   assert.doesNotMatch(task.description, /Личные данные|builtin-team-lead|ignored/u);
   assert.equal((await handlers.boardTaskCreate(request, local)).result.id, task.id);
 });
