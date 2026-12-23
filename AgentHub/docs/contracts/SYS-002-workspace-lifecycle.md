@@ -214,7 +214,10 @@ An inherited switch is read-only at lower levels. See
 Every saved library entry has a stable editor link. Explicit MCP reads by link
 resolve its latest saved text and revision. Link-only rules are absent from
 connection choices, preview and dispatch unless their text was separately
-authored there. A link in another rule stays literal. The connected repository
+authored there. The 32 KiB UTF-8 limit applies to assignable rules. Saving
+a link-only rule skips that limit. Switching it to an assignable scope checks
+the submitted text before changing the saved rule or its connections.
+A link in another rule stays literal. The connected repository
 owner can collect changes to all seven predefined entries in one new Dashboard
 Task without publishing them. See
 [ADR-HUB-805](../decisions/ADR-HUB-805-rule-links.md).

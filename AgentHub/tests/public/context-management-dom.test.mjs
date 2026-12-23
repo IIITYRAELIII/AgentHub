@@ -528,7 +528,8 @@ test("saved instruction links open on mobile and from another rule, and only the
   const editor = view.locator("[data-context-shared]");
   const copy = view.locator("[data-context-copy-link]");
   await editor.locator("input[name=name]").fill("Ссылка");
-  await editor.locator("textarea").fill("Содержимое инструкции");
+  const instruction = "Содержимое инструкции\n".repeat(1600) + "Конец\n";
+  await editor.locator("textarea").fill(instruction);
   await editor.getByText("Только для потока", { exact: true }).click();
   await editor.getByText("Только по ссылке", { exact: true }).click();
   assert.equal(await editor.locator("[name=streamOnly]").isChecked(), false);
@@ -557,7 +558,7 @@ test("saved instruction links open on mobile and from another rule, and only the
   assert.equal(created.contextRuleChanges, true);
   assert.equal(created.text, undefined);
   await editor.getByRole("button", { name: "Открыть Ссылка" }).click();
-  await page.waitForFunction(() => document.querySelector("[data-context-shared] textarea").value === "Содержимое инструкции");
+  await page.waitForFunction(text => document.querySelector("[data-context-shared] textarea").value === text, instruction);
   await view.locator("[data-context-library]").getByRole("button", { name: /Task Requirements/u }).click();
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).click();
   await page.waitForFunction(text => document.querySelector("[data-context-shared] textarea").value === text, initial);
@@ -566,7 +567,7 @@ test("saved instruction links open on mobile and from another rule, and only the
   await mobile.view.locator("[data-context-copy-link]").waitFor();
   await mobile.page.reload();
   await mobile.view.locator("[data-context-copy-link]").waitFor();
-  assert.equal(await mobile.view.locator("[data-context-shared] textarea").inputValue(), "Содержимое инструкции");
+  assert.equal(await mobile.view.locator("[data-context-shared] textarea").inputValue(), instruction);
   assert.equal(await mobile.view.evaluate(el => el.scrollWidth <= el.clientWidth), true);
   assert.deepEqual([...errors, ...mobile.errors], []);
 });
