@@ -54,6 +54,7 @@ const TASK_MUTATIONS = new Set([
 const TASK_MANAGED_EFFECTS = new Set(["deliverChecklistEvents"]);
 
 const TASK_READS = new Set([
+  "ruleChangeCard",
   "task", "list", "searchText", "retentionTasks", "pendingTriage", "orderedColumnIds", "notesComment", "claimedTaskForTurn", "latestTaskClaimForThread",
   "claimBindingForOperation", "assignmentOutcome",
   "manualLockTasks",

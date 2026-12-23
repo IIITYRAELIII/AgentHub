@@ -6,7 +6,7 @@
   const scopeKey = scope => `${scope.scopeType}:${scope.id}`;
   const inputText = value => String(value ?? "").replace(/\r\n?/gu, "\n");
 
-  function create(view, request, errorMessage = error => error.message, copyLink) {
+  function create(view, request, errorMessage = error => error.message, copyLink, openTask) {
     const get = selector => view.querySelector(selector);
     const doc = view.ownerDocument;
     const status = get("[data-context-status]");
@@ -30,6 +30,7 @@
     const copy = get("[data-context-copy-link]");
     const note = get("[data-context-link-note]");
     const createTask = get("[data-context-rule-task]");
+    const taskLink = get("[data-context-rule-task-link]");
     const taskStatus = get("[data-context-rule-task-status]");
     const librarySection = get("[data-context-library-section]");
     const previewWorkspace = get("[data-context-preview-workspace]");
@@ -144,8 +145,7 @@
       const data = await request("read-context-rules");
       if (visit !== catalogVisit) return false;
       catalog = data;
-      createTask.hidden = !data.canCreateRuleTask;
-      if (createTask.hidden) taskStatus.textContent = "";
+      renderRuleTask(data);
       refreshReferences();
       const roots = new Map();
       const workspaces = new Map();
@@ -438,14 +438,49 @@
       const base = ["http:", "https:"].includes(protocol) ? origin + pathname : "";
       copyLink(base + "#/context/rule/" + encodeURIComponent(shared.id));
     });
+    function renderRuleTask({ canCreateRuleTask, ruleChangeCard }) {
+      const card = canCreateRuleTask && ruleChangeCard;
+      if (!canCreateRuleTask || taskLink.dataset.taskId !== card?.id) taskStatus.textContent = "";
+      createTask.hidden = !canCreateRuleTask;
+      createTask.textContent = card ? "Обновить задачу" : "Создать задачу с изменениями";
+      taskLink.hidden = !card;
+      if (card) {
+        taskLink.href = window.AgentHubTaskReferences.taskUri(card);
+        taskLink.dataset.taskId = card.id;
+        taskLink.textContent = card.taskNumber || card.title;
+        taskLink.title = card.title;
+      } else {
+        taskLink.removeAttribute("href");
+        delete taskLink.dataset.taskId;
+        taskLink.textContent = taskLink.title = "";
+      }
+    }
+
+    taskLink.addEventListener("click", async event => {
+      event.preventDefault();
+      try {
+        await openTask(taskLink.dataset.taskId);
+      } catch (error) {
+        await loadCatalog().catch(() => {});
+        taskStatus.textContent = errorMessage(error);
+      }
+    });
+
     createTask.addEventListener("click", async () => {
       creatingTask = true;
       syncButtons();
-      taskStatus.textContent = "Создание задачи…";
+      taskStatus.textContent = taskLink.hidden ? "Создание задачи…" : "Обновление задачи…";
       try {
         const result = await request("board-task-create", { contextRuleChanges: true });
-        taskStatus.textContent = `Создана задача ${result.lifecycleResult.taskNumber} в Agent HUB.`;
+        const card = result.lifecycleResult;
+        if (!card?.id) return await loadCatalog();
+        renderRuleTask({ canCreateRuleTask: true, ruleChangeCard: card });
+        const label = card.taskNumber || card.title;
+        taskStatus.textContent = card.ruleTaskAction === "unchanged" ? "Изменения уже в задаче."
+          : card.ruleTaskAction === "updated" ? `Обновлена задача ${label}.`
+          : `Создана задача ${label} в Agent HUB.`;
       } catch (error) {
+        await loadCatalog().catch(() => {});
         taskStatus.textContent = errorMessage(error);
       } finally {
         creatingTask = false;
@@ -538,6 +573,14 @@
 
     return {
       refreshReferences,
+      syncRuleTask(tasks, previous) {
+        const id = taskLink.dataset.taskId;
+        if (!id || !Array.isArray(tasks) || tasks === previous) return;
+        const card = tasks.find(item => item.id === id);
+        if (!card && !previous?.some(item => item.id === id)) return;
+        const closed = !card || card.status === "done" || card.workflowStatus === "done";
+        renderRuleTask({ canCreateRuleTask: true, ruleChangeCard: closed ? null : card });
+      },
       async activate(ruleId) {
         status.textContent = "Загрузка списка…";
         try {

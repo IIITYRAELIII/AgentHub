@@ -82,7 +82,11 @@ test("only the repository owner collects all saved defaults into one new Agent H
   const paired = { source: "trusted-device", ownerAccess: true, userId: "owner", deviceId: "phone" };
   const request = { contextRuleChanges: true, operationId: "all-defaults", text: "ignored", workspaceId: f.prior.workspaceId };
   assert.equal((await handlers.readContextRules({})).canCreateRuleTask, true);
-  await assert.rejects(handlers.boardTaskCreate(request, local), /совпадают/u);
+  const empty = await handlers.boardTaskCreate({ ...request, operationId: "empty-defaults" }, local);
+  const rejected = await terminal(f, "empty-defaults", empty.taskOperation.argumentsHash);
+  assert.equal(rejected.taskOperation.status, "failed");
+  assert.match(rejected.taskOperation.error, /совпадают/u);
+  assert.equal(f.tasks.ruleChangeCard(), null);
   for (const [ruleId, content] of [[SPEC_DRIVEN_DEVELOPMENT.id, "Правка SDD"],
     ["builtin-auto-review", "Изменения ревью"], ["builtin-task-requirements", "Уточнить всё"],
     ["builtin-task-specification", "Согласовать план"], ["custom-only", "Личные данные"]]) {
@@ -105,6 +109,98 @@ test("only the repository owner collects all saved defaults into one new Agent H
   assert.match(task.description, /\+Правка SDD[\s\S]*\+Изменения ревью[\s\S]*-Collect the user[\s\S]*\+Уточнить всё[\s\S]*\+Согласовать план/u);
   assert.doesNotMatch(task.description, /Личные данные|builtin-team-lead|ignored/u);
   assert.equal((await handlers.boardTaskCreate(request, local)).result.id, task.id);
+});
+
+test("rule changes reuse the active card across windows and restarts, including damaged blocks and rollback", async t => {
+  const f = await claimCustodyFixture(t, { unassigned: true });
+  const destination = await f.catalog.createWorkspace({ name: "Agent HUB" });
+  const stream = await f.catalog.createStream({ workspaceId: destination.id, name: "Editor" });
+  const neighbor = await f.tasks.create({ workspaceId: destination.id, text: "Обновить предопределённые правила" });
+  let owner = true;
+  const handlers = await wiring(f, {}, {
+    githubAccount: { snapshot: async () => ({ status: "connected", account: { id: owner ? 95281881 : 1 } }) },
+    readContextRules: () => f.catalog.contextRulesCatalog(),
+  });
+  const submit = async operationId => {
+    const receipt = await handlers.boardTaskCreate({ operationId, contextRuleChanges: true }, { source: "desktop-control" });
+    const done = await terminal(f, operationId, receipt.taskOperation.argumentsHash);
+    assert.equal(done.taskOperation.status, "succeeded", done.taskOperation.error);
+    return done.result;
+  };
+  const save = (expectedRevision, content) => f.catalog.saveContextSharedRule({
+    ruleId: "builtin-task-requirements", expectedRevision, name: "Требования", content, restore: !content,
+  });
+  await save(1, "Начальная правка");
+  const [first, second] = await Promise.all([submit("window-1"), submit("window-2")]);
+  const { id } = first;
+  assert.equal(second.id, id);
+  assert.notEqual(id, neighbor.id);
+  assert.equal((await handlers.readContextRules({})).ruleChangeCard.id, id);
+  const initial = f.tasks.task(id);
+  await f.tasks.update({ id, title: "Новый заголовок", description: "До\n" + initial.description + "\nПосле",
+    requirements: "Требования", specification: "Постановка" });
+  await f.tasks.claim({ id, workspaceId: destination.id, streamId: stream.id, provider: "codex",
+    threadId: "editor-thread", turnId: "editor-turn", operationId: "editor-claim" });
+  const before = f.tasks.task(id);
+  const reopened = await f.open();
+  assert.deepEqual({ ...reopened.tasks.ruleChangeCard() }, { id, title: before.title, taskNumber: before.taskNumber });
+  await save(2, "Новая правка");
+  owner = false;
+  assert.equal((await handlers.readContextRules({})).ruleChangeCard, null);
+  await assert.rejects(submit("wrong-owner"), /владельцу/u);
+  assert.equal(f.tasks.task(id).description, before.description);
+  owner = true;
+  assert.equal((await submit("refresh")).id, id);
+  const after = reopened.tasks.task(id);
+  for (const key of ["title", "taskNumber", "streamId", "workflowStatus", "status", "requirements", "specification", "boardOrder"]) {
+    assert.equal(after[key], before[key], key);
+  }
+  assert.equal(after.description, before.description.replace("Начальная правка", "Новая правка"));
+  assert.equal((await submit("same")).ruleTaskAction, "unchanged");
+  assert.equal(f.tasks.task(id).revision, after.revision);
+  await save(3);
+  await submit("rollback");
+  const rolledBack = f.tasks.task(id).description;
+  assert.match(rolledBack, /^До[\s\S]*Изменений нет[\s\S]*После$/u);
+  assert.doesNotMatch(rolledBack, /Новая правка/u);
+  const broken = rolledBack.replace("Конец изменений правил", "Сохрани это");
+  await f.tasks.update({ id, description: broken });
+  await save(4, "После повреждения");
+  await submit("repair");
+  assert.ok(f.tasks.task(id).description.startsWith(broken + "\n\n"));
+  await save(5, "Ещё правка");
+  await submit("repair-refresh");
+  assert.doesNotMatch(f.tasks.task(id).description, /После повреждения/u);
+  assert.ok(f.tasks.task(id).description.startsWith(broken + "\n\n"));
+  await f.tasks.update({ id, description: "Оставили только заметку" });
+  await submit("deleted-block");
+  assert.match(f.tasks.task(id).description, /^Оставили только заметку\n\n[\s\S]*Ещё правка/u);
+  await save(6);
+  const rollback = await submit("rollback-before-close");
+  assert.equal(rollback.id, id);
+  assert.match(f.tasks.task(id).description, /Изменений нет/u);
+  await f.tasks.complete({ id });
+  assert.equal(f.tasks.ruleChangeCard(), null);
+  const archived = f.tasks.task(id);
+  const replay = await handlers.boardTaskCreate({ operationId: "rollback-before-close", contextRuleChanges: true },
+    { source: "desktop-control" });
+  assert.equal(replay.taskOperation.status, "succeeded");
+  assert.deepEqual(replay.result, rollback);
+  assert.equal(f.tasks.ruleChangeCard(), null);
+  assert.deepEqual(f.tasks.task(id), archived);
+  await save(7, "Новая правка");
+  const next = await submit("after-close");
+  assert.notEqual(next.id, id);
+  await f.tasks.setWorkflowStatus({ id: next.id, status: "done" });
+  assert.equal(f.tasks.ruleChangeCard(), null);
+  const last = await submit("after-done");
+  assert.notEqual(last.id, next.id);
+  await f.tasks.remove({ id: last.id });
+  assert.equal(f.tasks.ruleChangeCard(), null);
+  assert.notEqual((await submit("after-delete")).id, last.id);
+  assert.equal(f.tasks.task(id).status, "done");
+  assert.equal(f.tasks.task(next.id).workflowStatus, "done");
+  assert.equal(f.tasks.task(neighbor.id).description, neighbor.description);
 });
 
 test("actual Desktop create/update keep user identity and one durable operation per real action", async t => {

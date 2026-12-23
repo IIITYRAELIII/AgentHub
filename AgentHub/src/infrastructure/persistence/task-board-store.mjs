@@ -12,6 +12,7 @@ import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 import { configureTaskTurnProjection } from "./task-turn-projection.mjs";
 import { insertCatalogStream } from "./workspace-catalog-store.mjs";
+import { EmptyRuleChangeTaskError, withRuleDelta } from "../../domain/context-rule-task.mjs";
 
 import {
   LEGACY_TELEGRAM_BUNDLE_PREFIX,
@@ -638,6 +639,17 @@ function configure(database) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS hub_board_tasks_board_order_idx
       ON hub_board_tasks(status, bucket, workspace_id, board_order);
+    CREATE TABLE IF NOT EXISTS hub_rule_change_card (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      task_id TEXT NOT NULL REFERENCES hub_board_tasks(id) ON DELETE CASCADE,
+      block_index INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TRIGGER IF NOT EXISTS hub_rule_change_card_release
+      AFTER UPDATE OF status, workflow_status, manual_workflow_status ON hub_board_tasks
+      WHEN NEW.status = 'done' OR NEW.workflow_status = 'done' OR NEW.manual_workflow_status = 'done'
+      BEGIN
+        DELETE FROM hub_rule_change_card WHERE task_id = NEW.id;
+      END;
     DROP TRIGGER IF EXISTS hub_board_tasks_revision_update;
     CREATE TRIGGER hub_board_tasks_revision_update
       AFTER UPDATE ON hub_board_tasks
@@ -1609,8 +1621,36 @@ export class TaskBoardStore {
     this.#database = null;
   }
 
+  ruleChangeCard() {
+    return this.#withDatabase(database => database.prepare(`
+      SELECT t.id, t.task_number AS taskNumber, t.title
+      FROM hub_rule_change_card c JOIN hub_board_tasks t ON t.id = c.task_id
+    `).get() ?? null);
+  }
+
+  #refreshRuleChangeCard(database, delta) {
+    const binding = database.prepare("SELECT task_id, block_index FROM hub_rule_change_card").get();
+    if (!binding) {
+      if (!delta) throw new EmptyRuleChangeTaskError();
+      return null;
+    }
+    const row = this.#taskRow(database, binding.task_id);
+    const current = taskPresentationFromRow(row);
+    const next = withRuleDelta(current.description, delta, binding.block_index);
+    if (next.description === current.description) return { ...taskFromRow(row), ruleTaskAction: "unchanged" };
+    database.prepare(`
+      UPDATE hub_board_tasks SET description = ?, corrected_text = ?, presentation_source = 'manual',
+        updated_at_ms = ? WHERE id = ?
+    `).run(next.description, current.title + "\n\n" + next.description, this.now(), row.id);
+    if (next.index !== binding.block_index) {
+      database.prepare("UPDATE hub_rule_change_card SET block_index = ? WHERE task_id = ?").run(next.index, row.id);
+    }
+    return { ...taskFromRow(this.#taskRow(database, row.id)), ruleTaskAction: "updated" };
+  }
+
   create({
     text, source = "hub", sourceKey = null, sourceDetails = {}, triageStatus = "pending",
+    ruleDelta,
     requirements = "", specification = "",
     bucket = "backlog", workspaceId = null, taskPrefix = "",
   } = {}) {
@@ -1625,6 +1665,13 @@ export class TaskBoardStore {
     return this.#withDatabase((database) => {
       database.exec("BEGIN IMMEDIATE");
       try {
+        if (ruleDelta !== undefined) {
+          const updated = this.#refreshRuleChangeCard(database, ruleDelta);
+          if (updated) {
+            database.exec("COMMIT");
+            return updated;
+          }
+        }
         if (normalizedSourceKey) {
           const existing = database.prepare(
             "SELECT * FROM hub_board_tasks WHERE source_key = ?",
@@ -1664,6 +1711,9 @@ export class TaskBoardStore {
           timestamp,
           timestamp,
         );
+        if (ruleDelta !== undefined) {
+          database.prepare("INSERT INTO hub_rule_change_card(singleton, task_id) VALUES (1, ?)").run(id);
+        }
         const result = taskFromRow(database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(id));
         database.exec("COMMIT");
         return result;

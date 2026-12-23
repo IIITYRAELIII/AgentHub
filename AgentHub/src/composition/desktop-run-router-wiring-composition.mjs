@@ -351,7 +351,7 @@ export function createDesktopRunRouterWiring({
         const result = await services.readContextRules(params);
         if (params.ruleId != null || params.scopeType != null) return result;
         const canCreateRuleTask = await isRuleMaintainer(services.githubAccount).catch(() => false);
-        return { ...result, canCreateRuleTask };
+        return { ...result, canCreateRuleTask, ruleChangeCard: canCreateRuleTask ? services.taskBoard.ruleChangeCard() : null };
       },
       previewContextRules: services.previewContextRules,
       saveContextRules: services.saveContextRules,
@@ -378,7 +378,7 @@ export function createDesktopRunRouterWiring({
           if (!hasHubOwnerAccess(context) || !await isRuleMaintainer(services.githubAccount)) {
             throw new Error("Задача с изменениями правил доступна владельцу репозитория AgentHub.");
           }
-          params = { operationId: params.operationId, ...ruleChangesTask(services.workspaceCatalog) };
+          return taskBoardController.saveRuleChanges(ruleChangesTask(services.workspaceCatalog), params.operationId ?? context.commandId);
         }
         return taskBoardController.create(params, { ...context, taskOperationReceipt: true });
       },
