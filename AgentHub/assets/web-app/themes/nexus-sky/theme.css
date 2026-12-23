@@ -210,8 +210,6 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
   }
   .task-board-lane-create, .task-board-empty { background: #cff3ffe8; color: var(--text); }
   .journal-shell-head, .context-rules-sections, .statistics-pager {
-    padding: 0.55rem 0.75rem;
-    border-radius: var(--radius-md);
     box-shadow: var(--sky-shadow);
   }
   .journal details[data-journal-ledger-row]:not([open]) { background: transparent; }

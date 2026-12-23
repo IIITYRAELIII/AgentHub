@@ -14701,14 +14701,13 @@ html[data-surface="mobile"] [data-work-log-account-empty] {
   }
 
   .journal-grouping-tabs {
-    display: grid;
     flex: 1 1 100%;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    flex-wrap: wrap;
     order: 3;
   }
 
   .journal-grouping-tabs button {
-    min-width: 0;
+    flex: 1 1 auto;
     padding-inline: 0.25rem;
   }
 
@@ -17166,18 +17165,36 @@ html[data-browser-auth] {
   html:not([data-surface="mobile"]) .statistics-content {
     align-items: start;
     grid-template-columns: minmax(0, 1fr) clamp(18rem, 18vw, 22rem);
+    row-gap: 0;
+
+    /* Вкладки, необязательный источник, график и сводка по аккаунтам.
+       При скрытом источнике вторая строка схлопывается. */
+    .statistics-main {
+      grid-row: 1 / span 4;
+      grid-template-rows: subgrid;
+      row-gap: 0;
+    }
+
+    .statistics-pages, .statistics-page.is-active {
+      display: grid;
+      grid-template-rows: subgrid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-row: span 2;
+    }
+
+    .statistics-pages { margin-block: 0.85rem; }
+    .statistics-page.is-active > .statistics-card { grid-row: 2; }
   }
 
   /* Правая колонка выше экрана из-за панели статистики, поэтому прокручивается
      сама, а графики остаются на месте. */
   html:not([data-surface="mobile"]) .statistics-aside {
+    grid-column: 2;
+    grid-row: 3 / span 2;
     max-height: calc(100dvh - 5.5rem);
     overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
-    /* Высота вкладок с нижним отступом и gap основного столбца: карточка
-       лимитов начинается на одной линии с активным графиком. */
-    padding-top: 3.55rem;
     position: sticky;
     scrollbar-width: none;
     top: 1rem;
@@ -17191,11 +17208,17 @@ html[data-browser-auth] {
 
 .statistics-pager {
   display: flex;
-  gap: 0.25rem;
+  gap: 0.5rem;
   border-bottom: 1px solid var(--line);
   overflow-x: auto;
-  padding-bottom: 0.5rem;
+  padding: 6px;
   scrollbar-width: none;
+}
+
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) :is(.statistics-pager, .context-rules-sections, .journal-shell-head) {
+  border-radius: var(--radius-md);
+  border-bottom: 0;
+  padding: 6px;
 }
 
 .statistics-pager::-webkit-scrollbar {
