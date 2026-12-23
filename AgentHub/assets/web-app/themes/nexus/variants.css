@@ -126,6 +126,11 @@ html:root[data-theme="nexus"][data-theme-variant] {
 
   &[data-view="chat"][data-surface] {
     .stream-chat-header { background: var(--nx-strip); }
+    &[data-mobile-dialogs-enabled] {
+      /* Keep the translucent strips on an opaque canvas. Graphite is already solid. */
+      &:not([data-theme-variant="Graphite"]) .stream-chat-header { background-color: var(--mobile-navigation-bg); }
+      .stream-chat-meta { background: transparent; }
+    }
     .msg-body { color: var(--text-soft); }
     .msg-body strong, .stream-chat-identity, .stream-tab-title, .task-workspace-name { color: var(--text); }
     .msg-user .msg-head, .msg-user .msg-meta { color: #eef2ff; text-shadow: 0 1px 4px #040919, 0 0 6px #03061a; }

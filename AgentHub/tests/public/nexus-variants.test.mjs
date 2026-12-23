@@ -40,6 +40,36 @@ test("Nexus variants persist independently of scenes and other themes show only 
   } finally { await browser.close(); }
 });
 
+test("mobile Nexus paints a single opaque header behind stream metadata", async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const errors = await openFixture(page, { surface: "web", themeRegistry, initialHash: "#/chat/stream/stream-a" });
+  const header = page.locator("[data-mobile-dialogs-enabled] [data-stream-chat-header]");
+  await header.locator("[data-stream-header-provider]").waitFor();
+  const fills = new Set();
+  for (const name of variants) {
+    await page.locator("[data-theme-variant-select]").selectOption(name, { force: true });
+    const paint = await header.evaluate(node => {
+      const meta = node.querySelector(".stream-chat-meta");
+      const row = meta.getBoundingClientRect();
+      const style = getComputedStyle(node);
+      return {
+        base: style.backgroundColor, image: style.backgroundImage,
+        rowColor: getComputedStyle(meta).backgroundColor, rowImage: getComputedStyle(meta).backgroundImage,
+        inside: row.height > 0 && row.bottom <= node.getBoundingClientRect().bottom,
+      };
+    });
+    assert.ok(paint.inside, name);
+    assert.equal(paint.rowColor, "rgba(0, 0, 0, 0)", name);
+    assert.equal(paint.rowImage, "none", name);
+    assert.match(paint.base, /^rgb\(/, name);
+    fills.add(paint.base + paint.image);
+  }
+  assert.equal(fills.size, variants.length);
+  assert.deepEqual(errors, []);
+});
+
 test("Nexus palettes follow navigation and the dashboard shares one gradient across the backlog and statuses", async () => {
   const browser = await launchBrowser();
   try {
