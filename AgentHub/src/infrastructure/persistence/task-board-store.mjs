@@ -918,11 +918,15 @@ const COMPACT_TASK_COLUMNS = `
   CASE WHEN COALESCE(trim(title, ?), '') = '' THEN COALESCE(corrected_text, raw_text) END AS raw_text
 `;
 
-function taskFromRow(row) {
-  if (!row) return null;
-  const presentation = String(row.title ?? "").trim()
+function taskPresentationFromRow(row) {
+  return String(row.title ?? "").trim()
     ? { title: row.title, description: row.description ?? "" }
     : taskPresentation(row.corrected_text ?? row.raw_text);
+}
+
+function taskFromRow(row) {
+  if (!row) return null;
+  const presentation = taskPresentationFromRow(row);
   const releaseWorkflowStatus = TASK_WORKFLOW_STATUSES.includes(row.workflow_status)
     ? row.workflow_status
     : (row.status === "done" ? "done" : (["starting", "started"].includes(row.status) ? "in_progress" : "new"));
@@ -2076,8 +2080,9 @@ export class TaskBoardStore {
       try {
         const current = this.#taskRow(database, taskId);
         const editPresentation = title !== undefined || description !== undefined;
-        const normalizedTitle = title === undefined ? current.title : normalizedTaskTitle(title);
-        const normalizedDescription = description === undefined ? current.description : normalizedTaskDescription(description);
+        const presentation = editPresentation ? taskPresentationFromRow(current) : current;
+        const normalizedTitle = title === undefined ? presentation.title : normalizedTaskTitle(title);
+        const normalizedDescription = description === undefined ? presentation.description : normalizedTaskDescription(description);
         const correctedText = normalizedDescription ? `${normalizedTitle}\n\n${normalizedDescription}` : normalizedTitle;
         const nextTaskNumber = taskNumber === undefined
           ? String(current.task_number ?? "")
