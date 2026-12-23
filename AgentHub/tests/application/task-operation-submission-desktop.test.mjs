@@ -82,7 +82,11 @@ test("only the repository owner collects all saved defaults into one new Agent H
   const paired = { source: "trusted-device", ownerAccess: true, userId: "owner", deviceId: "phone" };
   const request = { contextRuleChanges: true, operationId: "all-defaults", text: "ignored", workspaceId: f.prior.workspaceId };
   assert.equal((await handlers.readContextRules({})).canCreateRuleTask, true);
-  await assert.rejects(handlers.boardTaskCreate(request, local), /совпадают/u);
+  const empty = await handlers.boardTaskCreate({ ...request, operationId: "empty-defaults" }, local);
+  const rejected = await terminal(f, "empty-defaults", empty.taskOperation.argumentsHash);
+  assert.equal(rejected.taskOperation.status, "failed");
+  assert.match(rejected.taskOperation.error, /совпадают/u);
+  assert.equal(f.tasks.ruleChangeCard(), null);
   for (const [ruleId, content] of [[SPEC_DRIVEN_DEVELOPMENT.id, "Правка SDD"],
     ["builtin-auto-review", "Изменения ревью"], ["builtin-task-requirements", "Уточнить всё"],
     ["builtin-task-specification", "Согласовать план"], ["custom-only", "Личные данные"]]) {
@@ -171,8 +175,20 @@ test("rule changes reuse the active card across windows and restarts, including 
   await f.tasks.update({ id, description: "Оставили только заметку" });
   await submit("deleted-block");
   assert.match(f.tasks.task(id).description, /^Оставили только заметку\n\n[\s\S]*Ещё правка/u);
+  await save(6);
+  const rollback = await submit("rollback-before-close");
+  assert.equal(rollback.id, id);
+  assert.match(f.tasks.task(id).description, /Изменений нет/u);
   await f.tasks.complete({ id });
   assert.equal(f.tasks.ruleChangeCard(), null);
+  const archived = f.tasks.task(id);
+  const replay = await handlers.boardTaskCreate({ operationId: "rollback-before-close", contextRuleChanges: true },
+    { source: "desktop-control" });
+  assert.equal(replay.taskOperation.status, "succeeded");
+  assert.deepEqual(replay.result, rollback);
+  assert.equal(f.tasks.ruleChangeCard(), null);
+  assert.deepEqual(f.tasks.task(id), archived);
+  await save(7, "Новая правка");
   const next = await submit("after-close");
   assert.notEqual(next.id, id);
   await f.tasks.setWorkflowStatus({ id: next.id, status: "done" });

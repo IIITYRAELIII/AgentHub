@@ -80,7 +80,6 @@ export class DesktopTaskBoardController {
   }
 
   saveRuleChanges({ workspaceId, text, ruleDelta }, operationId) {
-    if (!ruleDelta && !this.taskBoard.ruleChangeCard()) throw new Error("Сохранённые правила совпадают со встроенными.");
     const save = () => this.taskBoard.create({ workspaceId, text, ruleDelta, source: "hub", bucket: "workspace" });
     if (!this.hubMcpService) return this.#mutate(save);
     return this.hubMcpService.runDesktopTaskOperation({ workspaceId }, operationId, null, save, {

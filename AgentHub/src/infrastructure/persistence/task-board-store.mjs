@@ -12,7 +12,7 @@ import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 import { configureTaskTurnProjection } from "./task-turn-projection.mjs";
 import { insertCatalogStream } from "./workspace-catalog-store.mjs";
-import { withRuleDelta } from "../../domain/context-rule-task.mjs";
+import { EmptyRuleChangeTaskError, withRuleDelta } from "../../domain/context-rule-task.mjs";
 
 import {
   LEGACY_TELEGRAM_BUNDLE_PREFIX,
@@ -1631,7 +1631,7 @@ export class TaskBoardStore {
   #refreshRuleChangeCard(database, delta) {
     const binding = database.prepare("SELECT task_id, block_index FROM hub_rule_change_card").get();
     if (!binding) {
-      if (!delta) throw new Error("Сохранённые правила совпадают со встроенными.");
+      if (!delta) throw new EmptyRuleChangeTaskError();
       return null;
     }
     const row = this.#taskRow(database, binding.task_id);

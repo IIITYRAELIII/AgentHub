@@ -1,3 +1,9 @@
+export class EmptyRuleChangeTaskError extends Error {
+  constructor() {
+    super("Сохранённые правила совпадают со встроенными.");
+  }
+}
+
 // If an author breaks a boundary, leave the orphaned text alone. Use a
 // distinct pair for the replacement so future updates can still find it.
 function boundaries(index) {

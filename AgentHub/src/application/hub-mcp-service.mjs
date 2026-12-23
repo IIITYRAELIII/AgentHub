@@ -8,6 +8,7 @@ import path from "node:path";
 import { MAX_ATTACHMENT_BYTES, attachmentContentType, attachmentMetadataFromId, taskAttachmentDescriptors, createAttachmentStorageName } from "../domain/attachment-files.mjs";
 import { createInterstreamOrigin, createInterstreamMessage, interstreamAuditContentHash, interstreamDisplayText } from "../domain/interstream-message.mjs";
 import { boundedMcpText, canonicalMcpValue, mcpArgumentsHash } from "../domain/mcp-arguments-hash.mjs";
+import { EmptyRuleChangeTaskError } from "../domain/context-rule-task.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../domain/claim-forward-custody.mjs";
 import { rejectedTaskStartCommand, rejectedTaskStartDestination, rejectedTaskStartReplay, rejectedTaskStartResult } from "../domain/rejected-task-start.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
@@ -64,6 +65,7 @@ function completionReceiptOwner(receipt, ownerId) {
 
 function definiteMcpMutationFailure(error) {
   return error instanceof TaskClaimCustodyRejectedError || error instanceof TaskInputValidationError
+    || error instanceof EmptyRuleChangeTaskError
     || error instanceof TaskRebaseRejectedError
     || error instanceof TaskIntegrationConflictError || error instanceof TaskDevResultConflictError
     || error instanceof TaskAwaitIntegrationError
