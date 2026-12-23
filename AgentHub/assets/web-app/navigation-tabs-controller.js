@@ -111,6 +111,17 @@
     }
   }
 
+  function contextRuleLink(href, base) {
+    const match = /^#\/context\/rule\/([^/?#\s]+)$/u.exec(hubChatLinkHash(href, base));
+    if (!match) return "";
+    try {
+      const id = decodeURIComponent(match[1]);
+      return /[\u0000-\u001f]/u.test(id) ? "" : "#/context/rule/" + encodeURIComponent(id);
+    } catch {
+      return "";
+    }
+  }
+
   function chatTurnLink(href, base) {
     return parseChatTurnRoute(hubChatLinkHash(href, base));
   }
@@ -118,6 +129,7 @@
   window.AgentHubNavigationTabs = Object.freeze({
     chatStreamLink,
     chatTurnLink,
+    contextRuleLink,
     chatTurnRoute,
     parseChatTurnRoute,
     currentNavigationTab,

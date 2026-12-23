@@ -9205,6 +9205,11 @@ const contextRules = contextRulesView && window.AgentHubContextRules.create(cont
   return result;
 }, hubErrorMessage, text => copyClipboardText({ text, successMessage: "Ссылка на правило скопирована" }));
 agentHub.on("context:shown", () => void contextRules?.activate());
+agentHub.on("context-rule:open", ({ hash }) => {
+  // Returning to chat via the tab can leave the rule hash in the address bar.
+  if (location.hash === hash) void runAction(openRoute);
+  else location.hash = hash;
+});
 
 document.addEventListener("agenthub:root-agents-read", () => void (async () => {
   const editor = window.AgentHubRootAgentsEditor;

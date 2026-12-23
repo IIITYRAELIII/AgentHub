@@ -9120,6 +9120,8 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
   if (turn) return { href: window.AgentHubNavigationTabs.chatTurnRoute(turn), turnLink: true };
   const streamLink = navigationTabs.chatStreamLink(value, window.location.href);
   if (streamLink) return { href: streamLink, streamLink: true };
+  const ruleLink = navigationTabs.contextRuleLink(value, window.location.href);
+  if (ruleLink) return { href: ruleLink, ruleLink: true };
   const imageLink = projectedImageLink(value, fileContext.attachments);
   if (imageLink) return imageLink;
   if (/^https?:\/\//iu.test(value)) {
@@ -9230,7 +9232,7 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
     target.append(document.createTextNode(token));
     return null;
   }
-  const sameTab = targetLink.taskId || targetLink.streamLink;
+  const sameTab = targetLink.taskId || targetLink.streamLink || targetLink.ruleLink;
   const link = el("a", {
     href: targetLink.href,
     target: sameTab || targetLink.turnLink ? null : "_blank",
@@ -9244,6 +9246,7 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
   } else link.textContent = label;
   if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
   if (targetLink.turnLink) link.dataset.agentHubTurnLink = "";
+  if (targetLink.ruleLink) link.dataset.agentHubRuleLink = "";
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
   if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
   target.append(link);
@@ -10542,6 +10545,12 @@ document.addEventListener("click", (event) => {
   const ordinaryClick = !event.defaultPrevented && event.button === 0 && !event.altKey
     && !event.ctrlKey && !event.metaKey && !event.shiftKey;
   if (ordinaryClick) cancelPendingAttachmentViewer();
+  if (ordinaryClick && link.hasAttribute("data-agent-hub-rule-link")) {
+    event.preventDefault();
+    if (link.closest("[data-attachment-viewer-document]")) closeAttachmentViewer();
+    emit("context-rule:open", { hash: link.hash });
+    return;
+  }
   if (ordinaryClick && link.hasAttribute("data-agent-hub-turn-link")) {
     const turn = window.AgentHubNavigationTabs.parseChatTurnRoute(link.hash);
     if (turn) {

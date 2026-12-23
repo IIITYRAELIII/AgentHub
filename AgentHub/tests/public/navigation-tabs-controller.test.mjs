@@ -13,6 +13,19 @@ async function navigationTabsApi() {
   return window.AgentHubNavigationTabs;
 }
 
+test("rule links keep the whole encoded ID and stay inside the current Hub", async () => {
+  const { contextRuleLink } = await navigationTabsApi();
+  const base = "https://hub.example/#/chat/stream/abc";
+  const hash = "#/context/rule/" + encodeURIComponent("review.v2/текст #1");
+  for (const prefix of ["", "/", "https://hub.example/", "http://127.0.0.1:8787/"]) {
+    assert.equal(contextRuleLink(prefix + hash, base), hash);
+  }
+  for (const invalid of ["https://other.example/" + hash, "https://hub.example/other" + hash,
+    "#/context/rule/", hash + "/extra", hash + "%E", hash + "%0A"]) {
+    assert.equal(contextRuleLink(invalid, base), "");
+  }
+});
+
 test("every standalone section remains active after storage restoration", async () => {
   const { isStandaloneNavigationTab, storedNavigationTab } = await navigationTabsApi();
   for (const tab of ["dashboard", "journal", "statistics", "background", "server"]) {
