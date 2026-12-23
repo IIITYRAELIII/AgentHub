@@ -24,9 +24,10 @@ for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and 
   const target = { provider: "opencode", streamId: "stream-a", threadId: "thread-a" };
   const service = new AsyncUserQuestionService({ store, resolveTarget: async () => target,
     sendAnswer: async params => { sent.push(params); return { accepted: true }; } });
+  const genre = "Что слушаем?\nВыбери жанр музыки для поездки.\nМожешь предложить свой вариант.";
   const { id } = await service.openDialog({ ...target, requestId: "music", title: "Музыка для поездки",
     text: "Соберу плейлист на два часа.\nМожно выбрать жанр или предложить свой.",
-    questions: [{ title: "Что слушаем?", options: ["Джаз", "Рок", "Электроника"] }, { title: "Кого добавить?" }] });
+    questions: [{ title: genre, options: ["Джаз", "Рок", "Электроника"] }, { title: "Кого добавить?" }] });
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const mobile = width === 390;
@@ -48,60 +49,73 @@ for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and 
   assert.equal(await card.locator(".approval-kind").textContent(), "Диалог");
   assert.equal(await card.getByRole("button", { name: "Закрыть диалог" }).isVisible(), true);
   assert.equal(await card.locator(".approval-text").innerText(), initial.pendingApprovals[0].text);
-  assert.equal(await card.locator(".dialog-passage").count(), 0);
+  const toggle = card.locator("legend button");
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
   assert.equal(await card.locator(".approval-head strong").textContent(), "Музыка для поездки");
-  assert.deepEqual(await card.locator("legend").allTextContents(), ["Что слушаем?", "Кого добавить?"]);
+  assert.deepEqual(await card.locator("legend").allTextContents(), [genre, "Кого добавить?"]);
   const icon = page.locator('[data-stream-tabs-track] [data-stream-tab-id="stream-a"] [aria-label="Открытый вопрос"]');
   if (!mobile) await icon.waitFor();
   await card.getByLabel("Рок").check();
   await card.getByPlaceholder("Свой ответ").last().fill("ДДТ");
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
   assert.equal(sent.length, 0);
   await card.getByRole("button", { name: "Отправить ответ" }).click();
   await card.waitFor({ state: "detached" });
   if (!mobile) await icon.waitFor({ state: "detached" });
   assert.equal(sent.length, 1);
-  assert.match(sent[0].displayText, /Что слушаем\?\nОтвет: Рок[\s\S]+Кого добавить\?\nОтвет: ДДТ/u);
+  assert.ok(sent[0].displayText.endsWith(genre + "\nОтвет: Рок\n\nКого добавить?\nОтвет: ДДТ"));
   assert.deepEqual(errors, []);
 });
 
-for (const width of [1280, 390]) test("dialog paragraphs preview and pin independently at " + width, { timeout: 30000 }, async t => {
+for (const width of [1280, 390]) test("only long dialog questions fold to two lines at " + width, { timeout: 30000 }, async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const mobile = width === 390;
   const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
   page.setDefaultTimeout(5000);
   const initial = snapshot();
-  const first = "Первая часть поездки\nНачнём с акустических записей.\nПосле остановки добавим рок.";
-  const second = "На обратном пути включим любимые песни всей компании. Каждый выберет пару треков, а в конце послушаем новые записи.";
-  initial.pendingApprovals = [question("route", "stream-a", { dialog: { title: "Музыка для поездки" },
-    text: first + "\r\n \r\nКороткая заметка.\n\n" + second })];
+  const first = "Что включить в начале поездки?\nПервый час едем по городу.\nПотом выезжаем на трассу.";
+  const second = "Что послушаем по дороге домой? Можно собрать новый плейлист из любимых песен всей компании. "
+    + "Пусть каждый выберет пару треков, а мы добавим их по очереди, чтобы все успели услышать свою музыку до конца поездки.";
+  const intro = "Плейлист на выходные.\nДва дня в пути.\n\nВыбери жанр или напиши свой вариант.";
+  initial.pendingApprovals = [question("route", "stream-a", { dialog: { title: "Музыка для поездки" }, text: intro,
+    questions: [
+      { id: "0", question: first, options: [{ label: "Джаз" }, { label: "Рок" }] },
+      { id: "1", question: second, options: [{ label: "Акустика" }] },
+      { id: "2", question: "Сделать перерыв?\nЧерез час", options: [{ label: "Да" }, { label: "Нет" }] },
+    ] })];
   const errors = await openFixture(page, { fixtureSnapshot: initial, surface: mobile ? "web" : "vscode" });
   if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
   const card = page.locator('[data-approvals] .approval-dialog[data-approval-id="route"]');
-  const blocks = card.locator(".dialog-passage");
+  assert.equal(await card.locator(".approval-text").innerText(), intro);
+  const blocks = card.locator("legend button");
   const a = blocks.first(), b = blocks.last();
   await a.waitFor();
   assert.deepEqual(await blocks.allTextContents(), [first, second]);
   const lines = block => block.locator("span").evaluate(el =>
     Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
-  assert.equal(await lines(a), 1);
-  assert.equal(await lines(b), 1);
+  assert.equal(await lines(a), 2);
+  assert.equal(await lines(b), 2);
+  await card.getByLabel("Рок").check();
+  const draft = card.getByPlaceholder("Свой ответ").nth(1);
+  await draft.fill("ДДТ");
+  assert.equal(await lines(a), 2);
+  assert.equal(await lines(b), 2);
   if (mobile) {
     await a.tap();
   } else {
     await a.hover();
     assert.equal(await lines(a), 3);
     await page.mouse.move(1, 1);
-    assert.equal(await lines(a), 1);
+    assert.equal(await lines(a), 2);
     await a.hover();
     await page.mouse.down();
     await page.mouse.up();
     await page.mouse.move(1, 1);
   }
   assert.equal(await lines(a), 3);
-  assert.equal(await lines(b), 1);
-  const draft = card.getByPlaceholder("Свой ответ");
-  await draft.fill("ДДТ");
+  assert.equal(await lines(b), 2);
   if (!mobile) {
     const changed = structuredClone(initial);
     changed.version = "neighbor-added";
@@ -111,12 +125,13 @@ for (const width of [1280, 390]) test("dialog paragraphs preview and pin indepen
   }
   if (mobile) await b.tap();
   else await b.press("Enter");
-  assert.ok(await lines(b) > 1);
+  assert.ok(await lines(b) > 2);
   assert.equal(await lines(a), 3);
   if (mobile) await a.tap();
   else await a.click();
-  assert.equal(await lines(a), 1);
-  assert.ok(await lines(b) > 1);
+  assert.equal(await lines(a), 2);
+  assert.ok(await lines(b) > 2);
+  assert.equal(await card.getByLabel("Рок").isChecked(), true);
   assert.equal(await draft.inputValue(), "ДДТ");
   assert.equal(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
   assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
@@ -135,7 +150,8 @@ test("dialog hover stays open at the right edge when a scrollbar appears", { tim
   const page = await browser.newPage({ viewport: { width: 1280, height: 844 } });
   const initial = snapshot();
   initial.pendingApprovals = [question("long", "stream-a", { dialog: { title: "Маршрут" },
-    text: Array.from({ length: 35 }, (_, i) => "Остановка " + (i + 1)).join("\n") })];
+    questions: [{ id: "0", question: Array.from({ length: 35 }, (_, i) => "Остановка " + (i + 1)).join("\n"),
+      options: [{ label: "Первая" }, { label: "Последняя" }] }] })];
   const errors = await openFixture(page, { fixtureSnapshot: initial });
   const block = page.locator(".dialog-passage");
   await block.waitFor();
