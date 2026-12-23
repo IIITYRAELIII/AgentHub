@@ -48,7 +48,7 @@ export async function clientFixture(backend, { width = 1280, host = "web", mobil
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
   Object.assign(window, { document, localStorage });
   const context = vm.createContext({ window, document, localStorage, crypto: { randomUUID }, CSS: { escape: value => value } });
-  for (const name of ["stream-tabs-controller.js", "modal-overlays.js", "workspace-folder-controller.js"]) vm.runInContext(await source(name), context, { filename: name });
+  for (const name of ["stream-tabs-controller.js", "modal-overlays.js", "workspace-folder-controller.js", "context-rules-controller.js"]) vm.runInContext(await source(name), context, { filename: name });
   let workspaces = backend.snapshot().workspaces;
   const toasts = [], focusEvents = [];
   const controller = window.AgentHubWorkspaceFolders.create({ rail, getWorkspaces: () => workspaces,

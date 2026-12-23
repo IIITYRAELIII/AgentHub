@@ -197,9 +197,13 @@ commands remain valid. Context Management edits those same records with an
 expected revision. Shared rules retain their identities across edits, and
 association changes affect one exact rule and scope.
 
-The four predefined policies and two predefined link-only instructions
+The four predefined policies, Spec-Driven Development and two link-only instructions
 have stable identities and precede authored rules
-in the library. Their names and text can be edited or restored. Scope
+in the library. Spec-Driven Development appears immediately below the release
+workflow in rule lists. It uses ordinary shared-rule links and remains off
+until explicitly connected. See
+[ADR-HUB-805-SDD](../decisions/ADR-HUB-805-spec-driven-development.md).
+Their names and text can be edited or restored. Scope
 restrictions apply to direct connections. Narrowing the scope and detaching
 incompatible direct connections require confirmation of the exact connection
 set and commit in one transaction. Existing inherited connections stay active.
@@ -211,7 +215,7 @@ Every saved library entry has a stable editor link. Explicit MCP reads by link
 resolve its latest saved text and revision. Link-only rules are absent from
 connection choices, preview and dispatch unless their text was separately
 authored there. A link in another rule stays literal. The connected repository
-owner can collect changes to all six predefined entries in one new Dashboard
+owner can collect changes to all seven predefined entries in one new Dashboard
 Task without publishing them. See
 [ADR-HUB-805](../decisions/ADR-HUB-805-rule-links.md).
 

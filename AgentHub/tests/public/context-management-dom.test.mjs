@@ -378,6 +378,8 @@ test("reopening Guide refreshes the switches across windows and keeps a Global d
 
 test("predefined switches inherit and narrowing a rule confirms direct disconnections", { timeout: 30_000 }, async t => {
   const { open, store, folder, stream } = await contextFixture(t);
+  const spec = store.contextSharedRule("f07a611d-a98d-457c-8fea-75c0c407d173");
+  store.saveContextSharedRule({ ...spec, ruleId: spec.id, expectedRevision: spec.revision, scope: "workspace" });
   const ruleId = "format-confirmation";
   store.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Формат", content: "Один формат" });
   store.setContextRuleLink({ scopeType: "folder", scopeId: folder.id, ruleId, enabled: true });
@@ -387,6 +389,11 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   const tree = view.locator("[data-context-targets]");
   await tree.getByRole("button", { name: "Клиенты Папка" }).click();
   const checks = view.locator("[data-context-links]");
+  await checks.getByRole("switch", { name: "Spec-Driven Development", checked: false }).waitFor();
+  assert.deepEqual((await checks.locator("li").allTextContents()).slice(0, 3),
+    ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
+  await checks.getByRole("switch", { name: "Spec-Driven Development" }).locator("..").locator(".switch-track").click();
+  await checks.getByRole("switch", { name: "Spec-Driven Development", checked: true }).waitFor();
   for (const name of ["Релизный процесс", "Авто-ревью"]) {
     await checks.getByText(name, { exact: true }).click();
     await view.getByText("Сохранено.", { exact: true }).waitFor();
@@ -396,7 +403,10 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.equal(await checks.getByRole("switch", { name: "Авто-ревью" }).isDisabled(), true);
   await tree.getByRole("button", { name: "Развернуть Внедрение" }).click();
   await tree.getByRole("button", { name: "Обсуждение Поток" }).click();
-  for (const name of ["Релизный процесс", "Авто-ревью"]) {
+  await checks.getByRole("switch", { name: "Spec-Driven Development", checked: true }).waitFor();
+  assert.deepEqual((await checks.locator("li").allTextContents()).slice(0, 3),
+    ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
+  for (const name of ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]) {
     const control = checks.getByRole("switch", { name, checked: true, exact: true });
     await control.waitFor();
     assert.equal(await control.isDisabled(), true);
@@ -405,9 +415,15 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await view.locator("[data-context-library-section] > summary").click();
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
-    ["Релизный процесс", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид",
-      "Требования к задачеТолько по ссылке", "Постановка задачиТолько по ссылке", "Формат"]);
+    ["Релизный процесс", "Spec-Driven Development", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид",
+      "Task RequirementsТолько по ссылке", "Task SpecificationТолько по ссылке", "Формат"]);
+  await library.getByRole("button", { name: "Spec-Driven Development" }).click();
   const sharedCard = view.locator("[data-context-shared-card]");
+  await sharedCard.getByRole("heading", { name: "Spec-Driven Development" }).waitFor();
+  await sharedCard.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor();
+  for (const name of ["Task Requirements", "Task Specification"]) {
+    await sharedCard.getByRole("button", { name: "Открыть " + name }).waitFor();
+  }
   const help = sharedCard.locator("[data-context-shared-help]");
   for (const [name, description] of [
     ["Релизный процесс", /Defer убирает фактический результат/u],
@@ -486,8 +502,8 @@ test("pasted rule links open the exact copied ID even when a shorter rule exists
     await view.locator("[data-context-copy-link]").click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
     assert.equal(link, url);
-    await view.locator("[data-context-library]").getByRole("button", { name: /Требования к задаче/u }).click();
-    await view.getByRole("heading", { name: "Требования к задаче" }).waitFor();
+    await view.locator("[data-context-library]").getByRole("button", { name: /Task Requirements/u }).click();
+    await view.getByRole("heading", { name: "Task Requirements" }).waitFor();
     await input.fill("Открой " + link);
     assert.deepEqual(await buttons.allTextContents(), ["Открыть " + id]);
     await input.fill(link + ".missing " + link + "/extra " + link + "%");
@@ -523,8 +539,8 @@ test("saved instruction links open on mobile and from another rule, and only the
   assert.equal(rule.scope, "link");
   const link = await page.evaluate(() => navigator.clipboard.readText());
   assert.equal(link, "http://127.0.0.1/#/context/rule/" + rule.id);
-  await view.locator("[data-context-library]").getByRole("button", { name: /Требования к задаче/u }).click();
-  await view.getByRole("heading", { name: "Требования к задаче" }).waitFor();
+  await view.locator("[data-context-library]").getByRole("button", { name: /Task Requirements/u }).click();
+  await view.getByRole("heading", { name: "Task Requirements" }).waitFor();
   assert.equal(await editor.locator("[name=linkOnly]").isDisabled(), true);
   const initial = await editor.locator("textarea").inputValue();
   await editor.locator("textarea").fill("Открой " + link);
@@ -542,7 +558,7 @@ test("saved instruction links open on mobile and from another rule, and only the
   assert.equal(created.text, undefined);
   await editor.getByRole("button", { name: "Открыть Ссылка" }).click();
   await page.waitForFunction(() => document.querySelector("[data-context-shared] textarea").value === "Содержимое инструкции");
-  await view.locator("[data-context-library]").getByRole("button", { name: /Требования к задаче/u }).click();
+  await view.locator("[data-context-library]").getByRole("button", { name: /Task Requirements/u }).click();
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).click();
   await page.waitForFunction(text => document.querySelector("[data-context-shared] textarea").value === text, initial);
   const mobile = await open(true);
@@ -597,6 +613,8 @@ test("rule cards group controls and save direct links at each available level", 
     assert.ok((await group.boundingBox()).y >= own.y + own.height);
     await group.getByRole("switch", { name: "Релизный процесс" }).waitFor();
     await group.getByRole("switch", { name: "Авто-ревью" }).waitFor();
+    assert.deepEqual((await group.locator(".switch-text").allTextContents()).slice(0, 3),
+      ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
   };
 
   await openWorkspace();

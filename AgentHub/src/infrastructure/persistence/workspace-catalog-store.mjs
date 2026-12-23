@@ -2002,7 +2002,7 @@ export class WorkspaceCatalogStore {
           links: entries.filter(rule => !predefined.has(rule.id)) };
       });
       return { target: scopes.at(-1), inherited: scopes.slice(0, -1),
-        ...(includeLibrary ? { rules: rules.sharedRules().filter(rule => !rule.predefined && contextRuleAllowsScope(rule.scope, scopeType)) } : {}) };
+        ...(includeLibrary ? { rules: rules.sharedRules().filter(rule => !predefined.has(rule.id) && contextRuleAllowsScope(rule.scope, scopeType)) } : {}) };
     });
   }
 

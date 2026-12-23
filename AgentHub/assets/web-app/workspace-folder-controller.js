@@ -493,7 +493,7 @@
       if (draft?.own) state.input.value = draft.own.content;
       const changes = new Map(draft?.links?.map(link => [link.ruleId, link.enabled]));
       state.checks.clear();
-      const rules = [...policies, ...result.rules];
+      const rules = window.AgentHubContextRules.orderedRules(policies, result.rules);
       state.list.replaceChildren(...rules.map(rule => {
         const check = node("input", "", { type: "checkbox", role: "switch" });
         check.checked = changes.get(rule.id) ?? linked.has(rule.id);

@@ -16,7 +16,9 @@ test("one folder save updates rules and metadata and a stale rule rejects the en
   await drain(backend);
   assert.equal(h.field("rules").value, "Изначально");
   h.field("rules").value = "Черновик папки";
-  h.modal().querySelector('[data-folder-rules] input').checked = true;
+  const choices = h.modal().querySelectorAll('[data-folder-rules] label');
+  const report = choices.find(label => label.querySelector("span")?.textContent === "Формат отчёта");
+  report.querySelector("input").checked = true;
   h.field("name").value = "Новое имя";
   h.field("comment").value = "Новый комментарий";
   backend.raw.updateContextOwnRules({ ...folderScope, expectedRevision: 1, content: "Из другого окна" });
@@ -47,7 +49,9 @@ for (const surface of surfaces) test(`folder editor shared shell and atomic comm
   assert.equal(h.field("comment").rows,reference.querySelector("[data-workspace-card-comment]").rows);
   assert.equal(h.field("comment").value,"");
   assert.equal(h.modal().getAttribute("aria-labelledby"),h.modal().querySelector("h2").id);
-  assert.deepEqual(h.modal().querySelectorAll("label").map(label=>label.querySelector("span").textContent),["Наименование","Комментарий","Собственные правила"]);
+  await drain(backend);
+  assert.deepEqual(h.modal().querySelectorAll("label").map(label => label.querySelector("span").textContent),
+    ["Наименование", "Комментарий", "Собственные правила", "Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
   h.field("comment").value = "Комментарий папки"; save(h); await drain(backend);
   assert.equal(h.modal()===null,true);
   assert.equal(backend.raw.workspaceFolderCatalog().folders.find(folder=>folder.id===id).comment,"Комментарий папки");
