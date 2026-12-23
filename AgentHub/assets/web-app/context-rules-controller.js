@@ -6,7 +6,7 @@
   const scopeKey = scope => `${scope.scopeType}:${scope.id}`;
   const inputText = value => String(value ?? "").replace(/\r\n?/gu, "\n");
 
-  function create(view, request, errorMessage = error => error.message) {
+  function create(view, request, errorMessage = error => error.message, copyLink) {
     const get = selector => view.querySelector(selector);
     const doc = view.ownerDocument;
     const status = get("[data-context-status]");
@@ -25,7 +25,12 @@
     const sharedForm = get("[data-context-shared]");
     const restoreRule = sharedForm.querySelector("[data-context-restore]");
     const scopeConfirm = get("[data-context-scope-confirm]");
-    const { workspaceOnly, streamOnly } = sharedForm.elements;
+    const { workspaceOnly, streamOnly, linkOnly } = sharedForm.elements;
+    const scopeOptions = new Map([[workspaceOnly, "workspace"], [streamOnly, "stream"], [linkOnly, "link"]]);
+    const copy = get("[data-context-copy-link]");
+    const note = get("[data-context-link-note]");
+    const createTask = get("[data-context-rule-task]");
+    const taskStatus = get("[data-context-rule-task-status]");
     const librarySection = get("[data-context-library-section]");
     const previewWorkspace = get("[data-context-preview-workspace]");
     const previewStream = get("[data-context-preview-stream]");
@@ -43,6 +48,7 @@
     let target = null;
     let shared = null;
     let saving = false;
+    let creatingTask = false;
     let targetVisit = 0;
     let sharedVisit = 0;
     let previewVisit = 0;
@@ -120,6 +126,7 @@
     function renderLibrary() {
       library.replaceChildren(...(catalog?.rules ?? []).map(rule => {
         const item = button(rule.name, () => void openShared(rule.id));
+        if (rule.scope === "link") item.append(node("small", "Только по ссылке"));
         if (shared?.id === rule.id) item.setAttribute("aria-current", "true");
         return item;
       }));
@@ -137,6 +144,9 @@
       const data = await request("read-context-rules");
       if (visit !== catalogVisit) return false;
       catalog = data;
+      createTask.hidden = !data.canCreateRuleTask;
+      if (createTask.hidden) taskStatus.textContent = "";
+      refreshReferences();
       const roots = new Map();
       const workspaces = new Map();
       for (const folder of data.folders) {
@@ -183,7 +193,14 @@
       ownForm.querySelector('[type="submit"]').disabled = saving || !own || own.value === inputText(own.content);
       sharedForm.querySelector('[type="submit"]').disabled = saving || !shared;
       restoreRule.disabled = saving;
-      for (const input of [workspaceOnly, streamOnly]) input.disabled = saving || shared?.scopeLocked === true;
+      createTask.disabled = saving || creatingTask;
+      for (const input of scopeOptions.keys()) input.disabled = saving || shared?.scopeLocked === true;
+      if (shared) {
+        copy.hidden = !shared.revision;
+        note.hidden = shared.scope !== "link";
+        note.textContent = copy.hidden ? "Сохрани правило, чтобы получить ссылку."
+          : "Агент читает сохранённый текст по ссылке через MCP hub_rule_read. В контекст он автоматически не добавляется.";
+      }
       for (const input of links.querySelectorAll("input")) input.disabled = saving || input.dataset.locked === "true";
     }
 
@@ -234,6 +251,7 @@
         get("[data-context-target-title]").textContent = `${scopeLabels[target.scopeType]} · ${target.name}`;
         previewTarget.hidden = target.scopeType !== "stream";
         ownContent.value = draft.value;
+        refreshReferences();
         renderTargetRules(result);
         const inherited = get("[data-context-inherited]");
         const parentTexts = result.inherited.filter(parent => parent.own?.content);
@@ -284,8 +302,11 @@
       sharedDrafts.set(draft.id, draft);
       sharedForm.elements.name.value = draft.name;
       sharedForm.elements.content.value = draft.value;
-      workspaceOnly.checked = draft.scope === "workspace";
-      streamOnly.checked = draft.scope === "stream";
+      for (const [input, scope] of scopeOptions) {
+        input.checked = draft.scope === scope;
+        input.parentElement.hidden = draft.predefined === true && (scope === "link") !== (draft.savedScope === "link");
+      }
+      refreshReferences();
       sharedForm.querySelector("[data-context-discard]").hidden = draft.revision === 0;
       restoreRule.hidden = !draft.predefined;
       sharedTitle.textContent = draft.predefined ? draft.name : draft.revision ? "Правило" : "Новое правило";
@@ -404,11 +425,66 @@
       shared.value = sharedForm.elements.content.value;
     });
     sharedForm.querySelector("[data-context-discard]").addEventListener("click", () => void openShared(shared.id, { discard: true }));
-    for (const [input, other, scope] of [[workspaceOnly, streamOnly, "workspace"], [streamOnly, workspaceOnly, "stream"]]) {
+    for (const [input, scope] of scopeOptions) {
       input.addEventListener("change", () => {
-        if (input.checked) other.checked = false;
+        if (input.checked) for (const other of scopeOptions.keys()) if (other !== input) other.checked = false;
         shared.scope = input.checked ? scope : "all";
+        syncButtons();
       });
+    }
+    copy.addEventListener("click", () => {
+      const { protocol, origin, pathname } = doc.location;
+      const base = ["http:", "https:"].includes(protocol) ? origin + pathname : "";
+      copyLink(base + "#/context/rule/" + encodeURIComponent(shared.id));
+    });
+    createTask.addEventListener("click", async () => {
+      creatingTask = true;
+      syncButtons();
+      taskStatus.textContent = "Создание задачи…";
+      try {
+        const result = await request("board-task-create", { contextRuleChanges: true });
+        taskStatus.textContent = `Создана задача ${result.lifecycleResult.taskNumber} в Agent HUB.`;
+      } catch (error) {
+        taskStatus.textContent = errorMessage(error);
+      } finally {
+        creatingTask = false;
+        syncButtons();
+      }
+    });
+
+    const references = new Map();
+    for (const input of view.querySelectorAll("textarea")) {
+      const host = node("div");
+      host.className = "context-rule-references";
+      (input.closest("label") ?? input).after(host);
+      references.set(input, host);
+      input.addEventListener("input", () => renderReferences(input, host));
+    }
+    function renderReferences(input, host) {
+      const ids = new Set();
+      // Take the whole route segment. Even punctuation left by encodeURIComponent
+      // can distinguish two rules. Strip only a matching wrapper around the URL.
+      const wrappers = { "(": ")", "<": ">", '"': '"', "'": "'", "`": "`" };
+      const links = /(?:([(<"'`])(?:https?:\/\/[^#\s]*)?)?#\/context\/rule\/([^/?#\s]+)(?=\s|$)/gu;
+      for (const [, opening, segment] of input.value.matchAll(links)) {
+        const closing = opening ? segment.lastIndexOf(wrappers[opening]) : -1;
+        const encoded = closing >= 0 && /^[.,;:!?]*$/u.test(segment.slice(closing + 1)) ? segment.slice(0, closing) : segment;
+        try { ids.add(decodeURIComponent(encoded)); } catch { /* Still typing a URL. */ }
+      }
+      host.replaceChildren(...(catalog?.rules ?? []).filter(rule => ids.has(rule.id))
+        .map(rule => button("Открыть " + rule.name, () => void openLinkedRule(rule.id), "chip-button ghost")));
+    }
+    function refreshReferences() {
+      for (const [input, host] of references) renderReferences(input, host);
+    }
+    for (const discard of view.querySelectorAll("[data-global-pre-turn-discard], [data-root-agents-discard]")) {
+      discard.addEventListener("click", () => queueMicrotask(refreshReferences));
+    }
+    async function openLinkedRule(id) {
+      showSection("edit");
+      status.textContent = "";
+      await openShared(id);
+      if (shared?.id === id) sharedCard.scrollIntoView({ block: "start" });
     }
     function saveShared(restore = false) {
       const draft = shared;
@@ -426,7 +502,7 @@
         draft.savedScope = scope;
         if (shared === draft) {
           if (draft.name.trim() === name) draft.name = sharedForm.elements.name.value = name;
-          get("[data-context-shared-title]").textContent = "Правило";
+          sharedTitle.textContent = draft.predefined ? name : "Правило";
           sharedForm.querySelector("[data-context-discard]").hidden = false;
         }
         await loadCatalog();
@@ -434,8 +510,7 @@
       }, () => {
         if (shared !== draft) return;
         draft.scope = draft.savedScope;
-        workspaceOnly.checked = draft.scope === "workspace";
-        streamOnly.checked = draft.scope === "stream";
+        for (const [input, scope] of scopeOptions) input.checked = draft.scope === scope;
       });
     }
     sharedForm.addEventListener("submit", event => {
@@ -461,10 +536,12 @@
     });
 
     return {
-      async activate() {
+      refreshReferences,
+      async activate(ruleId) {
         status.textContent = "Загрузка списка…";
         try {
           if (!await loadCatalog()) return;
+          if (ruleId) return await openLinkedRule(ruleId);
           showSection(section);
           if (section === "preview") await refreshPreview();
           else if (target && section === "edit") await openTarget(target);

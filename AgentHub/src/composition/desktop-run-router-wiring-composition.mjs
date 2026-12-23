@@ -8,6 +8,8 @@ import { commandClientContext } from "../application/application-command-service
 import { createDesktopRunInputComposition } from "./desktop-run-input-composition.mjs";
 import { createDesktopRouterComposition } from "./desktop-router-composition.mjs";
 import { DesktopTaskBoardController } from "../interfaces/desktop/desktop-task-board-controller.mjs";
+import { hasHubOwnerAccess } from "../interfaces/desktop/desktop-control-router.mjs";
+import { isRuleMaintainer, ruleChangesTask } from "../application/context-rule-changes.mjs";
 import { publicUsageSyncStatus } from "../interfaces/web/mini-app-journal-data.mjs";
 import { TaskBoardLaunchService } from "../application/task-board-launch-service.mjs";
 import { taskReferenceDescriptor } from "../domain/task-board-task.mjs";
@@ -345,7 +347,12 @@ export function createDesktopRunRouterWiring({
       cancelProviderLogin: services.cancelProviderLogin,
       readPreTurnInstructions: services.readPreTurnInstructions,
       setHubGuideSection: services.setHubGuideSection,
-      readContextRules: services.readContextRules,
+      readContextRules: async params => {
+        const result = await services.readContextRules(params);
+        if (params.ruleId != null || params.scopeType != null) return result;
+        const canCreateRuleTask = await isRuleMaintainer(services.githubAccount).catch(() => false);
+        return { ...result, canCreateRuleTask };
+      },
       previewContextRules: services.previewContextRules,
       saveContextRules: services.saveContextRules,
       updateGlobalPreTurnInstructions: services.updateGlobalPreTurnInstructions,
@@ -366,7 +373,15 @@ export function createDesktopRunRouterWiring({
       revokeDevice: desktop.revokeDevice,
       messagePinSet: (params) => services.streamMessagePins.set(params),
       messagePinsClear: (params) => services.streamMessagePins.clear(params),
-      boardTaskCreate: (params, context) => taskBoardController.create(params, { ...context, taskOperationReceipt: true }),
+      boardTaskCreate: async (params, context) => {
+        if (params.contextRuleChanges === true) {
+          if (!hasHubOwnerAccess(context) || !await isRuleMaintainer(services.githubAccount)) {
+            throw new Error("Задача с изменениями правил доступна владельцу репозитория AgentHub.");
+          }
+          params = { operationId: params.operationId, ...ruleChangesTask(services.workspaceCatalog) };
+        }
+        return taskBoardController.create(params, { ...context, taskOperationReceipt: true });
+      },
       boardTaskIngest: (params, context) => taskBoardController.ingest(params, context),
       boardTaskUpdate: (params, context) => taskBoardController.update(params, { ...context, taskOperationReceipt: true }),
       boardTaskRead: (params, context) => taskBoardController.read(params, context),

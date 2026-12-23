@@ -7,7 +7,7 @@ import { TaskLifecycleService } from "../../src/application/task-lifecycle-servi
 import { importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
 
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
-async function wiring(f, lifecycle) {
+async function wiring(f, lifecycle, services = {}) {
   const { createDesktopRunRouterWiring } = await importCompositionWithPorts(
     new URL("../../src/composition/desktop-run-router-wiring-composition.mjs", import.meta.url), {
       "./desktop-run-input-composition.mjs": { createDesktopRunInputComposition: () => ({ desktopMessageController: { sendMessage() {} } }) },
@@ -15,7 +15,7 @@ async function wiring(f, lifecycle) {
       "../application/task-board-launch-service.mjs": { TaskBoardLaunchService: class {} },
     });
   return createDesktopRunRouterWiring({ config: { dataDir: f.root }, constants: {}, state: {},
-    services: { hubMcpService: f.hub, workspaceCatalog: f.catalog, taskBoard: f.tasks, taskLifecycle: lifecycle, taskGitWorkspaces: f.workspaces },
+    services: { hubMcpService: f.hub, workspaceCatalog: f.catalog, taskBoard: f.tasks, taskLifecycle: lifecycle, taskGitWorkspaces: f.workspaces, ...services },
     desktop: { snapshot: async () => ({ boardTasks: f.tasks.snapshot() }) } }).handlers;
 }
 async function terminal(f, id, hash) {
@@ -68,6 +68,41 @@ test("actual Desktop factory admits held Test/Await and returns canonical termin
   assert.equal(accepted.taskOperation.status, "succeeded", JSON.stringify(accepted));
   assert.equal(f.tasks.task(f.prior.id).workflowStatus, "awaiting_implementation");
   assert.equal(f.tasks.task(f.prior.id).gitReferences[0].resultCommit, result.result.task.gitReferences[0].resultCommit);
+});
+
+test("only the repository owner collects all saved defaults into one new Agent HUB task", async t => {
+  const f = await claimCustodyFixture(t, { unassigned: true });
+  const destination = await f.catalog.createWorkspace({ name: "Agent HUB" });
+  let account = { status: "connected", account: { id: 95281881 } };
+  const handlers = await wiring(f, {}, {
+    githubAccount: { snapshot: async () => account }, readContextRules: () => f.catalog.contextRulesCatalog(),
+  });
+  const local = { source: "desktop-control" };
+  const paired = { source: "trusted-device", ownerAccess: true, userId: "owner", deviceId: "phone" };
+  const request = { contextRuleChanges: true, operationId: "all-defaults", text: "ignored", workspaceId: f.prior.workspaceId };
+  assert.equal((await handlers.readContextRules({})).canCreateRuleTask, true);
+  await assert.rejects(handlers.boardTaskCreate(request, local), /совпадают/u);
+  for (const [ruleId, content] of [["builtin-auto-review", "Изменения ревью"], ["builtin-task-requirements", "Уточнить всё"],
+    ["builtin-task-specification", "Согласовать план"], ["custom-only", "Личные данные"]]) {
+    await f.catalog.saveContextSharedRule({ ruleId, name: "Тест", content, expectedRevision: ruleId === "custom-only" ? 0 : 1 });
+  }
+  await assert.rejects(handlers.boardTaskCreate(request, { ...paired, ownerAccess: false }), /владельцу/u);
+  const original = account;
+  for (account of [{ status: "connected", account: { id: 5, login: "IIITYRAELIII" } }, { ...original, status: "expired" }]) {
+    assert.equal((await handlers.readContextRules({})).canCreateRuleTask, false);
+    await assert.rejects(handlers.boardTaskCreate(request, local), /владельцу/u);
+  }
+  account = original;
+  const receipt = await handlers.boardTaskCreate(request, paired);
+  const result = await terminal(f, request.operationId, receipt.taskOperation.argumentsHash);
+  assert.equal(result.taskOperation.status, "succeeded", result.taskOperation.error);
+  const task = f.tasks.task(result.result.id);
+  assert.equal(task.workspaceId, destination.id);
+  assert.equal(task.workflowStatus, "new");
+  assert.equal(task.streamId, null);
+  assert.match(task.description, /\+Изменения ревью[\s\S]*-Собери поручение[\s\S]*\+Уточнить всё[\s\S]*\+Согласовать план/u);
+  assert.doesNotMatch(task.description, /Личные данные|builtin-team-lead|ignored/u);
+  assert.equal((await handlers.boardTaskCreate(request, local)).result.id, task.id);
 });
 
 test("actual Desktop create/update keep user identity and one durable operation per real action", async t => {

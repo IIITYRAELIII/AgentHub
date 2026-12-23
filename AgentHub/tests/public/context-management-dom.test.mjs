@@ -367,7 +367,8 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await view.locator("[data-context-library-section] > summary").click();
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
-    ["Релизный процесс", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид", "Формат"]);
+    ["Релизный процесс", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид",
+      "Требования к задачеТолько по ссылке", "Постановка задачиТолько по ссылке", "Формат"]);
   const sharedCard = view.locator("[data-context-shared-card]");
   const help = sharedCard.locator("[data-context-shared-help]");
   for (const [name, description] of [
@@ -387,6 +388,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
   const editor = view.locator("[data-context-shared]");
   const parentOnly = editor.getByRole("switch", { name: "Только для Workspace/папки" });
+  await view.locator("[data-context-copy-link]").waitFor();
   await parentOnly.waitFor();
   assert.equal(await parentOnly.isChecked(), true);
   assert.equal(await parentOnly.isDisabled(), true);
@@ -397,7 +399,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
       const bounds = element => element.getBoundingClientRect();
       const name = bounds(form.elements.name);
       const buttons = [...form.querySelectorAll("button")].map(bounds);
-      const switches = [...form.querySelectorAll(".setting-switch")].map(bounds);
+      const switches = [...form.querySelectorAll(".setting-switch:not([hidden])")].map(bounds);
       const content = bounds(form.elements.content);
       return {
         toolbar: buttons.every(button => button.left >= name.right && button.top < name.bottom && button.bottom > name.top),
@@ -410,6 +412,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   }
   await page.setViewportSize({ width: 1280, height: 850 });
   await library.getByRole("button", { name: "Формат", exact: true }).click();
+  await view.locator("[data-context-copy-link]").waitFor();
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor({ state: "hidden" });
   assert.equal(await sharedCard.locator("[data-context-shared-help-button]").isVisible(), false);
   const confirmation = view.getByRole("dialog", { name: "Правило подключено к другим объектам" });
@@ -426,6 +429,92 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.deepEqual(store.contextRuleTarget({ scopeType: "stream", scopeId: stream.id }).target.links, []);
   assert.equal(store.contextRuleTarget({ scopeType: "folder", scopeId: folder.id }).target.links[0].id, ruleId);
   assert.deepEqual(errors, []);
+});
+
+test("pasted rule links open the exact copied ID even when a shorter rule exists", async t => {
+  const { open, store } = await contextFixture(t);
+  for (const id of ["review", "review.v2", "review.v2!'()* /тест"]) {
+    await store.saveContextSharedRule({ ruleId: id, name: id, content: "Текст " + id, expectedRevision: 0 });
+  }
+  const { page, view, errors } = await open(false);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  const editor = view.locator("[data-context-shared]");
+  const input = editor.locator("textarea");
+  const buttons = editor.locator(".context-rule-references button");
+  for (const id of ["review.v2", "review.v2!'()* /тест"]) {
+    const url = "http://127.0.0.1/#/context/rule/" + encodeURIComponent(id);
+    await page.goto(url);
+    await page.waitForFunction(value => document.querySelector("[data-context-shared] textarea").value === value, "Текст " + id);
+    await view.locator("[data-context-copy-link]").click();
+    const link = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(link, url);
+    await view.locator("[data-context-library]").getByRole("button", { name: /Требования к задаче/u }).click();
+    await view.getByRole("heading", { name: "Требования к задаче" }).waitFor();
+    await input.fill("Открой " + link);
+    assert.deepEqual(await buttons.allTextContents(), ["Открыть " + id]);
+    await input.fill(link + ".missing " + link + "/extra " + link + "%");
+    assert.equal(await buttons.count(), 0);
+    await input.fill("Открой [правило](" + link + ").");
+    assert.deepEqual(await buttons.allTextContents(), ["Открыть " + id]);
+    await buttons.click();
+    await page.waitForFunction(value => document.querySelector("[data-context-shared] textarea").value === value, "Текст " + id);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("saved instruction links open on mobile and from another rule, and only the owner sees the Task action", { timeout: 35_000 }, async t => {
+  const { open, store, handlers } = await contextFixture(t);
+  const { page, view, errors } = await open(false);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.locator('[data-view-button="context"]').click();
+  await view.locator("[data-context-library-section] > summary").click();
+  const task = view.locator("[data-context-rule-task]");
+  await view.locator("[data-context-new-rule]").click();
+  assert.equal(await task.isVisible(), false);
+  const editor = view.locator("[data-context-shared]");
+  const copy = view.locator("[data-context-copy-link]");
+  await editor.locator("input[name=name]").fill("Ссылка");
+  await editor.locator("textarea").fill("Содержимое инструкции");
+  await editor.getByText("Только для потока", { exact: true }).click();
+  await editor.getByText("Только по ссылке", { exact: true }).click();
+  assert.equal(await editor.locator("[name=streamOnly]").isChecked(), false);
+  assert.equal(await copy.isVisible(), false);
+  await editor.getByRole("button", { name: "Сохранить" }).click();
+  await copy.click();
+  const rule = store.contextRulesCatalog().rules.find(item => item.name === "Ссылка");
+  assert.equal(rule.scope, "link");
+  const link = await page.evaluate(() => navigator.clipboard.readText());
+  assert.equal(link, "http://127.0.0.1/#/context/rule/" + rule.id);
+  await view.locator("[data-context-library]").getByRole("button", { name: /Требования к задаче/u }).click();
+  await view.getByRole("heading", { name: "Требования к задаче" }).waitFor();
+  assert.equal(await editor.locator("[name=linkOnly]").isDisabled(), true);
+  const initial = await editor.locator("textarea").inputValue();
+  await editor.locator("textarea").fill("Открой " + link);
+  const read = handlers["read-context-rules"];
+  handlers["read-context-rules"] = params => ({ ...read(params), canCreateRuleTask: true });
+  let created;
+  handlers["board-task-create"] = params => {
+    created = params;
+    return { ...snapshot(), lifecycleResult: { taskNumber: "HUB-1" } };
+  };
+  await editor.getByRole("button", { name: "Сохранить" }).click();
+  await task.click();
+  await view.getByText("Создана задача HUB-1 в Agent HUB.").waitFor();
+  assert.equal(created.contextRuleChanges, true);
+  assert.equal(created.text, undefined);
+  await editor.getByRole("button", { name: "Открыть Ссылка" }).click();
+  await page.waitForFunction(() => document.querySelector("[data-context-shared] textarea").value === "Содержимое инструкции");
+  await view.locator("[data-context-library]").getByRole("button", { name: /Требования к задаче/u }).click();
+  await editor.getByRole("button", { name: "Восстановить стандартное правило" }).click();
+  await page.waitForFunction(text => document.querySelector("[data-context-shared] textarea").value === text, initial);
+  const mobile = await open(true);
+  await mobile.page.goto(link);
+  await mobile.view.locator("[data-context-copy-link]").waitFor();
+  await mobile.page.reload();
+  await mobile.view.locator("[data-context-copy-link]").waitFor();
+  assert.equal(await mobile.view.locator("[data-context-shared] textarea").inputValue(), "Содержимое инструкции");
+  assert.equal(await mobile.view.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.deepEqual([...errors, ...mobile.errors], []);
 });
 
 test("rule cards group controls and save direct links at each available level", { timeout: 30_000 }, async t => {
