@@ -47,6 +47,7 @@ for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and 
   assert.equal(await card.locator(".approval-kind").textContent(), "Диалог");
   assert.equal(await card.getByRole("button", { name: "Закрыть диалог" }).isVisible(), true);
   assert.equal(await card.locator(".approval-text").innerText(), initial.pendingApprovals[0].text);
+  assert.equal(await card.locator(".dialog-passage").count(), 0);
   assert.equal(await card.locator(".approval-head strong").textContent(), "Музыка для поездки");
   assert.deepEqual(await card.locator("legend").allTextContents(), ["Что слушаем?", "Кого добавить?"]);
   const icon = page.locator('[data-stream-tabs-track] [data-stream-tab-id="stream-a"] [aria-label="Открытый вопрос"]');
@@ -59,6 +60,65 @@ for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and 
   if (!mobile) await icon.waitFor({ state: "detached" });
   assert.equal(sent.length, 1);
   assert.match(sent[0].displayText, /Что слушаем\?\nОтвет: Рок[\s\S]+Кого добавить\?\nОтвет: ДДТ/u);
+  assert.deepEqual(errors, []);
+});
+
+for (const width of [1280, 390]) test("dialog paragraphs preview and pin independently at " + width, { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const mobile = width === 390;
+  const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
+  page.setDefaultTimeout(5000);
+  const initial = snapshot();
+  const first = "Первая часть поездки\nНачнём с акустических записей.\nПосле остановки добавим рок.";
+  const second = "На обратном пути включим любимые песни всей компании. Каждый выберет пару треков, а в конце послушаем новые записи.";
+  initial.pendingApprovals = [question("route", "stream-a", { dialog: { title: "Музыка для поездки" },
+    text: first + "\r\n \r\nКороткая заметка.\n\n" + second })];
+  const errors = await openFixture(page, { fixtureSnapshot: initial, surface: mobile ? "web" : "vscode" });
+  if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  const card = page.locator('[data-approvals] .approval-dialog[data-approval-id="route"]');
+  const blocks = card.locator(".dialog-passage");
+  const a = blocks.first(), b = blocks.last();
+  await a.waitFor();
+  assert.deepEqual(await blocks.allTextContents(), [first, second]);
+  const lines = block => block.locator("span").evaluate(el =>
+    Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+  assert.equal(await lines(a), 1);
+  assert.equal(await lines(b), 1);
+  if (mobile) {
+    await a.tap();
+  } else {
+    await a.hover();
+    assert.equal(await lines(a), 3);
+    await page.mouse.move(1, 1);
+    assert.equal(await lines(a), 1);
+    await a.hover();
+    await page.mouse.down();
+    await page.mouse.up();
+    await page.mouse.move(1, 1);
+  }
+  assert.equal(await lines(a), 3);
+  assert.equal(await lines(b), 1);
+  const draft = card.getByPlaceholder("Свой ответ");
+  await draft.fill("ДДТ");
+  if (!mobile) {
+    const changed = structuredClone(initial);
+    changed.version = "neighbor-added";
+    changed.pendingApprovals.push(question("neighbor", "stream-a"));
+    await applyFixtureSnapshot(page, changed);
+    await page.locator('[data-approvals] [data-approval-id="neighbor"]').first().waitFor();
+  }
+  if (mobile) await b.tap();
+  else await b.press("Enter");
+  assert.ok(await lines(b) > 1);
+  assert.equal(await lines(a), 3);
+  if (mobile) await a.tap();
+  else await a.click();
+  assert.equal(await lines(a), 1);
+  assert.ok(await lines(b) > 1);
+  assert.equal(await draft.inputValue(), "ДДТ");
+  assert.equal(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
   assert.deepEqual(errors, []);
 });
 

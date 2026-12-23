@@ -18,6 +18,62 @@
     return { title: match[1].trim(), body: match[2].trim(), decision };
   }
 
+  function dialogPassage(el) {
+    const button = el("button", {
+      type: "button", class: "dialog-passage", "aria-expanded": "false", "aria-pressed": "false",
+    });
+    let pinned = false;
+    const expand = open => button.setAttribute("aria-expanded", String(open));
+    button.addEventListener("pointerenter", event => {
+      if (event.pointerType === "mouse") expand(true);
+    });
+    button.addEventListener("pointerleave", () => expand(pinned));
+    button.addEventListener("click", () => {
+      pinned = !pinned;
+      button.setAttribute("aria-pressed", String(pinned));
+      expand(pinned);
+    });
+    return button;
+  }
+
+  function dialogBody(el, text) {
+    const body = el("div", { class: "approval-text dialog-body" });
+    const passages = text.split(/\r?\n(?:[ \t]*\r?\n)+/u).map(part => {
+      const content = el("span", { class: "dialog-paragraph", text: part });
+      body.append(content);
+      return { content, button: null };
+    });
+    // Measure plain paragraphs at the current pane width. Reuse the same
+    // controls on resize so a temporary wider layout doesn't forget pins.
+    let width = 0;
+    function measure() {
+      if (!body.clientWidth || width === body.clientWidth) return;
+      width = body.clientWidth;
+      body.classList.add("measuring");
+      const line = parseFloat(getComputedStyle(body).lineHeight);
+      const heights = passages.map(({ content }) => content.offsetHeight);
+      body.classList.remove("measuring");
+      const long = heights.reduce((sum, h) => sum + h, 0) > 3 * line + 1;
+      passages.forEach((passage, i) => {
+        const { content } = passage;
+        const fold = long && heights[i] > line + 1;
+        if (fold && content.parentNode === body) {
+          passage.button ??= dialogPassage(el);
+          content.replaceWith(passage.button);
+          passage.button.replaceChildren(content);
+        } else if (!fold && content.parentNode !== body) {
+          passage.button.replaceWith(content);
+        }
+      });
+    }
+    // Folding changes the height of the chat. Apply it outside the resize
+    // notification cycle so the pane can measure its remaining space.
+    const observer = new ResizeObserver(() => requestAnimationFrame(measure));
+    observer.observe(body);
+    requestAnimationFrame(measure);
+    return body;
+  }
+
   function collectAnswers(trigger) {
     const answers = {};
     const approval = approvalContainer(trigger);
@@ -95,6 +151,6 @@
   }
 
   window.AgentHubApprovalForm = Object.freeze({
-    dialogView, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
+    dialogView, dialogBody, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
   });
 })();
