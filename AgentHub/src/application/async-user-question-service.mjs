@@ -72,9 +72,14 @@ export class AsyncUserQuestionService {
     }
     const identity = { source: "hub_dialog", provider, streamId, threadId, itemId: requestId };
     const request = questionRequest(identity, questions, { title: title.trim(), text: text.trim() });
-    // The full proposal travels back with the answers. Even a one-character
-    // reply per question must fit the existing message envelope.
-    checkedAnswerMessage(request, Object.fromEntries(request.questions.map(field => [field.id, ["x"]])));
+    // All longest presets can be selected together. Free text needs at least
+    // one character and is checked with the actual reply at submit time.
+    const answers = {};
+    for (const field of request.questions) {
+      const options = field.options.map(option => option.label.trim());
+      answers[field.id] = [options.reduce((a, b) => a.length >= b.length ? a : b, "x")];
+    }
+    checkedAnswerMessage(request, answers);
     const saved = await this.store.observe(request);
     return { id: saved.key, streamId, state: saved.state };
   }

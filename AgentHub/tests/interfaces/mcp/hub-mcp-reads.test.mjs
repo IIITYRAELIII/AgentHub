@@ -177,6 +177,24 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     await next.resolve(free.structuredContent.id, "decline");
     assert.equal(next.snapshot().length, 0);
     assert.equal(sent.length, 1);
+
+    hub.setDialogOpener(params => next.openDialog(params));
+    const option = "Подробный вариант. ".repeat(100).trimEnd();
+    const questions = [{ title: "Первый?", options: ["Да", option] },
+      { title: "Второй?", options: [option, "Нет"] }, { title: "Комментарий?" }];
+    const proposal = (request_id, size) => open({ request_id, text: "а".repeat(size), questions });
+    // Either long option alone fits. Both can be selected in the same reply.
+    const oversized = await proposal("dialog-options", 97_000);
+    assert.equal(oversized.isError, true);
+    assert.match(oversized.content[0].text, /общий лимит сообщения/u);
+    assert.equal(next.snapshot().length, 0);
+    const accepted = await proposal("dialog-options-shorter", 96_000);
+    assert.equal(accepted.isError, false, accepted.content[0].text);
+    await next.resolve(accepted.structuredContent.id, "submit",
+      { answers: { "0": [option], "1": [option], "2": ["я"] } });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].text.split(option).length, 3);
+    assert.equal(next.snapshot().length, 0);
   });
   await t.test("rule links return the current saved revision without expanding instructions", async () => {
     const link = "https://hub.example/#/context/rule/builtin-task-requirements";
