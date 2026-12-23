@@ -1179,6 +1179,11 @@
   const taskCardEditor = document.querySelector("[data-task-card-editor]");
   const taskCardTitle = document.querySelector("[data-task-card-title]");
   const taskCardDescription = document.querySelector("[data-task-card-description]");
+  const taskTexts = ["requirements", "specification"].map(key => ({
+    key,
+    preview: document.querySelector("[data-task-preview-" + key + "]"),
+    editor: document.querySelector("[data-task-card-" + key + "]"),
+  }));
   const taskCardTitleSizer = createAutoGrowTextarea({ textarea: taskCardTitle });
   const taskCardDescriptionSizer = createAutoGrowTextarea({ textarea: taskCardDescription });
   const taskCardContent = document.querySelector(".task-card-content");
@@ -2167,6 +2172,7 @@
     const savingChecklist = state.pendingChecklistActions.has(taskId);
     if (taskCardTitle) taskCardTitle.disabled = saving || presentationPending;
     if (taskCardDescription) taskCardDescription.disabled = saving || presentationPending;
+    for (const { editor } of taskTexts) if (editor) editor.disabled = saving || presentationPending;
     if (taskCardStatus) taskCardStatus.disabled = savingStatus;
     if (taskChecklistAddInput) taskChecklistAddInput.disabled = savingChecklist;
     if (taskChecklistAddButton) {
@@ -2266,6 +2272,20 @@
       previewNumber.hidden = !previewNumber.textContent;
     }
     if (previewTitle) previewTitle.textContent = task.title || task.text;
+    for (const { key, preview, editor } of taskTexts) {
+      const value = task[key] ?? "";
+      if (preview) {
+        const text = task.presentationDeferred ? "Загрузка…" : value || "—";
+        if (preview.textContent !== text) {
+          preview.textContent = text;
+          preview.scrollTop = 0;
+        }
+        preview.toggleAttribute("data-empty", !value);
+      }
+      if (editor && (state.editingTaskId !== task.id || !state.editDirty || editor.value === editor.defaultValue)) {
+        editor.defaultValue = editor.value = value;
+      }
+    }
     if (taskPreviewDescription) {
       const description = task.presentationDeferred
         ? task.descriptionPreview || "Загружаю описание…"
@@ -3510,7 +3530,8 @@
     scheduleTaskCardEditorSizing();
   });
   taskCardEditor?.addEventListener("input", (event) => {
-    if (event.target !== taskCardTitle && event.target !== taskCardDescription) return;
+    if (event.target !== taskCardTitle && event.target !== taskCardDescription &&
+      !taskTexts.some(field => field.editor === event.target)) return;
     state.editDirty = true;
     scheduleTaskCardEditorSizing();
   });
@@ -3572,10 +3593,14 @@
     if (state.savingTaskId === task.id) return;
     state.savingTaskId = task.id;
     renderTaskCardSaving(task.id);
-    emit("update", taskPresentationUpdate(task, {
+    const update = taskPresentationUpdate(task, {
       title,
       description: taskCardDescription.value,
-    }));
+    });
+    for (const { key, editor } of taskTexts) {
+      if (editor && editor.value !== editor.defaultValue) update[key] = editor.value;
+    }
+    emit("update", update);
   });
   modalOverlays?.installDismissibleOverlay({
     dialog: taskCardModal,

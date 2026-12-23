@@ -431,12 +431,19 @@ function messageRead(scope, { itemId, role, text, turnThreadId }, offset) {
     address: historyAddress({ ...scope, turnThreadId, itemId, role }), nextOffset: end < text.length ? end : null };
 }
 
+const agreedTaskTexts = {
+  requirements: { type: "string", description: "Only final requirements agreed in chat. Read #/context/rule/builtin-task-requirements via hub_rule_read." },
+  specification: { type: "string", description: "Only the final implementation plan agreed in chat. Read #/context/rule/builtin-task-specification via hub_rule_read." },
+};
+
 function compactTask(task) {
   return {
     id: task.id,
     taskNumber: task.taskNumber,
     title: task.title,
     description: task.description,
+    requirements: task.requirements ?? "",
+    specification: task.specification ?? "",
     text: task.text,
     bucket: task.bucket,
     status: task.status,
@@ -858,12 +865,14 @@ export class HubMcpService {
       tool("hub_task_create", "Create a Dashboard task in any existing Workspace with workflow status New and without automatic triage. If the target Workspace has the release workflow enabled, ask yourself before calling: Have I reviewed all its Tasks, including Done and archived Tasks, checked their requirements and actual results, and accounted for prior work and known regressions? What can I reuse, what behavior should I preserve and verify, and is there an unfinished Task I should continue? If a new Task is needed, link the related completed Tasks and explain what remains to be done.", {
         workspace_id: { type: "string", description: "Defaults to the caller Workspace." },
         title: { type: "string", maxLength: TASK_TITLE_MAX_LENGTH },
+        ...agreedTaskTexts,
         description: {
           type: "string", default: "",
         },
       }, ["title"]),
-      tool("hub_task_update", "Update the number, title or description of any Dashboard task by id.", {
+      tool("hub_task_update", "Update a Dashboard task by id. Discuss questions and choices in chat. Save only agreed texts in requirements and specification. Omitted fields are preserved.", {
         task_id: { type: "string" },
+        ...agreedTaskTexts,
         task_number: { type: "string" },
         title: { type: "string", maxLength: TASK_TITLE_MAX_LENGTH },
         description: { type: "string" },
@@ -1958,12 +1967,13 @@ export class HubMcpService {
     return task;
   }
 
-  async #createTask(context, { workspace_id: workspaceId = null, title, description = "" } = {}) {
+  async #createTask(context, { workspace_id: workspaceId = null, title, description = "", requirements, specification } = {}) {
     const targetWorkspace = this.#workspace(context, workspaceId);
     const { text } = validatedTaskInput(title, description, { combined: true });
     const created = await this.taskBoard.create({
       text,
       source: "hub-mcp",
+      requirements, specification,
       sourceDetails: {
         mcpWorkspaceId: targetWorkspace.id,
         mcpCallerWorkspaceId: context.workspaceId,
@@ -1975,14 +1985,15 @@ export class HubMcpService {
     return compactTask(created);
   }
 
-  async #updateTask(context, { task_id: taskId, task_number: taskNumber, title, description } = {}) {
+  async #updateTask(context, { task_id: taskId, task_number: taskNumber, title, description, requirements, specification } = {}) {
     const current = this.#task(context, taskId);
     const next = validatedTaskInput(title ?? current.title, description ?? current.description);
     return compactTask(await this.taskBoard.update({
       id: current.id,
       taskNumber: taskNumber == null ? undefined : requiredText(taskNumber, "task number", 80),
-      title: next.title,
-      description: next.description,
+      title: title === undefined ? undefined : next.title,
+      description: description === undefined ? undefined : next.description,
+      requirements, specification,
     }));
   }
 

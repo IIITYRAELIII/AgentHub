@@ -1585,6 +1585,94 @@ test("Task create validation stores a failed receipt without entering the Task o
   }
 });
 
+test("partial MCP edits preserve the visible legacy Task title and description", async context => {
+  const { service, token, workspaceCatalog } = await fixture(context);
+  const directory = await mkdtemp(path.join(os.tmpdir(), "legacy-mcp-presentation-"));
+  const databaseFile = path.join(directory, "board.sqlite");
+  let store = new TaskBoardStore({ databaseFile });
+  context.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const attach = () => { service.taskBoard = new TaskBoardService({ store, workspaceCatalog }); };
+  attach();
+  const call = (name, args) => service.call(name, { context_token: token, ...args });
+  const expected = [];
+  for (const corrected of [null, "Уточнённая задача\n\nУточнённое описание"]) {
+    for (const patch of [{ title: "Новый заголовок" }, { description: "Новое описание" }]) {
+      const { id: task_id } = await call("hub_task_create", {
+        request_id: "legacy-create-" + expected.length, title: "Исходная задача", description: "Исходное описание",
+      });
+      const db = new DatabaseSync(databaseFile);
+      try {
+        db.prepare("UPDATE hub_board_tasks SET title = '', description = '', corrected_text = ? WHERE id = ?")
+          .run(corrected, task_id);
+      } finally { db.close(); }
+      const { title, description } = await call("hub_task_get", { task_id });
+      assert.equal(title, corrected ? "Уточнённая задача" : "Исходная задача");
+      assert.ok(description.includes(corrected ? "Уточнённое описание" : "Исходное описание"));
+      await call("hub_task_update", { task_id, request_id: "legacy-texts-" + task_id,
+        requirements: "Требования", specification: "Постановка" });
+      assert.equal(store.task(task_id).correctedText, corrected ?? "");
+      await call("hub_task_update", { task_id, request_id: "legacy-update-" + task_id, ...patch });
+      expected.push({ task_id, title, description, ...patch });
+    }
+  }
+  store.close();
+  store = new TaskBoardStore({ databaseFile });
+  attach();
+  for (const { task_id, title, description } of expected) {
+    const saved = await call("hub_task_get", { task_id });
+    assert.equal(saved.title, title);
+    assert.equal(saved.description, description);
+    assert.equal(saved.requirements, "Требования");
+    assert.equal(saved.specification, "Постановка");
+  }
+});
+
+test("agreed Task texts can be written independently through MCP and survive restart", async context => {
+  const { service, token, workspaceCatalog } = await fixture(context);
+  const directory = await mkdtemp(path.join(os.tmpdir(), "task-texts-mcp-"));
+  const databaseFile = path.join(directory, "board.sqlite");
+  let store = new TaskBoardStore({ databaseFile });
+  context.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  service.taskBoard = new TaskBoardService({ store, workspaceCatalog });
+  const call = (name, args) => service.call(name, { context_token: token, ...args });
+  const blank = await call("hub_task_create", {
+    request_id: "blank", title: "Задача", description: "Исходное поручение",
+  });
+  assert.equal(blank.requirements, "");
+  assert.equal(blank.specification, "");
+  const task = await call("hub_task_create", {
+    request_id: "agreed", title: "Задача", description: "Описание", requirements: "Результат\nУсловия",
+  });
+  const task_id = task.id;
+  assert.equal(task.requirements, "Результат\nУсловия");
+  assert.equal(task.specification, "");
+  const original = store.task(task_id);
+  const update = { task_id, request_id: "plan", specification: "Реализация\nПроверка" };
+  const planned = await call("hub_task_update", update);
+  assert.deepEqual(await call("hub_task_update", update), planned);
+  assert.equal(planned.requirements, task.requirements);
+  assert.equal(planned.specification, update.specification);
+  assert.equal(planned.revision, task.revision + 1);
+  assert.equal(store.task(task_id).correctedText, original.correctedText);
+  assert.equal(store.task(task_id).description, original.description);
+  assert.equal(store.task(task_id).rawText, original.rawText);
+  await call("hub_task_update", { task_id, request_id: "title", title: "Новое название" });
+  const requirements = "Уточнённые требования\n".repeat(1500).trim();
+  await call("hub_task_update", { task_id, request_id: "requirements", requirements });
+  store.close();
+  store = new TaskBoardStore({ databaseFile });
+  service.taskBoard = new TaskBoardService({ store, workspaceCatalog });
+  const saved = await call("hub_task_get", { task_id });
+  assert.equal(saved.requirements, requirements);
+  assert.equal(saved.specification, update.specification);
+  assert.equal(saved.title, "Новое название");
+  assert.equal(saved.description, original.description);
+  assert.equal(saved.agreement, undefined);
+  const cleared = await call("hub_task_update", { task_id, request_id: "clear", specification: "" });
+  assert.equal(cleared.specification, "");
+  assert.equal(cleared.requirements, requirements);
+});
+
 test("long Task descriptions survive MCP update, exact read, replay and SQLite reopen", async (context) => {
   const { service, token, workspaceCatalog } = await fixture(context);
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-long-description-"));

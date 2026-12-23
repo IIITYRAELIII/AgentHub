@@ -477,6 +477,11 @@ function configure(database) {
   if (!taskColumns.some((column) => column.name === "description")) {
     database.exec("ALTER TABLE hub_board_tasks ADD COLUMN description TEXT NOT NULL DEFAULT ''");
   }
+  for (const column of ["requirements", "specification"]) {
+    if (!taskColumns.some(item => item.name === column)) {
+      database.exec("ALTER TABLE hub_board_tasks ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''");
+    }
+  }
   if (!taskColumns.some((column) => column.name === "presentation_source")) {
     database.exec("ALTER TABLE hub_board_tasks ADD COLUMN presentation_source TEXT NOT NULL DEFAULT 'automatic'");
   }
@@ -639,6 +644,7 @@ function configure(database) {
       WHEN NEW.row_revision = OLD.row_revision AND (
         NEW.raw_text IS NOT OLD.raw_text OR NEW.title IS NOT OLD.title OR NEW.task_number IS NOT OLD.task_number
         OR NEW.description IS NOT OLD.description OR NEW.presentation_source IS NOT OLD.presentation_source
+        OR NEW.requirements IS NOT OLD.requirements OR NEW.specification IS NOT OLD.specification
         OR NEW.corrected_text IS NOT OLD.corrected_text OR NEW.category IS NOT OLD.category
         OR NEW.bucket IS NOT OLD.bucket OR NEW.status IS NOT OLD.status
         OR NEW.workflow_status IS NOT OLD.workflow_status OR NEW.workspace_id IS NOT OLD.workspace_id
@@ -912,11 +918,15 @@ const COMPACT_TASK_COLUMNS = `
   CASE WHEN COALESCE(trim(title, ?), '') = '' THEN COALESCE(corrected_text, raw_text) END AS raw_text
 `;
 
-function taskFromRow(row) {
-  if (!row) return null;
-  const presentation = String(row.title ?? "").trim()
+function taskPresentationFromRow(row) {
+  return String(row.title ?? "").trim()
     ? { title: row.title, description: row.description ?? "" }
     : taskPresentation(row.corrected_text ?? row.raw_text);
+}
+
+function taskFromRow(row) {
+  if (!row) return null;
+  const presentation = taskPresentationFromRow(row);
   const releaseWorkflowStatus = TASK_WORKFLOW_STATUSES.includes(row.workflow_status)
     ? row.workflow_status
     : (row.status === "done" ? "done" : (["starting", "started"].includes(row.status) ? "in_progress" : "new"));
@@ -928,6 +938,8 @@ function taskFromRow(row) {
     rawText: row.raw_text,
     title: presentation.title,
     description: presentation.description,
+    requirements: row.requirements ?? "",
+    specification: row.specification ?? "",
     correctedText: row.corrected_text ?? "",
     category: row.category,
     bucket: row.bucket,
@@ -1599,6 +1611,7 @@ export class TaskBoardStore {
 
   create({
     text, source = "hub", sourceKey = null, sourceDetails = {}, triageStatus = "pending",
+    requirements = "", specification = "",
     bucket = "backlog", workspaceId = null, taskPrefix = "",
   } = {}) {
     const normalizedText = normalizedTaskText(text);
@@ -1630,14 +1643,16 @@ export class TaskBoardStore {
         const boardOrder = firstTaskOrder(database, normalizedBucket, normalizedWorkspaceId);
         database.prepare(`
           INSERT INTO hub_board_tasks (
-            id, raw_text, title, description, task_number, bucket, workspace_id,
+            id, raw_text, title, description, requirements, specification, task_number, bucket, workspace_id,
             source, source_key, source_json, triage_status, board_order, created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           id,
           rawText,
           presentation.title,
           presentation.description,
+          normalizedTaskDescription(requirements),
+          normalizedTaskDescription(specification),
           taskNumber,
           normalizedBucket,
           normalizedWorkspaceId,
@@ -2058,17 +2073,17 @@ export class TaskBoardStore {
     });
   }
 
-  updatePresentation(id, { title, description = "", taskNumber = undefined } = {}) {
+  updatePresentation(id, { title, description, taskNumber, requirements, specification } = {}) {
     const taskId = String(id ?? "").trim();
-    const normalizedTitle = normalizedTaskTitle(title);
-    const normalizedDescription = normalizedTaskDescription(description);
-    const correctedText = normalizedDescription
-      ? `${normalizedTitle}\n\n${normalizedDescription}`
-      : normalizedTitle;
     return this.#withDatabase((database) => {
       database.exec("BEGIN IMMEDIATE");
       try {
         const current = this.#taskRow(database, taskId);
+        const editPresentation = title !== undefined || description !== undefined;
+        const presentation = editPresentation ? taskPresentationFromRow(current) : current;
+        const normalizedTitle = title === undefined ? presentation.title : normalizedTaskTitle(title);
+        const normalizedDescription = description === undefined ? presentation.description : normalizedTaskDescription(description);
+        const correctedText = normalizedDescription ? `${normalizedTitle}\n\n${normalizedDescription}` : normalizedTitle;
         const nextTaskNumber = taskNumber === undefined
           ? String(current.task_number ?? "")
           : normalizedTaskNumber(taskNumber, { allowEmpty: false });
@@ -2078,10 +2093,15 @@ export class TaskBoardStore {
         if (duplicate) throw new Error(`Номер Task уже используется: ${nextTaskNumber}`);
         const result = database.prepare(`
           UPDATE hub_board_tasks SET
-            title = ?, description = ?, corrected_text = ?, task_number = ?, presentation_source = 'manual',
+            title = ?, description = ?, corrected_text = ?, task_number = ?, presentation_source = ?,
+            requirements = ?, specification = ?,
             updated_at_ms = ?
           WHERE id = ?
-        `).run(normalizedTitle, normalizedDescription, correctedText, nextTaskNumber, this.now(), taskId);
+        `).run(normalizedTitle, normalizedDescription, editPresentation ? correctedText : current.corrected_text,
+          nextTaskNumber, editPresentation ? "manual" : current.presentation_source,
+          requirements === undefined ? current.requirements : normalizedTaskDescription(requirements),
+          specification === undefined ? current.specification : normalizedTaskDescription(specification),
+          this.now(), taskId);
         if (!result.changes) throw new Error("Задача не найдена");
         if (nextTaskNumber) advanceTaskNumberSequence(database, nextTaskNumber, this.now());
         const updated = taskFromRow(database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(taskId));

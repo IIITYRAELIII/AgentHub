@@ -62,7 +62,7 @@ export function projectTaskBoardCards(tasks, { includeDetails = false, compactPr
   return tasks.map(task => {
     const card = publicTaskCard(task);
     if (!compactPresentation || includeDetails) return card;
-    const { rawText, correctedText, description, ...summary } = card;
+    const { rawText, correctedText, description, requirements, specification, ...summary } = card;
     return { ...summary, text: card.title, presentationDeferred: true,
       ...(description ? { descriptionPreview: description.slice(0, 320) } : {}) };
   });
@@ -318,9 +318,9 @@ export class TaskBoardService {
     });
   }
 
-  update({ id, title, description = "", taskNumber = undefined } = {}) {
+  update({ id, title, description, taskNumber, requirements, specification } = {}) {
     return this.#withEvent(
-      this.store.updatePresentation(id, { title, description, taskNumber }),
+      this.store.updatePresentation(id, { title, description, taskNumber, requirements, specification }),
       "task.updated",
     );
   }

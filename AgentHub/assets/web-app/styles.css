@@ -8959,6 +8959,76 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   max-width: none;
 }
 
+.approvals:has(.approval-agreement) {
+  max-height: 60dvh;
+}
+
+.approval-agreement {
+  min-width: 0;
+  background: var(--surface-1);
+  border-color: var(--accent);
+  padding: .8rem;
+  overflow-wrap: anywhere;
+}
+
+.approval-agreement .approval-head {
+  display: grid;
+  gap: .3rem;
+}
+
+.approval-agreement .approval-kind {
+  color: var(--accent);
+}
+
+.approval-agreement .approval-text {
+  font: inherit;
+  font-size: .88rem;
+  line-height: 1.5;
+}
+
+.approval-agreement .approval-question {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  padding: .55rem 0 0;
+  margin: .8rem 0;
+}
+
+.approval-agreement legend {
+  padding: 0 .6rem 0 0;
+  font-size: .84rem;
+  white-space: pre-wrap;
+}
+
+.approval-agreement .approval-choice {
+  align-items: center;
+  min-width: 0;
+  background: var(--surface-0);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: .5rem .65rem;
+  font-size: .82rem;
+  accent-color: var(--accent);
+}
+
+.approval-agreement .approval-choice:has(:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-0));
+}
+
+.approval-agreement .approval-input {
+  flex: 1 1 9rem;
+  min-width: 0;
+  font-size: .82rem;
+}
+
+.approval-agreement .approval-actions {
+  justify-content: space-between;
+}
+
 .queue-head {
   color: var(--text-muted);
   font-size: 0.7rem;

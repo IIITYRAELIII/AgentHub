@@ -210,6 +210,26 @@ async function fixture(t, options = {}) {
   return store;
 }
 
+test("agreed Task texts migrate as empty columns and leave ordinary launch available", async t => {
+  const old = await fixture(t);
+  const card = old.create({ text: "Старая карточка\nСтарое описание", bucket: "workspace", workspaceId: "w" });
+  const databaseFile = old.databaseFile;
+  old.close();
+  const database = new DatabaseSync(databaseFile);
+  database.exec("DROP TRIGGER hub_board_tasks_revision_update; ALTER TABLE hub_board_tasks DROP COLUMN requirements; ALTER TABLE hub_board_tasks DROP COLUMN specification");
+  database.close();
+  const upgraded = new TaskBoardStore({ databaseFile });
+  try {
+    const restored = upgraded.task(card.id);
+    assert.equal(restored.requirements, "");
+    assert.equal(restored.specification, "");
+    assert.equal(restored.description, card.description);
+    assert.equal(restored.revision, card.revision);
+    const prepared = upgraded.prepareStart(card.id, { workspaceId: "w", streamId: "s", requestId: "start" });
+    assert.equal(prepared.status, "starting");
+  } finally { upgraded.close(); }
+});
+
 function admit(store, prepared, requestId, attemptId = `attempt-${requestId}`) {
   return store.admitPreparedStart(prepared.id, {
     requestId,
@@ -221,7 +241,8 @@ function admit(store, prepared, requestId, attemptId = `attempt-${requestId}`) {
 test("compact board cards keep exact presentation, order and detail revision for stored and legacy titles", async (t) => {
   const store = await fixture(t);
   const board = new TaskBoardService({ store, workspaceCatalog: { hierarchy: () => [] } });
-  const current = store.create({ text: "Current title\n" + "Description ".repeat(10_000) });
+  const current = store.create({ text: "Current title\n" + "Description ".repeat(10_000),
+    requirements: "Requirements", specification: "Specification" });
   const legacy = store.create({ text: "Legacy raw title\nLegacy description" });
   const raw = store.create({ text: "Raw-only legacy title\nLegacy description" });
   const writer = new DatabaseSync(store.databaseFile);
@@ -234,12 +255,14 @@ test("compact board cards keep exact presentation, order and detail revision for
   }
   const wide = board.snapshot();
   const compact = board.snapshot({ compactPresentation: true });
-  assert.deepEqual(compact, wide.map(({ rawText, correctedText, description, ...card }) => ({
+  assert.deepEqual(compact, wide.map(({ rawText, correctedText, description, requirements, specification, ...card }) => ({
     ...card, text: card.title, presentationDeferred: true,
     descriptionPreview: description.slice(0, 320),
   })));
   assert.deepEqual(compact.map(({ title }) => title), ["Raw-only legacy title", "Corrected title", "Current title"]);
   assert.ok(board.card(current.id).description.length > 100_000);
+  assert.equal(board.card(current.id).requirements, "Requirements");
+  assert.equal(board.card(current.id).specification, "Specification");
   assert.deepEqual(board.snapshot({ includeDetails: true, compactPresentation: true }),
     board.snapshot({ includeDetails: true }));
   assert.deepEqual(store.list({ includeDone: false, includeDetails: false, compactPresentation: true })

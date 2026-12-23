@@ -71,6 +71,7 @@
   overflow-wrap: anywhere;
 }
 
+.task-agreed-text,
 .task-card-preview-description {
   display: grid;
   gap: 0.4rem;
@@ -81,6 +82,13 @@
   font-size: 0.8rem;
 }
 
+.task-agreed-text:has([data-empty]) {
+  grid-template-columns: auto 1fr;
+  align-items: baseline;
+  gap: .75rem;
+}
+
+.task-agreed-text > [role="region"],
 .task-card-description-text {
   color: var(--text-muted);
   line-height: 1.6;
@@ -98,7 +106,7 @@
   justify-self: end;
 }
 
-.task-card-modal.is-editing :is(.task-card-edit-toggle, .task-card-preview-description),
+.task-card-modal.is-editing :is(.task-card-edit-toggle, .task-card-preview-description, .task-agreed-text),
 .task-card-modal:not(.is-editing) :is(.task-card-edit-field, .task-card-editor > button[type="submit"]) {
   display: none;
 }
