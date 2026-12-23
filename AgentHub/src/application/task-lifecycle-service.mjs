@@ -1505,10 +1505,12 @@ export class TaskLifecycleService {
            const outcome = this.taskBoard.lifecycleOutcome(operationId);
            return { task: workflow, ...outcome.result.evidence.response };
          }
-        return ordinaryTest
-          ? await this.taskGitWorkspaces.withOrdinaryTestRepository(
-            { ...testInput, lease }, integrate)
-          : await integrate(lease);
+        if (ordinaryTest) return await this.taskGitWorkspaces.withOrdinaryTestRepository({ ...testInput, lease }, integrate);
+        if (task.workflowStatus === "awaiting_implementation") {
+          // The Workspace and Task owners already admitted the Await membership change.
+          return await this.taskGitWorkspaces.withTaskRepositoryRecoveryLock(task.id, selectedProjectRoot, lease, integrate);
+        }
+        return await integrate(lease);
       } catch (error) {
         if (["TASK_WITHDRAWAL_UNKNOWN", "AWAIT_ACCEPTANCE_UNKNOWN", "AWAIT_PREPARATION_UNKNOWN", "TASK_NATIVE_INTEGRATION_UNKNOWN"].includes(error?.code)) throw error;
          if (error?.code === "TASK_DEV_RESULT_CONFLICT" && error.nativeConflictRoot) {
@@ -1734,8 +1736,16 @@ export class TaskLifecycleService {
     await this.#assertOwned(lease);
     const current = this.#task(taskId);
     const transition = this.taskBoard.lifecycleTransition?.(operationId);
-    if (allowMetadataRecovery) {
-      if (guardId || !nativeTestMetadataDrift(current, transition)) throw new Error("Native Integrate metadata recovery state changed");
+    const isOriginalAwaitTest = (task, pending) => !guardId && pending?.operationId === operationId
+      && pending.taskId === task.id && pending.kind === "workflow" && pending.phase === "pending_git"
+      && pending.targetWorkflowStatus === "testing" && task.workflowStatus === "awaiting_implementation"
+      && pending.expectedRevision === task.revision && sameTaskWorkflowState(task, pending.priorTask)
+      && Object.keys(pending.evidence ?? {}).length === 0;
+    const recoverAdvancedAwaitTest = isOriginalAwaitTest(current, transition);
+    if (allowMetadataRecovery || recoverAdvancedAwaitTest) {
+      const currentMatches = (task, pending) => allowMetadataRecovery
+        ? !guardId && nativeTestMetadataDrift(task, pending) : isOriginalAwaitTest(task, pending);
+      if (!currentMatches(current, transition)) throw new Error("Native Integrate terminal recovery state changed");
       const readCommittedSuccessor = devCommit => {
         const outcome = this.taskBoard.committedNativeTestForDev({ workspaceId: current.workspaceId, devCommit });
         const committed = outcome?.result?.task, evidence = outcome?.result?.evidence;
@@ -1755,33 +1765,40 @@ export class TaskLifecycleService {
         }
         return { taskId: committed.id, operationId: outcome.operationId, resultCommit: reference.resultCommit };
       };
-      return this.taskGitWorkspaces.withAppliedNativeTerminalOwned({ taskId, operationId, projectRoot, lease,
-        nativeResolutionReview, readCommittedSuccessor },
+      const priorResults = recoverAdvancedAwaitTest ? this.taskBoard.taskDevHistory(taskId, projectRoot).results : null;
+      const recovered = await this.taskGitWorkspaces.withAppliedNativeTerminalOwned({ taskId, operationId, projectRoot,
+        lease, nativeResolutionReview, readCommittedSuccessor, priorResults },
         async (native, verify) => {
           const fresh = this.#task(taskId);
-          if (!nativeTestMetadataDrift(fresh, this.taskBoard.lifecycleTransition(operationId))) {
-            throw new Error("Native Integrate metadata recovery state changed");
+          if (!currentMatches(fresh, this.taskBoard.lifecycleTransition(operationId))) {
+            throw new Error("Native Integrate terminal recovery state changed");
           }
-          const nativeTerminalRecovery = { kind: "native-test-metadata-terminal-v1",
+          const nativeTerminalRecovery = {
+            kind: allowMetadataRecovery ? "native-test-metadata-terminal-v1" : "native-test-advanced-terminal-v1",
             expectedCurrentRevision: fresh.revision, sourceCommit: native.snapshot.headCommit,
             devCommit: native.target, preservedDevCommit: native.preservedDevCommit,
             originalExpectedRevision: transition.expectedRevision };
           const result = await this.#mutation(async () => {
             await verify();
-            return this.taskBoard.commitWorkflowTransition({ operationId, metadataRecovery: nativeTerminalRecovery,
+            return this.taskBoard.commitWorkflowTransition({ operationId,
+              ...(allowMetadataRecovery ? { metadataRecovery: nativeTerminalRecovery } : {}),
               gitReferences: [{ projectRoot: native.snapshot.repositoryRoot, branch: native.snapshot.branch,
                 resultCommit: native.snapshot.headCommit }],
               evidence: { ...(nativeResolutionReview ? { nativeResolutionReview } : {}),
                 outcome: "integrated", resultCommit: native.snapshot.headCommit,
                 devHeadCommit: native.target, nativeTerminalRecovery,
+                ...(recoverAdvancedAwaitTest ? { devBeforeCommit: native.before } : {}),
                 response: { gitWorkspace: { branch: native.snapshot.branch, projectRoot: native.snapshot.projectRoot,
                   baseCommit: native.snapshot.baseCommit, headCommit: native.snapshot.headCommit },
-                gitIntegration: { outcome: "integrated", integrated: true, alreadyIntegrated: true,
-                  devBranch: "dev", devHeadCommit: native.target, conflicts: [], error: null } } },
+                gitIntegration: { outcome: "integrated", integrated: true, alreadyIntegrated: !recoverAdvancedAwaitTest,
+                  devBranch: "dev", devHeadCommit: native.target, conflicts: [], error: null },
+                ...(recoverAdvancedAwaitTest ? { releaseCandidate: { status: "pending",
+                  reason: "Accept result changed; candidate preparation requires readback or retry" } } : {}) } },
             });
           }, operationId);
           return { result: { task: result }, recovery: null };
         });
+      if (recovered) return recovered;
     }
     const selectedComposition = transition?.evidence?.selectedComposition ?? null;
     if (transition?.evidence?.selectedCompositionRequired || selectedComposition) {

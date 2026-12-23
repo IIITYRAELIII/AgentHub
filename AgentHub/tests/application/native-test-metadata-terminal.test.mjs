@@ -15,6 +15,9 @@ import { TaskOperationReconciliationService } from "../../src/application/task-o
 import { nativeIntegrationRecordFile, prepareNativeGitObjects } from "../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
 
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
+import { withInterprocessLocks } from "../../src/infrastructure/process/interprocess-lock.mjs";
+
 const exec = promisify(execFile);
 const git = async (cwd, ...args) => String((await exec("git", args, { cwd, windowsHide: true })).stdout).trim();
 test("original native Test metadata recovery is terminal-only, fenced and idempotent", async (t) => {
@@ -336,4 +339,148 @@ test("CAS-bound ordinary native Test recovers its original terminal without revi
   assert.deepEqual(await readFile(nativeFile), nativeBytes);
   assert.deepEqual(await readFile(path.join(path.dirname(stage), "merge.json")), captureBytes);
 
+});
+
+async function repeatIntegrateFixture(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-repeat-integrate-"));
+  const primary = path.join(root, "primary"), dataDir = path.join(root, "data");
+  const databaseFile = path.join(root, "tasks.sqlite");
+  await mkdir(primary);
+  await git(primary, "init", "--initial-branch=main");
+  await writeFile(path.join(primary, "subject.txt"), "base\n");
+  const commit = async (directory, message) => {
+    await git(directory, "add", ".");
+    await git(directory, "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "-m", message);
+    return git(directory, "rev-parse", "HEAD");
+  };
+  await commit(primary, "base");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  await catalog.load();
+  const store = new TaskBoardStore({ databaseFile });
+  t.after(async () => { store.close(); catalog.close();
+    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); });
+  const workspace = await catalog.runMutation(() => catalog.createWorkspace({ name: "Fixture",
+    settings: { workingDirectory: primary, releaseWorkflowEnabled: true } }));
+  const stream = await catalog.runMutation(() => catalog.createStream({ workspaceId: workspace.id, name: "Executor" }));
+  const board = new TaskBoardService({ store, workspaceCatalog: catalog });
+  const owner = () => new TaskGitWorkspaceService({ dataDir, readPublication: async () => null, recordTiming: () => {} });
+  const createLifecycle = taskGit => new TaskLifecycleService({ taskBoard: board, workspaceCatalog: catalog,
+    taskGitWorkspaces: taskGit, releasePreflight: { withAwaitTransition: (_id, operation) => operation() } });
+  const taskGit = owner(), lifecycle = createLifecycle(taskGit);
+  const create = async title => {
+    const task = store.create({ text: title, bucket: "workspace", workspaceId: workspace.id });
+    await board.claim({ id: task.id, workspaceId: workspace.id, streamId: stream.id,
+      provider: "codex", threadId: "executor-thread", turnId: title, operationId: "claim-" + title });
+    const source = await taskGit.prepare({ taskId: task.id, projectRoot: primary });
+    return { task, source };
+  };
+  const integrate = async (task, operationId, executor = lifecycle) => {
+    const current = board.task(task.id);
+    const args = { request_id: operationId, status: "testing", task_id: task.id,
+      expected_task_revision: current.revision, expected_workflow_status: current.workflowStatus };
+    await catalog.runMutation(() => catalog.beginMcpOperation({ requestId: operationId, workspaceId: workspace.id,
+      streamId: stream.id, provider: "codex", threadId: "executor-thread", toolName: "hub_task_status_update",
+      argumentsHash: mcpArgumentsHash(args) }));
+    const result = await executor.updateWorkflowStatus({ taskId: task.id, status: "testing", operationId,
+      expectedRevision: current.revision, expectedWorkflowStatus: current.workflowStatus });
+    await catalog.runMutation(() => catalog.completeMcpOperation(operationId, result));
+    return result;
+  };
+  const first = await create("original");
+  const subject = path.join(first.source.projectRoot, "subject.txt");
+  await writeFile(subject, "accepted\n");
+  const accepted = await commit(first.source.projectRoot, "accepted");
+  await integrate(first.task, "initial-test");
+  const awaiting = await lifecycle.updateWorkflowStatus({ taskId: first.task.id, status: "awaiting_implementation",
+    operationId: "initial-accept" });
+  assert.equal((awaiting.task ?? awaiting).workflowStatus, "awaiting_implementation");
+  await writeFile(subject, "repeated\n");
+  const latest = await commit(first.source.projectRoot, "repeated");
+  const later = await create("successor");
+  await writeFile(path.join(later.source.projectRoot, "later.txt"), "later\n");
+  await commit(later.source.projectRoot, "later");
+  return { primary, dataDir, workspace, catalog, board, owner, createLifecycle, lifecycle, taskGit, first, later,
+    latest, accepted, integrate, commit, create };
+}
+
+test("repeat Integrate from Await owns dev until the Task commit", async t => {
+  const f = await repeatIntegrateFixture(t);
+  const terminal = f.taskGit.withNativeIntegrationTerminalOwned.bind(f.taskGit);
+  let another;
+  f.taskGit.withNativeIntegrationTerminalOwned = async (snapshot, input, commit) => {
+    assert.equal(snapshot.taskId, f.first.task.id);
+    const beforeTerminal = await git(f.primary, "rev-parse", "dev");
+    const lockFile = path.join(f.dataDir, "locks", "task-git-dev-" + taskRepositoryKey(f.primary));
+    const acquired = await withInterprocessLocks([lockFile], () => true,
+      { timeoutMs: 100, localWaitTimeoutMs: 100 }).catch(error => {
+      if (!/timeout|aborted|timed out/iu.test(error.message) && !["TimeoutError", "AbortError"].includes(error.name)) throw error;
+      return false;
+    });
+    another = f.integrate(f.later.task, "parallel-test", f.createLifecycle(f.owner()));
+    if (acquired) {
+      // The old path allows the other real Integrate to commit before the first readback.
+      await another;
+      assert.notEqual(await git(f.primary, "rev-parse", "dev"), beforeTerminal);
+    }
+    const result = await terminal(snapshot, input, commit);
+    assert.equal(result.workflowStatus, "testing");
+    return result;
+  };
+  const original = await f.integrate(f.first.task, "repeat-from-await");
+  const later = await another;
+  assert.equal(original.task.gitReferences[0].resultCommit, f.latest);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), later.gitIntegration.devHeadCommit);
+  assert.equal(await git(f.primary, "show", "dev:subject.txt"), "repeated");
+});
+
+test("original repeat Integrate settles after a later committed Integrate retains its effect", async t => {
+  const f = await repeatIntegrateFixture(t);
+  const operationId = "repeat-await-lost-terminal";
+  const revision = f.board.task(f.first.task.id).revision;
+  const args = { request_id: operationId, status: "testing", task_id: f.first.task.id,
+    expected_task_revision: revision, expected_workflow_status: "awaiting_implementation" };
+  const commit = f.board.commitWorkflowTransition.bind(f.board);
+  f.board.commitWorkflowTransition = () => { throw new Error("SQLite reply lost before terminal write"); };
+  await assert.rejects(f.integrate(f.first.task, operationId), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
+  f.board.commitWorkflowTransition = commit;
+  await f.catalog.runMutation(() => f.catalog.markMcpOperationUnknown(operationId, new Error("lost terminal")));
+  const originalHead = await git(f.primary, "rev-parse", "dev");
+  const file = nativeIntegrationRecordFile(f.dataDir, f.first.task.id, f.primary, operationId);
+  const nativeBytes = await readFile(file);
+  assert.equal(JSON.parse(nativeBytes).target, originalHead);
+  assert.equal(f.board.task(f.first.task.id).gitReferences[0].resultCommit, f.accepted);
+  const successor = await f.integrate(f.later.task, "later-test");
+  const successorHead = successor.gitIntegration.devHeadCommit;
+  assert.notEqual(originalHead, successorHead);
+  const reconcile = new TaskOperationReconciliationService({ workspaceCatalog: f.catalog, taskBoard: f.board,
+    taskLifecycle: f.createLifecycle(f.owner()) });
+  const input = { workspaceId: f.workspace.id, taskId: f.first.task.id, operationRequestId: operationId, projectRoot: f.primary,
+    expectedTaskRevision: revision, expectedWorkflowStatus: "awaiting_implementation" };
+  const devRoot = JSON.parse(nativeBytes).devRoot;
+  const reversion = await f.create("reversion");
+  await git(reversion.source.projectRoot, "merge", "--ff-only", f.latest);
+  await writeFile(path.join(reversion.source.projectRoot, "subject.txt"), "accepted\n");
+  await f.commit(reversion.source.projectRoot, "revert the repeated result");
+  const reverted = (await f.integrate(reversion.task, "reversion-test")).gitIntegration.devHeadCommit;
+  assert.equal(await git(f.primary, "show", "dev:subject.txt"), "accepted");
+  assert.equal((await reconcile.reconcileUnknownWorkflow(input)).resolved, false);
+  assert.equal(await git(f.primary, "rev-parse", "dev"), reverted);
+  assert.equal(f.board.lifecycleOutcome(operationId), null);
+  await git(devRoot, "reset", "--keep", successorHead);
+  await writeFile(path.join(devRoot, "foreign.txt"), "unrelated dev change\n");
+  const preservedDev = await f.commit(devRoot, "unrelated dev advance without an Integrate receipt");
+  const result = await reconcile.reconcileUnknownWorkflow(input);
+  assert.equal(result.resolved, true, result.error);
+  assert.equal(f.board.task(f.first.task.id).workflowStatus, "testing");
+  assert.equal(f.board.task(f.first.task.id).gitReferences[0].resultCommit, f.latest);
+  const outcome = f.board.lifecycleOutcome(operationId);
+  assert.equal(outcome.result.evidence.devHeadCommit, originalHead);
+  assert.equal(outcome.result.evidence.nativeTerminalRecovery.preservedDevCommit, preservedDev);
+  assert.equal((await reconcile.reconcileUnknownWorkflow(input)).outcome, "succeeded");
+  assert.deepEqual(f.board.lifecycleOutcome(operationId), outcome);
+  assert.equal(f.catalog.mcpOperation(operationId).argumentsHash, mcpArgumentsHash(args));
+  assert.equal(f.catalog.mcpOperation(operationId).receiptState, "succeeded");
+  assert.equal(await git(f.primary, "rev-parse", "dev"), preservedDev);
+  assert.deepEqual(await readFile(file), nativeBytes);
 });
