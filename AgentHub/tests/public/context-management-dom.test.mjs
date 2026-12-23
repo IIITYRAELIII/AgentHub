@@ -47,13 +47,15 @@ async function contextFixture(t) {
   };
   const browser = await launchBrowser();
   t.after(() => browser.close());
-  const open = async (mobile, beforeReply, fixtureSnapshot) => {
+  const open = async (mobile, beforeReply, fixtureSnapshot, fixtureHistory) => {
     const page = await browser.newPage({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 },
       isMobile: mobile, hasTouch: mobile,
     });
     page.setDefaultTimeout(7500);
-    const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot, expectedTaskId: fixtureSnapshot?.tasks[0]?.streamId, beforeNavigation: () => (
+    const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot, fixtureHistory,
+      initialHash: fixtureHistory ? "#/chat/stream/" + fixtureHistory.streamId : "",
+      expectedTaskId: fixtureSnapshot?.tasks[0]?.streamId, beforeNavigation: () => (
       page.route("**/api/control*", async route => {
         const { action, params } = route.request().postDataJSON();
         const handler = handlers[action];
@@ -71,6 +73,42 @@ async function contextFixture(t) {
   };
   return { open, store, preTurnInstructions, handlers, folder, stream, second, readAgents: () => agents };
 }
+
+test("saved chat opens both context rules by label in the same mobile tab", { timeout: 30_000 }, async t => {
+  const { open, store } = await contextFixture(t);
+  const { page, errors, view } = await open(true, undefined, undefined, {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    start: 0, end: 1, total: 1, messageTotal: 2, nextBefore: null, version: "rule-links",
+    items: [{
+      id: "rule-link-turn", completed: true, terminalRevision: 1, prompt: "Где инструкции?",
+      answer: "В своём Hub открой **Контекст → Правила** или перейди сразу к "
+        + "[Требованиям к задаче](#/context/rule/builtin-task-requirements) и "
+        + "[Постановке задачи](#/context/rule/builtin-task-specification).",
+    }],
+  });
+  const turn = page.locator('[data-chat-log] [data-turn-id="rule-link-turn"][data-role="agent"]');
+  await turn.getByText(/В своём Hub/u).waitFor();
+  assert.doesNotMatch(await turn.innerText(), /#\/context\/rule/u);
+  async function tapRule(label, id) {
+    const link = turn.getByRole("link", { name: label, exact: true });
+    const hash = "#/context/rule/" + id;
+    assert.equal(await link.getAttribute("href"), hash);
+    assert.equal(await link.getAttribute("target"), null);
+    await link.tap();
+    const rule = store.contextSharedRule(id);
+    await view.getByRole("heading", { name: rule.name, exact: true }).waitFor();
+    assert.equal(new URL(page.url()).hash, hash);
+    assert.equal(await view.locator("[data-context-shared] textarea").inputValue(), rule.content);
+    assert.equal(page.context().pages().length, 1);
+  }
+  const chat = page.locator('[data-mobile-dialogs-tab="chat"]');
+  await tapRule("Требованиям к задаче", "builtin-task-requirements");
+  await chat.tap();
+  await tapRule("Требованиям к задаче", "builtin-task-requirements");
+  await chat.tap();
+  await tapRule("Постановке задачи", "builtin-task-specification");
+  assert.deepEqual(errors, []);
+});
 
 test("context tab moves the editors and saves shared, inherited and direct rules in desktop and mobile Web", { timeout: 35_000 }, async t => {
   const { open, store, preTurnInstructions, handlers, folder, stream, second, readAgents } = await contextFixture(t);
