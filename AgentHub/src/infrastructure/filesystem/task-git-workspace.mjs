@@ -1882,9 +1882,9 @@ export class TaskGitWorkspaceService {
     );
   }
 
-  async withTaskRepositoryRecoveryLock(taskId, repositoryRoot, taskLease, operation) {
+  async withTaskRepositoryRecoveryLock(taskId, projectRoot, taskLease, operation) {
     await requiredGuardLease(taskLease).assertOwned();
-    return this.#withDevLock(canonicalPath(repositoryRoot), taskLease, operation);
+    return this.#withDevLock(await repositoryRoot(projectRoot), taskLease, operation);
   }
 
   async withOrdinaryTestRepository(params, operation) {
@@ -5176,10 +5176,14 @@ export class TaskGitWorkspaceService {
   }
 
   async withAppliedNativeTerminalOwned({ taskId, projectRoot, operationId, lease, nativeResolutionReview = null,
-    readCommittedSuccessor = null } = {}, commit) {
+    readCommittedSuccessor = null, priorResults = null } = {}, commit) {
     const repoRoot = await repositoryRoot(projectRoot);
     return this.#withClearDevLock(repoRoot, lease, async (ownedLease) => {
       const original = await this.pendingNativeIntegrationOwned({ taskId, projectRoot, operationId, lease: ownedLease });
+      const readDev = () => this.#runOwned(["rev-parse", `refs/heads/${this.devBranch}^{commit}`],
+        { cwd: repoRoot, lease: ownedLease });
+      if (priorResults && (!original?.target || original.target === original.before
+          || [original.before, original.target].includes(await readDev()))) return null;
       if (!original?.target || original.nativeAbsorptionInput || original.nativeAbsorptionHistory
           || original.initialNativeTest) {
         throw new Error("Applied ordinary native Integrate intent is required");
@@ -5191,14 +5195,14 @@ export class TaskGitWorkspaceService {
         const record = await this.pendingNativeIntegrationOwned({ taskId, projectRoot, operationId, lease: ownedLease });
         if (JSON.stringify(record) !== JSON.stringify(original)) throw new Error("Native Integrate original intent changed");
         const s = record.snapshot;
-        const currentDev = await this.#runOwned(["rev-parse", "refs/heads/dev^{commit}"], { cwd: repoRoot, lease: ownedLease });
+        const currentDev = await readDev();
         if (preservedDevCommit && currentDev !== preservedDevCommit) throw new Error("Native Integrate preserved dev changed");
         preservedDevCommit = currentDev;
-        // Preserve only a chain of independently committed ordinary Integrate
-        // effects. An arbitrary Git descendant is not lifecycle authority.
+        // Metadata recovery retains its existing canonical successor rule.
+        // An unchanged Await admission can instead prove its exact applied effect below.
         const visited = new Set();
         let tip = currentDev;
-        while (tip !== record.target) {
+        while (!priorResults && tip !== record.target) {
           if (visited.has(tip) || typeof readCommittedSuccessor !== "function") throw new Error("Native Integrate dev has no canonical successor proof");
           visited.add(tip);
           const proof = readCommittedSuccessor(tip);
@@ -5227,7 +5231,8 @@ export class TaskGitWorkspaceService {
         if (!managedRoot || !samePath(managedRoot, repoRoot)) {
           throw new Error("Native Integrate managed source binding changed");
         }
-        const git = (args, cwd = repoRoot) => this.#runOwned(["--no-optional-locks", ...args], { cwd, lease: ownedLease });
+        const git = (args, cwd = repoRoot, options = {}) =>
+          this.#runOwned(["--no-optional-locks", ...args], { ...options, cwd, lease: ownedLease });
         const capture = await this.#readNativeTestCapture(record);
         if (await git(["rev-parse", "refs/heads/main^{commit}"]) !== record.mainCommit
             || await git(["rev-parse", `${s.baseRef}^{commit}`]) !== s.baseCommit
@@ -5260,6 +5265,19 @@ export class TaskGitWorkspaceService {
             merges: capture.merges, head: record.target, tree: record.targetTree,
             identity: capture.identity, historyAuthority,
           });
+        if (priorResults) {
+          const currentGit = (args, options) => git(args, repoRoot, options);
+          // The original merge must be on dev's first-parent line. Merely
+          // importing the prepared commit as a side parent does not establish that.
+          const parents = await currentGit(["log", "--first-parent", "--format=%P", `${record.target}..${currentDev}`]);
+          if (!parents.split(/\r?\n/u).some(line => line.split(" ", 1)[0] === record.target)) {
+            throw new Error("Original Integrate is outside current dev history");
+          }
+          await verifyDevResult(currentGit, { head: currentDev, tree: await devTree(currentGit, currentDev),
+            resultCommit: s.headCommit, results: [...priorResults,
+              { operationId, resultCommit: s.headCommit, baseCommit: s.baseCommit,
+                devCommit: record.target, devBeforeCommit: record.before }] });
+        }
         await this.#nativeHistoryOrigin(s, record.nativeHistoryAuthority, ownedLease);
         await ownedLease.assertOwned();
       };
