@@ -8963,6 +8963,11 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   max-height: 60dvh;
 }
 
+.approvals:has(.dialog-passage) {
+  /* Opening a passage must not move its edge out from under the pointer. */
+  scrollbar-gutter: stable;
+}
+
 .approval-dialog {
   min-width: 0;
   background: var(--surface-1);

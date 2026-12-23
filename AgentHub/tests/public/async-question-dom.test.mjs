@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import { AsyncUserQuestionService, asyncQuestionFromItem } from "../../src/application/async-user-question-service.mjs";
 import { AsyncUserQuestionStore } from "../../src/infrastructure/persistence/async-user-question-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
@@ -119,6 +120,41 @@ for (const width of [1280, 390]) test("dialog paragraphs preview and pin indepen
   assert.equal(await draft.inputValue(), "ДДТ");
   assert.equal(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
   assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("dialog hover stays open at the right edge when a scrollbar appears", { timeout: 30000 }, async t => {
+  // The shared headless browser hides classic scrollbars.
+  const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
+    ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
+  const browser = await chromium.launch({
+    ...(process.platform === "win32" ? { channel: "msedge" } : {}),
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 844 } });
+  const initial = snapshot();
+  initial.pendingApprovals = [question("long", "stream-a", { dialog: { title: "Маршрут" },
+    text: Array.from({ length: 35 }, (_, i) => "Остановка " + (i + 1)).join("\n") })];
+  const errors = await openFixture(page, { fixtureSnapshot: initial });
+  const block = page.locator(".dialog-passage");
+  await block.waitFor();
+  const rect = await block.boundingBox();
+  const right = rect.x + rect.width;
+  await page.mouse.move(right - 3, rect.y + rect.height / 2);
+  const frames = await block.evaluate(async button => {
+    const pane = button.closest("[data-approvals]");
+    const samples = [];
+    for (let i = 0; i < 12; i++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      samples.push({ right: button.getBoundingClientRect().right, expanded: button.getAttribute("aria-expanded"),
+        scrollable: pane.scrollHeight > pane.clientHeight });
+    }
+    return samples;
+  });
+  for (const frame of frames) assert.deepEqual(frame, { right, expanded: "true", scrollable: true });
+  await page.mouse.move(1, 1);
+  assert.equal(await block.getAttribute("aria-expanded"), "false");
   assert.deepEqual(errors, []);
 });
 
