@@ -7,6 +7,7 @@ import path from "node:path";
 
 import { TaskLifecycleNoEffectError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskOperationReconciliationRefusedError } from "../domain/task-board-task.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
+import { assertWorkflowAgreement } from "../domain/task-agreement.mjs";
 import { TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { normalizedTaskSquashCutover } from "../domain/task-squash-cutover.mjs";
 import { TaskGitHistoryRejectedError, normalizedInitialNativeTest, normalizedTaskGitReferences } from "../domain/task-git-reference.mjs";
@@ -1039,6 +1040,7 @@ export class TaskLifecycleService {
         }
         throw new Error(revisionChanged ? "Task workflow cutover revision changed" : "Task workflow cutover status changed");
       }
+      assertWorkflowAgreement(task, workflowStatus);
       const snapshotsResult = releaseWorkflow && workflowStatus === "testing";
       const withdrawsResult = releaseWorkflow && ["new", "in_progress", "blocked"].includes(workflowStatus)
         && ["testing", "awaiting_implementation"].includes(task.workflowStatus);

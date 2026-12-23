@@ -6,6 +6,47 @@
   width: min(calc(100vw - 2rem), 34rem);
 }
 
+.task-card-modal.is-editing [data-task-agreement],
+[data-task-agreement]:empty {
+  display: none;
+}
+
+[data-task-agreement], .task-agreement-body, .task-agreement-question {
+  display: grid;
+  min-width: 0;
+  gap: .6rem;
+}
+
+[data-task-agreement] details {
+  min-width: 0;
+  padding: .65rem;
+  border: 1px solid var(--line);
+  border-radius: .7rem;
+  background: var(--surface-1);
+  overflow-wrap: anywhere;
+}
+
+[data-task-agreement] summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+[data-task-agreement] summary span {
+  margin-inline-start: .45rem;
+  color: var(--text-muted);
+  font-size: .82em;
+  font-weight: 400;
+}
+
+[data-task-agreement] summary .is-approved { color: var(--accent); }
+.task-agreement-body { margin-top: .65rem; }
+.task-agreement-body p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-agreement-question { padding-block: .5rem; border-top: 1px solid var(--line); }
+.task-agreement-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+.task-agreement-actions button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.task-agreement-actions button[aria-pressed="true"] { outline: 2px solid var(--accent); }
+.task-card-editor .task-agreement-body textarea { width: 100%; min-width: 0; resize: vertical; }
+
 .task-card-modal[open] {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);

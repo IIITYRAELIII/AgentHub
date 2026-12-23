@@ -210,6 +210,31 @@ async function fixture(t, options = {}) {
   return store;
 }
 
+test("Task agreement migrates existing cards without approval or changing their original content", async t => {
+  const old = await fixture(t);
+  const card = old.create({ text: "Старая карточка\nСтарое описание", bucket: "workspace", workspaceId: "w" });
+  const databaseFile = old.databaseFile;
+  old.close();
+  const database = new DatabaseSync(databaseFile);
+  database.exec("DROP TRIGGER hub_board_tasks_revision_update; ALTER TABLE hub_board_tasks DROP COLUMN requirements_json; ALTER TABLE hub_board_tasks DROP COLUMN specification_json");
+  database.close();
+  const upgraded = new TaskBoardStore({ databaseFile });
+  try {
+    const restored = upgraded.task(card.id);
+    assert.equal(restored.agreement, undefined);
+    assert.equal(restored.description, card.description);
+    assert.equal(restored.revision, card.revision);
+    const versioned = upgraded.updatePresentation(card.id, { agreementChange: {
+      expectedRevision: card.revision, section: "requirements", action: "draft", text: "Уточнение",
+    } });
+    assert.equal(versioned.agreement.stage, "requirements");
+    assert.equal(versioned.description, card.description);
+    assert.throws(() => upgraded.prepareStart(card.id, {
+      workspaceId: "w", streamId: "s", requestId: "blocked",
+    }), /согласуй требования/u);
+  } finally { upgraded.close(); }
+});
+
 function admit(store, prepared, requestId, attemptId = `attempt-${requestId}`) {
   return store.admitPreparedStart(prepared.id, {
     requestId,

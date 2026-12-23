@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
 
+import { assertTaskStage } from "../domain/task-agreement.mjs";
 import { TaskBoardTargetChangedError, TaskLifecycleBeginRejectedError, taskDisplayText, taskDisplayTitle } from "../domain/task-board-task.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 
@@ -68,6 +69,7 @@ export class TaskBoardLaunchService {
 
   async start(params, context = {}) {
     const task = this.taskBoard.task(params.id);
+    assertTaskStage(task);
     const launchRequestId = String(params.launchRequestId ?? "").trim();
     if (!launchRequestId) throw new Error("Task launch requires a durable launch request identity");
     const workspaceId = String(params.workspaceId ?? task.workspaceId ?? "").trim();
@@ -112,7 +114,7 @@ export class TaskBoardLaunchService {
     if (provider === "opencode" && this.taskGitWorkspaces?.worktreeTaskScope?.(sourceRoot)) {
       throw new TaskLifecycleBeginRejectedError("Выбери постоянную рабочую папку OpenCode в настройках потока");
     }
-    const gitWorkspace = this.taskGitWorkspaces && sourceRoot
+    const gitWorkspace = task.agreement?.stage !== "specification" && this.taskGitWorkspaces && sourceRoot
       ? await this.taskGitWorkspaces.prepare({
           taskId: task.id, taskNumber: task.taskNumber, projectRoot: sourceRoot,
           validateOwner: () => this.taskBoard.assertTaskWorkOpen?.(task.id),
@@ -357,10 +359,14 @@ export class TaskBoardLaunchService {
   }
 
   #send(task, target, params, requestId, context, intent, exactOpenCodeTarget, openCodeTaskStart = null) {
+    const analysis = task.agreement?.stage === "specification";
+    const instruction = analysis
+      ? "Только анализ. Прочитай #/context/rule/builtin-task-specification через hub_rule_read. Подготовь постановку через hub_task_update, согласуй её с пользователем до реализации. До согласования не вызывай Claim и не меняй файлы."
+      : task.agreement ? "Следуй согласованным требованиям и постановке из hub_task_get. До отступления согласуй изменение по #/context/rule/builtin-task-specification через hub_rule_read." : "";
     return this.sendMessage({
-      text: String(params.message ?? ""),
+      text: [instruction, String(params.message ?? "")].filter(Boolean).join("\n\n"),
       displayText: `Task: ${taskDisplayTitle(task)}`,
-      taskReferences: [{ taskId: task.id, intent }],
+      taskReferences: [{ taskId: task.id, intent: analysis ? "context" : intent }],
       streamId: target.streamId,
       provider: target.provider,
       threadId: target.threadId,

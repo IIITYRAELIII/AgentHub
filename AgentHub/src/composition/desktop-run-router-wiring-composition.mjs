@@ -13,6 +13,7 @@ import { isRuleMaintainer, ruleChangesTask } from "../application/context-rule-c
 import { publicUsageSyncStatus } from "../interfaces/web/mini-app-journal-data.mjs";
 import { TaskBoardLaunchService } from "../application/task-board-launch-service.mjs";
 import { taskReferenceDescriptor } from "../domain/task-board-task.mjs";
+import { assertTaskStage } from "../domain/task-agreement.mjs";
 import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
 import { inspectOperationalGitLocks, isRepositoryGitGuardSelection } from "../infrastructure/filesystem/operational-git-lock-inventory.mjs";
 import { createVoiceDictationService } from "../application/voice-dictation-service.mjs";
@@ -173,7 +174,9 @@ export function createDesktopRunRouterWiring({
           if (!taskId || seen.has(taskId)) continue;
           const task = services.taskBoard.task(taskId);
           seen.add(taskId);
-          result.push(taskReferenceDescriptor(task, { intent: value?.intent }));
+          const reference = taskReferenceDescriptor(task, { intent: value?.intent });
+          if (reference.intent === "start") assertTaskStage(task, true);
+          result.push(reference);
         }
         return result;
       },

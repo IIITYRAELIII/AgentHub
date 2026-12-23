@@ -28,6 +28,7 @@ import {
   ordinaryAwaitOriginalArguments,
   taskPresentation,
 } from "../../domain/task-board-task.mjs";
+import { assertTaskStage, assertWorkflowAgreement, changeAgreement, initialAgreement, stageOf } from "../../domain/task-agreement.mjs";
 import {
   normalizedTaskChangedFiles,
   taskReleasePlanRevision,
@@ -480,6 +481,9 @@ function configure(database) {
   if (!taskColumns.some((column) => column.name === "presentation_source")) {
     database.exec("ALTER TABLE hub_board_tasks ADD COLUMN presentation_source TEXT NOT NULL DEFAULT 'automatic'");
   }
+  for (const column of ["requirements_json", "specification_json"]) {
+    if (!taskColumns.some(item => item.name === column)) database.exec("ALTER TABLE hub_board_tasks ADD COLUMN " + column + " TEXT");
+  }
   if (!taskColumns.some((column) => column.name === "start_request_id")) {
     database.exec("ALTER TABLE hub_board_tasks ADD COLUMN start_request_id TEXT");
   }
@@ -639,6 +643,7 @@ function configure(database) {
       WHEN NEW.row_revision = OLD.row_revision AND (
         NEW.raw_text IS NOT OLD.raw_text OR NEW.title IS NOT OLD.title OR NEW.task_number IS NOT OLD.task_number
         OR NEW.description IS NOT OLD.description OR NEW.presentation_source IS NOT OLD.presentation_source
+        OR NEW.requirements_json IS NOT OLD.requirements_json OR NEW.specification_json IS NOT OLD.specification_json
         OR NEW.corrected_text IS NOT OLD.corrected_text OR NEW.category IS NOT OLD.category
         OR NEW.bucket IS NOT OLD.bucket OR NEW.status IS NOT OLD.status
         OR NEW.workflow_status IS NOT OLD.workflow_status OR NEW.workspace_id IS NOT OLD.workspace_id
@@ -799,19 +804,22 @@ function createExtractedChecklistTask(database, {
   const presentation = taskPresentation(text);
   const taskNumber = allocateTaskNumber(database, taskPrefix, timestamp);
   const boardOrder = firstTaskOrder(database, "workspace", parentTask.workspace_id);
+  const agreement = initialAgreement(text);
   database.prepare(`
     INSERT INTO hub_board_tasks (
-      id, raw_text, title, description, task_number, presentation_source,
+      id, raw_text, title, description, requirements_json, specification_json, task_number, presentation_source,
       category, bucket, status, workflow_status, workspace_id, stream_id,
       source, source_key, source_json, placement_source, triage_status,
       board_order, created_at_ms, updated_at_ms
-    ) VALUES (?, ?, ?, ?, ?, 'manual', 'task', 'workspace', 'open', 'new', ?, NULL,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', 'task', 'workspace', 'open', 'new', ?, NULL,
       'hub-checklist', NULL, ?, 'manual', 'disabled', ?, ?, ?)
   `).run(
     id,
     text,
     presentation.title,
     presentation.description,
+    JSON.stringify(agreement.requirements),
+    JSON.stringify(agreement.specification),
     taskNumber,
     parentTask.workspace_id,
     JSON.stringify({ parentTaskId: parentTask.id, checklistItemId: itemId }),
@@ -914,6 +922,11 @@ const COMPACT_TASK_COLUMNS = `
 
 function taskFromRow(row) {
   if (!row) return null;
+  const agreement = row.requirements_json == null ? null : {
+    requirements: JSON.parse(row.requirements_json),
+    specification: JSON.parse(row.specification_json),
+  };
+  if (agreement) agreement.stage = stageOf(agreement);
   const presentation = String(row.title ?? "").trim()
     ? { title: row.title, description: row.description ?? "" }
     : taskPresentation(row.corrected_text ?? row.raw_text);
@@ -928,6 +941,7 @@ function taskFromRow(row) {
     rawText: row.raw_text,
     title: presentation.title,
     description: presentation.description,
+    ...(agreement ? { agreement } : {}),
     correctedText: row.corrected_text ?? "",
     category: row.category,
     bucket: row.bucket,
@@ -1599,6 +1613,7 @@ export class TaskBoardStore {
 
   create({
     text, source = "hub", sourceKey = null, sourceDetails = {}, triageStatus = "pending",
+    requirements, questions,
     bucket = "backlog", workspaceId = null, taskPrefix = "",
   } = {}) {
     const normalizedText = normalizedTaskText(text);
@@ -1628,16 +1643,19 @@ export class TaskBoardStore {
         if (normalizedBucket === "workspace" && !normalizedWorkspaceId) throw new Error("Выберите Workspace");
         const taskNumber = normalizedBucket === "workspace" ? allocateTaskNumber(database, taskPrefix, timestamp) : "";
         const boardOrder = firstTaskOrder(database, normalizedBucket, normalizedWorkspaceId);
+        const agreement = requirements === undefined ? null : initialAgreement(requirements, questions);
         database.prepare(`
           INSERT INTO hub_board_tasks (
-            id, raw_text, title, description, task_number, bucket, workspace_id,
+            id, raw_text, title, description, requirements_json, specification_json, task_number, bucket, workspace_id,
             source, source_key, source_json, triage_status, board_order, created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           id,
           rawText,
           presentation.title,
           presentation.description,
+          agreement ? JSON.stringify(agreement.requirements) : null,
+          agreement ? JSON.stringify(agreement.specification) : null,
           taskNumber,
           normalizedBucket,
           normalizedWorkspaceId,
@@ -2058,9 +2076,9 @@ export class TaskBoardStore {
     });
   }
 
-  updatePresentation(id, { title, description = "", taskNumber = undefined } = {}) {
+  updatePresentation(id, { title, description = "", taskNumber = undefined, agreementChange } = {}) {
     const taskId = String(id ?? "").trim();
-    const normalizedTitle = normalizedTaskTitle(title);
+    const normalizedTitle = agreementChange ? null : normalizedTaskTitle(title);
     const normalizedDescription = normalizedTaskDescription(description);
     const correctedText = normalizedDescription
       ? `${normalizedTitle}\n\n${normalizedDescription}`
@@ -2069,6 +2087,25 @@ export class TaskBoardStore {
       database.exec("BEGIN IMMEDIATE");
       try {
         const current = this.#taskRow(database, taskId);
+        if (agreementChange) {
+          assertNoActiveLifecycleTransition(database, taskId);
+          if (current.status === "done" || current.workflow_status === "done" ||
+            ["prepared", "admitted"].includes(current.start_effect_state)) {
+            throw new TaskLifecycleBeginRejectedError("Согласование недоступно во время запуска или в архиве");
+          }
+          const timestamp = this.now();
+          const next = changeAgreement(taskFromRow(current), agreementChange, timestamp);
+          // Reuse assigned Start for the next phase. Approval alone never sends a message.
+          const resume = current.status === "started" && current.stream_id && current.start_handoff_stream_id == null
+            && agreementChange.action === "approve" && agreementChange.section === "specification";
+          database.prepare(`UPDATE hub_board_tasks SET requirements_json = ?, specification_json = ?,
+            ${resume ? "start_handoff_stream_id = '', start_request_id = NULL, start_effect_state = NULL, start_stream_name = NULL, start_destination_stream_id = NULL," : ""}
+            updated_at_ms = ? WHERE id = ?`).run(JSON.stringify(next.requirements),
+              JSON.stringify(next.specification), timestamp, taskId);
+          const updated = taskFromRow(this.#taskRow(database, taskId));
+          database.exec("COMMIT");
+          return updated;
+        }
         const nextTaskNumber = taskNumber === undefined
           ? String(current.task_number ?? "")
           : normalizedTaskNumber(taskNumber, { allowEmpty: false });
@@ -2362,6 +2399,7 @@ export class TaskBoardStore {
       database.exec("BEGIN IMMEDIATE");
       try {
       const current = this.#taskRow(database, taskId);
+      assertTaskStage(taskFromRow(current));
       const handoff = current.start_handoff_stream_id != null;
       if (handoff && (current.status === "done" || current.workflow_status === "done"
           || current.workspace_id !== workspaceId || current.stream_id !== streamId)) {
@@ -2840,6 +2878,7 @@ export class TaskBoardStore {
           return { ...prior, replayed: true };
         }
         const current = this.#taskRow(database, taskId);
+        assertTaskStage(taskFromRow(current));
         if (current.row_revision !== expectedRevision) {
           throw new TaskLifecycleBeginRejectedError("Task revision changed before reassignment");
         }
@@ -2958,6 +2997,7 @@ export class TaskBoardStore {
     return this.#withDatabase((database) => {
       const taskId = String(id);
       const current = this.#taskRow(database, taskId);
+      assertWorkflowAgreement(taskFromRow(current), workflowStatus);
       const lifecycleStatus = current.status === "done"
         ? (current.stream_id ? "started" : "open")
         : current.status;
@@ -3003,6 +3043,7 @@ export class TaskBoardStore {
       }
       assertNoPendingTaskInterruption(database, taskId);
       const current = this.#taskRow(database, taskId);
+      assertTaskStage(taskFromRow(current), true);
       if (current.status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
       if (String(current.workspace_id ?? "") !== String(workspaceId ?? "")) {
         throw new Error("Task is outside the current Workspace");
@@ -3200,6 +3241,7 @@ export class TaskBoardStore {
         const taskId = String(id);
         assertNoPendingTaskInterruption(database, taskId);
         const current = this.#taskRow(database, taskId);
+        assertWorkflowAgreement(taskFromRow(current), workflowStatus);
         if (expectedRevision != null && Number(current.row_revision) !== Number(expectedRevision)) {
           throw new Error("Task revision changed during workflow transition");
         }
@@ -3447,6 +3489,7 @@ export class TaskBoardStore {
         }
         assertNoPendingTaskInterruption(database, taskId);
         const current = this.#taskRow(database, taskId);
+        if (normalizedKind === "workflow") assertWorkflowAgreement(taskFromRow(current), target);
         const revision = Number(expectedRevision);
         if (!Number.isInteger(revision) || revision !== Number(current.row_revision)) {
           throw new Error("Task lifecycle revision conflict; read the Task and retry with a new request_id");

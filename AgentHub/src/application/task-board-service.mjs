@@ -62,7 +62,7 @@ export function projectTaskBoardCards(tasks, { includeDetails = false, compactPr
   return tasks.map(task => {
     const card = publicTaskCard(task);
     if (!compactPresentation || includeDetails) return card;
-    const { rawText, correctedText, description, ...summary } = card;
+    const { rawText, correctedText, description, agreement, ...summary } = card;
     return { ...summary, text: card.title, presentationDeferred: true,
       ...(description ? { descriptionPreview: description.slice(0, 320) } : {}) };
   });
@@ -256,6 +256,8 @@ export class TaskBoardService {
     const created = this.store.create({
       ...payload,
       text: normalizedTaskText(payload.text),
+      // Public intake identifies its origin. Preserve source-less imports as unversioned cards.
+      requirements: payload.requirements ?? (payload.source ? payload.text : undefined),
       triageStatus: this.classify && payload.source === "telegram" ? "pending" : "disabled",
       bucket: normalizedBucket,
       workspaceId: workspace?.id ?? null,
@@ -318,9 +320,9 @@ export class TaskBoardService {
     });
   }
 
-  update({ id, title, description = "", taskNumber = undefined } = {}) {
+  update({ id, title, description = "", taskNumber = undefined, agreementChange } = {}) {
     return this.#withEvent(
-      this.store.updatePresentation(id, { title, description, taskNumber }),
+      this.store.updatePresentation(id, { title, description, taskNumber, agreementChange }),
       "task.updated",
     );
   }
