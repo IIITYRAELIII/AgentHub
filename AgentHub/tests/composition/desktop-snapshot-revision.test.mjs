@@ -38,6 +38,14 @@ function dependencies(overrides = {}) {
   };
 }
 
+test("a dialog invalidates the desktop snapshot without other Stream activity", async () => {
+  const asyncQuestions = { revision: 0 };
+  const revision = createDesktopSnapshotRevision(dependencies({ approvalController: { pending: new Map(), asyncQuestions } }));
+  const before = await revision();
+  asyncQuestions.revision++;
+  assert.notEqual(await revision(), before);
+});
+
 test("the desktop snapshot revision follows the recent restart failure owner", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-snapshot-revision-"));
   t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));

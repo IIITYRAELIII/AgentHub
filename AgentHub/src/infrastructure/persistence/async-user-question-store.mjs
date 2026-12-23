@@ -7,6 +7,7 @@ import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 // message ledger. Connections are short-lived so runtime replacement holds no
 // extra open database handles. SQLite serializes overlapping runtime writers.
 export class AsyncUserQuestionStore {
+  revision = 0;
   #queue = new AsyncSqliteMutationQueue();
   constructor({ dataDir }) { this.file = path.join(dataDir, "async-user-questions.sqlite"); }
   async load() {
@@ -38,6 +39,7 @@ export class AsyncUserQuestionStore {
         const row = this.#row(db.prepare("SELECT * FROM questions WHERE id=?").get(key));
         const result = operation(db, row);
         db.exec("COMMIT");
+        this.revision++;
         return result;
       } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error;
       } finally { db.close(); }
@@ -47,6 +49,7 @@ export class AsyncUserQuestionStore {
     return this.#mutate(question.key, (db, current) => {
       if (current) {
         if (JSON.stringify(current.questions) !== JSON.stringify(question.questions)
+          || current.dialog?.title !== question.dialog?.title || (question.dialog && current.text !== question.text)
           || current.streamId !== question.streamId) throw new Error("Содержимое вопроса изменилось при той же идентичности");
         return current;
       }

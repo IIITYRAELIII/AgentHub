@@ -42,7 +42,7 @@ const MANUAL_DELIVERY_SCHEMA = { type: "object", additionalProperties: false, re
 const MUTATING_TOOLS = new Set([
   "hub_task_create", "hub_task_update", "hub_task_checklist_update", "hub_task_move", "hub_task_start", "hub_task_reassign", "hub_task_launch_cancel", "hub_task_claim", "hub_task_status_update", "hub_task_operation_cancel", "hub_task_legacy_git_adopt", "hub_task_complete", "hub_task_delete",
   "hub_task_attachment_add", "hub_workspace_rules_update", "hub_stream_rules_update",
-  "hub_stream_message_send",
+  "hub_stream_message_send", "hub_dialog",
   "hub_task_operation_reconcile", "hub_task_rebase",
   TASK_COMPLETE_BATCH,
 ]);
@@ -549,6 +549,7 @@ export class HubMcpService {
   #deferredInputs = () => [];
   #taskLauncher = async () => { throw new Error("Agent Hub task launcher is not ready"); };
   #streamMessenger = async () => { throw new Error("Agent Hub Stream messenger is not ready"); };
+  #openDialog = async () => { throw new Error("Agent Hub dialog service is not ready"); };
   #openCodeSupportsActiveClaim = () => false;
   #pendingMutations = new Map();
   #contextCapabilities = new Map();
@@ -749,6 +750,11 @@ export class HubMcpService {
     this.#taskLauncher = value;
   }
 
+  setDialogOpener(open) {
+    if (typeof open !== "function") throw new TypeError("Dialog opener is required");
+    this.#openDialog = open;
+  }
+
   setStreamMessenger(value) {
     if (typeof value !== "function") throw new TypeError("Stream messenger is required");
     this.#streamMessenger = value;
@@ -830,6 +836,16 @@ export class HubMcpService {
         include_completed: { type: "boolean", default: true },
         field: { type: "string", enum: ["number", "title", "description"] },
       }, ["query"]),
+      tool("hub_dialog", "Open a non-blocking dialog in the current Stream for any conversation. Show a title, optional context and one or more questions. Each accepts a custom answer. The user's reply arrives as a later chat message. Opening or dismissing a dialog is not an answer.", {
+        title: { type: "string", description: "Short topic shown above the questions." },
+        text: { type: "string", description: "Optional explanation or full proposal. Line breaks are preserved." },
+        questions: { type: "array", minItems: 1, maxItems: 20, items: {
+          type: "object", additionalProperties: false, required: ["title"], properties: {
+            title: { type: "string", maxLength: 20000 },
+            options: { type: "array", maxItems: 30, items: { type: "string", maxLength: 2000 } },
+          },
+        } },
+      }, ["title", "questions"]),
       tool("hub_stream_message_send", "Send a visible message from the caller Stream to any existing target Stream through the normal Hub admission queue.", {
         stream_id: { type: "string", description: "Globally unique target Stream ID." },
         text: { type: "string" },
@@ -1694,6 +1710,12 @@ export class HubMcpService {
         return this.#searchMessages(context, args);
       case "hub_tasks_search":
         return this.#searchTasks(context, args);
+      case "hub_dialog":
+        return this.#openDialog({
+          provider: context.provider, streamId: context.streamId, threadId: context.threadId,
+          requestId: requiredText(args.request_id, "request id", 200),
+          title: args.title, text: args.text, questions: args.questions,
+        });
       case "hub_stream_message_send":
         return this.#sendStreamMessage(context, args);
       case "hub_rule_read": {

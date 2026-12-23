@@ -11421,7 +11421,7 @@ function renderApprovals() {
   window.AgentHubApprovalForm.reconcileApprovals(approvalsBox, approvals, (approval) => {
     const asyncQuestion = approval.kind === "async-user-input";
     const frozen = asyncQuestion && approval.state === "dispatching";
-    const agreement = window.AgentHubApprovalForm.agreementView(approval);
+    const dialog = window.AgentHubApprovalForm.dialogView(approval);
     const questions = Array.isArray(approval.questions) ? approval.questions : [];
     const options = Array.isArray(approval.options)
       ? approval.options
@@ -11429,7 +11429,7 @@ function renderApprovals() {
     const questionFields = questions.map((question, index) => {
       const questionId = String(question.id ?? `question-${index}`);
       const choices = Array.isArray(question.options) ? question.options : [];
-      const decision = agreement?.decision === question;
+      const decision = dialog?.decision === question;
       const frozenAnswer = frozen ? String(approval.answers?.[questionId]?.[0] ?? "") : "";
       const field = el("fieldset", {
         class: "approval-question",
@@ -11437,8 +11437,8 @@ function renderApprovals() {
         "data-question-kind": choices.length ? "options" : "text",
         disabled: frozen,
       }, [
-        el("legend", { text: decision ? "Итоговое решение" : agreement ? question.question : question.header || `Вопрос ${index + 1}` }),
-        agreement ? null : el("div", { class: "approval-question-text", text: question.question || "" }),
+        el("legend", { text: decision ? "Итоговое решение" : dialog ? question.question : question.header || `Вопрос ${index + 1}` }),
+        dialog ? null : el("div", { class: "approval-question-text", text: question.question || "" }),
       ]);
       if (choices.length) {
         field.append(...choices.map((choice, choiceIndex) => el("label", { class: "approval-choice" }, [
@@ -11459,11 +11459,11 @@ function renderApprovals() {
           class: "approval-input",
           type: question.isSecret ? "password" : "text",
           "data-approval-other": "",
-          placeholder: agreement ? "Свой ответ" : choices.length ? "Другой ответ" : "Ваш ответ",
+          placeholder: dialog ? "Свой ответ" : choices.length ? "Другой ответ" : "Ваш ответ",
           autocomplete: question.isSecret ? "off" : "on",
           value: frozen && !choices.some((choice) => choice.label === frozenAnswer) ? frozenAnswer : "",
         });
-        if (agreement) {
+        if (dialog) {
           other.addEventListener("input", () => {
             const selected = field.querySelector("input:checked");
             if (selected && other.value.trim()) selected.checked = false;
@@ -11476,12 +11476,12 @@ function renderApprovals() {
       }
       return field;
     });
-    return el("div", { class: agreement ? "approval approval-agreement" : "approval", "data-approval-id": approval.id }, [
+    return el("div", { class: dialog ? "approval approval-dialog" : "approval", "data-approval-id": approval.id }, [
       el("div", { class: "approval-head" }, [
-        el("span", { class: "approval-kind", text: agreement ? "Согласование" : asyncQuestion ? "Вопрос агента" : approval.kind || "Подтверждение" }),
-        agreement ? el("strong", { text: agreement.title }) : null,
+        el("span", { class: "approval-kind", text: dialog ? "Диалог" : asyncQuestion ? "Вопрос агента" : approval.kind || "Подтверждение" }),
+        dialog ? el("strong", { text: dialog.title }) : null,
       ]),
-      el("div", { class: "approval-text", text: agreement?.body || approval.text || "" }),
+      dialog && !dialog.body ? null : el("div", { class: "approval-text", text: dialog?.body || approval.text || "" }),
       ...questionFields,
       frozen ? el("div", { class: "approval-text", text: "Ответ сохранён. Доставка уточняется; повтор отправит тот же ответ." }) : null,
       el("div", { class: "approval-actions" }, options.map((option) => {
@@ -11500,7 +11500,7 @@ function renderApprovals() {
           class: "chip-button primary",
           "data-action": "approval-submit",
           "data-approval-id": approval.id,
-          text: frozen ? "Повторить отправку" : agreement ? "Отправить решение" : "Ответить",
+          text: frozen ? "Повторить отправку" : approval.dialog ? "Отправить ответ" : dialog ? "Отправить решение" : "Ответить",
         })] : [])),
     ]);
   });

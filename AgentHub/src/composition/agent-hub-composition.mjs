@@ -645,6 +645,7 @@ async function composeAfterInfrastructure() {
     hubMcpService,
     taskBoardLauncher: interactionShell.taskBoardLauncher,
   });
+  hubMcpService.setDialogOpener(params => approvalController.asyncQuestions.openDialog(params));
   hubMcpService.setStreamMessenger((params, context) => interactionShell.desktopMessageController.sendMessage(params, context));
   const executionBootstrap = createExecutionBootstrapPhase({
     config,

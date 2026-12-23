@@ -733,13 +733,21 @@ test("an open question updates an existing Stream tab independently of its unrea
       assert.equal(await overflow.locator("svg[aria-label='Ошибка хода']").count(), 1);
     }
 
+    const effects = () => Promise.all([tab, rail].map(card => card.evaluate(node =>
+      [...node.attributes].filter(attr => /^data-(state|running|unread|answer-ready|maintenance)$/u.test(attr.name))
+        .map(attr => [attr.name, attr.value]).sort())));
     await checkQuestion(true);
+    const ordinaryEffects = await effects();
     await applyFixtureSnapshot(page, { ...initial, version: "question-closed", pendingApprovals: [] });
     await checkQuestion(false);
     await applyFixtureSnapshot(page, {
-      ...initial, version: "question-reopened", pendingApprovals: [{ ...approval, key: "next-question-a" }],
+      ...initial, version: "question-reopened", pendingApprovals: [{ ...approval, key: "next-question-a",
+        dialog: { title: "Плейлист" }, text: "Нужны подробности" }],
     });
     await checkQuestion(true);
+    assert.deepEqual(await effects(), ordinaryEffects);
+    await applyFixtureSnapshot(page, { ...initial, version: "dialog-closed", pendingApprovals: [] });
+    await checkQuestion(false);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

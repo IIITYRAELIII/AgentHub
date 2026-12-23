@@ -6,8 +6,10 @@
   }
 
   // Keep the original question ids and titles for delivery and history.
-  function agreementView(approval) {
+  function dialogView(approval) {
     if (approval.kind !== "async-user-input" || !Array.isArray(approval.questions)) return null;
+    if (approval.dialog) return { title: approval.dialog.title, body: approval.text };
+    // Keep already pending questions from the earlier title-based format usable.
     const decision = approval.questions.at(-1);
     if (decision?.options?.length !== 2 || decision.options[0]?.label !== "Согласовать"
       || decision.options[1]?.label !== "Доработать") return null;
@@ -31,7 +33,9 @@
 
   function approvalOptions(approval = {}) {
     if (approval.kind === "async-user-input") {
-      return approval.state === "dispatching" ? [] : [{ id: "decline", label: "Закрыть вопрос", kind: "danger" }];
+      return approval.state === "dispatching" ? [] : [
+        { id: "decline", label: approval.dialog ? "Закрыть диалог" : "Закрыть вопрос", kind: "danger" },
+      ];
     }
     if (approval.kind === "user-input") {
       return [{ id: "decline", label: "Отменить", kind: "danger" }];
@@ -60,6 +64,7 @@
       kind: approval.kind ?? "Подтверждение",
       text: approval.text ?? approval.preview ?? approval.reason ?? "",
       questions: Array.isArray(approval.questions) ? approval.questions : null,
+      ...(approval.dialog ? { dialog: approval.dialog } : {}),
       state: approval.state ?? null,
       answers: approval.answers ?? null,
       options: approvalOptions(approval),
@@ -90,6 +95,6 @@
   }
 
   window.AgentHubApprovalForm = Object.freeze({
-    agreementView, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
+    dialogView, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
   });
 })();

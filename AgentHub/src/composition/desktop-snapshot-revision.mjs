@@ -39,6 +39,7 @@ export function createDesktopSnapshotRevision({
     return JSON.stringify({
       catalog: taskCatalogService.snapshotRevision,
       runs: taskRuns.revision,
+      questions: approvalController.asyncQuestions?.revision,
       selection: selectionStore.revision,
       preferences: agentPreferences.snapshot(),
       providerModelDefaults: providerModelDefaults(),
