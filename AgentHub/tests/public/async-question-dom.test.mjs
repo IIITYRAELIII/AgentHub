@@ -138,7 +138,7 @@ for (const width of [1280, 390]) test("only long dialog questions fold to two li
   assert.deepEqual(errors, []);
 });
 
-test("dialog hover stays open at the right edge when a scrollbar appears", { timeout: 30000 }, async t => {
+async function classicScrollbarPage(t) {
   // The shared headless browser hides classic scrollbars.
   const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
     ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
@@ -147,7 +147,44 @@ test("dialog hover stays open at the right edge when a scrollbar appears", { tim
     ignoreDefaultArgs: ["--hide-scrollbars"],
   });
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 1280, height: 844 } });
+  return browser.newPage({ viewport: { width: 1280, height: 844 } });
+}
+
+test("a two-line dialog question fits again after narrowing and restoring the pane", { timeout: 30000 }, async t => {
+  const page = await classicScrollbarPage(t);
+  const initial = snapshot();
+  initial.pendingApprovals = [question("resize", "stream-a", { dialog: { title: "Маршрут" },
+    questions: [{ id: "0", question: "Первая строка\n" + "m".repeat(36), options: [{ label: "Да" }] }] })];
+  const errors = await openFixture(page, { fixtureSnapshot: initial });
+  const pane = page.locator("[data-approvals]");
+  const title = pane.locator(".dialog-question-title");
+  await title.waitFor();
+  // Fit the second line with just two pixels to spare, independent of the font.
+  const width = await title.evaluate(async el => {
+    await document.fonts.ready;
+    return Math.ceil(el.closest("[data-approvals]").getBoundingClientRect().width
+      - el.closest("fieldset").clientWidth + el.closest("legend").getBoundingClientRect().width) + 2;
+  });
+  const resize = size => pane.evaluate(async (el, pixels) => {
+    el.style.width = pixels + "px";
+    // Let ResizeObserver and the subsequent layout frame settle.
+    for (let i = 0; i < 4; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    const text = el.querySelector(".dialog-question-title");
+    return { width: text.closest("fieldset").clientWidth, folded: Boolean(text.closest("button")),
+      lines: Math.round(text.clientHeight / parseFloat(getComputedStyle(text).lineHeight)) };
+  }, size);
+  const before = await resize(width);
+  assert.equal(before.lines, 2);
+  assert.equal(before.folded, false);
+  await pane.getByPlaceholder("Свой ответ").fill("Черновик");
+  assert.equal((await resize(width - 32)).folded, true);
+  assert.deepEqual(await resize(width), before);
+  assert.equal(await pane.getByPlaceholder("Свой ответ").inputValue(), "Черновик");
+  assert.deepEqual(errors, []);
+});
+
+test("dialog hover stays open at the right edge when a scrollbar appears", { timeout: 30000 }, async t => {
+  const page = await classicScrollbarPage(t);
   const initial = snapshot();
   initial.pendingApprovals = [question("long", "stream-a", { dialog: { title: "Маршрут" },
     questions: [{ id: "0", question: Array.from({ length: 35 }, (_, i) => "Остановка " + (i + 1)).join("\n"),
