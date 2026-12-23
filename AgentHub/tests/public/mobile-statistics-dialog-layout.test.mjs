@@ -109,10 +109,73 @@ test("statistics keeps its mobile tabs and sources visible and preserves the des
         await chart.waitFor();
         assert.deepEqual(errors, []);
       } finally {
+        await page.unrouteAll({ behavior: "wait" });
         await page.close();
       }
     });
   }
+});
+
+test("statistics keeps keyboard focus inside the pager and aligns limits with each chart", async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const openCodeEnabled of [true, false]) {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await useTheme(page, openCodeEnabled ? "nexus" : "nexus-sky");
+    const initial = snapshot();
+    initial.settings.openCodeEnabled = openCodeEnabled;
+    await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot: initial, themeRegistry });
+    await page.locator('[data-view-button="statistics"]').click();
+    assert.equal(await page.locator("[data-usage-source-field]").isVisible(), openCodeEnabled);
+    await page.locator("#statistics-tab-limits").click();
+    for (const id of ["usage", "comparison", "limits"]) {
+      await page.keyboard.press("ArrowLeft");
+      const tab = page.locator("#statistics-tab-" + id);
+      assert.equal(await tab.getAttribute("aria-selected"), "true");
+      const { clearance, offset } = await tab.evaluate(button => {
+        const rect = node => node.getBoundingClientRect();
+        const bar = rect(button.parentElement);
+        const box = rect(button);
+        const style = getComputedStyle(button);
+        const ring = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
+        const chart = document.querySelector(".statistics-page.is-active > .statistics-card:not([hidden])");
+        return {
+          clearance: Math.min(box.left - bar.left, bar.right - box.right, box.top - bar.top, bar.bottom - box.bottom) - ring,
+          offset: rect(chart).top - rect(document.querySelector(".current-limits-card")).top,
+        };
+      });
+      assert.ok(clearance >= 0, id + " focus outline fits");
+      assert.ok(Math.abs(offset) < 1, id + " chart offset " + offset);
+    }
+    await page.unrouteAll({ behavior: "wait" });
+    await page.close();
+  }
+});
+
+test("journal grouping labels fit narrow buttons and filled page headers leave room around controls", async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(mobileOptions(320));
+  await useTheme(page, "cauldron");
+  await openFixture(page, { surface: "web", localWeb: true, themeRegistry });
+  await page.locator('[data-mobile-dialogs-tab="journal"]').tap();
+  const buttons = page.locator("[data-journal-grouping]");
+  assert.equal(await buttons.count(), 5);
+  assert.ok(await buttons.evaluateAll(nodes => nodes.every(button =>
+    button.clientWidth > 0 && button.scrollWidth <= button.clientWidth + 1)));
+  await page.locator("[data-theme-select]").selectOption("nexus", { force: true });
+  for (const [view, selector] of [["journal", ".journal-shell-head"], ["context", ".context-rules-sections"]]) {
+    await page.locator('[data-mobile-dialogs-tab="' + view + '"]').tap();
+    const clearance = await page.locator(selector).evaluate(node => {
+      const bar = node.getBoundingClientRect();
+      return [...node.children].filter(child => child.offsetWidth).map(child => {
+        const box = child.getBoundingClientRect();
+        return Math.min(box.left - bar.left, bar.right - box.right, box.top - bar.top, bar.bottom - box.bottom);
+      });
+    });
+    assert.ok(clearance.length >= 2 && Math.min(...clearance) >= 5.9, view);
+  }
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("mobile dialog keeps compact icon-only actions with room to tap; desktop retains labels", async (t) => {
