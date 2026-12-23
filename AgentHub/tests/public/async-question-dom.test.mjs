@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import { AsyncUserQuestionService, asyncQuestionFromItem } from "../../src/application/async-user-question-service.mjs";
 import { AsyncUserQuestionStore } from "../../src/infrastructure/persistence/async-user-question-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
@@ -47,6 +48,7 @@ for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and 
   assert.equal(await card.locator(".approval-kind").textContent(), "Диалог");
   assert.equal(await card.getByRole("button", { name: "Закрыть диалог" }).isVisible(), true);
   assert.equal(await card.locator(".approval-text").innerText(), initial.pendingApprovals[0].text);
+  assert.equal(await card.locator(".dialog-passage").count(), 0);
   assert.equal(await card.locator(".approval-head strong").textContent(), "Музыка для поездки");
   assert.deepEqual(await card.locator("legend").allTextContents(), ["Что слушаем?", "Кого добавить?"]);
   const icon = page.locator('[data-stream-tabs-track] [data-stream-tab-id="stream-a"] [aria-label="Открытый вопрос"]');
@@ -59,6 +61,100 @@ for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and 
   if (!mobile) await icon.waitFor({ state: "detached" });
   assert.equal(sent.length, 1);
   assert.match(sent[0].displayText, /Что слушаем\?\nОтвет: Рок[\s\S]+Кого добавить\?\nОтвет: ДДТ/u);
+  assert.deepEqual(errors, []);
+});
+
+for (const width of [1280, 390]) test("dialog paragraphs preview and pin independently at " + width, { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const mobile = width === 390;
+  const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
+  page.setDefaultTimeout(5000);
+  const initial = snapshot();
+  const first = "Первая часть поездки\nНачнём с акустических записей.\nПосле остановки добавим рок.";
+  const second = "На обратном пути включим любимые песни всей компании. Каждый выберет пару треков, а в конце послушаем новые записи.";
+  initial.pendingApprovals = [question("route", "stream-a", { dialog: { title: "Музыка для поездки" },
+    text: first + "\r\n \r\nКороткая заметка.\n\n" + second })];
+  const errors = await openFixture(page, { fixtureSnapshot: initial, surface: mobile ? "web" : "vscode" });
+  if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  const card = page.locator('[data-approvals] .approval-dialog[data-approval-id="route"]');
+  const blocks = card.locator(".dialog-passage");
+  const a = blocks.first(), b = blocks.last();
+  await a.waitFor();
+  assert.deepEqual(await blocks.allTextContents(), [first, second]);
+  const lines = block => block.locator("span").evaluate(el =>
+    Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+  assert.equal(await lines(a), 1);
+  assert.equal(await lines(b), 1);
+  if (mobile) {
+    await a.tap();
+  } else {
+    await a.hover();
+    assert.equal(await lines(a), 3);
+    await page.mouse.move(1, 1);
+    assert.equal(await lines(a), 1);
+    await a.hover();
+    await page.mouse.down();
+    await page.mouse.up();
+    await page.mouse.move(1, 1);
+  }
+  assert.equal(await lines(a), 3);
+  assert.equal(await lines(b), 1);
+  const draft = card.getByPlaceholder("Свой ответ");
+  await draft.fill("ДДТ");
+  if (!mobile) {
+    const changed = structuredClone(initial);
+    changed.version = "neighbor-added";
+    changed.pendingApprovals.push(question("neighbor", "stream-a"));
+    await applyFixtureSnapshot(page, changed);
+    await page.locator('[data-approvals] [data-approval-id="neighbor"]').first().waitFor();
+  }
+  if (mobile) await b.tap();
+  else await b.press("Enter");
+  assert.ok(await lines(b) > 1);
+  assert.equal(await lines(a), 3);
+  if (mobile) await a.tap();
+  else await a.click();
+  assert.equal(await lines(a), 1);
+  assert.ok(await lines(b) > 1);
+  assert.equal(await draft.inputValue(), "ДДТ");
+  assert.equal(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("dialog hover stays open at the right edge when a scrollbar appears", { timeout: 30000 }, async t => {
+  // The shared headless browser hides classic scrollbars.
+  const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
+    ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
+  const browser = await chromium.launch({
+    ...(process.platform === "win32" ? { channel: "msedge" } : {}),
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 844 } });
+  const initial = snapshot();
+  initial.pendingApprovals = [question("long", "stream-a", { dialog: { title: "Маршрут" },
+    text: Array.from({ length: 35 }, (_, i) => "Остановка " + (i + 1)).join("\n") })];
+  const errors = await openFixture(page, { fixtureSnapshot: initial });
+  const block = page.locator(".dialog-passage");
+  await block.waitFor();
+  const rect = await block.boundingBox();
+  const right = rect.x + rect.width;
+  await page.mouse.move(right - 3, rect.y + rect.height / 2);
+  const frames = await block.evaluate(async button => {
+    const pane = button.closest("[data-approvals]");
+    const samples = [];
+    for (let i = 0; i < 12; i++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      samples.push({ right: button.getBoundingClientRect().right, expanded: button.getAttribute("aria-expanded"),
+        scrollable: pane.scrollHeight > pane.clientHeight });
+    }
+    return samples;
+  });
+  for (const frame of frames) assert.deepEqual(frame, { right, expanded: "true", scrollable: true });
+  await page.mouse.move(1, 1);
+  assert.equal(await block.getAttribute("aria-expanded"), "false");
   assert.deepEqual(errors, []);
 });
 

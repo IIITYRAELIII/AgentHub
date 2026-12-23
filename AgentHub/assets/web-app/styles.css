@@ -8963,6 +8963,11 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   max-height: 60dvh;
 }
 
+.approvals:has(.dialog-passage) {
+  /* Opening a passage must not move its edge out from under the pointer. */
+  scrollbar-gutter: stable;
+}
+
 .approval-dialog {
   min-width: 0;
   background: var(--surface-1);
@@ -8984,6 +8989,61 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   font: inherit;
   font-size: .88rem;
   line-height: 1.5;
+}
+
+.dialog-body > * + * {
+  margin-top: .55em;
+}
+
+.dialog-paragraph {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dialog-passage {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: .4em 2em .4em .65em;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.dialog-passage::after {
+  content: "";
+  position: absolute;
+  top: .82em;
+  right: .8em;
+  width: .43em;
+  height: .43em;
+  border: solid var(--text-muted);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.dialog-passage[aria-expanded="true"]::after {
+  top: 1em;
+  transform: rotate(225deg);
+}
+
+.dialog-passage[aria-pressed="true"] {
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.dialog-body.measuring .dialog-passage {
+  padding: 0;
+}
+
+.dialog-body:not(.measuring) .dialog-passage[aria-expanded="false"] .dialog-paragraph {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
 }
 
 .approval-dialog .approval-question {
