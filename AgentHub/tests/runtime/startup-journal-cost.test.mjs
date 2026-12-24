@@ -350,3 +350,52 @@ test('an empty exact correction cannot consume earlier unread answers while proj
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('direct navigation reads the exact committed journal record while its repository queue is held',
+  { timeout: 12_000 }, async t => {
+    const s = await fixture(t);
+    const record = s.record(0);
+    await s.journal.upsertRecords([record, s.record(1)]);
+    let repository;
+    const usage = createWorkLogUsageStore({ ledgerFile: path.join(s.root, 'retired.json'),
+      databaseFile: s.databaseFile, defaultProjectRoot: s.root,
+      repositoryFactory: options => { repository = new WorkLogUsageRepository(options); return repository; } });
+    const trace = [];
+    usage.setTraceService({ startBestEffortSpan: span => ({ finish: details => trace.push({ ...span, ...details }) }) });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let writer, queued, timer;
+    try {
+      assert.equal((await usage.readNavigationTurn(record, { traceCommandId: 'cold-open' })).body, record.body);
+      writer = repository.enqueue(async () => {
+        entered.resolve();
+        await release.promise;
+      }, { load: false });
+      await entered.promise;
+      const timing = {};
+      queued = usage.getTurn(record, { timing });
+      let released = false;
+      timer = setTimeout(() => { released = true; release.resolve(); }, 1_000);
+      const addressed = await usage.readNavigationTurn(record, { traceCommandId: 'warm-open' });
+      assert.equal(addressed.turnId, record.turnId);
+      assert.equal(addressed.body, record.body);
+      assert.equal(released, false, 'a committed point read is independent of the held queue');
+      assert.equal(await usage.readNavigationTurn({ ...record, threadId: 'thread-1' }), null);
+      await queued;
+      assert.ok(timing.queueWaitMs >= 800);
+      t.diagnostic('Queued read waited ' + Math.round(timing.queueWaitMs) + ' ms. Addressed read completed before release.');
+      assert.ok(trace.some(span => span.commandId === 'warm-open' && span.stage === 'journal-repository-barrier'
+        && span.outcome === 'succeeded' && span.metadata.reusedPreparation));
+      assert.ok(trace.some(span => span.commandId === 'warm-open' && span.stage === 'open-turn-journal-record'
+        && span.outcome === 'succeeded'));
+      t.mock.method(repository, 'getRecord', async () => { throw new Error('test journal read'); });
+      await assert.rejects(usage.readNavigationTurn(record, { traceCommandId: 'failed-open' }), /test journal read/);
+      assert.ok(trace.some(span => span.commandId === 'failed-open' && span.stage === 'open-turn-journal-record'
+        && span.outcome === 'failed'));
+    } finally {
+      clearTimeout(timer);
+      release.resolve();
+      await Promise.allSettled([writer, queued]);
+      await usage.close();
+    }
+  });

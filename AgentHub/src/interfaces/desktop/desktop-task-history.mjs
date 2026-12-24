@@ -1188,7 +1188,8 @@ export function createDesktopTaskHistoryFactory({
         before: params.before,
         limit,
         ...(params.recoveryReadback === true ? { recoveryReadback: true } : {}),
-        ...(params.focusTurnId ? { exactFocus: true } : deferProviderRefresh ? { deferRecovery: true } : {}),
+        ...(params.focusTurnId ? { exactFocus: true, recoveryFocus: context?.addressedRecoveryFocus }
+          : deferProviderRefresh ? { deferRecovery: true } : {}),
         ...CHAT_HISTORY_VISIBILITY,
         ...(completedOnly ? { completedOnly: true } : {}),
       }))

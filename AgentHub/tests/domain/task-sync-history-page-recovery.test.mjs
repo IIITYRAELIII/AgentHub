@@ -1554,3 +1554,21 @@ test("failed history keeps the reason only for the same terminal revision", () =
     }
   }
 });
+
+test("addressed page repairs only the exact Thread and turn and reports remaining recovery", async t => {
+  const turn = legacyTurn("shared-focus");
+  const other = { ...task, threadId: "other-focus-thread" };
+  const users = id => [{ itemId: id, role: "user", text: "Canonical question", clientUserMessageId: id }];
+  const { store } = await fixture(t, [[task, [turn]], [other, [turn]]], [
+    { reference: task, turnId: turn.id, users: users("addressed-user") },
+    { reference: other, turnId: turn.id, users: users("unrelated-user") },
+  ]);
+  const messageIds = page => Object.fromEntries(page.items.map(({ threadId, turn }) =>
+    [threadId, turn.messages.flatMap(message => message.clientUserMessageId ?? [])]));
+  const first = await store.readHistoryPage([task, other], { recoveryFocus: { ...task, turnId: turn.id } });
+  assert.equal(first.recoveryDeferred, true);
+  assert.deepEqual(messageIds(first), { [task.threadId]: ["addressed-user"], [other.threadId]: [] });
+  const settled = await store.readHistoryPage([task, other]);
+  assert.equal(settled.recoveryDeferred, undefined);
+  assert.deepEqual(messageIds(settled), { [task.threadId]: ["addressed-user"], [other.threadId]: ["unrelated-user"] });
+});

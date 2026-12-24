@@ -501,7 +501,7 @@ export function createDesktopShellComposition({
       refreshCatalog: refreshTaskCatalog,
       snapshot: desktopReadSystem.desktopSnapshot,
       taskHistory: desktopReadSystem.desktopTaskHistory,
-      readTurn: (identity) => workLogUsageStore.getTurn(identity),
+      readTurn: (identity, options) => workLogUsageStore.readNavigationTurn(identity, options),
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       searchMessage: (identity) => taskSyncStore.searchMessage(identity),
