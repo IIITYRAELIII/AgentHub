@@ -952,6 +952,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     assert.equal(await inputs.locator(".turn-input").first().evaluate((panel, ref) => panel === ref, first), true);
     assert.deepEqual(await exchangeIds(inputs), ["steer-one", "steer-two"]);
     assert.deepEqual(await inputs.locator(".turn-input-preview").allTextContents(), ["First follow-up.", "Second follow-up."]);
+    assert.deepEqual(await inputs.locator(".turn-input .msg-author").allTextContents(), ["Вы", "Вы"]);
     assert.equal(await inputs.locator(".turn-input[open]").count(), 1);
     const toggles = inputs.locator(".turn-input > summary");
     await toggles.last().click();

@@ -10405,7 +10405,7 @@ function turnInputPreview(message) {
     || message.text?.trim() || message.attachments?.[0]?.name || "Вложение";
 }
 
-function compactTurnInput(article, label, preview) {
+function compactTurnInput(article, preview, label) {
   let panel = article.querySelector(":scope > .turn-input");
   if (!panel) {
     const head = article.querySelector(":scope > .msg-head");
@@ -10421,8 +10421,30 @@ function compactTurnInput(article, label, preview) {
       if (panel.open) openTurnInput(article);
     });
   }
-  panel.querySelector(".msg-author").textContent = label;
-  panel.querySelector(".turn-input-preview").textContent = preview.replace(/\s+/gu, " ").trim();
+  if (label) panel.querySelector(".msg-author").textContent = label;
+  const target = panel.querySelector(".turn-input-preview");
+  if (typeof preview === "string") target.textContent = preview.replace(/\s+/gu, " ").trim();
+  else target.replaceWith(preview);
+}
+
+function submittedAnswerPreview(card, { questions, answers }) {
+  // Use the rendered question text without copying interactive Markdown into the summary.
+  const titles = new Map(Array.from(card.querySelectorAll(".dialog-question-title"),
+    node => [node.dataset.dialogPart, node.textContent]));
+  const rows = [];
+  for (const { id, question } of questions) {
+    const title = (titles.get(id) || question).replace(/\s+/gu, " ").trim();
+    for (const reply of answers[id] ?? []) {
+      if (!reply) continue;
+      rows.push(el("span", { class: "turn-input-pair" }, [
+        el("span", { class: "turn-input-question", text: title }),
+        el("span", { text: " · " }),
+        el("strong", { text: reply.replace(/\s+/gu, " ").trim() }),
+      ]));
+    }
+  }
+  return rows.length ? el("span", { class: "turn-input-rows" }, rows)
+    : answers.comments?.[0]?.comment || "Без ответа";
 }
 
 function openTurnInput(article) {
@@ -10476,9 +10498,7 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
     const attachments = bubble.querySelector(":scope > .attachment-strip");
     bubble.replaceWith(card);
     if (attachments) card.after(attachments);
-    const replies = answer.questions.flatMap(question => answer.answers[question.id] ?? []).filter(Boolean);
-    compactTurnInput(article, article.dataset.answerKind,
-      replies.join(" · ") || answer.answers.comments?.[0]?.comment || "Без ответа");
+    compactTurnInput(article, submittedAnswerPreview(card, answer), article.dataset.answerKind);
     if (liveAnswers?.open.has(article.dataset.messageKey)) openTurnInput(article);
   }
   // Frozen answers belong only to this Stream, provider, Thread and turn.
@@ -10643,7 +10663,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
     if (attachmentStrip) article.append(attachmentStrip);
   }
   const actions = readOnly || message.traceOnly || retainedTranscript ? null : renderMessageActions(message, role, task);
-  if (followUp) compactTurnInput(article, "Ты", turnInputPreview(message));
+  if (followUp) compactTurnInput(article, turnInputPreview(message));
   if (role === "user") showQuestionAnswer(article, actions, message, task, liveAnswers);
   if (subagent) {
     if (actions) article.append(actions);

@@ -13,8 +13,11 @@ Preserve each original message identity, body, citations and attachments. A link
 folded input opens that input before focusing the target.
 
 Use the same disclosure for submitted forms in live and saved history,
-including root messages. The summary uses the frozen answers or a comment
-preview. A one-line loading label keeps the full delivery text from flashing
+including root messages. Identical replies are ambiguous without their
+questions. Render one question and answer per line from the same frozen
+form, keeping the comment preview for submissions with no answers. Use
+the original message author for personal follow-ups so that ordinary and
+nested labels agree. A one-line loading label keeps the full delivery text from flashing
 before the first lookup finishes. Reuse frozen forms within the active
 turn. The existing read-only form supplies the expanded view. This
 changes presentation only. Delivery, persisted messages, pending forms

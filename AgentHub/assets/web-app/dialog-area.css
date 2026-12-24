@@ -1419,6 +1419,34 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .turn-input[open] .turn-input-preview { visibility: hidden; }
+.turn-input > summary:has(.turn-input-rows) {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.turn-input > summary:has(.turn-input-rows) .msg-author { margin-inline-end: auto; }
+.turn-input-rows {
+  order: 1;
+  flex: 0 0 100%;
+  min-width: 0;
+  padding-inline-start: 22px;
+  font-size: .85rem;
+  line-height: 1.5;
+}
+.turn-input[open] .turn-input-rows { display: none; }
+.turn-input-pair {
+  display: flex;
+  white-space: pre;
+  color: var(--dialog-text-2);
+}
+.turn-input-question, .turn-input-pair > strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.turn-input-pair > strong {
+  flex: none;
+  max-width: calc(100% - 6em);
+  color: var(--dialog-text);
+}
 .turn-input > .answered-card, .turn-input > .msg-user-bubble {
   background: transparent;
   border: 0;
