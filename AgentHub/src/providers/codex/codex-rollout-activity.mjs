@@ -830,6 +830,7 @@ function staticExecToolArguments(input, tool) {
   try { tree = parseJavaScript(input, { ecmaVersion: "latest", sourceType: "module",
     allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true }); } catch { return null; }
   const pending = [tree];
+  const unknownArgument = Symbol("unknown argument");
   let result = null;
   while (pending.length) {
     const node = pending.pop();
@@ -839,11 +840,15 @@ function staticExecToolArguments(input, tool) {
       if (result || node.arguments[0]?.type !== "ObjectExpression") return null;
       result = Object.create(null);
       for (const property of node.arguments[0].properties) {
-        if (property.type !== "Property" || property.computed || property.kind !== "init") continue;
+        if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
         const key = property.key.name ?? property.key.value;
+        if (key === "__proto__" || Object.hasOwn(result, key)) return null;
         const value = property.value;
-        if (value.type === "Literal" && typeof value.value === "string") result[key] = value.value;
-        if (value.type === "TemplateLiteral" && !value.expressions.length) result[key] = value.quasis[0].value.cooked;
+        // An unknown value must not fall through to a differently named argument.
+        if (value.type === "Literal") result[key] = value.value;
+        else if (value.type === "TemplateLiteral" && !value.expressions.length) {
+          result[key] = value.quasis[0].value.cooked;
+        } else result[key] = unknownArgument;
       }
     }
     for (const value of Object.values(node)) {
@@ -924,7 +929,9 @@ export function codexTraceActivityDetails(entry, activityId) {
     }
     if (["McpToolCall", "mcpToolCall", "DynamicToolCall", "dynamicToolCall"].includes(item.type) && item.tool) {
       const args = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {});
-      return rolloutToolDetails(String(item.tool), args);
+      const failure = typeof item.error === "string" ? item.error : item.error?.message;
+      return { ...rolloutToolDetails(String(item.tool), args),
+        ...(typeof failure === "string" ? { failure } : {}) };
     }
     return null;
   }

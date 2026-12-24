@@ -1,7 +1,9 @@
 import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { redactSecrets } from "../../infrastructure/diagnostics/secret-redaction.mjs";
-import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
+import {
+  applyTerminalFailureFields, normalizeTerminalFailureDetail, retainedTerminalFailure, terminalFailureRevision,
+} from "../../domain/provider-terminal-failure.mjs";
 import { isDeepStrictEqual } from "node:util";
 import {
   dashboardStartPrompt,
@@ -102,8 +104,9 @@ function activityDetailEntry(activity, nativeDetail) {
   const legacyCommand = activity.type === "command" ? String(activity.detail ?? "").split(/\r?\n/u, 1)[0] : "";
   const value = nativeDetail?.toolCommand || nativeDetail?.toolParameters || legacyCommand
     || (activity.type === "file" ? activity.detail : "");
+  const failure = normalizeTerminalFailureDetail(nativeDetail?.failure, activity.status);
   return { ...summary, parameters: redactSecrets(String(value ?? "")).slice(0, 4_000),
-    ...(activity.status === "failed" && activity.label ? { failure: redactSecrets(activity.label).slice(0, 500) } : {}) };
+    ...(failure ? { failure: redactSecrets(failure) } : {}) };
 }
 
 async function fitActivityPage(identity, request, activities, maxBytes, readNativeDetail) {
@@ -1168,13 +1171,17 @@ export function createDesktopTaskHistoryFactory({
     }
     const historySources = new Map();
     if (params.tracePage) {
+      const traceRequest = {};
+      for (const key of ["turnId", "offset", "groupId", "generation", "sourceSize", "sourceHash", "sourceProof"]) {
+        if (Object.hasOwn(params.tracePage, key)) traceRequest[key] = params.tracePage[key];
+      }
       const source = threadBindings.find((thread) => thread.provider === provider
         && thread.threadId === selectedThreadId);
       if (!source) throw new Error("Trace Thread does not belong to the Stream");
       const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
         ? params.clientTraceId : context?.commandId;
       const traceSource = { provider, threadId: selectedThreadId, streamId: binding.streamId };
-      const traceTurnId = params.tracePage.turnId;
+      const traceTurnId = traceRequest.turnId;
       if (typeof traceTurnId === "string" && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,299}$/u.test(traceTurnId)) {
         traceSource.turnId = traceTurnId;
       }
@@ -1188,7 +1195,7 @@ export function createDesktopTaskHistoryFactory({
       let tracePage;
       try {
         tracePage = await historyReader.refresh(source, {
-          tracePage: params.tracePage, ...(traceTiming ? { traceTiming } : {}),
+          tracePage: traceRequest, ...(traceTiming ? { traceTiming } : {}),
         });
       } catch (error) {
         if (traceTiming) {
@@ -1212,8 +1219,11 @@ export function createDesktopTaskHistoryFactory({
       const presentationStarted = performance.now();
       const { activityGroups: groups = [], activityTimeline } = turnActivityPreview({ activityGroups: tracePage.groups });
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
-      return { provider, threadId: selectedThreadId,
-        tracePage: { ...tracePage, groups, ...(activityTimeline ? { activityTimeline } : {}) } };
+      const page = { groups, ...(activityTimeline ? { activityTimeline } : {}) };
+      for (const key of ["turnId", "generation", "sourceSize", "sourceHash", "offset", "nextOffset"]) {
+        if (Object.hasOwn(tracePage, key)) page[key] = tracePage[key];
+      }
+      return { provider, threadId: selectedThreadId, tracePage: page };
     }
     const history = [];
     let citationSourceReceipts;
