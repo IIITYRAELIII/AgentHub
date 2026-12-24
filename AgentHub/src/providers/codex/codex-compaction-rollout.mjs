@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { open, stat } from "node:fs/promises";
 
 import { readCodexRolloutTail } from "./codex-turn-usage.mjs";
-import { IgnoredTraceRecord, isIgnoredTraceRecord } from "./codex-trace-record.mjs";
+import { CodexCompactionRecord } from "./codex-compaction-record.mjs";
 import { isRawCompactionItem } from "./context-compaction-tracker.mjs";
 
 const DEFAULT_COMPACTION_TAIL_BYTES = 64 * 1024 * 1024;
@@ -78,12 +78,7 @@ async function scanEstimateRecords(input, skipInitialFragment, reader) {
   let oversized = null;
   function acceptRecord() {
     if (oversized) {
-      // Validate the JSON envelope while discarding large strings. Only the
-      // provider's top-level compaction timestamp is evidence from this record.
-      oversized.finish(entry => {
-        if (entry?.type === "compacted") reader.accept({ type: entry.type, timestamp: entry.timestamp });
-        return isIgnoredTraceRecord(entry);
-      });
+      reader.accept(oversized.finish());
     } else if (bytes) {
       const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
       reader.accept(parseEstimateRecord(line.toString("utf8")));
@@ -102,7 +97,7 @@ async function scanEstimateRecords(input, skipInitialFragment, reader) {
         continue;
       }
       if (!oversized && bytes + part.length > ESTIMATE_RECORD_BYTES) {
-        oversized = new IgnoredTraceRecord(ESTIMATE_RECORD_BYTES);
+        oversized = new CodexCompactionRecord();
         for (const previous of parts) oversized.push(previous);
         parts = [];
       }
