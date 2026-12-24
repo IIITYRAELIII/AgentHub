@@ -33,6 +33,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Prepare Agent Hub test dependencies
+        run: node --input-type=module -e "await (await import('./test-suite.mjs')).prepareTestDependencies()"
+
+      - name: Install Chromium for Playwright
+        run: node node_modules/playwright/cli.js install chromium
+
       - name: Agent Hub unit and process E2E
         run: npm run test:all
 
