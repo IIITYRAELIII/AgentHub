@@ -4,6 +4,7 @@ import test from "node:test";
 import { TaskObservationService } from "../../src/application/task-observation-service.mjs";
 import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
 import { normalizedCompletion } from "../../src/application/turn-end-notifications.mjs";
+import { TaskRunRegistry } from "../../src/domain/task-runs.mjs";
 import {
   createInterstreamMessage,
   interstreamAuditContentHash,
@@ -94,6 +95,31 @@ test("TaskObservationService creates an observed run without losing streamId", a
   assert.equal(run.reasoning, "High");
   assert.equal(state.currentRun(), run);
   assert.equal(run.gitBaseline, null);
+});
+
+test("a pending journal lookup reuses the same turn already finishing", async () => {
+  const { service } = fixture();
+  const registry = new TaskRunRegistry();
+  service.taskRuns = registry;
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  service.captureJournalProjectRoot = () => {
+    entered.resolve();
+    return release.promise;
+  };
+  const binding = {
+    streamId: "stream-journal-race", provider: "codex", threadId: "thread-journal-race",
+    projectRoot: "C:/managed-worktree", taskTitle: "Task",
+  };
+  const attempt = service.create(binding, 7, { active: true }, "turn-journal-race");
+  await entered.promise;
+  const existing = { ...binding, id: "exact-running-owner", turnId: "turn-journal-race", status: "running" };
+  registry.add(existing);
+  existing.status = "finishing";
+  release.resolve("C:/registered-project");
+
+  assert.equal(await attempt, existing);
+  assert.deepEqual(registry.values(), [existing]);
 });
 
 test("TaskObservationService applies live snapshots and keeps the earliest start", async () => {

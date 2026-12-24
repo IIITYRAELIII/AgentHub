@@ -25,6 +25,7 @@ function harness({
   completionAborted = null,
   afterCompletion = null,
   prepareAdmission = null,
+  findJournalProject = null,
   revokeAdmission = null,
   saveState = null,
   checkpointDeferredRun = null,
@@ -48,6 +49,7 @@ function harness({
       provider, projectRoot: "D:/Work", streamId: "stream-1", threadId: "thread-1", taskTitle: "Task", chatId: 7,
     })),
     findProject: () => ({ name: "Work" }),
+    findJournalProject,
     codexSettings: codexSettings ?? (() => ({})),
     currentPreferences: currentPreferences ?? (() => ({
       model: "gpt", defaultModel: "gpt", reasoningEffort: "high", defaultReasoningEffort: "high", collaborationMode: "default",
@@ -98,6 +100,24 @@ test("managed run lifecycle commits the exact prepared launch capability", async
 
   assert.equal(authorizedTarget.threadId, "thread-exact");
   assert.equal(committedRun, run);
+});
+
+test("admission saves the registered journal project separately from the working directory", async () => {
+  const workingDirectory = path.resolve("task-worktree");
+  const registeredProject = path.resolve("registered-project");
+  let saved;
+  const { service, taskRuns } = harness({
+    findJournalProject: async directory => {
+      assert.equal(directory, workingDirectory);
+      return { path: registeredProject };
+    },
+    saveState: async () => { saved = serializableTaskRun(taskRuns.values()[0]); },
+  });
+
+  await service.begin("hello", { projectRoot: workingDirectory });
+  const restored = restorePersistedTaskRun(saved, 7);
+  assert.equal(restored.projectRoot, workingDirectory);
+  assert.equal(restored.journalProjectRoot, registeredProject);
 });
 
 async function localRetirementFixture(t, overrides = {}) {

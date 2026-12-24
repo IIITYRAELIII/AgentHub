@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { sameProjectRoot } from "./work-log-usage-projection.mjs";
 import { retainedTerminalFailure, terminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
@@ -216,15 +217,24 @@ export class RunJournalService {
     return [...this.lastTaskMessages.entries()].slice(-this.messageLimit);
   }
 
-  async #journalProject(projectRoot) {
-    const project = this.findProject(projectRoot) ?? await this.findManagedProject?.(projectRoot);
+  async projectForWorkingDirectory(directory) {
+    return this.findProject(directory) ?? await this.findManagedProject?.(directory) ?? null;
+  }
+
+  async #journalProject({ projectRoot, journalProjectRoot }) {
+    if (journalProjectRoot) {
+      const project = this.findProject(journalProjectRoot);
+      if (project?.path && sameProjectRoot(project.path, journalProjectRoot)) return project;
+      throw new Error(`Cannot find journal project for ${journalProjectRoot}`);
+    }
+    const project = await this.projectForWorkingDirectory(projectRoot);
     if (!project) throw new Error(`Cannot find journal project for ${projectRoot}`);
     return project;
   }
 
   async projectTurn(completion, { title = "", body = "", deferProjection = false } = {}) {
     const workLogId = completion?.message?.workLogId;
-    const project = await this.#journalProject(completion.projectRoot);
+    const project = await this.#journalProject(completion);
     const fields = {
       provider: completion.provider,
       threadId: completion.threadId,
@@ -300,8 +310,8 @@ export class RunJournalService {
   async flushTurnProjections(completions) {
     const projectRoots = this.projectionProjectRoots?.length
       ? this.projectionProjectRoots
-      : [...new Set(await Promise.all(completions.map(async ({ projectRoot }) =>
-        (await this.#journalProject(projectRoot)).path)))];
+      : [...new Set(await Promise.all(completions.map(async completion =>
+        (await this.#journalProject(completion)).path)))];
     return this.usageStore.project(null, {
       projectRoot: this.defaultProjectRoot,
       projectionProjectRoots: projectRoots,

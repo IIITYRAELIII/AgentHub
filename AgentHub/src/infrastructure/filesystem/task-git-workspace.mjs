@@ -4547,16 +4547,23 @@ export class TaskGitWorkspaceService {
 
   async sourceDirectoryForManagedWorktree(directory, taskById) {
     if (!directory || !path.isAbsolute(directory)) return null;
-    const candidate = canonicalPath(directory);
-    if (!pathInside(this.taskWorktreesRoot, candidate)) return null;
-    const [taskId, repositoryKey, ...subdirectory] = path.relative(this.taskWorktreesRoot, candidate).split(path.sep);
-    if (!/^[a-f0-9]{12}$/u.test(repositoryKey ?? "")) return null;
+    const scope = this.worktreeTaskScope(directory);
+    if (!scope?.taskId) return null;
+    const { taskId, repositoryKey, checkout } = scope;
     const task = taskById(taskId);
-    if (!task) return null;
-    const checkout = path.join(this.taskWorktreesRoot, taskId, repositoryKey);
-    const repository = await this.managedRepositoryRoot(checkout, { taskId: task.id, taskNumber: task.taskNumber });
+    if (task?.id !== taskId) return null;
+    const subdirectory = path.relative(checkout, canonicalPath(directory));
+    if (task.status === "done" && await this.taskWorktreeIsAbsent(checkout)) {
+      // The exact archived Task owns the original repository after Close.
+      const matching = (task.gitReferences ?? []).filter(({ projectRoot }) => (
+        typeof projectRoot === "string" && path.isAbsolute(projectRoot)
+        && taskRepositoryKey(projectRoot) === repositoryKey
+      ));
+      return matching.length === 1 ? path.join(matching[0].projectRoot, subdirectory) : null;
+    }
+    const repository = await this.managedRepositoryRoot(checkout, { taskId, taskNumber: task.taskNumber });
     if (!repository || taskRepositoryKey(repository) !== repositoryKey) return null;
-    return path.join(repository, ...subdirectory);
+    return path.join(repository, subdirectory);
   }
 
   async snapshot(params = {}) {

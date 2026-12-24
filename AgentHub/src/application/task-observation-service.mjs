@@ -9,6 +9,7 @@ import {
   createObservedTaskRun,
   applyObservedResponseAnnotationReferences,
   shouldDeliverObservedCompletion,
+  taskRunIsActive,
   updateObservedResponse,
 } from "../domain/task-runs.mjs";
 import {
@@ -144,6 +145,7 @@ export class TaskObservationService {
     taskRuns,
     runCoordinator,
     findProject,
+    captureJournalProjectRoot = null,
     invalidateTaskCatalog,
     syncTaskRun,
     modelLabel,
@@ -169,6 +171,7 @@ export class TaskObservationService {
     this.taskRuns = taskRuns;
     this.runCoordinator = runCoordinator;
     this.findProject = findProject;
+    this.captureJournalProjectRoot = captureJournalProjectRoot;
     this.invalidateTaskCatalog = invalidateTaskCatalog;
     this.syncTaskRun = syncTaskRun;
     this.modelLabel = modelLabel;
@@ -232,12 +235,21 @@ export class TaskObservationService {
     const executionOwner = binding.provider === "codex"
       ? snapshot.executionOwner ?? TASK_EXECUTION_OWNERS.EXTERNAL
       : TASK_EXECUTION_OWNERS.EXTERNAL;
+    const project = this.findProject(binding.projectRoot);
+    let journalProjectRoot = project?.path;
+    if (!journalProjectRoot && this.captureJournalProjectRoot) {
+      journalProjectRoot = await this.captureJournalProjectRoot(binding.projectRoot);
+      const current = this.taskRuns.forTask(binding);
+      if (taskRunIsActive(current) && current.provider === binding.provider
+        && current.threadId === binding.threadId && (turnId == null || current.turnId === turnId)) return current;
+    }
     const run = createObservedTaskRun({
       streamId: binding.streamId ?? null,
       provider: binding.provider,
       chatId: targetChatId,
       projectRoot: binding.projectRoot,
-      projectName: this.findProject(binding.projectRoot)?.name ?? path.basename(binding.projectRoot),
+      ...(journalProjectRoot ? { journalProjectRoot } : {}),
+      projectName: project?.name ?? path.basename(binding.projectRoot),
       threadId: binding.threadId,
       turnId,
       taskTitle: binding.taskTitle,
