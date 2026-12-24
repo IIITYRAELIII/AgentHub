@@ -3248,25 +3248,36 @@ function quickMessageEditorIcon(name, className = "") {
   return window.AgentHubStreamTabs.createPhosphorIcon(document, name, className);
 }
 
-function quickMessageEditorActionButton({ action, icon, label = "", title, disabled = false, className = "" }) {
-  return el("button", {
+function quickMessageEditorActionButton({ action, icon, labelKey, titleKey, index, disabled = false, className = "" }) {
+  const button = el("button", {
     type: "button",
     class: `quick-message-editor-action ${className}`.trim(),
-    title,
-    "aria-label": title,
     "data-quick-message-action": action,
     disabled,
   }, [
     quickMessageEditorIcon(icon, "quick-message-editor-action-icon"),
-    label ? el("span", { text: label }) : null,
+    labelKey ? localizedTextNode("span", "quick-message-action-label", labelKey) : null,
   ].filter(Boolean));
+  return window.AgentHubInterfaceLanguage.bind(button, titleKey, { index }, ["title", "aria-label"]);
+}
+
+function syncPromptPreview(node, value, emptyKey) {
+  if (!node) return null;
+  const text = value.trim();
+  window.AgentHubInterfaceLanguage.bind(node, text ? null : emptyKey);
+  if (text) node.textContent = text;
+  return node;
 }
 
 function quickMessageEditorRow(entry, index, count, openId, disabled) {
   const expanded = entry.id === openId;
   const panelId = `${entry.id}-panel`;
-  const title = entry.title.trim() || "Без названия";
-  const preview = entry.text.trim() || "Пустой шаблон";
+  const number = index + 1;
+  const { bind } = window.AgentHubInterfaceLanguage;
+  const labelField = (field, placeholderKey, labelKey) => {
+    bind(field, placeholderKey, null, ["placeholder"]);
+    return bind(field, labelKey, { index: number }, ["aria-label"]);
+  };
   return el("div", {
     class: `quick-message-editor-row${expanded ? " is-open" : ""}`,
     "data-quick-message-row": entry.id,
@@ -3282,23 +3293,23 @@ function quickMessageEditorRow(entry, index, count, openId, disabled) {
         disabled,
       }, [
         el("span", { class: "quick-message-editor-number", text: String(index + 1).padStart(2, "0") }),
-        el("span", { class: "quick-message-editor-title", text: title }),
-        el("span", { class: "quick-message-editor-preview", text: preview }),
+        syncPromptPreview(el("span", { class: "quick-message-editor-title" }), entry.title, "promptTemplates.untitled"),
+        syncPromptPreview(el("span", { class: "quick-message-editor-preview" }), entry.text, "promptTemplates.empty"),
       ]),
-      el("div", { class: "quick-message-editor-order", "aria-label": `Порядок шаблона ${index + 1}` }, [
+      bind(el("div", { class: "quick-message-editor-order" }, [
         quickMessageEditorActionButton({
-          action: "up", icon: "arrow-up", title: `Переместить шаблон ${index + 1} выше`,
+          action: "up", icon: "arrow-up", titleKey: "promptTemplates.moveUp", index: number,
           disabled: disabled || index === 0,
         }),
         quickMessageEditorActionButton({
-          action: "down", icon: "arrow-down", title: `Переместить шаблон ${index + 1} ниже`,
+          action: "down", icon: "arrow-down", titleKey: "promptTemplates.moveDown", index: number,
           disabled: disabled || index === count - 1,
         }),
-      ]),
+      ]), "promptTemplates.order", { index: number }, ["aria-label"]),
       quickMessageEditorActionButton({
         action: "toggle",
         icon: expanded ? "caret-down" : "caret-right",
-        title: expanded ? `Свернуть шаблон ${index + 1}` : `Развернуть шаблон ${index + 1}`,
+        titleKey: expanded ? "promptTemplates.collapse" : "promptTemplates.expand", index: number,
         disabled,
         className: "toggle",
       }),
@@ -3308,41 +3319,37 @@ function quickMessageEditorRow(entry, index, count, openId, disabled) {
       id: panelId,
       hidden: !expanded,
     }, [
-      el("input", {
+      labelField(el("input", {
         type: "text",
         maxlength: "64",
         value: entry.title,
-        placeholder: "Название шаблона",
-        "aria-label": `Название prompt-шаблона ${index + 1}`,
         "data-quick-message-title": "",
         disabled,
-      }),
-      el("textarea", {
+      }), "promptTemplates.title", "promptTemplates.titleAria"),
+      labelField(el("textarea", {
         rows: "5",
         maxlength: "4000",
         text: entry.text,
-        placeholder: "Текст промпта…",
-        "aria-label": `Текст prompt-шаблона ${index + 1}`,
         "data-quick-message-text": "",
         disabled,
-      }),
+      }), "promptTemplates.body", "promptTemplates.bodyAria"),
       el("div", { class: "quick-message-editor-footer" }, [
         el("div", { class: "quick-message-editor-footer-order" }, [
           quickMessageEditorActionButton({
-            action: "up", icon: "arrow-up", label: "выше", title: `Переместить шаблон ${index + 1} выше`,
+            action: "up", icon: "arrow-up", labelKey: "promptTemplates.up", titleKey: "promptTemplates.moveUp", index: number,
             disabled: disabled || index === 0,
           }),
           quickMessageEditorActionButton({
-            action: "down", icon: "arrow-down", label: "ниже", title: `Переместить шаблон ${index + 1} ниже`,
+            action: "down", icon: "arrow-down", labelKey: "promptTemplates.down", titleKey: "promptTemplates.moveDown", index: number,
             disabled: disabled || index === count - 1,
           }),
           quickMessageEditorActionButton({
-            action: "duplicate", icon: "copy", label: "Дублировать", title: `Дублировать шаблон ${index + 1}`,
+            action: "duplicate", icon: "copy", labelKey: "promptTemplates.duplicate", titleKey: "promptTemplates.duplicateAria", index: number,
             disabled: disabled || count >= 20,
           }),
         ]),
         quickMessageEditorActionButton({
-          action: "delete", icon: "trash", label: "Удалить", title: `Удалить шаблон ${index + 1}`,
+          action: "delete", icon: "trash", labelKey: "common.delete", titleKey: "promptTemplates.deleteAria", index: number,
           disabled, className: "danger",
         }),
       ]),
@@ -3398,7 +3405,8 @@ function paintQuickMessagesEditor(container, disabled = false, requestedFocus = 
   )));
   const error = container.querySelector("[data-quick-message-error]");
   if (error) {
-    error.textContent = editorState.error;
+    window.AgentHubInterfaceLanguage.bind(error, editorState.error || null);
+    if (!editorState.error) error.textContent = "";
     error.hidden = !editorState.error;
   }
   const add = container.querySelector("[data-quick-message-add]");
@@ -3406,7 +3414,7 @@ function paintQuickMessagesEditor(container, disabled = false, requestedFocus = 
     add.disabled = disabled || editorState.items.length >= 20;
     add.replaceChildren(
       quickMessageEditorIcon("plus", "quick-message-editor-add-icon"),
-      el("span", { text: "Добавить шаблон" }),
+      localizedTextNode("span", "quick-message-add-label", "promptTemplates.add"),
     );
   }
   container.setAttribute("aria-busy", String(disabled));
@@ -3485,7 +3493,9 @@ function handleQuickMessageEditorClick(event, container, scope, scopeId) {
     if (editorState.items.length >= 20) return;
     const original = editorState.items[index];
     const copy = quickMessageEditorItem({
-      title: `${original.title.trim() || "Без названия"} (копия)`,
+      title: window.AgentHubInterfaceLanguage.text("promptTemplates.copyName", {
+        title: original.title.trim() || window.AgentHubInterfaceLanguage.text("promptTemplates.untitled"),
+      }),
       text: original.text,
     });
     editorState.items.splice(index + 1, 0, copy);
@@ -3517,8 +3527,8 @@ function handleQuickMessageEditorInput(event, container) {
   editorState.error = "";
   const summary = row.querySelector(".quick-message-editor-title");
   const preview = row.querySelector(".quick-message-editor-preview");
-  if (summary) summary.textContent = item.title.trim() || "Без названия";
-  if (preview) preview.textContent = item.text.trim() || "Пустой шаблон";
+  syncPromptPreview(summary, item.title, "promptTemplates.untitled");
+  syncPromptPreview(preview, item.text, "promptTemplates.empty");
 }
 
 function handleQuickMessageEditorChange(container, scope, scopeId) {
@@ -3547,15 +3557,14 @@ function renderWorkspaceCardQuickMessages(workspaceId = workspaceCardId) {
   const pending = state.pendingSelections.has("quickMessages");
   const createMode = workspaceCardMode === "create" || !id;
   if (workspaceCardQuickMessagesCount) {
-    workspaceCardQuickMessagesCount.textContent = createMode
-      ? "Доступно после создания"
-      : quickMessagesCountText(quickMessagesForScope("workspace", id));
+    window.AgentHubInterfaceLanguage.bind(workspaceCardQuickMessagesCount, createMode
+      ? "promptTemplates.afterCreate"
+      : () => quickMessagesCountText(quickMessagesForScope("workspace", id)));
   }
   if (workspaceCardQuickMessagesEntry) {
     workspaceCardQuickMessagesEntry.disabled = createMode;
-    workspaceCardQuickMessagesEntry.title = createMode
-      ? "Шаблоны Workspace доступны после создания"
-      : "Открыть общую форму prompt-шаблонов";
+    window.AgentHubInterfaceLanguage.bind(workspaceCardQuickMessagesEntry,
+      createMode ? "promptTemplates.workspaceAfterCreate" : "promptTemplates.open", null, ["title"]);
     workspaceCardQuickMessagesEntry.setAttribute("aria-busy", String(pending));
   }
   refreshOpenPromptTemplates();
@@ -3565,9 +3574,9 @@ function renderStreamQuickMessagesSettings() {
   const task = currentTask();
   const streamId = String(task?.streamId ?? "").trim();
   if (dialogStreamQuickMessagesCount) {
-    dialogStreamQuickMessagesCount.textContent = streamId
-      ? quickMessagesCountText(quickMessagesForScope("stream", streamId))
-      : "Недоступно";
+    window.AgentHubInterfaceLanguage.bind(dialogStreamQuickMessagesCount, streamId
+      ? () => quickMessagesCountText(quickMessagesForScope("stream", streamId))
+      : "promptTemplates.unavailable");
   }
   if (dialogStreamQuickMessagesEntry) dialogStreamQuickMessagesEntry.disabled = !streamId;
   refreshOpenPromptTemplates();
@@ -3586,7 +3595,7 @@ function rejectQuickMessagesSelection(mutationId = "") {
   const editorState = quickMessageEditorStates.get(mutation.ownerKey);
   if (editorState?.pendingMutationId === mutationId) {
     editorState.keepDraft = true;
-    editorState.error = "Не удалось сохранить. Черновик оставлен в редакторе.";
+    editorState.error = "promptTemplates.saveFailed";
   }
   mutation.rejected = true;
   renderComposerQuickMessages();
@@ -3617,9 +3626,9 @@ function settleQuickMessagesSelection(mutationId = "") {
    заменяет, поэтому и запись идёт единственным прежним путём. */
 const PROMPT_TEMPLATE_SCOPES = ["global", "workspace", "stream"];
 const PROMPT_TEMPLATE_SCOPE_NOTES = {
-  global: "Видны во всех Workspace и потоках.",
-  workspace: "Видны во всех потоках этого Workspace.",
-  stream: "Видны только в этом потоке.",
+  global: "promptTemplates.globalNote",
+  workspace: "promptTemplates.workspaceNote",
+  stream: "promptTemplates.streamNote",
 };
 
 let promptTemplatesScope = "global";
@@ -3644,9 +3653,10 @@ function promptTemplateScopeAvailable(scope) {
 }
 
 function promptTemplateScopeName(scope) {
-  if (scope === "global") return "Глобальные";
-  if (scope === "workspace") return promptTemplatesContext.workspaceName || "Workspace";
-  return promptTemplatesContext.streamName || "Поток";
+  const { text } = window.AgentHubInterfaceLanguage;
+  if (scope === "global") return text("promptTemplates.global");
+  if (scope === "workspace") return promptTemplatesContext.workspaceName || text("navigation.workspace");
+  return promptTemplatesContext.streamName || text("promptTemplates.stream");
 }
 
 function promptTemplateScopeEntries(scope) {
@@ -3756,15 +3766,16 @@ function renderPromptTemplatesScopes() {
     button.disabled = !available;
     button.setAttribute("aria-pressed", String(available && scope === promptTemplatesScope));
     button.toggleAttribute("data-prompt-templates-diverged", available && promptTemplatesScopeDiverged(scope));
+    const { bind, formatNumber } = window.AgentHubInterfaceLanguage;
+    bind(button, available ? null : "promptTemplates.scopeUnavailable", null, ["title"]);
     if (available) button.removeAttribute("title");
-    else button.title = "В текущем контексте эта область недоступна";
-    button.querySelector(".prompt-templates-scope-name").textContent = promptTemplateScopeName(scope);
-    button.querySelector(".prompt-templates-scope-count").textContent = available
-      ? String(promptTemplateScopeCount(scope))
-      : "—";
+    bind(button.querySelector(".prompt-templates-scope-name"), () => promptTemplateScopeName(scope));
+    const count = button.querySelector(".prompt-templates-scope-count");
+    bind(count, available ? () => formatNumber(promptTemplateScopeCount(scope)) : null);
+    if (!available) count.textContent = "—";
   }
   if (promptTemplatesNote) {
-    promptTemplatesNote.textContent = PROMPT_TEMPLATE_SCOPE_NOTES[promptTemplatesScope] ?? "";
+    window.AgentHubInterfaceLanguage.bind(promptTemplatesNote, PROMPT_TEMPLATE_SCOPE_NOTES[promptTemplatesScope]);
   }
 }
 
@@ -3782,15 +3793,16 @@ function renderPromptTemplatesConflict() {
   refreshPromptTemplatesConflicts();
   const active = promptTemplatesScopeConflicted();
   const others = promptTemplatesAccessibleScopes()
-    .filter((scope) => scope !== promptTemplatesScope && promptTemplatesScopeConflicted(scope))
-    .map((scope) => promptTemplateScopeName(scope));
+    .filter((scope) => scope !== promptTemplatesScope && promptTemplatesScopeConflicted(scope));
   if (promptTemplatesConflict) promptTemplatesConflict.hidden = !(active || others.length > 0);
   if (promptTemplatesConflictText) {
-    promptTemplatesConflictText.textContent = active
-      ? "Сохранённые шаблоны этой области изменились, пока правка не записалась. Черновик оставлен здесь, запись отключена до вашего решения."
-      : others.length
-        ? `Шаблоны области «${others.join("», «")}» изменились в другом месте. Откройте эту область и разберите расхождение.`
-        : "";
+    const { bind, text, language } = window.AgentHubInterfaceLanguage;
+    bind(promptTemplatesConflictText, active ? "promptTemplates.conflict" : others.length ? () => {
+      const names = others.map(promptTemplateScopeName);
+      const scope = language() === "ru" ? names.join("», «") : new Intl.ListFormat(language()).format(names);
+      return text("promptTemplates.conflictOther", { scope });
+    } : null);
+    if (!active && !others.length) promptTemplatesConflictText.textContent = "";
   }
   if (promptTemplatesReload) promptTemplatesReload.hidden = !active;
 }
@@ -3909,12 +3921,12 @@ function quickMessageAction(mode, inverted = false) {
 function quickMessageActionCopy(mode) {
   return mode === "send"
     ? {
-        note: "Ctrl + нажатие — вставить в поле.",
-        title: "Отправить сразу. Ctrl + нажатие — вставить в поле.",
+        note: "promptTemplates.sendNote",
+        title: "promptTemplates.sendHint",
       }
     : {
-        note: "Ctrl + нажатие — отправить.",
-        title: "Вставить в поле. Ctrl + нажатие — отправить.",
+        note: "promptTemplates.insertNote",
+        title: "promptTemplates.insertHint",
       };
 }
 
@@ -3929,13 +3941,13 @@ function renderComposerQuickMessages() {
       class: "composer-quick-message",
       "data-quick-message-index": String(index),
       "data-quick-message-scope": entry.scope,
-      title: `${entry.title}. ${actionCopy.title}`,
-      "aria-label": `${entry.title}. ${actionCopy.title}`,
       disabled: Boolean(currentPendingComposerRequest()),
     }, [
       el("span", { class: "composer-quick-message-scope", text: quickMessageScopeLabel(entry.scope) }),
       el("span", { class: "composer-quick-message-label", text: entry.title }),
     ]);
+    const { bind, text } = window.AgentHubInterfaceLanguage;
+    bind(button, () => `${entry.title}. ${text(actionCopy.title)}`, null, ["title", "aria-label"]);
     button.__agentHubQuickMessage = entry;
     return button;
   }));
@@ -3949,7 +3961,7 @@ function renderQuickMessageActionModeSetting() {
     quickMessageActionModeSelect.disabled = pending;
     quickMessageActionModeSelect.setAttribute("aria-busy", String(pending));
   }
-  if (quickMessageActionModeNote) quickMessageActionModeNote.textContent = quickMessageActionCopy(mode).note;
+  if (quickMessageActionModeNote) window.AgentHubInterfaceLanguage.bind(quickMessageActionModeNote, quickMessageActionCopy(mode).note);
 }
 
 function reconcileOpenStreams(workspaceId, streams) {
