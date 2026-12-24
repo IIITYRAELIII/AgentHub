@@ -1,11 +1,11 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 test("failed startup exposes details and retry/restart controls inside the overlay", async () => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
     const errors = [];
@@ -109,8 +109,7 @@ test("failed startup exposes details and retry/restart controls inside the overl
 
 test("a ready interface stays usable while background repair fails", { timeout: 30_000 }, async () => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
     const errors = [];

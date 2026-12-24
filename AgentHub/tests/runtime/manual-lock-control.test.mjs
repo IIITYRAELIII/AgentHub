@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -194,7 +195,7 @@ test("the local lock API retires an exact lock and reads back a lost reply while
   const unauthenticated = await fetch(origin + "/api/locks");
   assert.equal(unauthenticated.status, 403);
   assert.equal((await fetch(origin + "/manual-locks.js")).status, 404);
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const browser = await launchTestChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.goto(origin);
@@ -281,7 +282,7 @@ test("the two control groups fit a narrow panel and keep commands and feedback i
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-controls-"));
   const origin = await startPanel(t, runtimeRoot);
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const browser = await launchTestChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, colorScheme: "dark" });
   const errors = [];
@@ -366,7 +367,7 @@ test("a rejected runtime command cannot move another command's progress or recon
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-two-owners-"));
   const origin = await startPanel(t, runtimeRoot);
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const browser = await launchTestChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage();
   const ready = { state: "ready", release: "runtime", commit: "a".repeat(40) };
@@ -407,7 +408,7 @@ test("the panel server binds a branch command refusal after HTTP acceptance to t
   await writeFile(path.join(directory, "current.json"), JSON.stringify(original));
   const origin = await startPanel(t, runtimeRoot);
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const browser = await launchTestChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage();
   const commit = "b".repeat(40);
@@ -454,7 +455,7 @@ test("a stale branch reconciliation refusal follows the addressed receipt across
   await writeFile(currentFile, currentBytes);
   const origin = await startPanel(t, runtimeRoot);
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  const browser = await launchTestChromium(chromium);
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.route(origin + "/api/status", route => route.fulfill({
@@ -502,7 +503,7 @@ test("the independent browser entry opens the panel while stopped and the Hub pl
   await writeFile(path.join(runtimeRoot, "local-web.secret"), secret);
   const origin = await startPanel(t, runtimeRoot);
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
-  browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  browser = await launchTestChromium(chromium);
   const entry = origin + "/hub";
   const probe = await fetch(entry, { method: "HEAD" });
   assert.equal(probe.status, 204);

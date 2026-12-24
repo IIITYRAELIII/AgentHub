@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -39,9 +40,7 @@ let sharedDomBrowserPromise = null;
 
 function sharedDomBrowser(chromium) {
   if (!sharedDomBrowserPromise) {
-    const pending = process.platform === "win32"
-      ? chromium.launch({ channel: "msedge", headless: true })
-      : chromium.launch({ headless: true });
+    const pending = launchTestChromium(chromium, { headless: true });
     sharedDomBrowserPromise = pending;
     void pending.catch(() => {
       if (sharedDomBrowserPromise === pending) sharedDomBrowserPromise = null;

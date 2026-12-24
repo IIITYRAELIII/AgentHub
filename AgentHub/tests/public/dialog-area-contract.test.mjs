@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -13,8 +14,8 @@ test("the header fills a short page and its controls stay put when the page scro
   // Headless Chromium normally hides classic scrollbars, masking the empty gutter.
   const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
     ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
-  const browser = await chromium.launch({
-    ...(process.platform === "win32" ? { channel: "msedge" } : {}),
+  const browser = await launchTestChromium(chromium, {
+    ...({}),
     ignoreDefaultArgs: ["--hide-scrollbars"],
   });
   try {

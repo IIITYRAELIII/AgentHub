@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -17,11 +18,6 @@ function contentType(pathname) {
   if (/\.(?:js|mjs)$/u.test(pathname)) return "text/javascript; charset=utf-8";
   if (/\.png$/u.test(pathname)) return "image/png";
   return "application/octet-stream";
-}
-
-async function launchEdge(chromium) {
-  if (process.platform === "win32") return chromium.launch({ channel: "msedge", headless: true });
-  return chromium.launch({ headless: true });
 }
 
 async function openFixture(page) {
@@ -112,7 +108,7 @@ async function resetAction(page) {
 
 test("Task card loads history only when open and rejects late detail revisions and openings", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -171,7 +167,7 @@ test("Task card loads history only when open and rejects late detail revisions a
 
 test("opening a release checklist builds only the Task chooser that is used", { timeout: 45_000 }, async (t) => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage();
   await openFixture(page);
@@ -216,7 +212,7 @@ test("opening a release checklist builds only the Task chooser that is used", { 
 
 test("Task checklist performs text mutations and ordering through DOM controls", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -272,7 +268,7 @@ test("Task checklist performs text mutations and ordering through DOM controls",
 
 test("linked checklist items use Task cards and support open, replace, unlink and extract", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -340,7 +336,7 @@ test("linked checklist items use Task cards and support open, replace, unlink an
 
 test("Backlog and Notes checklist items do not offer extract", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -363,7 +359,7 @@ test("Backlog and Notes checklist items do not offer extract", async () => {
 
 test("manual linked check offers exactly four non-release actions and retries one exact choice", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -431,7 +427,7 @@ test("manual linked check offers exactly four non-release actions and retries on
 
 test("release workflow, no-op, uncheck and automatic sync never mutate implicitly", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -486,7 +482,7 @@ test("release workflow, no-op, uncheck and automatic sync never mutate implicitl
 
 test("checklist actions keep exact per-Task ownership across card races", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -526,7 +522,7 @@ test("checklist actions keep exact per-Task ownership across card races", async 
 
 test("checklist link chooser exposes only Tasks from the parent Workspace", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -554,7 +550,7 @@ test("checklist link chooser exposes only Tasks from the parent Workspace", asyn
 
 test("executor click closes only the Task card and opens the assigned Stream", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);
@@ -592,7 +588,7 @@ test("executor click closes only the Task card and opens the assigned Stream", a
 
 test("linked Task with a removed Stream keeps its executor disabled", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openFixture(page);

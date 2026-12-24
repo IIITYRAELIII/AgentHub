@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -7,8 +8,7 @@ test("Complete and Delete show exact cleanup confirmation inside the VS Code san
   timeout: 30_000,
 }, async () => {
   const { chromium } = await import("playwright-core");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
     const errors = [];
@@ -104,8 +104,7 @@ test("Complete and Delete show exact cleanup confirmation inside the VS Code san
 
 test("archive confirmation renders neutral remaining paths and never the MCP instruction", { timeout: 30_000 }, async () => {
   const { chromium } = await import("playwright-core");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 780 } });
     const errors = [];

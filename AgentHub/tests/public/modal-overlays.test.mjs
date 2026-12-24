@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -71,8 +72,7 @@ async function overlaysApi() {
 }
 
 async function launchDomBrowser(chromium) {
-  if (process.platform === "win32") return chromium.launch({ channel: "msedge", headless: true });
-  return chromium.launch({ headless: true });
+  return launchTestChromium(chromium, { headless: true });
 }
 
 test("native dialog dismisses only on a primary pointerdown outside content", async () => {

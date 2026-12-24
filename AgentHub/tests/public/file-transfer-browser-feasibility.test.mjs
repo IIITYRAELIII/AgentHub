@@ -8,9 +8,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { chromium } from "playwright";
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 
 // Transport feasibility only: this disposable server owns no production capability.
-for (const channel of ["msedge", "chrome"]) for (const behavior of ["default", "allowAndName"]) {
+for (const channel of ["chromium", "chrome"]) for (const behavior of ["default", "allowAndName"]) {
   test(`${channel}/${behavior}: native attachment resume bypasses the scoped service worker and is denied`, { timeout: 90_000 }, async (t) => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "hub-transfer-browser-"));
     const evidence = await mkdtemp(path.join(os.tmpdir(), `hub112-${channel}-${behavior}-evidence-`));
@@ -91,12 +92,16 @@ document.body.dataset.ready='1';});</script>`);
         ["PATH", "SystemRoot", "WINDIR", "ComSpec", "ProgramFiles", "ProgramFiles(x86)"]
           .filter((key) => typeof process.env[key] === "string").map((key) => [key, process.env[key]]),
       );
-      context = await chromium.launchPersistentContext(path.join(directory, "profile"), {
-        channel, headless: true, downloadsPath: directory, acceptDownloads: true,
+      const profile = path.join(directory, "profile");
+      const options = {
+        headless: true, downloadsPath: directory, acceptDownloads: true,
         env: { ...browserEnvironment, TEMP: directory, TMP: directory, LOCALAPPDATA: directory, APPDATA: directory },
         viewport: { width: 1280, height: 720 },
         ignoreHTTPSErrors: true, args: [`--ignore-certificate-errors-spki-list=${spki}`],
-      });
+      };
+      context = channel === "chromium"
+        ? await launchTestChromium(chromium, options, profile)
+        : await chromium.launchPersistentContext(profile, { ...options, channel });
       const probe = await context.request.get(`https://127.0.0.1:${server.address().port}/transfer/file`, {
         headers: { Range: `bytes=${size - 1}-`, "X-Transfer-Spike": "signed", "X-Transfer-Spike-Probe": "1" },
       });
@@ -111,7 +116,7 @@ document.body.dataset.ready='1';});</script>`);
       const page = await context.newPage();
       const cdp = await context.newCDPSession(page);
       const versionPage = await context.newPage();
-      await versionPage.goto(channel === "msedge" ? "edge://version/" : "chrome://version/");
+      await versionPage.goto("chrome://version/");
       launchFlags = (await versionPage.locator("#command_line").textContent()).replaceAll(directory, "<disposable-profile-root>");
       await versionPage.close();
       await cdp.send("Browser.setDownloadBehavior", { behavior, ...(behavior === "default" ? {} : { downloadPath: directory }), eventsEnabled: true });
@@ -125,26 +130,17 @@ document.body.dataset.ready='1';});</script>`);
       assert.equal(requests[0]?.signed, true, "initial native download must traverse worker");
       assert.ok(failure, "fixture must interrupt download");
       const manager = await context.newPage();
-      await manager.goto(channel === "msedge" ? "edge://downloads/all" : "chrome://downloads/");
+      await manager.goto("chrome://downloads/");
       t.diagnostic(`download-manager text: ${(await manager.locator('body').innerText()).slice(0, 1800)}`);
       const resume = manager.getByRole("button", { name: /resume|возобнов|продолж/iu }).first();
-      let resumedByCoordinates = false;
-      try { await resume.waitFor({ state: "visible", timeout: 3_000 }); }
-      catch (error) {
+      try {
+        await resume.click({ timeout: 3_000 });
+      } catch {
         await manager.screenshot({ path: path.join(evidence, "manager-before-resume.png") });
-        if (channel === "msedge") {
-          // Edge's manager uses closed shadow roots. This control was inspected
-          // in the fixed 1280x720 screenshot produced by the preceding run.
-          await manager.mouse.click(1095, 197);
-          resumedByCoordinates = true;
-        } else {
-          await manager.mouse.click(908, 149);
-          await manager.screenshot({ path: path.join(evidence, "manager-menu.png") });
-          await manager.getByRole("menuitem", { name: /resume|возобнов/iu }).click({ timeout: 5_000 });
-          resumedByCoordinates = true;
-        }
+        await manager.locator("downloads-item #more-actions").first().click({ timeout: 5_000 });
+        await manager.screenshot({ path: path.join(evidence, "manager-menu.png") });
+        await manager.getByRole("menuitem", { name: /resume|возобнов/iu }).click({ timeout: 5_000 });
       }
-      if (!resumedByCoordinates) await resume.click();
       const deadline = Date.now() + 15_000;
       while (requests.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
       t.diagnostic(`request evidence: ${JSON.stringify(requests)}`);

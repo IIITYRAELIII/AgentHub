@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -47,9 +48,7 @@ let sharedBrowserPromise = null;
 
 function sharedBrowser(chromium) {
   if (!sharedBrowserPromise) {
-    sharedBrowserPromise = process.platform === "win32"
-      ? chromium.launch({ channel: "msedge", headless: true })
-      : chromium.launch({ headless: true });
+    sharedBrowserPromise = launchTestChromium(chromium, { headless: true });
   }
   return sharedBrowserPromise;
 }

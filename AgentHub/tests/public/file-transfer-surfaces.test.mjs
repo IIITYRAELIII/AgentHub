@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import test from "node:test";
@@ -18,7 +19,7 @@ async function capture(page, name, { fullPage = true } = {}) {
 }
 
 async function withBrowser(run) {
-  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try { await run(browser); } finally { await browser.close(); }
 }
 

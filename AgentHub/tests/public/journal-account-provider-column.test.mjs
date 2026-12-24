@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
@@ -14,8 +15,7 @@ const NOW = Date.parse("2026-09-03T12:00:00.000Z");
 
 async function launchBrowser() {
   const { chromium } = await import("playwright-core");
-  if (process.platform === "win32") return chromium.launch({ channel: "msedge", headless: true });
-  return chromium.launch({ headless: true });
+  return launchTestChromium(chromium, { headless: true });
 }
 
 function accountPanelMarkup() {

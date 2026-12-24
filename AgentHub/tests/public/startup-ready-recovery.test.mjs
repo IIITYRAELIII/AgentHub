@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile, mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -49,7 +50,7 @@ test("Telegram transport diagnostics expose bounded cause codes without token UR
 
 test("real DOM: degraded ready, slow health, queued restart, replacement and targeted retry preserve working UI", { timeout: 30000 }, async () => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
-  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
     const errors = [];
@@ -140,7 +141,7 @@ test("real DOM: degraded ready, slow health, queued restart, replacement and tar
 
 test("real DOM: cancelled transitions leave a fresh unready stage title visible", { timeout: 15000 }, async () => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
-  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     const errors = [];
