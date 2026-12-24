@@ -2,6 +2,7 @@ import { launchTestChromium } from "../../src/infrastructure/process/test-chromi
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { launchBrowser } from "./composer-production.fixture.mjs";
 
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
 const VERSION = "sha256:journal-virtual-ui";
@@ -800,9 +801,7 @@ test("bounded journal pages request the next cursor only on demand and preserve 
 });
 
 test("Journal summaries and usage breakdown follow the confirmed interface language", async () => {
-  const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const breakdown = '<details data-work-log-workspace-usage-details><summary>'
