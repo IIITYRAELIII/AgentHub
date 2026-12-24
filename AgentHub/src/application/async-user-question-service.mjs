@@ -28,20 +28,63 @@ function questionRequest(identity, fields, dialog = null) {
     clientUserMessageId: `question-answer:${digest}` };
 }
 
+function dialogComments(question, { comments, commentSurfaces, dialogId } = {}) {
+  if (!question.dialog || comments === undefined) return [];
+  const invalid = () => new Error("Проверь выделенный текст и комментарий в Диалоге");
+  if (!Array.isArray(comments) || dialogId !== question.key) throw invalid();
+  // A retry after reload carries the frozen anchors. The store compares the
+  // complete normalized answer again inside its claim transaction.
+  if (!commentSurfaces && question.answers?.comments) {
+    if (JSON.stringify(comments) !== JSON.stringify(question.answers.comments)) throw invalid();
+    return question.answers.comments;
+  }
+  const hashes = new Map();
+  return comments.map(entry => {
+    const { part, start, end, quote, comment } = entry ?? {};
+    const source = part === "body" ? question.text : question.questions.find(field => field.id === part)?.question;
+    const rendered = commentSurfaces?.[part];
+    if (!source || typeof rendered !== "string" || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+        || start < 0 || end <= start || end > rendered.length || typeof quote !== "string" || !quote.trim()
+        || typeof comment !== "string" || !comment.trim()) throw invalid();
+    // Selection.toString includes visual line breaks absent from DOM textContent.
+    const selected = rendered.slice(start, end);
+    if (selected.replace(/\s/gu, "") !== quote.replace(/\s/gu, "")) throw invalid();
+    if (!hashes.has(part)) {
+      hashes.set(part, createHash("sha256").update(JSON.stringify([question.key, part, source, rendered])).digest("hex"));
+    }
+    const fingerprint = createHash("sha256").update(JSON.stringify([hashes.get(part), start, end, quote])).digest("hex");
+    return { part, start, end, quote, comment: comment.trim(), fingerprint };
+  });
+}
+
 function normalizedAnswers(question, submitted) {
   const answers = {};
+  const comments = dialogComments(question, submitted);
   for (const field of question.questions) {
     const raw = submitted?.[field.id];
     const values = (Array.isArray(raw) ? raw : [raw]).map((value) => String(value ?? "").trim()).filter(Boolean);
-    if (values.length !== 1 || values[0].length > 20_000) throw new Error(`Ответьте на вопрос «${field.header}»`);
+    if ((!values.length && !comments.length) || values.length > 1 || values[0]?.length > 20_000) {
+      throw new Error(`Ответьте на вопрос "${field.header}"`);
+    }
     answers[field.id] = values;
   }
+  if (comments.length) answers.comments = comments;
   return answers;
 }
 
 function answerDisplayText(question, answers) {
-  const lines = question.questions.map((field) => `${field.question}\nОтвет: ${answers[field.id][0]}`);
+  const lines = question.questions.map(field => {
+    const value = answers[field.id][0];
+    return value ? field.question + "\nОтвет: " + value : field.question;
+  });
   if (question.dialog) lines.unshift(question.dialog.title, question.text);
+  if (answers.comments) {
+    if (!question.questions.some(field => answers[field.id].length)) lines.unshift("Только замечания. Согласие не дано.");
+    for (const { part, start, end, quote, comment } of answers.comments) {
+      const area = part === "body" ? "пояснение" : "вопрос " + (Number(part) + 1);
+      lines.push(`Цитата (${area}, символы ${start + 1}–${end})\n${quote}\nКомментарий: ${comment}`);
+    }
+  }
   return lines.filter(Boolean).join("\n\n");
 }
 

@@ -8859,11 +8859,18 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
 
 /* ---- подтверждения и очередь ---- */
 
+/* Keep the Stream header and a strip of chat above the scrollable questions.
+   The composer keeps its intrinsic height, including attachment previews. */
+.chat:has(> .approvals:not([hidden])) > .stream-chat-columns {
+  flex: 1 0 6rem;
+}
+
 .approvals {
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-height: 0;
   gap: 0.5rem;
   max-height: 40vh;
   overflow-y: auto;
@@ -9100,6 +9107,50 @@ legend:not(.measuring) .dialog-passage[aria-expanded="false"] .dialog-question-t
   overflow: hidden;
 }
 
+.approval-dialog { position: relative; }
+.approval-dialog :is(.msg-body, .dialog-question-title) {
+  user-select: text;
+  cursor: text;
+  max-width: 100%;
+}
+.approval-dialog .approval-text.msg-body { white-space: normal; }
+.approval-dialog .msg-body > :first-child { margin-top: 0; }
+.approval-dialog .msg-body > :last-child { margin-bottom: 0; }
+.approval-dialog legend .msg-body { font: inherit; line-height: 1.5; }
+.approval-dialog .dialog-passage { user-select: text; }
+::highlight(dialog-comments) { background-color: #efb32266; }
+.dialog-comment-action, .dialog-note {
+  position: absolute;
+  z-index: 4;
+  max-width: calc(100% - 12px);
+  box-shadow: 0 3px 14px #0003;
+}
+.dialog-note:not([hidden]), .dialog-note-row {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  padding: .4rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+}
+.dialog-note { width: min(28rem, calc(100% - 12px)); border: 1px solid var(--accent); }
+.dialog-note textarea, .dialog-note-preview {
+  min-width: 0;
+  flex: 1;
+  background: var(--surface-0);
+  color: inherit;
+  font: inherit;
+  padding: .4rem;
+  overflow-wrap: anywhere;
+}
+.dialog-note-preview {
+  border: none;
+  border-left: 3px solid var(--accent);
+  text-align: left;
+  cursor: pointer;
+  max-height: 6rem;
+  overflow: auto;
+}
 .approval-dialog .approval-question {
   display: flex;
   flex-wrap: wrap;
@@ -9131,6 +9182,11 @@ legend:not(.measuring) .dialog-passage[aria-expanded="false"] .dialog-question-t
 .approval-dialog .approval-choice:has(:checked) {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--surface-0));
+}
+
+.approval-dialog .approval-input.inactive-answer {
+  text-decoration: line-through;
+  color: var(--text-muted);
 }
 
 .approval-dialog .approval-input {

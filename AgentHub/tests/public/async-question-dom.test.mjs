@@ -15,6 +15,56 @@ function question(key, streamId, overrides = {}) {
       options: [{ label: "Первый", description: "" }, { label: "Второй", description: "" }] }], ...overrides };
 }
 
+test("collapsed questions remain collapsed when returning to the same Stream without reloading", { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(5000);
+
+  const initial = snapshot();
+  initial.pendingApprovals = [
+    question("ordinary-a", "stream-a"),
+    question("dialog-a", "stream-a", { dialog: { title: "Test dialog" } }),
+    question("ordinary-b", "stream-b"),
+  ];
+  await openFixture(page, { fixtureSnapshot: initial });
+
+  const a = page.locator('[data-approvals] .approval[data-approval-id="ordinary-a"]');
+  const dialog = page.locator('[data-approvals] .approval[data-approval-id="dialog-a"]');
+  const headers = [a.locator(".question-header"), dialog.locator(".question-header")];
+  const initialDocument = await page.evaluate(() => (window.__s3PageIdentity = "initial-document"));
+  await a.locator("[data-approval-other]").fill("Свой профиль");
+  for (const header of headers) await header.click();
+  const expanded = () => Promise.all(headers.map(header => header.getAttribute("aria-expanded")));
+  assert.deepEqual(await expanded(), ["false", "false"]);
+  await page.locator('[data-stream-task-id="stream-b"]').first().click();
+  await page.locator('[data-approvals] .approval[data-approval-id="ordinary-b"]').waitFor();
+  assert.equal(await a.count(), 0);
+
+  await page.locator('[data-stream-task-id="stream-a"]').first().click();
+  await a.waitFor();
+  await dialog.waitFor();
+  assert.equal(await page.evaluate(() => window.__s3PageIdentity), initialDocument);
+  assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
+  const reopened = await expanded();
+  const draft = await a.locator("[data-approval-other]").inputValue();
+  assert.equal(draft, "Свой профиль");
+  assert.deepEqual(reopened, ["false", "false"]);
+  await headers[1].click();
+  await dialog.locator("[data-approval-other]").fill("Сохранить текст");
+  await dialog.getByLabel("Второй").check();
+  await page.locator('[data-stream-task-id="stream-b"]').first().click();
+  await page.locator('[data-approval-id="ordinary-b"] .question-header').waitFor();
+  await page.locator('[data-stream-task-id="stream-a"]').first().click();
+  assert.deepEqual(await expanded(), ["false", "true"]);
+  assert.ok(await dialog.getByLabel("Второй").isChecked());
+  const custom = dialog.locator("[data-approval-other]");
+  assert.equal(await custom.inputValue(), "Сохранить текст");
+  assert.equal(await custom.evaluate(node => getComputedStyle(node).textDecorationLine), "line-through");
+  await custom.fill("Исправление");
+  assert.equal(await dialog.getByLabel("Второй").isChecked(), false);
+});
+
 for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and clears the Stream indicator at " + width, { timeout: 30000 }, async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-dialog-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));

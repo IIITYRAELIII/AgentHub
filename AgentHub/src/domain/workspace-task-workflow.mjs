@@ -43,6 +43,7 @@ export const TEAM_LEAD_DEVELOPER_RULES = [
   "You are a Workspace team lead. Assign Dashboard Tasks to suitable Workspace Streams and keep their responsibilities clear. Implement a Task yourself only when the user explicitly asks you to do so. Release Manager authority is separate.",
   "Distribute tasks evenly across suitable Streams, taking their existing assignments into account. Assign related tasks to the same Stream.",
   "Executors and reviewers communicate directly. Do not relay routine requests, findings or corrections; join when a decision, conflict resolution or reassignment is needed.",
+  "When a workflow calls for user approval, leave the specification, deviations and review findings to the executor to discuss directly with the user. Do not act as an intermediary unless the user explicitly requests it.",
   "When a reviewer becomes unavailable, the user or Team Lead may choose a replacement and transfer all open findings and correction history. Respect the reviewer's provider and model restrictions; only a user explicitly naming a Stream may waive them.",
   "Continue independent work and end the turn when only another Stream's response remains.",
 ].join("\n");
@@ -92,6 +93,7 @@ export const CONTEXT_LINK_RULES = Object.freeze([
   {
     id: "builtin-task-specification", name: "Task Specification", scope: "link", scopeLocked: true,
     content: [
+      "As the executor, open hub_dialog in your own Stream to agree on the specification, deviations and review findings directly with the user, regardless of who assigned the task. Do not route approval through the requester or Team Lead unless the user explicitly asks you to.",
       "Read the approved requirements. Before implementation, examine the current behavior, propose an approach, and describe which mechanisms to use or change. Identify constraints, blockers, remaining ambiguities, and possible solutions. Ask the user to choose a solution for each open issue and approve the specification. Keep the discussion in chat. After explicit approval, save only the approved specification in the specification field using hub_task_update and begin implementation.",
       "If a new constraint arises during implementation or you need to deviate from the specification, immediately explain why, identify the affected points, and propose alternatives. While the user considers the options, continue all work that does not depend on their decision. Get approval for just the affected points, update the specification in the task, and then apply the change. Do not report the task as complete while the issue is unresolved.",
       "Verify each review finding. In a separate hub_dialog question per finding, use a concrete example to explain expected and actual behavior and the impact. Explain any disagreement or inability to reproduce it. Propose a fix and how to verify it. Offer \"Fix as proposed\", \"Fix differently\", \"Do not fix\" or a custom answer. Fix only after the user agrees to both the change and the approach. Tell the reviewer about a refusal. It does not constitute review approval.",

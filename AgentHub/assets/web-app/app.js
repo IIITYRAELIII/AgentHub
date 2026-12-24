@@ -11466,10 +11466,11 @@ function renderApprovals() {
         if (dialog) {
           other.addEventListener("input", () => {
             const selected = field.querySelector("input:checked");
-            if (selected && other.value.trim()) selected.checked = false;
+            if (selected) selected.checked = false;
+            other.classList.remove("inactive-answer");
           });
           field.addEventListener("change", event => {
-            if (event.target.type === "radio") other.value = "";
+            if (event.target.type === "radio") other.classList.toggle("inactive-answer", Boolean(other.value));
           });
         }
         field.append(other);
@@ -11477,7 +11478,7 @@ function renderApprovals() {
       if (dialog && approval.dialog) window.AgentHubApprovalForm.foldQuestionTitle(el, field);
       return field;
     });
-    return el("div", { class: dialog ? "approval approval-dialog" : "approval", "data-approval-id": approval.id }, [
+    const card = el("div", { class: dialog ? "approval approval-dialog" : "approval", "data-approval-id": approval.id }, [
       asyncQuestion ? window.AgentHubApprovalForm.questionHeader(el, dialog, questions[0]) :
         el("div", { class: "approval-head" }, [
           el("span", { class: "approval-kind", text: approval.kind || "Подтверждение" }),
@@ -11504,6 +11505,8 @@ function renderApprovals() {
           text: frozen ? "Повторить отправку" : approval.dialog ? "Отправить ответ" : dialog ? "Отправить решение" : "Ответить",
         })] : [])),
     ]);
+    if (approval.dialog) window.AgentHubApprovalForm.attachDialog(el, card, approval, renderMarkdown);
+    return card;
   });
 }
 
@@ -15827,11 +15830,14 @@ async function handleAction(action, trigger, event) {
       });
       break;
     case "approval-submit": {
+      let answers;
+      try { answers = window.AgentHubApprovalForm.submission(trigger); }
+      catch (error) { showToast(error.message); break; }
       emit("approval:respond", {
         taskId,
         id: trigger.dataset.approvalId,
         decision: "submit",
-        answers: window.AgentHubApprovalForm.collectAnswers(trigger),
+        answers,
       });
       break;
     }
@@ -16548,7 +16554,11 @@ const AgentHub = {
   setApprovals(taskId, approvals) {
     const next = Array.isArray(approvals) ? approvals : [];
     if (sameData(state.approvals.get(taskId) ?? [], next)) return;
-    state.approvals.set(taskId, next);
+    const previous = new Map(state.approvals.get(taskId)?.map(item => [item.id, item]));
+    state.approvals.set(taskId, next.map(item => {
+      const current = previous.get(item.id);
+      return current && sameData(item, current) ? current : item;
+    }));
     if (taskId === state.selectedId) renderApprovals();
   },
   setQueue(taskId, queued) {

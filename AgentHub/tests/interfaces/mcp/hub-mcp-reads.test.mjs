@@ -227,6 +227,9 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.ok(specification.content.includes("only the approved specification in the specification field"));
     assert.ok(specification.content.includes("continue all work that does not depend on their decision"));
     assert.ok(specification.content.includes("Do not report the task as complete while the issue is unresolved"));
+    assert.match(specification.content, /open hub_dialog in your own Stream.*directly with the user/u);
+    const lead = await call("hub_rule_read", { link: "#/context/rule/builtin-team-lead" });
+    assert.match(lead.content, /When a workflow calls for user approval.*Do not act as an intermediary/u);
     assert.match(specification.content, /separate hub_dialog question per finding/u);
     assert.ok(specification.content.includes("both the change and the approach"));
     for (const rule of [original, specification]) {
