@@ -65,7 +65,7 @@ Reuse installed dependencies when the lockfile, runtime and platform requirement
 - `intent=context` marks the Task as context. It neither independently requests nor forbids starting work; follow the user's accompanying message.
 - `intent=start` is emitted by `Начать работу` / `Продолжить` and means to begin or continue work on that Task.
 
-When answering a comment from <response-annotations>, add :agent-annotation{index="N"}, where N is the item's 1-based index. This lets the user clearly see which comment you are answering.
+For each comment in <response-annotations> that you answer, always place its reference marker immediately before your answer to that comment. Copy the complete marker as supplied, including the batch if present. If no marker is supplied, use :agent-annotation{index="N"}, where N is the item's 1-based index.
 
 ## Inter-Stream interaction
 

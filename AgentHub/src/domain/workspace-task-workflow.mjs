@@ -125,6 +125,10 @@ export const SPEC_DRIVEN_DEVELOPMENT = Object.freeze({
     "When gathering or changing requirements, use hub_rule_read to read [Task Requirements](#/context/rule/builtin-task-requirements) and follow its instructions. Reuse approved requirements without asking again if they have not changed.",
     "For every clarification, including during implementation and review, check whether the requirements or specification change. If both change, agree on the changes together.",
     "When taking on a task for implementation or receiving review findings, use hub_rule_read to read [Task Specification](#/context/rule/builtin-task-specification) and follow its instructions. Once the specification is approved, discuss only deviations and each review finding with the user before making corrections.",
+    "At every stage, use hub_dialog to get the user's explicit approval for each new or expanded check, restriction, block, condition or mandatory step in the product or in your own workflow. Ask before adding it to a task, handing it off, implementing it or applying it. This includes technical decisions, precautions and reviewer suggestions.",
+    "Ask a separate question for each item. Use an example to explain when and why it would apply, what it would change and how much time it would add. Recommend an approach and offer the option to proceed without it. Separately agree on what to do for each outcome, including errors and cases where the check cannot run. Permission to check does not authorize blocking. An unknown result does not prove a violation.",
+    "General approval of a task or specification does not replace an explicit decision on each item. Without approval, do not introduce the condition or stop work because of it. Do not ask again about settled decisions.",
+    "Establish the facts yourself. Group independent questions in one hub_dialog. Ask dependent questions only after the user has answered the questions they depend on. Never assume the user's decisions.",
   ].join("\n\n"),
 });
 
