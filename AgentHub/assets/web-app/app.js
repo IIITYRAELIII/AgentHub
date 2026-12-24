@@ -20698,16 +20698,30 @@ function formatJournalDate(date) {
   }).format(date);
 }
 
+function journalCopy(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("journal.turnList." + key, parameters);
+}
+
+function bindJournalText(element, key, parameters) {
+  return window.AgentHubInterfaceLanguage.bind(element, "journal.turnList." + key, parameters);
+}
+
 function decorateDayHeadings(scope = journal) {
   const weekdays = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
   for (const heading of scope.querySelectorAll(
     "summary[data-work-log-day] > strong",
   )) {
-    const date = parseJournalDate(heading.textContent);
+    const date = parseJournalDate(heading.dataset.workLogDate || heading.textContent);
     if (!date) continue;
     const plain = formatJournalDate(date);
     heading.dataset.workLogDate = plain;
-    heading.textContent = `${plain} ${weekdays[date.getUTCDay()]}`;
+    const language = window.AgentHubInterfaceLanguage;
+    language.bind(heading, () => {
+      if (language.language() === "ru") return `${plain} ${weekdays[date.getUTCDay()]}`;
+      return language.formatDate(date, {
+        day: "2-digit", month: "2-digit", year: "numeric", weekday: "short", timeZone: "UTC",
+      });
+    });
   }
 }
 
@@ -20788,7 +20802,7 @@ function replaceCollapsedTurnList(list, entries) {
     summary.append(
       el("span", {
         "data-work-log-previous-turns-closed": "",
-        text: `Показать предыдущие ходы (${previousEntries.length})`,
+        text: journalCopy("previous", { count: previousEntries.length }),
       }),
       el("span", {
         "data-work-log-previous-turns-open": "",
@@ -20803,7 +20817,7 @@ function replaceCollapsedTurnList(list, entries) {
   } else if (latest) {
     table.append(el("div", {
       "data-work-log-no-previous-turns": "",
-      text: "Предыдущих ходов нет.",
+      text: journalCopy("noPrevious"),
     }));
   }
   list.replaceChildren(table);
@@ -20849,7 +20863,7 @@ function groupClaudeRowsInDay(day) {
       const collapse = document.createElement("button");
       collapse.type = "button";
       collapse.dataset.workLogCollapseTurns = "";
-      collapse.textContent = "Свернуть ходы";
+      bindJournalText(collapse, "collapse");
       usage.replaceChildren(collapse);
     } else if (totals.known) {
       const details = document.createElement("details");
@@ -20857,7 +20871,7 @@ function groupClaudeRowsInDay(day) {
       const summary = document.createElement("summary");
       summary.dataset.taskUsage = "";
       summary.append(
-        el("span", { "data-usage-label": "", text: "Итого" }),
+        bindJournalText(el("span", { "data-usage-label": "" }), "total"),
         " ",
         usageBadge(formatUsageValue(totals.total), totals.total,
           totals.quotaUnits, totals.quotaIncomplete),
@@ -20866,7 +20880,7 @@ function groupClaudeRowsInDay(day) {
       const collapse = document.createElement("button");
       collapse.type = "button";
       collapse.dataset.workLogCollapseTurns = "";
-      collapse.textContent = "Свернуть ходы";
+      bindJournalText(collapse, "collapse");
       usage.replaceChildren(details, collapse);
     } else {
       usage.replaceChildren();
@@ -21447,7 +21461,7 @@ function appendTaskGroupTurnPage(details, { nextPage = false } = {}) {
   const more = document.createElement("button");
   more.type = "button";
   more.dataset.workLogTaskShowMore = "";
-  more.textContent = `Показать ещё (${turns.length - next})`;
+  bindJournalText(more, "moreCount", { count: turns.length - next });
   more.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -21595,7 +21609,7 @@ function journalGroupSection(group, cohort, {
   overview.dataset.journalGroupOverview = "";
   const body = document.createElement("div");
   body.dataset.journalTurnList = "";
-  body.append(el("span", { "data-journal-section-label": "", text: "Ходы" }));
+  body.append(window.AgentHubInterfaceLanguage.bind(el("span", { "data-journal-section-label": "" }), "journal.metricTurns"));
   const turnTable = document.createElement("div");
   turnTable.dataset.workLogTaskGroupTurns = "";
   turnTable.dataset.journalTurnTable = "";
@@ -21768,10 +21782,7 @@ function dayGroupingContent(source) {
       if (group.knownCredits) credits.append(usageBadge(formatUsageValue(group.credits),
         group.credits, group.quotaUnits, group.uncalibratedCount > 0 || group.unknownQuotaUnits > 0));
       else credits.textContent = "—";
-      const turns = el("span", {
-        "data-journal-day-picker-turns": "",
-        text: `${group.turnCount} ходов`,
-      });
+      const turns = bindJournalText(el("span", { "data-journal-day-picker-turns": "" }), "count", { count: group.turnCount });
       button.append(title, turns, credits);
       item.append(button);
       if (group.workspaceUsage) {
@@ -21788,7 +21799,7 @@ function dayGroupingContent(source) {
       const heading = document.createElement("div");
       heading.dataset.journalDayPanelHeading = "";
       const plainTitle = group.title?.textContent?.trim() || `${group.provider} · ${group.threadId}`;
-      heading.textContent = `Ходы · ${plainTitle}`;
+      bindJournalText(heading, "heading", { name: plainTitle });
       const table = document.createElement("div");
       table.dataset.workLogTurnTable = "";
       for (const entry of [...group.turns, ...group.legacy]) {
@@ -21959,7 +21970,7 @@ function applyAccountPanelState(panel) {
   const toggle = panel.querySelector("[data-work-log-account-devices-toggle]");
   if (toggle) {
     const keys = accountPanelAccountKeys(panel);
-    toggle.textContent = JournalAccountPanel.devicesToggleLabel(accountPanelDevices, keys);
+    window.AgentHubInterfaceLanguage.bind(toggle, () => JournalAccountPanel.devicesToggleLabel(accountPanelDevices, keys));
     toggle.setAttribute(
       "aria-pressed",
       String(JournalAccountPanel.allAccountsExpanded(accountPanelDevices, keys)),
@@ -22098,13 +22109,13 @@ function virtualStreamUsage(stream, workspace) {
           workspace.knownDurations,
         )}`,
       })
-      : el("span", { "data-work-log-stream-duration": "", text: "время —" }),
+      : bindJournalText(el("span", { "data-work-log-stream-duration": "" }), "unknownDuration"),
     stream.knownCredits
       ? el("span", { "data-work-log-stream-credits": "" }, [
         usageBadge(formatUsageValue(stream.credits), stream.credits,
           stream.quotaUnits, stream.uncalibratedCount > 0 || stream.unknownQuotaUnits > 0),
       ])
-      : el("span", { text: "расход —" }),
+      : bindJournalText(el("span"), "unknownCost"),
     el("span", { "data-work-log-stream-credit-share": "", text: creditShare }),
   );
   return usage;
@@ -22158,13 +22169,9 @@ function virtualStreamDetails(scope, workspace, stream) {
   title.dataset.workLogStreamTitle = "";
   title.append(
     el("span", { "data-work-log-stream-name": "", text: stream.name }),
-    el("span", {
-      "data-work-log-stream-turn-count": "",
-      text: `${Math.max(0, Number(stream.turnCount) || 0)} ход.${virtualUsageShare(
-        stream.turnCount,
-        workspace.turnCount,
-      )}`,
-    }),
+    window.AgentHubInterfaceLanguage.bind(el("span", { "data-work-log-stream-turn-count": "" }), () =>
+      journalCopy("compactCount", { count: Math.max(0, Number(stream.turnCount) || 0) })
+        + virtualUsageShare(stream.turnCount, workspace.turnCount)),
   );
   summary.append(
     virtualStreamUsage(stream, workspace),
@@ -22237,10 +22244,8 @@ function virtualTemporalContent(scope) {
     }
     button.append(
       el("span", { "data-journal-day-picker-title": "", text: workspace.name }),
-      el("span", {
-        "data-journal-day-picker-turns": "",
-        text: `${workspace.turnCount} ходов${virtualUsageShare(workspace.turnCount, scope.turnCount)}`,
-      }),
+      window.AgentHubInterfaceLanguage.bind(el("span", { "data-journal-day-picker-turns": "" }), () =>
+        journalCopy("count", { count: workspace.turnCount }) + virtualUsageShare(workspace.turnCount, scope.turnCount)),
       el("span", {
         "data-journal-day-picker-duration": "",
         text: workspace.knownDurations
@@ -22298,11 +22303,11 @@ function virtualScopeSection(scope, index) {
       overview.dataset.journalGroupOverview = "";
       const metrics = document.createElement("div");
       metrics.dataset.journalVirtualProfileMetrics = "";
-      metrics.append(el("span", { text: "Профиль загружается при раскрытии." }));
+      metrics.append(bindJournalText(el("span"), "profileDeferred"));
       const body = document.createElement("div");
       body.dataset.journalTurnList = "";
       body.append(
-        el("span", { "data-journal-section-label": "", text: "Ходы" }),
+        window.AgentHubInterfaceLanguage.bind(el("span", { "data-journal-section-label": "" }), "journal.metricTurns"),
         virtualTurnTable(),
       );
       overview.append(metrics, body);
@@ -22317,11 +22322,11 @@ function virtualScopeSection(scope, index) {
       overview.dataset.journalGroupOverview = "";
       const metrics = document.createElement("div");
       metrics.dataset.journalVirtualWorkspaceProfileMetrics = "";
-      metrics.append(el("span", { text: "Профиль загружается при раскрытии." }));
+      metrics.append(bindJournalText(el("span"), "profileDeferred"));
       const body = document.createElement("div");
       body.dataset.journalTurnList = "";
       body.append(
-        el("span", { "data-journal-section-label": "", text: "Потоки" }),
+        window.AgentHubInterfaceLanguage.bind(el("span", { "data-journal-section-label": "" }), "chat.streamList.streams"),
         virtualWorkspaceContent(scope, workspace),
       );
       overview.append(metrics, body);
@@ -22385,7 +22390,7 @@ async function loadVirtualWorkspaceProfile(details) {
   } catch (error) {
     delete details.dataset.virtualWorkspaceProfileLoaded;
     if (!isCurrent() || isSupersededJournalFragment(error)) return;
-    showToast(`Не удалось загрузить профиль Workspace: ${error.message}`);
+    showToast(journalCopy("profileFailed", { detail: error.message }));
   }
 }
 
@@ -22570,7 +22575,7 @@ async function appendVirtualTurnPage(container, { nextPage = false } = {}) {
       table.querySelector("[data-journal-turn-show-more]")?.remove();
       appendVirtualTurnEntries(table, payload.turns, saved);
       if (!table.children.length) {
-        table.append(el("span", { "data-journal-turn-empty": "", text: "Ходов нет." }));
+        table.append(bindJournalText(el("span", { "data-journal-turn-empty": "" }), "empty"));
       }
       if (payload.nextOffset !== null && payload.nextOffset !== undefined) {
         container.dataset.virtualNextOffset = String(payload.nextOffset);
@@ -22597,7 +22602,7 @@ async function appendVirtualTurnPage(container, { nextPage = false } = {}) {
   } catch (error) {
     if (!isCurrent() || isSupersededJournalFragment(error)) return;
     container.title = error.message;
-    showToast(`Не удалось загрузить ходы: ${error.message}`);
+    showToast(journalCopy("loadFailed", { detail: error.message }));
   } finally {
     delete container.dataset.virtualLoading;
     container.removeAttribute("aria-busy");
@@ -22671,7 +22676,7 @@ async function renderJournalContent() {
     if (!isCurrent()) return;
     journal.setAttribute("aria-busy", "false");
     if (isSupersededJournalFragment(error)) return;
-    showToast(`Не удалось собрать журнал: ${error.message}`);
+    showToast(journalCopy("buildFailed", { detail: error.message }));
   }
 }
 
@@ -22683,7 +22688,7 @@ function shortDeviceId(value) {
 function formatJournalSyncClock(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  return window.AgentHubInterfaceLanguage.formatDate(date, { hour: "2-digit", minute: "2-digit" });
 }
 
 function usageSyncDeviceLabel(status = null) {
@@ -22712,21 +22717,28 @@ function updateStatisticsSyncCardVisibility() {
   statisticsSyncCard.hidden = !visible;
 }
 
+function journalSyncCopy(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("journal.sync." + key, parameters);
+}
+
 function updateUsageSyncDeviceLabelButton(status = null) {
   const visible = usageSyncCanSetDeviceLabel(status);
   const label = usageSyncDeviceLabel(status);
   const suggested = usageSyncSuggestedDeviceLabel(status);
   journalSyncDeviceLabelButton.hidden = !visible;
   journalSyncDeviceLabelButton.disabled = !visible;
-  journalSyncDeviceLabelButton.textContent = status?.deviceLabelPromptRequired || !label ? "Задать ник" : "Ник устройства";
-  journalSyncDeviceLabelButton.title = [
-    "Задать никнейм этого устройства для Sync.",
-    label ? `Текущий ник: ${label}` : "",
-    suggested && suggested !== label ? `Предложение: ${suggested}` : "",
-  ].filter(Boolean).join("\n");
+  const language = window.AgentHubInterfaceLanguage;
+  const key = status?.deviceLabelPromptRequired || !label ? "journal.sync.setName" : "journal.sync.name";
+  language.bind(journalSyncDeviceLabelButton, key);
+  language.bind(journalSyncDeviceLabelButton, () => [
+    journalSyncCopy("nameHint"),
+    label ? journalSyncCopy("currentName", { name: label }) : "",
+    suggested && suggested !== label ? journalSyncCopy("suggestedName", { name: suggested }) : "",
+  ].filter(Boolean).join("\n"), undefined, ["title"]);
 }
 
 function updateJournalSyncStatus(status = null) {
+  const language = window.AgentHubInterfaceLanguage;
   mountStatisticsSyncControls();
   journalSyncLatestStatus = status;
   updateUsageSyncDeviceLabelButton(status);
@@ -22736,14 +22748,14 @@ function updateJournalSyncStatus(status = null) {
     if (journalSyncStatus) {
       const label = usageSyncDeviceLabel(status);
       journalSyncStatus.hidden = !canConnect && !label && !status?.deviceLabelPromptRequired;
-      journalSyncStatus.textContent = [
-        canConnect ? "Sync не подключён" : "Sync",
-        label ? `ник ${label}` : "",
-        status?.deviceLabelPromptRequired ? "нужно подтвердить ник" : "",
-      ].filter(Boolean).join(" · ");
-      journalSyncStatus.title = canConnect
-        ? `Сервер: ${status.serverUrl}\nВведите одноразовый код подключения Sync.`
-        : "Синхронизация расхода не настроена";
+      language.bind(journalSyncStatus, () => [
+        canConnect ? journalSyncCopy("disconnected") : "Sync",
+        label ? journalSyncCopy("shortName", { name: label }) : "",
+        status?.deviceLabelPromptRequired ? journalSyncCopy("confirmName") : "",
+      ].filter(Boolean).join(" · "));
+      language.bind(journalSyncStatus, () => canConnect
+        ? journalSyncCopy("server", { url: status.serverUrl }) + "\n" + journalSyncCopy("enterHint")
+        : language.text("journal.noSync"), undefined, ["title"]);
     }
     if (journalSyncButton) {
       journalSyncButton.hidden = true;
@@ -22755,17 +22767,14 @@ function updateJournalSyncStatus(status = null) {
       journalSyncConnectButton.hidden = !canConnect;
       journalSyncConnectButton.disabled = !canConnect;
       journalSyncConnectButton.removeAttribute("aria-busy");
-      journalSyncConnectButton.textContent = (window.AgentHubInterfaceLanguage?.text("journal.connectSync") ?? "Подключить Sync");
-      journalSyncConnectButton.title = canConnect
-        ? "Ввести одноразовый код подключения Sync"
-        : "Sync server не задан";
+      language.bind(journalSyncConnectButton, "journal.connectSync");
+      language.bind(journalSyncConnectButton, canConnect ? "journal.sync.enter" : "journal.sync.noServer", undefined, ["title"]);
     }
     updateStatisticsSyncCardVisibility();
     maybePromptUsageSyncDeviceLabel(status);
     return;
   }
   const lastSync = status.lastPullAt || status.lastPushAt;
-  const clock = formatJournalSyncClock(lastSync);
   const result = status.lastResult && typeof status.lastResult === "object" ? status.lastResult : {};
   const added = Number(result.added || 0);
   const updated = Number(result.updated || 0);
@@ -22774,19 +22783,20 @@ function updateJournalSyncStatus(status = null) {
   const label = usageSyncDeviceLabel(status);
   if (journalSyncStatus) {
     journalSyncStatus.hidden = false;
-    journalSyncStatus.textContent = [
-      `Sync ${clock || "ожидает"}`,
-      changed ? `+${added} / Δ${updated}` : "без изменений",
-      label ? `ник ${label}` : "",
+    language.bind(journalSyncStatus, () => [
+      `Sync ${formatJournalSyncClock(lastSync) || journalSyncCopy("waiting")}`,
+      changed ? `+${language.formatNumber(added)} / Δ${language.formatNumber(updated)}` : journalSyncCopy("unchanged"),
+      label ? journalSyncCopy("shortName", { name: label }) : "",
       device ? `device ${device}` : "",
-    ].filter(Boolean).join(" · ");
-    journalSyncStatus.title = [
-      status.serverUrl ? `Сервер: ${status.serverUrl}` : "",
-      status.lastPushAt ? `Последний push: ${new Date(status.lastPushAt).toLocaleString("ru-RU")}` : "",
-      status.lastPullAt ? `Последний pull: ${new Date(status.lastPullAt).toLocaleString("ru-RU")}` : "",
-      Number(result.after || 0) ? `Событий локально: ${Number(result.after || 0)}` : "",
-      result.projected ? "Журнал перепроецирован" : "",
-    ].filter(Boolean).join("\n") || "Sync настроен";
+    ].filter(Boolean).join(" · "));
+    const formatDate = value => language.formatDate(value, { dateStyle: "short", timeStyle: "medium" });
+    language.bind(journalSyncStatus, () => [
+      status.serverUrl ? journalSyncCopy("server", { url: status.serverUrl }) : "",
+      status.lastPushAt ? journalSyncCopy("lastPush", { date: formatDate(status.lastPushAt) }) : "",
+      status.lastPullAt ? journalSyncCopy("lastPull", { date: formatDate(status.lastPullAt) }) : "",
+      Number(result.after || 0) ? journalSyncCopy("localCount", { count: Number(result.after || 0) }) : "",
+      result.projected ? journalSyncCopy("rebuilt") : "",
+    ].filter(Boolean).join("\n") || journalSyncCopy("configured"), undefined, ["title"]);
   }
   if (journalSyncButton) {
     journalSyncButton.hidden = false;
@@ -22796,8 +22806,8 @@ function updateJournalSyncStatus(status = null) {
   if (journalSyncConnectButton) {
     journalSyncConnectButton.hidden = false;
     journalSyncConnectButton.disabled = false;
-    journalSyncConnectButton.textContent = "Код Sync";
-    journalSyncConnectButton.title = "Создать одноразовый код для подключения другого устройства";
+    language.bind(journalSyncConnectButton, "journal.sync.code");
+    language.bind(journalSyncConnectButton, "journal.sync.createCode", undefined, ["title"]);
   }
   updateStatisticsSyncCardVisibility();
   maybePromptUsageSyncDeviceLabel(status);
@@ -22819,9 +22829,9 @@ async function syncJournalUsageNow() {
     if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
     updateJournalSyncStatus(payload.usageSync);
     await requestJournal({ force: true, announce: true });
-    showToast("Расход синхронизирован");
+    showToast(journalSyncCopy("synced"));
   } catch (error) {
-    showToast(`Не удалось синхронизировать расход: ${error.message}`);
+    showToast(journalSyncCopy("syncFailed", { detail: error.message }));
   } finally {
     journalSyncButton.removeAttribute("aria-busy");
     journalSyncButton.textContent = (window.AgentHubInterfaceLanguage?.text("journal.syncShort") ?? "Синхр.");
@@ -22851,21 +22861,21 @@ async function setUsageSyncDeviceLabel(deviceLabel) {
 
 function refreshJournalAfterUsageSyncDeviceLabel() {
   void requestJournal({ force: true, announce: true })
-    .catch((error) => showToast(`Ник сохранён, но журнал не обновился: ${error.message}`));
+    .catch((error) => showToast(journalSyncCopy("nameSavedRefreshFailed", { detail: error.message })));
 }
 
 async function promptUsageSyncDeviceLabel(status = journalSyncLatestStatus) {
   const suggested = usageSyncSuggestedDeviceLabel(status);
   const current = usageSyncDeviceLabel(status);
-  const value = await askText({ title: "Никнейм этого устройства для Sync", value: suggested || current });
+  const value = await askText({ title: journalSyncCopy("nameTitle"), value: suggested || current });
   if (value === null) return false;
   const next = String(value).trim();
   if (!next) {
-    showToast("Никнейм устройства не изменён: пустое значение");
+    showToast(journalSyncCopy("nameEmpty"));
     return false;
   }
   await setUsageSyncDeviceLabel(next);
-  showToast("Никнейм устройства сохранён");
+  showToast(journalSyncCopy("nameSaved"));
   refreshJournalAfterUsageSyncDeviceLabel();
   return true;
 }
@@ -22884,7 +22894,7 @@ function maybePromptUsageSyncDeviceLabel(status = null) {
   journalSyncDeviceLabelPromptInFlight = true;
   setTimeout(() => {
     void promptUsageSyncDeviceLabel(status)
-      .catch((error) => showToast(`Не удалось сохранить ник устройства: ${error.message}`))
+      .catch((error) => showToast(journalSyncCopy("nameFailed", { detail: error.message })))
       .finally(() => {
         journalSyncDeviceLabelPromptInFlight = false;
       });
@@ -22896,13 +22906,16 @@ journalSyncDeviceLabelButton.addEventListener("click", () => {
   journalSyncDeviceLabelButton.disabled = true;
   journalSyncDeviceLabelButton.setAttribute("aria-busy", "true");
   const previousText = journalSyncDeviceLabelButton.textContent;
-  journalSyncDeviceLabelButton.textContent = "Ник…";
+  window.AgentHubInterfaceLanguage.bind(journalSyncDeviceLabelButton, "journal.sync.settingName");
   void promptUsageSyncDeviceLabel()
-    .catch((error) => showToast(`Не удалось сохранить ник устройства: ${error.message}`))
+    .catch((error) => showToast(journalSyncCopy("nameFailed", { detail: error.message })))
     .finally(() => {
       journalSyncDeviceLabelButton.removeAttribute("aria-busy");
       if (journalSyncLatestStatus) updateUsageSyncDeviceLabelButton(journalSyncLatestStatus);
-      else journalSyncDeviceLabelButton.textContent = previousText;
+      else {
+        window.AgentHubInterfaceLanguage.bind(journalSyncDeviceLabelButton, null);
+        journalSyncDeviceLabelButton.textContent = previousText;
+      }
       journalSyncDeviceLabelButton.disabled = journalSyncDeviceLabelButton.hidden;
     });
 });

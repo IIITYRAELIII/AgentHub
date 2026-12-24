@@ -87,7 +87,9 @@
   }
 
   function devicesToggleLabel(current, accountKeys) {
-    return allAccountsExpanded(current, accountKeys) ? "Свернуть устройства" : "Показать устройства";
+    const expanded = allAccountsExpanded(current, accountKeys);
+    return window.AgentHubInterfaceLanguage?.text(expanded ? "journal.turnList.hideDevices" : "journal.turnList.showDevices")
+      ?? (expanded ? "Свернуть устройства" : "Показать устройства");
   }
 
   /* Панель живёт в разметке журнала, но монтируется на страницу Статистики

@@ -763,6 +763,12 @@ test("date week month and Workspace modes keep complete percentage metrics with 
             : firstScope.locator("[data-journal-day-panel]:not([hidden]) [data-journal-virtual-flat-turns]");
           assert.equal(await flatTurns.count(), 1);
         }
+        if (grouping === "date" && groupStreams) {
+          const selected = firstScope.locator("[data-journal-day-picker-item][data-selected]");
+          await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "fr", language: "fr", revision: 42 }));
+          assert.match(await selected.locator("[data-journal-day-picker-turns]").innerText(), /4 tours\s*\(80%\)/iu);
+          assert.notEqual(await firstScope.getAttribute("open"), null);
+        }
         await page.close();
       }
     }
