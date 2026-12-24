@@ -39,6 +39,60 @@ function providerFor(server, overrides = {}) {
   });
 }
 
+test("OpenCode V1 retries belong to the accepted input, directory and next native attempt", async () => {
+  const task = run("original-input", "ses_original");
+  const reply = Promise.withResolvers();
+  const submitted = Promise.withResolvers();
+  const completed = Promise.withResolvers();
+  let feed;
+  const response = new Response(new ReadableStream({ start(controller) { feed = controller; } }));
+  const connection = {
+    lifetime: new AbortController().signal,
+    async request(route, { method, body } = {}) {
+      if (isSessionRead(route)) return sessionInfo(route);
+      if (route === "/global/event") return response;
+      if (route.endsWith("?limit=1")) return [];
+      assert.equal(method, "POST");
+      submitted.resolve(body.messageID);
+      return reply.promise;
+    },
+  };
+  const provider = providerFor({ connect: async () => connection, ownsConnection: value => value === connection }, {
+    complete: async (_run, result) => completed.resolve(result),
+  });
+  const send = async (type, properties, directory = task.projectRoot) => {
+    feed.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ directory, payload: { type, properties } })}\n\n`));
+    await nextEventLoopTurn();
+  };
+  const launch = provider.launchTurn(task, "One upstream input");
+  const id = await submitted.promise;
+  const sessionID = task.threadId;
+  const retry = { sessionID, status: { type: "retry", attempt: 2, next: Date.now() + 1000, message: "provider timed out" } };
+  await send("session.status", retry);
+  assert.equal(task.providerStart.connection, undefined);
+  await send("message.updated", { info: { role: "user", sessionID, id } });
+  await launch;
+  await send("session.status", retry, "another-directory");
+  assert.equal(task.providerStart.connection, undefined);
+  await send("session.status", retry);
+  assert.equal(task.providerStart.connection.attempt, 2);
+  assert.equal(task.providerStart.connection.reason, "timeout");
+  await send("message.updated", { info: { role: "assistant", sessionID, id: "foreign", parentID: "different" } });
+  await send("message.part.delta", { sessionID, messageID: "foreign", partID: "foreign-part", field: "text", delta: "Foreign" });
+  assert.equal(task.providerStart.connection.state, "retrying");
+  await send("message.updated", { info: { role: "assistant", sessionID, id: "matching", parentID: id } });
+  await send("message.part.delta", {
+    sessionID, messageID: "matching", partID: "matching-part", field: "text", delta: "Continued",
+  });
+  assert.equal(task.providerStart.connection, null);
+  assert.equal(task.responseText, "Continued");
+  await send("session.status", retry);
+  assert.equal(task.providerStart.connection, null);
+  reply.resolve(Response.json(assistant(sessionID, id, "Continued")));
+  assert.equal((await completed.promise).status, "completed");
+  feed.close();
+});
+
 test("a closed OpenCode worktree cannot move after its authorized binding changes during the final Git read", async t => {
   for (const change of ["Thread owner", "Workspace destination"]) await t.test(change, async t => {
     const dataDir = await mkdtemp(path.join(tmpdir(), "hub-opencode-move-owner-"));

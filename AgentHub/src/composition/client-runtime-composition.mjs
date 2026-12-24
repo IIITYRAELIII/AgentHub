@@ -377,7 +377,7 @@ export async function createClientRuntimeComposition({
       isStopping: () => hostState.stopping,
       providerSelected: isCodex,
       activeRuns: () => taskRuns.values(),
-      setStage: (run, stage) => late.taskProgress().setStage(run, stage),
+      onConnectionChange: run => taskRuns.touch(run),
       startTyping: clients.startTyping,
       attachSelectedThread: api.attachCodexThread,
       refreshCodexModelsAfterUpdate: api.refreshCodexModelsAfterUpdate,

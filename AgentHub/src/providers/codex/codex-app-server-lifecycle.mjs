@@ -3,6 +3,7 @@ import { githubAgentEnvironment, githubCodexEnvironmentArguments } from "../../i
 
 import { AGENT_HUB_VERSION } from "../../infrastructure/filesystem/agent-hub-package.mjs";
 import { CodexAppServerTransport } from "./codex-app-server-transport.mjs";
+import { setProviderConnection } from "../../domain/provider-turn-connection.mjs";
 
 export class CodexAppServerLifecycle {
   #d;
@@ -91,7 +92,11 @@ export class CodexAppServerLifecycle {
     if (this.#timeoutRestarting) return;
     const runs = d.activeRuns().filter((run) => run.provider === "codex");
     if (!d.providerSelected() && runs.length === 0) return;
-    for (const run of runs) d.setStage(run, "Связь с Codex потеряна. Переподключаюсь…");
+    for (const run of runs) {
+      if (setProviderConnection(run, { state: "lost", reason: "connection" })) {
+        d.onConnectionChange?.(run);
+      }
+    }
     if (!this.#restarting) queueMicrotask(() => void this.restartAfterCrash());
   }
 
@@ -312,10 +317,8 @@ export class CodexAppServerLifecycle {
       await this.start();
       await this.initialize({ attachSelectedThread: false });
       if (d.activeRuns().some((run) => run.displayRequested === true)) d.startTyping();
-      for (const run of runs) d.setStage(run, "Соединение с Codex восстановлено.");
     } catch (error) {
       d.logger.error("Cannot restart Codex app-server:", error.message);
-      for (const run of runs) d.setStage(run, `Codex пока недоступен: ${error.message}`);
       if (!d.isStopping() && (required || d.providerSelected() || runs.length)) {
         d.scheduleRetry(() => this.restartAfterCrash({ required }), 5_000);
       }

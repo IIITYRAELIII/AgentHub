@@ -516,7 +516,8 @@ export class CodexAppServerTransport {
           queueDepth: REQUEST_PRIORITIES.reduce((total, lane) => total + this.requestQueues[lane].length, 0),
           appServerPid: this.child.pid,
           appServerObservedAtMs: this.childObservedAtMs,
-          traceTurn: traceTurn && (method === "turn/start" || method === "turn/steer"),
+          providerVersion: this.initialization?.child === this.child ? this.initialization.version ?? null : null,
+          traceTurn: traceTurn && (method === "turn/start" || method === "turn/steer" || method === "thread/resume"),
         } : {}),
         wireObservation,
         observeTiming,
@@ -677,7 +678,11 @@ export class CodexAppServerTransport {
       newlyInitialized = true;
       const entry = {
         child,
-        promise: this.request("initialize", params),
+        promise: this.request("initialize", params).then(result => {
+          const userAgent = typeof result?.userAgent === "string" ? result.userAgent : "";
+          entry.version = /^[\w.-]+\/(\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[\w.-]{1,24})?)(?:\s|$)/u.exec(userAgent)?.[1];
+          return result;
+        }),
       };
       this.initialization = entry;
       entry.promise.catch(() => {
@@ -937,12 +942,14 @@ export class CodexAppServerTransport {
 
   #reportRequestTiming(request, disposition, reason, timing = {}) {
     if (!request.observeTiming) return;
-    const { finishedAt = performance.now(), receivedAt, assemblyMs, measureBytesMs, parseMs, deliveryMs, wireBytes, turnId } = timing;
+    const { finishedAt = performance.now(), receivedAt, assemblyMs, measureBytesMs, parseMs, deliveryMs, wireBytes, turnId,
+      rpcErrorCode } = timing;
     const elapsed = (start, end) => start == null || end == null ? null : Math.max(0, end - start);
     try {
       request.observeTiming({
         method: request.method, requestId: request.id, generation: request.generation, disposition, reason,
         appServerPid: request.appServerPid,
+        providerVersion: request.providerVersion,
         appServerObservedAtMs: request.appServerObservedAtMs,
         observedAtMs: Math.floor(performance.timeOrigin + finishedAt),
         ...(request.traceTurn ? {
@@ -959,6 +966,7 @@ export class CodexAppServerTransport {
         writeToStdoutMs: elapsed(request.writeAt, receivedAt),
         stdoutHandlingMs: elapsed(receivedAt, finishedAt),
         assemblyMs, measureBytesMs, parseMs, deliveryMs, wireBytes,
+        ...(Number.isInteger(rpcErrorCode) ? { rpcErrorCode } : {}),
       });
     } catch { /* Timing is best effort, independent of the owning request. */ }
   }
@@ -1006,7 +1014,8 @@ export class CodexAppServerTransport {
         ? (pending.method === "turn/start" ? message.result?.turn?.id : null) ?? message.result?.turnId
         : null;
       this.#reportRequestTiming(pending, message.error ? "rejected" : "succeeded", "response",
-        { finishedAt, receivedAt, wireBytes, assemblyMs, measureBytesMs, parseMs, deliveryMs, turnId });
+        { finishedAt, receivedAt, wireBytes, assemblyMs, measureBytesMs, parseMs, deliveryMs, turnId,
+          rpcErrorCode: message.error?.code });
       if (message.error) {
         const error = new Error(message.error.message ?? JSON.stringify(message.error));
         if (message.error.code !== undefined) error.code = message.error.code;

@@ -163,6 +163,7 @@ test("claude runs parallel tasks, survives a bot restart and ignores stale trans
     // Ходы Claude намеренно переживают остановку бота, поэтому гасим их вручную.
     await releaseHold("alpha").catch(() => {});
     await releaseHold("beta").catch(() => {});
+    await Promise.all(["image-resume", "image-retry", "image-finish"].map(name => releaseHold(name).catch(() => {})));
     await stopBot();
     for (const pid of claudePids) await stopPid(pid);
     await telegram.stop();
@@ -269,13 +270,36 @@ test("claude runs parallel tasks, survives a bot restart and ignores stale trans
   await writeFile(imagePath, Buffer.from("fake-claude-image"));
   const imagePrompt = "Проверь изображение в продолженной задаче Claude";
   const imageStart = await callDesktopControl("send-message", {
-    text: imagePrompt,
+    text: `${imagePrompt} [retry:image] [hold:image-finish]`,
     provider: "claude",
     threadId: nestedSessionId,
     attachments: [imagePath],
     clientUserMessageId: "claude-resume-image",
   }, { runtimeRoot: temporaryRoot });
   assert.equal(imageStart.accepted, true);
+  const resumedImageRun = async () => {
+    const snapshot = await callDesktopControl("snapshot", {}, { runtimeRoot: temporaryRoot });
+    return snapshot.tasks.find(task => task.provider === "claude" && task.threadId === nestedSessionId)?.run;
+  };
+  const resuming = await waitFor(async () => {
+    const run = await resumedImageRun();
+    return run?.providerConnection?.state === "resuming" && run;
+  }, "Claude resume visible before the worker opens the session");
+  assert.equal(resuming.providerConnection.label, "Восстанавливаю диалог");
+  await releaseHold("image-resume");
+  const retrying = await waitFor(async () => {
+    const run = await resumedImageRun();
+    return run?.providerConnection?.state === "retrying" && run;
+  }, "Claude exact API retry");
+  assert.equal(retrying.id, resuming.id);
+  assert.equal(retrying.turnId, resuming.turnId);
+  assert.match(retrying.providerConnection.label, /Claude Code.*Переподключение · попытка 2\/5/u);
+  await releaseHold("image-retry");
+  await waitFor(async () => {
+    const run = await resumedImageRun();
+    return run?.id === resuming.id && run.providerConnection === null && run.response.includes(imagePrompt);
+  }, "Claude reply continues on the original turn");
+  await releaseHold("image-finish");
   const imageExchange = await waitFor(async () => {
     const imageHistory = await callDesktopControl("task-history", {
       provider: "claude",

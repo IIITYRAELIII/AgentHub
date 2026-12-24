@@ -11168,10 +11168,18 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   node.querySelector("[data-live-author]").textContent = live.author || fallbackAuthor;
   const liveStage = liveStageParts(live.stage);
   const stageNode = node.querySelector("[data-live-stage]");
-  stageNode.textContent = liveStage.status === "Ход выполняется"
+  const connection = live.providerConnection;
+  stageNode.textContent = connection?.label || (liveStage.status === "Ход выполняется"
     ? window.AgentHubStreamTabs.dialogListPresentation(task, { live }).status || "Готовит ответ"
-    : liveStage.status;
-  stageNode.hidden = !liveStage.status;
+    : liveStage.status);
+  stageNode.hidden = !stageNode.textContent;
+  if (connection?.revision) {
+    stageNode.dataset.providerConnectionRevision = String(connection.revision);
+    stageNode.dataset.providerConnectionRunId = live.runId;
+  } else {
+    delete stageNode.dataset.providerConnectionRevision;
+    delete stageNode.dataset.providerConnectionRunId;
+  }
   const durationNode = node.querySelector("[data-live-turn-duration]");
   if (durationNode) {
     const startedAt = String(live.turnStartedAt ?? "").trim();

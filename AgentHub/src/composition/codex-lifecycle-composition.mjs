@@ -97,7 +97,7 @@ export function createCodexLifecycleComposition({
     isStopping: runtimeDependencies.isStopping,
     providerSelected: runtimeDependencies.providerSelected,
     activeRuns: runtimeDependencies.activeRuns,
-    setStage: runtimeDependencies.setStage,
+    onConnectionChange: runtimeDependencies.onConnectionChange,
     startTyping: runtimeDependencies.startTyping,
     attachSelectedThread: runtimeDependencies.attachSelectedThread,
     scheduleRetry: (operation, delayMs) => setTimeout(() => void operation(), delayMs),

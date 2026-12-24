@@ -1,5 +1,7 @@
 import { claudeStreamContextUsage } from "./claude.mjs";
 import { claudeCompactionEvent } from "../../domain/claude-context-maintenance.mjs";
+import { providerReceiptTraceInput } from "../../domain/command-trace-span.mjs";
+import { providerRetryReason, setProviderConnection } from "../../domain/provider-turn-connection.mjs";
 import {
   markProviderFirstEvent,
   markProviderTurnAccepted,
@@ -56,6 +58,7 @@ function claudeTelemetryPhase(parsed) {
 
 export class ClaudeEventService {
   #d;
+  #retryEvents = new WeakMap();
 
   constructor(dependencies = {}) {
     for (const name of [
@@ -68,6 +71,20 @@ export class ClaudeEventService {
 
   handle(run, parsed) {
     const d = this.#d;
+    const event = parsed.event;
+    const exactSession = Boolean(parsed.sessionId && parsed.sessionId === run.threadId);
+    const retry = event?.type === "system" && event.subtype === "api_retry";
+    if (retry && !exactSession) return;
+    if (parsed.sessionId && !exactSession && run.providerStart?.connection?.state === "resuming") return;
+    const continued = exactSession && !event?.parent_tool_use_id
+      && (claudeToolBlockStart(event) || parsed.textDelta || parsed.thinkingDelta || parsed.thinkingTokens != null
+        || (event?.type === "assistant" && !event.error));
+    const resumed = exactSession && event?.type === "system" && event.subtype === "init"
+      && run.providerStart?.connection?.state === "resuming";
+    if ((continued || resumed || (exactSession && event?.type === "result")) && setProviderConnection(run, null)) {
+      d.reindexRun(run, { turnId: run.turnId });
+      saveStateBestEffort(d);
+    }
     if (this.#trackTelemetry(run, parsed)) saveStateBestEffort(d);
     const compaction = claudeCompactionEvent(parsed.event);
     if (compaction) {
@@ -111,9 +128,22 @@ export class ClaudeEventService {
       run.claudeThinkingPeak = Math.max(Number(run.claudeThinkingPeak ?? 0), parsed.thinkingTokens);
       if (!run.responseText.trim()) d.setStage(run, `🧠 Claude размышляет (~${parsed.thinkingTokens} токенов)…`);
     }
-    if (parsed.event?.type === "system" && parsed.event?.subtype === "api_retry") {
-      const reason = parsed.event.error ? `: ${parsed.event.error}` : "";
-      d.setStage(run, `Claude повторяет запрос (${parsed.event.attempt}/${parsed.event.max_retries})${reason}…`);
+    if (retry) {
+      let seen = this.#retryEvents.get(run);
+      if (!seen) this.#retryEvents.set(run, seen = new Set());
+      const eventId = typeof event.uuid === "string" && event.uuid.length <= 64 ? event.uuid : null;
+      if (eventId && seen.has(eventId)) return;
+      if (eventId) {
+        seen.add(eventId);
+        if (seen.size > 32) seen.delete(seen.values().next().value);
+      }
+      if (setProviderConnection(run, {
+        state: "retrying", attempt: event.attempt, limit: event.max_retries,
+        reason: providerRetryReason({ status: event.error_status, code: event.no_response ? "timeout" : event.error }),
+      })) {
+        d.reindexRun(run, { turnId: run.turnId });
+        saveStateBestEffort(d);
+      }
     }
     if (parsed.event?.type === "rate_limit_event" && parsed.event.rate_limit_info?.status === "rejected") {
       const resetAt = Number(parsed.event.rate_limit_info.resetsAt);
@@ -160,13 +190,26 @@ export class ClaudeEventService {
       markProviderTurnEvent(run, { turnId, method, phase: "starting" });
       return changed;
     }
-    if (markProviderFirstEvent(run, { turnId, method, provider: "claude" })) changed = true;
+    const occurredAt = Date.now();
+    const trace = stage => {
+      if (!this.#d.commandTrace?.recordBestEffort) return;
+      const span = providerReceiptTraceInput(run, turnId, stage, occurredAt, "hub-received");
+      if (span) this.#d.commandTrace.recordBestEffort(span);
+    };
+    if (markProviderFirstEvent(run, { turnId, method, occurredAt, provider: "claude", observedAtHub: true })) {
+      trace("first-event");
+      changed = true;
+    }
+    const firstContent = run.providerStart?.firstContentAtMs;
+    const firstVisible = run.providerStart?.firstVisibleAtMs;
     if (parsed.thinkingDelta || parsed.thinkingTokens != null) {
-      markProviderTurnContent(run, { turnId, kind: "reasoning" });
+      markProviderTurnContent(run, { turnId, kind: "reasoning", occurredAt, observedAtHub: true });
     }
     if (parsed.textDelta) {
-      markProviderTurnContent(run, { turnId, kind: "answer", visible: true });
+      markProviderTurnContent(run, { turnId, kind: "answer", visible: true, occurredAt, observedAtHub: true });
     }
+    if (firstContent !== run.providerStart?.firstContentAtMs) trace("first-content");
+    if (firstVisible !== run.providerStart?.firstVisibleAtMs) trace("first-visible");
     if (parsed.event?.type === "result") {
       markProviderTurnCompleted(run, { turnId });
       return true;

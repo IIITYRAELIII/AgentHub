@@ -32,7 +32,7 @@ export async function startCodexTurnWithRecovery({
     try {
       return await startTurn();
     } catch (error) {
-      if (!resumed && needsThreadResume(error)) {
+      if (!resumed && error?.uncertain !== true && error?.deliveryOutcome !== "unknown" && needsThreadResume(error)) {
         await resume({ threadId, excludeTurns: true });
         resumed = true;
         continue;

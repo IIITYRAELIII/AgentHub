@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
+import { providerConnectionView } from "../../../src/domain/provider-turn-connection.mjs";
 import test from "node:test";
 import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-tracker.mjs";
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
@@ -909,14 +910,35 @@ test("App Server stdout preserves delta ordering across live coalescing without 
 });
 
 test("exact structured retry is persisted and cleared by response or terminal, foreign turn cannot alter it", async () => {
-  const run = { status: "running", turnId: "turn-network", threadId: "thread-network", providerStart: { turnId: "turn-network" } };
+  const run = { provider: "codex", status: "running", turnId: "turn-network", threadId: "thread-network",
+    responseText: "Partial response", providerStart: { turnId: "turn-network" } };
   let saves = 0;
   const service = createService(run, { saveState: async () => { saves++; } });
-  await service.handle({ method: "error", params: { threadId: run.threadId, turnId: run.turnId, willRetry: true, error: { message: "private provider detail" } } });
-  assert.equal(run.providerStart.connection.state, "retrying");
-  assert.ok(run.providerStart.connection.sinceAt); assert.equal(JSON.stringify(run.providerStart).includes("private"), false);
+  const identity = { threadId: run.threadId, turnId: run.turnId };
+  const retry = (message, scheme = "ws") => service.handle({ method: "error", params: { ...identity, willRetry: true,
+    error: { message, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 504 } },
+      additionalDetails: `upstream timed out; private provider detail, url: ${scheme}://fixture/v1/responses` } } });
+  await retry("Reconnecting... 3/5");
+  assert.equal(providerConnectionView(run).label, "Провайдер не ответил вовремя · Codex · Переподключение · попытка 3/5 · WebSocket");
+  const revision = run.providerStart.connection.revision;
+  await retry("Reconnecting... 3/5");
+  assert.equal(run.providerStart.connection.revision, revision);
+  assert.ok(run.providerStart.connection.sinceAt);
+  assert.equal(JSON.stringify(run.providerStart).includes("private"), false);
+  const warning = "Falling back from WebSockets to HTTPS transport. Private diagnostics.";
+  await service.handle({ method: "warning", params: { threadId: run.threadId, message: warning } });
+  assert.equal(run.providerStart.connection.revision, revision);
+  await retry("Reconnecting... 1/5", "http");
+  assert.match(providerConnectionView(run).label, /Перехожу на HTTP · попытка 1\/5 · WebSocket → HTTP/u);
   await service.handle({ method: "error", params: { threadId: run.threadId, turnId: "foreign", willRetry: false } });
-  assert.equal(run.providerStart.connection.state, "retrying");
+  assert.equal(run.providerStart.connection.state, "switching-http");
+  await service.handle({ method: "item/started", params: { ...identity, item: { id: "original-user", type: "userMessage" } } });
+  assert.equal(run.providerStart.connection.state, "switching-http");
+  await service.handle({ method: "item/plan/delta", params: { ...identity, itemId: "plan", delta: "continued" } });
+  assert.equal(run.providerStart.connection, null);
+  assert.equal(run.responseText, "Partial response");
+  await service.handle({ method: "error", params: { ...identity, willRetry: false } });
+  assert.match(providerConnectionView(run).label, /уточняю исход хода/u);
   await service.handle({ method: "turn/completed", params: { threadId: run.threadId, turn: { id: run.turnId, status: "failed", items: [] } } });
   assert.equal(run.providerStart.connection, null); assert.ok(saves >= 2);
 });

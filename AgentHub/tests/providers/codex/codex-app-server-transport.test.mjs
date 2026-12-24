@@ -62,6 +62,32 @@ test("CodexAppServerTransport routes RPC responses and notifications", async () 
   assert.deepEqual(messages, [{ method: "turn/started", params: { turnId: "t1" } }]);
 });
 
+test("a lost resume reply retains the same trace, App Server generation and native RPC identity", async t => {
+  const { child, transport } = await startedTransport({ threadResumeTimeoutMs: 30 });
+  t.after(() => transport.stop());
+  const initializeWire = nextWrittenJson(child.stdin);
+  const initialized = transport.initialize();
+  child.stdout.write(JSON.stringify({
+    id: (await initializeWire).id, result: { userAgent: "agent_hub/0.179.0 (Windows)" },
+  }) + "\n");
+  await initialized;
+
+  const timing = [];
+  const resumeWire = nextWrittenJson(child.stdin);
+  const pending = assert.rejects(transport.request("thread/resume", { threadId: "original" },
+    { traceTurn: true, observeTiming: row => timing.push(row) }), { deliveryOutcome: "unknown" });
+  const resume = await resumeWire;
+  await pending;
+  assert.match(resume.trace.traceparent, /^00-[a-f0-9]{32}-[a-f0-9]{16}-01$/u);
+  assert.deepEqual(timing.map(row => [row.method, row.requestId, row.generation, row.disposition, row.reason]), [
+    ["thread/resume", resume.id, transport.generation, "started", "dispatch"],
+    ["thread/resume", resume.id, transport.generation, "unknown", "timeout"],
+  ]);
+  assert.equal(timing[1].traceId, timing[0].traceId);
+  assert.equal(timing[1].providerVersion, "0.179.0");
+  assert.ok(timing[1].durationMs >= timing[1].queueMs);
+});
+
 test("Codex App Server timings split queue, stdin and stdout on the observed request", async t => {
   const { child, transport } = await startedTransport({ createInterfaceImpl: undefined, maxCriticalRequests: 1 });
   t.after(() => transport.stop());

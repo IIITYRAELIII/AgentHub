@@ -58,7 +58,7 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
     for (const [key, value] of Object.entries(event.metadata ?? {})) {
       if (LABELS.has(key) && typeof value === "string" && TOKEN.test(value)) metadata[key] = value;
       if (IDENTIFIERS.has(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
-      if (key === "provider" && ["codex", "claude"].includes(value)) metadata[key] = value;
+      if (key === "provider" && ["codex", "claude", "opencode"].includes(value)) metadata[key] = value;
       if (["selected-gate", "snapshot-live-dom"].includes(action) && key === "receivedText"
         && ["present", "absent", "unknown"].includes(value)) metadata[key] = value;
       if (NUMBERS.has(key) && Number.isFinite(value) && value >= 0 && value <= 1_000_000_000) metadata[key] = value;
@@ -123,6 +123,11 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
           && value >= now - 86_400_000 && value <= at) metadata[key] = value;
       }
       if (action === "selected-gate" || action === "snapshot-live-dom") {
+        if (key === "connectionState" && ["resuming", "retrying", "switching-http", "authorizing", "lost"].includes(value)) {
+          metadata[key] = value;
+        }
+        if (key === "connectionRevision" && typeof value === "string" && /^[1-9]\d{0,8}$/u.test(value)) metadata[key] = value;
+        if (key === "connectionPainted" && typeof value === "boolean") metadata[key] = value;
         if ((["beforeUnread", "afterUnread"].includes(key) || READ_FLAGS.has(key))
           && typeof value === "boolean") metadata[key] = value;
       }

@@ -117,6 +117,7 @@ export function claudeFailureMessage(result, {
     streamFailureText,
     resultError,
     result?.message,
+    ...(Array.isArray(result?.errors) ? result.errors.slice(0, 5) : []),
     errorText,
   ];
   for (const candidate of candidates) {

@@ -184,6 +184,7 @@ export class ClaudeRunController {
         run.claudeDrainPending = false;
         const reader = this.#reader(run);
         const lines = await reader.read();
+        if (run.claudeSettled || !this.isCurrentRun(run)) break;
         run.claudeReadOffset = reader.offset;
         for (const line of lines) {
           const parsed = parseClaudeStreamEvent(line);

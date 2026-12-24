@@ -14,6 +14,7 @@ import { emptyTokenUsage } from "../domain/token-usage.mjs";
 import { estimateCodexContextBreakdown } from "../domain/context-usage-breakdown.mjs";
 import { markProviderTurnAccepted, markProviderTurnRequested } from "../domain/task-runs.mjs";
 import { rememberProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
+import { setProviderConnection } from "../domain/provider-turn-connection.mjs";
 
 function requiredFunction(value, name) {
   if (typeof value !== "function") throw new TypeError(`${name} is required`);
@@ -257,11 +258,20 @@ export class CodexTurnService {
               visualizationDirectory, d.commandSpoolDirectory, [cwd, taskEditDirectory]),
           }, rpcOptions);
         },
-        resume: (params) => d.sendRpc("thread/resume", {
-          ...params,
-          ...(cwd ? { cwd } : {}),
-          ...codexThreadSandboxSettings(sandboxMode),
-        }, rpcOptions),
+        resume: async (params) => {
+          if (setProviderConnection(run, { state: "resuming" })) d.reindexRun(run, { turnId: run.turnId });
+          try {
+            return await d.sendRpc("thread/resume", {
+              ...params,
+              ...(cwd ? { cwd } : {}),
+              ...codexThreadSandboxSettings(sandboxMode),
+            }, rpcOptions);
+          } finally {
+            if (run.providerStart?.connection?.state === "resuming" && setProviderConnection(run, null)) {
+              d.reindexRun(run, { turnId: run.turnId });
+            }
+          }
+        },
       });
       const turnId = String(result?.turn?.id ?? result?.turnId ?? "").trim();
       if (!turnId) throw turnNotMaterializedError("");

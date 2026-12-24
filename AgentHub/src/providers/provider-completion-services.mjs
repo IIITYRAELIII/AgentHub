@@ -223,8 +223,9 @@ export class ClaudeCompletionService {
       if (failed) this.#d.logError?.(`Claude turn ${run.turnId ?? "unknown"} failed${answer ? `: ${answer}` : ""}`);
       await this.#d.finishProgress(run, failed ? response || "Ошибка Claude Code" : "Поток завершён.");
       await this.#persistAndDeliver(run, {
-        response,
+        response: failed && run.responseText?.trim() ? run.responseText : response,
         status: failed ? "failed" : "completed",
+        terminalFailureDetail: failed ? answer : null,
         result,
         message: `${response || "Ошибка Claude Code"}\n\n${formatClaudeUsage(result)}`,
         speechText: answer,
@@ -238,8 +239,9 @@ export class ClaudeCompletionService {
       const message = answer || "Ошибка Claude Code";
       await this.#d.finishProgress(run, message);
       await this.#persistAndDeliver(run, {
-        response: answer,
+        response: run.responseText?.trim() || answer,
         status: "failed",
+        terminalFailureDetail: detail,
         message,
         description: "ошибка Claude",
       });
@@ -257,7 +259,10 @@ export class ClaudeCompletionService {
 
   async #persistAndDeliver(run, options) {
     const terminalStatus = rememberProviderRunTerminalStatus(run, options.status);
-    await this.#d.persistHistory(run, { answer: options.response, status: terminalStatus, active: false });
+    await this.#d.persistHistory(run, {
+      answer: options.response, status: terminalStatus, active: false,
+      ...(options.terminalFailureDetail ? { terminalFailureDetail: options.terminalFailureDetail } : {}),
+    });
     await this.#d.projectWorkLog(run, {
       answer: options.response,
       status: terminalStatus,

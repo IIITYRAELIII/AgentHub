@@ -1329,7 +1329,7 @@ function receiptDeliveryState(receipt) {
   if (receipt?.cancelled === true || receipt?.commandState === "cancelled") return "cancelled";
   if (receipt?.completed === true || receipt?.commandState === "completed") return "completed";
   if (receipt?.unknown === true || receipt?.commandState === "unknown") return "unconfirmed";
-  if (receipt?.providerConnection?.state === "retrying") return "retrying";
+  if (["retrying", "switching-http", "authorizing"].includes(receipt?.providerConnection?.state)) return "retrying";
   if (receipt?.providerConnection?.state === "lost") return "connection-lost";
   if (receipt?.dispatching === true) return "sending";
   if (receipt?.deferred === true && receipt?.queued === true) return "queued";

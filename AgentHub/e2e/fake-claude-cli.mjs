@@ -48,6 +48,7 @@ const prompt = streamInput ? await readStreamPrompt() : argumentPrompt;
 const holdDirectory = process.env.FAKE_CLAUDE_HOLD_DIR ?? "";
 const transcriptRoot = process.env.FAKE_CLAUDE_TRANSCRIPT_ROOT ?? "";
 const holdMatch = /\[hold:([^\]]+)\]/.exec(prompt);
+const retryMatch = /\[retry:([\w-]+)\]/u.exec(prompt);
 const childMatch = /\[child:([^\]]+)\]/.exec(prompt);
 const shouldFail = prompt.includes("[fail]");
 const cwd = process.cwd();
@@ -150,6 +151,13 @@ function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+function waitForRelease(name) {
+  if (!holdDirectory) return;
+  const releaseFile = path.join(holdDirectory, name);
+  const deadline = Date.now() + 60_000;
+  while (!existsSync(releaseFile) && Date.now() < deadline) sleep(100);
+}
+
 if (resumeIndex >= 0 && transcriptRoot) {
   const existingTranscript = findSessionTranscript(transcriptRoot, `${sessionId}.jsonl`);
   if (!existingTranscript) {
@@ -199,6 +207,18 @@ writeTranscript([
   { type: "ai-title", aiTitle: prompt.slice(0, 60) },
 ]);
 
+if (retryMatch) {
+  waitForRelease(`${retryMatch[1]}-resume`);
+  emit({ type: "system", subtype: "init", session_id: sessionId });
+  const retry = {
+    type: "system", subtype: "api_retry", uuid: randomUUID(),
+    attempt: 2, max_retries: 5, retry_delay_ms: 5_000, error_status: 503, error: "overloaded",
+  };
+  emit({ ...retry, session_id: sessionId });
+  emit({ ...retry, session_id: randomUUID(), attempt: 99 });
+  waitForRelease(`${retryMatch[1]}-retry`);
+}
+
 emit({
   type: "stream_event",
   session_id: sessionId,
@@ -208,11 +228,7 @@ emit({
   },
 });
 
-if (holdMatch && holdDirectory) {
-  const releaseFile = path.join(holdDirectory, holdMatch[1]);
-  const deadline = Date.now() + 60_000;
-  while (!existsSync(releaseFile) && Date.now() < deadline) sleep(100);
-}
+if (holdMatch) waitForRelease(holdMatch[1]);
 
 writeTranscript([
   {
