@@ -142,3 +142,34 @@ test("server translations keep the configuration draft and exact build on locale
   assert.equal(await account.locator(".server-login-status").textContent(), "Wartet auf Anmeldung im Browser");
   assert.equal(await account.locator(".server-account-code").count(), 0);
 });
+
+test("Codex live activity labels use the confirmed interface language", { timeout: 20_000 }, async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 900, height: 850 } });
+  t.after(() => browser.close());
+  const current = snapshot();
+  current.settings.interfaceLanguage = { value: "ru", language: "ru", revision: 1 };
+  const diagnostics = await openFixture(page, { fixtureSnapshot: current });
+  const detail = page.locator("[data-chat-live] [data-live-stage-detail]");
+  const body = page.locator("[data-chat-live] [data-live-body]");
+  const publish = stage => page.evaluate(stage => window.AgentHub.setLive("stream-a", {
+    provider: "codex", threadId: "thread-a", turnId: "language-live-turn",
+    operationKind: "user-turn", projectionState: "active",
+    stage: "Ход выполняется · " + stage, text: "Ответ агента дословно",
+  }), stage);
+  await publish("Анализирую поток…");
+  await detail.waitFor();
+  assert.equal(await detail.textContent(), "Анализирую поток…");
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 2 }));
+  assert.equal(await detail.textContent(), "Analyzing the stream…");
+  for (const [source, expected] of [
+    ["Этап анализа завершён; ход продолжается.", "Analysis complete. The turn is still running."],
+    ["Codex прислал обновление.", "Codex sent an update."],
+    ["Подробность от провайдера", "Подробность от провайдера"],
+  ]) {
+    await publish(source);
+    assert.equal(await detail.textContent(), expected);
+  }
+  assert.equal(await body.innerText(), "Ответ агента дословно");
+  assert.deepEqual(diagnostics, []);
+});

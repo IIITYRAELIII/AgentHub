@@ -440,13 +440,21 @@
 
   function currentLimitWindowLabel(series) {
     const durationMinutes = Number(series?.point?.windowDurationMins);
+    const language = globalThis.window?.AgentHubInterfaceLanguage;
+    const nonRussian = language && language.language() !== "ru";
     if (Number.isFinite(durationMinutes) && durationMinutes > 0) {
-      if (durationMinutes % 1440 === 0) return `${durationMinutes / 1440} д.`;
-      if (durationMinutes % 60 === 0) return `${durationMinutes / 60} ч.`;
-      return `${durationMinutes} мин.`;
+      if (durationMinutes % 1440 === 0) {
+        const count = durationMinutes / 1440;
+        return nonRussian ? language.text("statistics.limits.countdownDays", { count }) : count + " д.";
+      }
+      if (durationMinutes % 60 === 0) {
+        const count = durationMinutes / 60;
+        return nonRussian ? language.text("statistics.limits.countdownHours", { count }) : count + " ч.";
+      }
+      return nonRussian ? language.text("time.minutes", { minutes: durationMinutes }) : durationMinutes + " мин.";
     }
-    if (series?.window === "primary") return "основное";
-    if (series?.window === "secondary") return "дополнительное";
+    if (series?.window === "primary") return language?.text("statistics.limits.primaryWindow") ?? "основное";
+    if (series?.window === "secondary") return language?.text("statistics.limits.secondaryWindow") ?? "дополнительное";
     return "";
   }
 

@@ -868,7 +868,7 @@
         </div>
         <button type="button" class="task-board-scope-control" data-task-board-scope-trigger
           popovertarget="task-board-scope-popover" aria-controls="task-board-scope-popover" aria-expanded="false" data-i18n="ui.section">Раздел</button>
-        <label>Статус
+        <label><span data-i18n="board.view.status">Статус</span>
           <select data-task-board-status-filter data-i18n-aria-label="ui.statusFilter" aria-label="Фильтр статуса задачи"></select>
         </label>
         <label class="task-board-grouping-setting setting-switch" data-task-board-grouping-setting>
@@ -1388,11 +1388,11 @@
           <h1 id="journal-view-title" data-i18n="navigation.journal">Журнал</h1>
         </div>
         <div class="journal-shell-totals" aria-live="polite">
-          <span><strong data-journal-workspace-count>—</strong> потоков</span>
+          <span><strong data-journal-workspace-count>—</strong> <span data-i18n="journal.summary.streams">потоков</span></span>
           <i aria-hidden="true">/</i>
-          <span><strong data-journal-total-credits>—</strong> расход</span>
+          <span><strong data-journal-total-credits>—</strong> <span data-i18n="journal.summary.usage">расход</span></span>
           <i aria-hidden="true">/</i>
-          <span><strong data-journal-total-duration>—</strong> работы</span>
+          <span><strong data-journal-total-duration>—</strong> <span data-i18n="journal.summary.work">работы</span></span>
         </div>
         <div class="journal-sync-status" data-journal-sync-status hidden data-i18n-title="journal.noSync" title="Синхронизация расхода не настроена">
           Sync —
@@ -1455,9 +1455,9 @@
                   </li>
                   <li data-i18n="journal.sparkOwnLimit">Codex Spark в общем расходе не учитывается — у него отдельный лимит.</li>
                 </ul>
-                <p><b>ПТЭ</b> — приведённые токен-эквиваленты, cr × 16000.</p>
-                <p><b>cr</b> — общая единица расчётного расхода: 25 cr = $1.</p>
-                <p><b>$</b> — эквивалентная цена токенов по ключу API, cr / 25.</p>
+                <p><b>ПТЭ</b> — <span data-i18n="journal.tokensUnitHint">приведённые токен-эквиваленты, cr × 16000.</span></p>
+                <p><b>cr</b> — <span data-i18n="journal.creditsUnitHint">общая единица расчётного расхода: 25 cr = $1.</span></p>
+                <p><b>$</b> — <span data-i18n="journal.dollarUnitHint">эквивалентная цена токенов по ключу API, cr / 25.</span></p>
                 <p><b>₽</b> — <span data-exchange-rate-hint data-i18n-initial="journal.exchangeRate">доллары по официальному курсу ЦБ РФ.</span></p>
                 <p class="setting-note-aside" data-i18n="journal.claudePrice">
                   У задач Claude базой служит цена API Anthropic за те же токены; в cr она
@@ -1473,14 +1473,14 @@
           </label>
           <label class="setting-switch">
             <input type="checkbox" data-journal-stream-group-toggle checked>
-            <span class="switch-text">Группировать ходы по потокам
+            <span class="switch-text"><span data-i18n="journal.groupTurnsByStream">Группировать ходы по потокам</span>
               <span class="switch-note" data-i18n="journal.exceptStreams">Во всех режимах, кроме «Потоки».</span>
             </span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
           <label class="setting-switch">
             <input type="checkbox" data-toggle="includeClaudeUsage">
-            <span class="switch-text">Учитывать расход Claude
+            <span class="switch-text"><span data-i18n="journal.includeClaudeUsage">Учитывать расход Claude</span>
               <span class="switch-note" data-i18n="journal.groupClaudeHint">В итогах журнала и на графике расхода. На расход по аккаунтам не влияет.</span>
             </span>
             <span class="switch-track" aria-hidden="true"></span>
@@ -1526,7 +1526,7 @@
             <label class="statistics-account-control" data-usage-source-field hidden>
               <span data-i18n="statistics.recordedSource">Источник учётного расхода</span>
               <select data-usage-source>
-                <option value="journal">Журнал Codex и Claude</option>
+                <option value="journal" data-i18n="statistics.source.codexClaudeJournal">Журнал Codex и Claude</option>
                 <option value="opencode">OpenCode → OpenAI</option>
               </select>
             </label>
@@ -1593,22 +1593,22 @@
                 <h2 id="opencode-usage-title">OpenCode → OpenAI</h2>
               </header>
               <form class="opencode-usage-filters" data-opencode-usage-filters>
-                <label>Период
+                <label><span data-i18n="ui.period">Период</span>
                   <select name="range">
-                    <option value="cycle">Текущий цикл бюджета</option>
-                    <option value="6h">6 часов</option>
-                    <option value="24h">24 часа</option>
-                    <option value="7d">7 дней</option>
-                    <option value="15d">15 дней</option>
-                    <option value="30d">30 дней</option>
-                    <option value="all">Всё время</option>
-                    <option value="dates">Выбрать даты UTC</option>
+                    <option value="cycle" data-i18n="statistics.budgetCycle">Текущий цикл бюджета</option>
+                    <option value="6h" data-i18n="time.range6h">6 часов</option>
+                    <option value="24h" data-i18n="time.range24h">24 часа</option>
+                    <option value="7d" data-i18n="journal.accounts.lastWeek">7 дней</option>
+                    <option value="15d" data-i18n="time.range15d">15 дней</option>
+                    <option value="30d" data-i18n="time.range30d">30 дней</option>
+                    <option value="all" data-i18n="statistics.limits.allTime">Всё время</option>
+                    <option value="dates" data-i18n="statistics.selectUtcDates">Выбрать даты UTC</option>
                   </select>
                 </label>
-                <label data-opencode-usage-date hidden>От (UTC)<input type="date" name="fromDay"></label>
-                <label data-opencode-usage-date hidden>До включительно (UTC)<input type="date" name="throughDay"></label>
-                <label>Workspace <select name="workspaceId"><option value="">Все</option></select></label>
-                <label>Поток <select name="streamId"><option value="">Все</option></select></label>
+                <label data-opencode-usage-date hidden><span data-i18n="statistics.fromUtc">От (UTC)</span><input type="date" name="fromDay"></label>
+                <label data-opencode-usage-date hidden><span data-i18n="statistics.throughUtc">До включительно (UTC)</span><input type="date" name="throughDay"></label>
+                <label>Workspace <select name="workspaceId"><option value="" data-i18n="common.all">Все</option></select></label>
+                <label><span data-i18n="ui.stream">Поток</span> <select name="streamId"><option value="" data-i18n="common.all">Все</option></select></label>
                 <button class="chip-button" type="submit" data-i18n="common.show">Показать</button>
               </form>
               <div data-opencode-usage-result aria-live="polite"></div>
@@ -1829,7 +1829,7 @@
             </div>
             <label class="setting-switch">
               <input type="checkbox" data-toggle="includeClaudeUsage">
-              <span class="switch-text">Учитывать расход Claude
+              <span class="switch-text"><span data-i18n="journal.includeClaudeUsage">Учитывать расход Claude</span>
                 <span class="switch-note" data-i18n="statistics.usageUnitHelp">В статистике и итогах журнала. На расход по аккаунтам не влияет.</span>
               </span>
               <span class="switch-track" aria-hidden="true"></span>
