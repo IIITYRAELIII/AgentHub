@@ -1005,7 +1005,7 @@
       return found;
     }
 
-    let ordered = false;
+    let needsProjection = false;
     function cloneSelected(node) {
       if (!selected(node)) return null;
       if (node.nodeType === 3) {
@@ -1020,16 +1020,20 @@
         if (part) clone.append(part);
       }
       if (!clone.hasChildNodes() && node.tagName !== "BR") return null;
+      if (node.dataset.ruleOriginal && clone.textContent === node.textContent) {
+        clone.textContent = node.dataset.ruleOriginal;
+        needsProjection = true;
+      }
       if (node.tagName === "LI" && listTags.has(node.parentElement?.tagName)) {
         const numbered = node.parentElement.tagName === "OL";
-        ordered ||= numbered;
+        needsProjection ||= numbered;
         if (!includesItemContent(node)) partialItems.add(clone);
         else if (numbered) clone.setAttribute("value", String(ordinal(node)));
       }
       return clone;
     }
     const clone = cloneSelected(surface);
-    if (!clone || !ordered) return null;
+    if (!clone || !needsProjection) return null;
     const blocks = new Set(["P", "DIV", "BLOCKQUOTE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6"]);
     const separator = (text) => ({ text, separator: true });
     function trimSeparators(parts) {

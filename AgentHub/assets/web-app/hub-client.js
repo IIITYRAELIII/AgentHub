@@ -9227,6 +9227,10 @@ const contextRules = contextRulesView && window.AgentHubContextRules.create(cont
   window.AgentHubTaskReferences.open({ taskId });
 });
 agentHub.on("context:shown", () => void contextRules?.activate());
+agentHub.on("context-rules:names", async ({ resolve }) => {
+  const catalog = await control("read-context-rules").catch(() => null);
+  resolve(new Map((catalog?.rules ?? []).map(rule => ["#/context/rule/" + encodeURIComponent(rule.id), rule.name])));
+});
 agentHub.on("context-rule:open", ({ hash }) => {
   // Returning to chat via the tab can leave the rule hash in the address bar.
   if (location.hash === hash) void runAction(openRoute);

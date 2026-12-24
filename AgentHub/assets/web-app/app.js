@@ -4309,6 +4309,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   if (activate) activateView(next);
   if (persist) persistNavigationTab();
   if (enteringChat && activeChatId) {
+    scheduleRuleLabels();
     const saved = savedChatPosition(currentTask());
     if (saved && !saved.pinned) restoreRetainedChatScroll(saved);
     else pinChatToBottom();
@@ -4323,7 +4324,10 @@ function setPane(pane, { persist = true } = {}) {
   root.dataset.pane = pane === "chat" ? "chat" : "tasks";
   syncMobileNav();
   if (persist) persistNavigationTab();
-  if (showingChat && activeChatId) emitIntent("chat:shown", { id: activeChatId });
+  if (showingChat && activeChatId) {
+    scheduleRuleLabels();
+    emitIntent("chat:shown", { id: activeChatId });
+  }
   if (root.dataset.pane === "chat") scheduleUnderfilledHistoryLoad();
 }
 
@@ -9258,12 +9262,73 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
   return link;
 }
 
+// Only plain text between Markdown tokens is eligible. Keep the original route
+// on the node so a display name never becomes part of a saved citation.
+function appendInlineText(target, text, fileContext) {
+  if (!fileContext?.userRuleLinks || !text.includes("#/context/rule/")) {
+    target.append(document.createTextNode(text));
+    return;
+  }
+  const routes = /(?:^|[\s(<"'«“\[])(#\/context\/rule\/[^\s/?#<>"\],;:»”]+)(?=$|[\s<>"\],;:»”])/gu;
+  let cursor = 0;
+  for (const match of text.matchAll(routes)) {
+    const raw = match[1];
+    if (!navigationTabs.contextRuleLink(raw, location.href)) continue;
+    const end = match.index + match[0].length;
+    target.append(text.slice(cursor, end - raw.length));
+    const node = el("span", { text: raw });
+    node.dataset.chatRuleSource = raw;
+    target.append(node);
+    cursor = end;
+  }
+  target.append(text.slice(cursor));
+  if (cursor) scheduleRuleLabels();
+}
+
+let ruleLabelUpdate = 0;
+function scheduleRuleLabels() {
+  const visit = ++ruleLabelUpdate;
+  queueMicrotask(() => {
+    if (visit !== ruleLabelUpdate) return;
+    const nodes = document.querySelectorAll("[data-chat-rule-source]");
+    if (!nodes.length) return;
+    emitIntent("context-rules:names", { resolve(names) {
+      if (visit !== ruleLabelUpdate) return;
+      const changed = new Set();
+      for (const node of nodes) {
+        if (!node.isConnected) continue;
+        const raw = node.dataset.chatRuleSource;
+        // Prefer a complete ID (including dots and parentheses) over punctuation.
+        let href = navigationTabs.contextRuleLink(raw, location.href);
+        let suffix = "";
+        if (!names.has(href)) {
+          suffix = raw.match(/[.)!']+$/u)?.[0] ?? "";
+          if (suffix) href = navigationTabs.contextRuleLink(raw.slice(0, -suffix.length), location.href);
+        }
+        const name = names.get(href);
+        const label = name ? "Правило: " + name : raw;
+        if (node.textContent === label + suffix && node.firstElementChild?.getAttribute("href") === href) continue;
+        if (name) {
+          const link = el("a", { href, text: label });
+          link.dataset.agentHubRuleLink = "";
+          link.dataset.ruleOriginal = raw.slice(0, raw.length - suffix.length);
+          node.replaceChildren(link, suffix);
+        } else if (node.firstElementChild) node.textContent = raw;
+        else continue;
+        const article = node.closest(".msg-user");
+        if (article) changed.add(article);
+      }
+      if (changed.size) scheduleUserMessageDisclosureSync([...changed]);
+    } });
+  });
+}
+
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
   const text = String(source ?? "");
   let cursor = 0;
   for (const match of MessageView.inlineMarkdownTokens(text)) {
     const token = match.token;
-    target.append(document.createTextNode(text.slice(cursor, match.index)));
+    appendInlineText(target, text.slice(cursor, match.index), fileContext);
     if (token.startsWith(":codex-file-citation{")) {
       const citation = codexFileCitation(token);
       const targetLink = markdownLink(citation?.path, fileContext);
@@ -9321,7 +9386,7 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
     }
     cursor = match.index + token.length;
   }
-  target.append(document.createTextNode(text.slice(cursor)));
+  appendInlineText(target, text.slice(cursor), fileContext);
 }
 
 function appendReportPreviewLine(target, line, end, resolveLink) {
@@ -9412,6 +9477,7 @@ const liveMarkdownPrefixes = new WeakMap();
 
 function renderMarkdown(target, source, fileContext = currentFileLinkContext(), messageRole = "agent", detailsDepth = 0, liveScope = "") {
   const text = String(source ?? "").replace(/\r\n?/gu, "\n");
+  if (messageRole === "user" && text.includes("#/context/rule/")) fileContext = { ...fileContext, userRuleLinks: true };
   // A later closing tag can turn earlier literal text into a disclosure.
   const trackPrefix = liveScope && !/<details\b/iu.test(text);
   const previous = trackPrefix ? liveMarkdownPrefixes.get(target) : null;
@@ -10969,6 +11035,37 @@ async function openResponseCitationSource(button, commandId, started) {
     : "Не удалось подтвердить исходный фрагмент цитаты.");
 }
 
+// Translate whole rule labels by their DOM positions, including repeated names.
+// A selection inside a label retains the ordinary exact rendered-text binding.
+function ruleCitationRange(surface, offsets, fromSource = false) {
+  if (!surface.querySelector("a[data-rule-original]")) return null;
+  // A highlight may temporarily split the label across several text nodes.
+  const walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, node => {
+    if (node.parentElement?.hasAttribute("data-rule-original")) return NodeFilter.FILTER_REJECT;
+    return node.nodeType === Node.TEXT_NODE || node.hasAttribute("data-rule-original")
+      ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+  });
+  const parts = [];
+  let position = 0, start = offsets.start, end = offsets.end;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const displayed = node.textContent;
+    const original = node.dataset?.ruleOriginal ?? displayed;
+    parts.push(original);
+    const length = fromSource ? original.length : displayed.length;
+    const delta = (fromSource ? displayed.length : original.length) - length;
+    const next = position + length;
+    if (original !== displayed) {
+      if ((position < offsets.start && offsets.start < next) || (position < offsets.end && offsets.end < next)) return null;
+      if (next <= offsets.start) start += delta;
+      if (next <= offsets.end) end += delta;
+    }
+    position = next;
+  }
+  const text = parts.join("");
+  return { start, end, text, quote: text.slice(fromSource ? offsets.start : start, fromSource ? offsets.end : end).trim() };
+}
+
 async function verifiedCitationSurface(surface, source, contentDigest) {
   const range = domRangeFromOffsets(surface, source.start, source.end);
   if (!range) return false;
@@ -10985,6 +11082,12 @@ async function verifiedCitationSurface(surface, source, contentDigest) {
 async function matchingCitationRange(message, surface, source) {
   const contentDigest = responseAnnotationSha256(responseAnnotationSourceContent(message, source));
   if (await verifiedCitationSurface(surface, source, contentDigest)) return source;
+  const rendered = surface.textContent;
+  const mapped = ruleCitationRange(surface, source, true);
+  if (mapped && await contentDigest === source.contentHash
+      && await responseAnnotationSha256(mapped.text) === source.surfaceHash
+      && await responseAnnotationSha256(mapped.quote) === source.selectionHash
+      && surface.textContent === rendered) return mapped;
 
   // A receipt can update an inline card without changing the saved answer.
   // Verify the old offsets against its reconstructed presentation, then
@@ -13463,10 +13566,11 @@ async function responseAnnotationFromSelection(selection, commandId) {
     ? window.AgentHubMessageDisclosure.BODY_ANNOTATION_SOURCE_VERSION : 1;
   const sourceIdentity = { ...locator, ...identity, version };
   const sourceContent = responseAnnotationSourceContent(sourceMessage, sourceIdentity);
+  const mapped = messageBody && identity.role === "user" ? ruleCitationRange(sourceSurface, { start, end }) : null;
   const [contentHash, surfaceHash, selectionHash] = await Promise.all([
     responseAnnotationSha256(sourceContent),
-    responseAnnotationSha256(sourceSurface.textContent),
-    responseAnnotationSha256(quote),
+    responseAnnotationSha256(mapped?.text ?? sourceSurface.textContent),
+    responseAnnotationSha256(mapped?.quote ?? quote),
   ]);
   if (messageBody) {
     const current = sourceMessageForBodySelection(selection, () => null);
@@ -13478,13 +13582,13 @@ async function responseAnnotationFromSelection(selection, commandId) {
     version,
     ...identity,
     ...locator,
-    start,
-    end,
+    start: mapped?.start ?? start,
+    end: mapped?.end ?? end,
     contentHash,
     surfaceHash,
     selectionHash,
   });
-  return source ? { quote, annotation: "", source } : refuse("hash-or-locator-unavailable");
+  return source ? { quote: mapped?.quote ?? quote, annotation: "", source } : refuse("hash-or-locator-unavailable");
 }
 
 function duplicateResponseAnnotation(left, right) {
