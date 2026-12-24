@@ -10,15 +10,15 @@
   });
   const MAX_CODE_LENGTH = 4096;
 
-  function accountText(current) {
-    if (current?.state === "checking") return "Проверяем аккаунт…";
-    if (current?.state === "signed-out") return "Не выполнен вход";
-    if (current?.state !== "signed-in") return "Не удалось определить аккаунт";
-    if (current.email) return String(current.email);
-    if (["apiKey", "api_key"].includes(current.method)) return "API-ключ";
-    if (["amazonBedrock", "bedrock"].includes(current.method)) return "Amazon Bedrock";
-    if (current.method === "vertex") return "Google Vertex AI";
-    return "Аккаунт подключён, почта недоступна";
+  function accountPresentation(current) {
+    if (current?.state === "checking") return { key: "server.login.checking", text: "Проверяем аккаунт…" };
+    if (current?.state === "signed-out") return { key: "server.login.signedOut", text: "Не выполнен вход" };
+    if (current?.state !== "signed-in") return { key: "server.login.unknown", text: "Не удалось определить аккаунт" };
+    if (current.email) return { text: String(current.email) };
+    if (["apiKey", "api_key"].includes(current.method)) return { key: "server.login.apiKey", text: "API-ключ" };
+    if (["amazonBedrock", "bedrock"].includes(current.method)) return { text: "Amazon Bedrock" };
+    if (current.method === "vertex") return { text: "Google Vertex AI" };
+    return { key: "server.login.connected", text: "Аккаунт подключён, почта недоступна" };
   }
 
   /* `claude auth login` читает из stdin строку вида code#state. */
@@ -36,15 +36,20 @@
     const attemptId = account?.attemptId ? String(account.attemptId) : null;
     const ownAttempt = pending && Boolean(attemptId) && String(local?.attemptId ?? "") === attemptId;
     const authUrl = ownAttempt && /^https:\/\//u.test(String(local?.authUrl ?? "")) ? String(local.authUrl) : null;
+    const presentation = accountPresentation(account?.currentAccount);
+    const loginStatusText = Object.hasOwn(STATUS, status) ? STATUS[status] : null;
     return {
       provider,
       attemptId,
       status,
       label: LABELS[provider] ?? provider,
-      statusText: accountText(account?.currentAccount),
-      loginStatusText: STATUS[status] ?? null,
+      statusText: presentation.text,
+      statusKey: presentation.key ?? null,
+      loginStatusText,
+      loginStatusKey: loginStatusText ? `server.login.${status}` : null,
       error: (status === "failed" || pending) && account?.error ? String(account.error) : null,
       startText: pending ? "Войти заново" : "Войти",
+      startKey: pending ? "server.login.signInAgain" : "server.login.signIn",
       authUrl,
       userCode: ownAttempt ? local?.userCode ?? null : null,
       canCancel: pending,
@@ -72,7 +77,7 @@
   function renderKey(views) {
     return JSON.stringify((views ?? []).map((view) => [
       view.provider, view.attemptId, view.status, view.statusText, view.loginStatusText,
-      view.error, Boolean(view.authUrl), Boolean(view.userCode), view.acceptsCode,
+      view.statusKey, view.error, Boolean(view.authUrl), Boolean(view.userCode), view.acceptsCode,
     ]));
   }
 

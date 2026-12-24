@@ -111,6 +111,7 @@ test("server configuration exposes only its editable non-secret fields", () => {
   assert.equal(entries.some((entry) => entry.key === "codexExecutableAutoUpdate"), false);
   assert.deepEqual(entries.find((entry) => entry.key === "logMaxFiles"), {
     key: "logMaxFiles", name: "Хранение диагностических логов", type: "integer", value: 7,
+    nameKey: "server.config.logMaxFiles", hintKey: "server.config.logMaxFiles.hint", unitKey: "server.config.units.files",
     hint: "Сколько архивных файлов обычных событий и ошибок хранит Hub. Самые старые удаляются автоматически.",
     display: "7 файлов", unit: "файлов", min: 1, max: 100, pending: true,
     presentation: "advanced",
@@ -124,8 +125,8 @@ test("server configuration exposes only its editable non-secret fields", () => {
     "Выключено — только рабочая папка: запись ограничена проектом, сеть отключена.",
   );
   assert.deepEqual(sandboxMode?.choices, [
-    { value: "workspace-write", label: "Только рабочая папка" },
-    { value: "danger-full-access", label: "Полный доступ" },
+    { value: "workspace-write", label: "Только рабочая папка", labelKey: "server.config.codexSandboxMode.workspace-write" },
+    { value: "danger-full-access", label: "Полный доступ", labelKey: "server.config.codexSandboxMode.danger-full-access" },
   ]);
   const cleanupInterval = entries.find((entry) => entry.key === "codexRolloutContext.scanIntervalSeconds");
   assert.equal(cleanupInterval?.value, 30);
@@ -158,6 +159,8 @@ test("server configuration exposes only its editable non-secret fields", () => {
     {
       key: "components.codexContextCleanup",
       name: "Очистка контекста Codex",
+      nameKey: "server.config.components.codexContextCleanup",
+      hintKey: "server.config.components.codexContextCleanup.hint",
       hint: "ПОКА НЕДОСТУПНО — в процессе переосмысления.",
       type: "boolean",
       value: false,

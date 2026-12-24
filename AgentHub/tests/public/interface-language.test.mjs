@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { serverConfigurationEntries } from "../../src/interfaces/web/server-configuration.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 test("the confirmed installation language switches in place and preserves the composer", { timeout: 20_000 }, async t => {
@@ -101,4 +102,33 @@ test("the confirmed installation language switches in place and preserves the co
   }, undefined, { timeout: 5000 });
   assert.equal(await language.inputValue(), "zh-Hans");
   assert.deepEqual(diagnostics, []);
+});
+
+test("server translations keep the configuration draft and exact build on locale change", { timeout: 15_000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  await openFixture(page);
+  await page.locator('[data-view-button="server"]').click();
+  await page.evaluate(configuration => window.AgentHub.setServerStatus({
+    process: { status: "running", activeCount: 2, startedAt: "2026-09-04T08:01:00Z" },
+    runtimeVersion: { version: "2.6.1", launchBranch: "fixture-branch", buildNumber: 34 },
+    components: [{ id: "telegram", name: "Telegram Bot", enabled: false, note: "Бот отключён." }],
+    accounts: [{ provider: "claude", status: "pending", attemptId: "7", currentAccount: { state: "signed-out" } }],
+    configuration,
+  }), serverConfigurationEntries({ usageSyncServerUrl: "https://old.example" }));
+  const field = page.locator("[data-server-config] input[type=url]");
+  await field.fill("https://draft.example", { timeout: 4000 });
+  assert.equal(await page.locator("[data-server-state]").textContent(), "Работает");
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "de", language: "de", revision: 1 }));
+  assert.equal(await page.locator("[data-server-state]").textContent(), "Läuft");
+  assert.equal(await page.locator("[data-server-config-save]").textContent(), "Speichern");
+  assert.equal(await field.inputValue(), "https://draft.example");
+  assert.equal(await field.getAttribute("aria-label"), "Synchronisierungsserver");
+  assert.match(await page.locator("[data-server-facts]").textContent(), /2\.6\.1 · fixture-branch · Build 34/u);
+  assert.match(await page.locator("[data-server-components]").textContent(), /Der Bot ist deaktiviert/u);
+  const account = page.locator('[data-provider-account="claude"]');
+  assert.equal(await account.locator(".server-component-status").textContent(), "Abgemeldet");
+  assert.equal(await account.locator(".server-login-status").textContent(), "Wartet auf Anmeldung im Browser");
+  assert.equal(await account.locator(".server-account-code").count(), 0);
 });

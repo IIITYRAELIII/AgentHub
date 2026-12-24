@@ -8,6 +8,9 @@ const BOOLEAN = "boolean";
 const INTEGER = "integer";
 const CHOICE = "choice";
 const URL_FIELD = "url";
+const UNIT_LABELS = new Map([
+  ["мин", "minutes"], ["с", "seconds"], ["ч", "hours"], ["мс", "milliseconds"], ["файлов", "files"],
+]);
 
 /**
  * The deliberately small, non-secret subset of runtime configuration that
@@ -151,7 +154,9 @@ export function serverConfigurationEntries(config, pending = {}) {
     const entry = {
       key: field.key,
       name: field.name,
+      nameKey: `server.config.${field.key}`,
       hint: field.hint ?? "",
+      ...(field.hint ? { hintKey: `server.config.${field.key}.hint` } : {}),
       type: field.type,
       value,
       display: displayValue(field, value),
@@ -167,7 +172,11 @@ export function serverConfigurationEntries(config, pending = {}) {
     if (field.visibleWhenAll) entry.visibleWhenAll = field.visibleWhenAll;
     if (field.presentation) entry.presentation = field.presentation;
     if (field.disabled) entry.disabled = true;
-    if (field.type === CHOICE) entry.choices = field.choices;
+    const unitLabel = UNIT_LABELS.get(field.unit);
+    if (unitLabel) entry.unitKey = `server.config.units.${unitLabel}`;
+    if (field.type === CHOICE) entry.choices = field.choices.map(choice => ({
+      ...choice, labelKey: `server.config.${field.key}.${choice.value}`,
+    }));
     return entry;
   });
 }

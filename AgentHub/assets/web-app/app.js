@@ -15042,13 +15042,17 @@ function renderStatus() {
 
 function formatServerStartedAt(value) {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString("ru-RU");
+  if (!Number.isFinite(date.getTime())) return "—";
+  const language = window.AgentHubInterfaceLanguage;
+  return language.language() === "ru" ? date.toLocaleString("ru-RU")
+    : language.formatDate(date, { dateStyle: "short", timeStyle: "medium" });
 }
 
-function serverFact(name, value) {
+function serverFact(name, value, key) {
+  const { bind } = window.AgentHubInterfaceLanguage;
   return el("div", { class: "server-fact" }, [
-    el("dt", { text: name }),
-    el("dd", { text: value || "—" }),
+    key ? localizedTextNode("dt", "server-fact-name", key) : el("dt", { text: name }),
+    typeof value === "function" ? bind(el("dd"), value) : el("dd", { text: value || "—" }),
   ]);
 }
 
@@ -15271,6 +15275,35 @@ openCodeBudgetEditor?.addEventListener("submit", event => {
     resetDay: Number(openCodeBudgetResetDay.value) });
 });
 
+const serverComponentLabels = new Map([
+  ["core", { name: "server.component.localHub", note: "server.component.localHubNote" }],
+  ["web-app", { note: "server.component.webAppNote", disabled: "server.component.webAppOff" }],
+  ["telegram", { note: "server.component.telegramNote", disabled: "server.component.telegramOff" }],
+  ["shared-dashboard-bot", { name: "server.component.sharedBot", note: "server.component.sharedBotNote", disabled: "server.component.sharedBotOff" }],
+  ["telegram-mini-app", { note: "server.component.miniAppNote", disabled: "server.component.miniAppOff" }],
+  ["android-app", { note: "server.component.androidNote", disabled: "server.component.androidOff" }],
+  ["codex-context-optimization", { name: "server.panel.codexOptimization", note: "server.component.codexNote" }],
+]);
+
+function renderServerComponents(components) {
+  return components.length ? components.map((component) => {
+    const labels = serverComponentLabels.get(component.id);
+    const noteKey = component.enabled ? labels?.note : labels?.disabled ?? labels?.note;
+    const name = labels?.name || !component.name
+      ? localizedTextNode("span", "server-component-name", labels?.name ?? "server.panel.component")
+      : el("span", { class: "server-component-name", text: component.name });
+    return el("div", {
+      class: "server-component",
+      "data-enabled": component.enabled ? "" : null,
+    }, [
+      name,
+      localizedTextNode("span", "server-component-status", component.enabled ? "server.panel.enabled" : "server.panel.disabled"),
+      noteKey ? localizedTextNode("small", "server-component-note", noteKey)
+        : component.note ? el("small", { text: component.note }) : null,
+    ].filter(Boolean));
+  }) : [localizedTextNode("span", "setting-empty", "server.panel.noComponents")];
+}
+
 function renderServerStatus(payload = {}) {
   if (!serverState || !serverFacts || !serverComponents || !serverConfig) return;
   lastServerPayload = payload;
@@ -15279,39 +15312,29 @@ function renderServerStatus(payload = {}) {
   const restart = payload.restart ?? {};
   const autostart = payload.autostart ?? {};
   const active = processInfo.status === "running";
-  serverState.textContent = active ? "Работает" : "Нет соединения";
-  serverStateNote.textContent = restart.pending
-    ? (restart.waiting ? `Перезапуск ожидает: ${restart.blockingCount || 0}` : "Перезапуск запрошен")
-    : active
-      ? "Локальный процесс Agent Hub отвечает."
-      : "Состояние процесса пока недоступно.";
+  const { bind, text, formatNumber } = window.AgentHubInterfaceLanguage;
+  bind(serverState, active ? "server.panel.running" : "server.panel.offline");
+  const stateKey = restart.pending
+    ? (restart.waiting ? "server.panel.restartPending" : "server.panel.restartRequested")
+    : active ? "server.panel.responding" : "server.panel.unavailable";
+  bind(serverStateNote, stateKey, { count: restart.blockingCount || 0 });
   serverStateDot?.toggleAttribute("data-online", active);
   const runtimeVersion = payload.runtimeVersion ?? processInfo.runtimeVersion;
-  const versionLabel = runtimeVersion?.version
+  const versionLabel = () => runtimeVersion?.version
     ? [runtimeVersion.version, runtimeVersion.launchBranch,
-      Number.isSafeInteger(runtimeVersion.buildNumber) ? `сборка ${runtimeVersion.buildNumber}` : null]
+      Number.isSafeInteger(runtimeVersion.buildNumber) ? text("server.panel.buildNumber", { build: String(runtimeVersion.buildNumber) }) : null]
       .filter(Boolean).join(" · ")
     : processInfo.versionLabel || (processInfo.version ? `v${processInfo.version}` : "—");
   serverFacts.replaceChildren(
-    serverFact("Версия", versionLabel),
+    serverFact(null, versionLabel, "server.panel.version"),
     serverFact("PID", processInfo.pid ? String(processInfo.pid) : "—"),
-    serverFact("Запущен", formatServerStartedAt(processInfo.startedAt)),
-    serverFact("Работает", formatRunningDuration(processInfo.startedAt)),
-    serverFact("Активные ходы", String(Math.max(0, Number(processInfo.activeCount) || 0))),
+    serverFact(null, () => formatServerStartedAt(processInfo.startedAt), "server.panel.startedAt"),
+    serverFact(null, formatRunningDuration(processInfo.startedAt), "server.panel.running"),
+    serverFact(null, () => formatNumber(Math.max(0, Number(processInfo.activeCount) || 0)), "server.panel.activeTurns"),
   );
   serverAutostartState = autostart;
   const components = Array.isArray(payload.components) ? payload.components : [];
-  serverComponents.replaceChildren(...(components.length ? components.map((component) => el("div", {
-    class: "server-component",
-    "data-enabled": component.enabled ? "" : null,
-  }, [
-    el("span", { class: "server-component-name", text: component.name ?? "Компонент" }),
-    el("span", {
-      class: "server-component-status",
-      text: component.enabled ? "Включён" : "Выключен",
-    }),
-    component.note ? el("small", { text: component.note }) : null,
-  ].filter(Boolean))) : [el("span", { class: "setting-empty", text: "Компоненты не определены" })]));
+  serverComponents.replaceChildren(...renderServerComponents(components));
   renderServerAccounts(payload.accounts);
   mountOpenCodeCliControls();
   window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, payload.githubAccount, emit);
@@ -15322,7 +15345,7 @@ function renderServerStatus(payload = {}) {
   if (serverConfigDrafts.size && serverConfig.childElementCount) return;
   serverConfig.replaceChildren(...(entries.length
     ? renderServerConfigLayout(autostart, entries)
-    : [el("span", { class: "setting-empty", text: "Конфигурация недоступна" })]));
+    : [localizedTextNode("span", "setting-empty", "server.panel.configUnavailable")]));
   syncServerConfigDependencyVisibility();
   syncServerConfigActions();
 }
@@ -15354,14 +15377,15 @@ function renderServerAccounts(accounts) {
   const expanded = new Set([...serverAccounts.querySelectorAll("details[open]")].map(card => card.dataset.providerAccount));
   const focused = serverAccounts.querySelector("details > summary:focus")?.parentElement.dataset.providerAccount;
   serverAccounts.replaceChildren(...(views.length ? views.map((view) => {
-    const start = el("button", { type: "button", class: "chip-button", text: view.startText });
+    const { bind } = window.AgentHubInterfaceLanguage;
+    const start = bind(el("button", { type: "button", class: "chip-button" }), view.startKey);
     start.addEventListener("click", () => emit("server:provider-login", { provider: view.provider }));
     const open = view.authUrl
-      ? el("button", { type: "button", class: "chip-button ghost", text: "Открыть страницу входа" })
+      ? window.AgentHubInterfaceLanguage.bind(el("button", { type: "button", class: "chip-button ghost" }), "server.panel.openSignIn")
       : null;
     open?.addEventListener("click", () => emit("server:provider-login-open", { authUrl: view.authUrl }));
     const cancel = view.canCancel
-      ? el("button", { type: "button", class: "chip-button ghost", text: "Отменить" })
+      ? window.AgentHubInterfaceLanguage.bind(el("button", { type: "button", class: "chip-button ghost" }), "common.cancelAction")
       : null;
     cancel?.addEventListener("click", () => {
       providerLoginCodeDrafts.delete(view.provider);
@@ -15373,9 +15397,9 @@ function renderServerAccounts(accounts) {
       input.autocomplete = "off";
       input.spellcheck = false;
       input.placeholder = "code#state";
-      input.setAttribute("aria-label", "Код со страницы входа Claude");
+      window.AgentHubInterfaceLanguage.bind(input, "server.panel.claudeCode", null, ["aria-label"]);
       input.value = providerLoginCodeDrafts.get(view.provider) ?? "";
-      const send = el("button", { type: "button", class: "chip-button", text: "Отправить код" });
+      const send = window.AgentHubInterfaceLanguage.bind(el("button", { type: "button", class: "chip-button" }), "server.panel.sendCode");
       const sync = () => {
         if (input.value) providerLoginCodeDrafts.set(view.provider, input.value);
         else providerLoginCodeDrafts.delete(view.provider);
@@ -15392,27 +15416,29 @@ function renderServerAccounts(accounts) {
         emit("server:provider-login-code", submission);
       });
       codeRow = el("div", { class: "server-account-code-row" }, [
-        el("small", { text: view.codeHint }),
+        localizedTextNode("small", "server-account-code-hint", "server.login.codeHint"),
         el("div", { class: "server-account-actions" }, [input, send]),
       ]);
     }
     const cli = window.AgentHubProviderCliUpdates?.(view.provider);
+    const statusNode = el("span", { class: "server-component-status", text: view.statusText, title: view.statusText });
+    if (view.statusKey) bind(statusNode, view.statusKey, null, ["textContent", "title"]);
     return el("details", { class: "server-component server-account", "data-status": view.status,
       "data-provider-account": view.provider, open: expanded.has(view.provider) }, [
       el("summary", { class: "server-account-summary" }, [
         el("span", { class: "server-component-name" }, [view.label, cli?.activeVersion ?? " - —"]),
-        el("span", { class: "server-component-status", text: view.statusText, title: view.statusText }),
+        statusNode,
       ]),
       el("div", { class: "server-account-body" }, [
-        view.loginStatusText ? el("small", { text: view.loginStatusText }) : null,
+        view.loginStatusKey ? localizedTextNode("small", "server-login-status", view.loginStatusKey) : null,
         view.error ? el("small", { text: view.error }) : null,
-        view.userCode ? el("small", { text: "Код для страницы входа: " + view.userCode }) : null,
+        view.userCode ? localizedTextNode("small", "server-account-user-code", "server.panel.signInCode", { code: view.userCode }) : null,
         el("div", { class: "server-account-actions" }, [start, open, cancel].filter(Boolean)),
         cli?.actions,
         codeRow,
       ]),
     ]);
-  }) : [el("span", { class: "setting-empty", text: "Вход недоступен в этой версии Hub" })]));
+  }) : [localizedTextNode("span", "setting-empty", "server.panel.signInUnavailable")]));
   if (focused) {
     serverAccounts.querySelector(`[data-provider-account="${CSS.escape(focused)}"] > summary`)?.focus({ preventScroll: true });
   }
@@ -15425,12 +15451,9 @@ let serverAutostartState = {};
 
 function renderAutostartEntry(autostart = {}) {
   const supported = autostart.supported !== false;
-  const label = localWindowAction && !localWindowAction.hidden
-    ? "Запускать Agent Hub и панель управления при входе в Windows"
-    : "Автозапуск Agent Hub";
-  const hint = supported
-    ? ""
-    : "Управление автозапуском доступно только в Windows.";
+  const labelKey = localWindowAction && !localWindowAction.hidden
+    ? "server.panel.autostartWithPanel" : "server.panel.autostart";
+  const hintKey = "server.panel.autostartUnavailable";
   const input = el("input", {
     type: "checkbox",
     checked: autostart.enabled === true,
@@ -15441,16 +15464,16 @@ function renderAutostartEntry(autostart = {}) {
   const switchControl = el("label", { class: "server-config-switch-control" }, [
     input,
     el("span", { class: "switch-track", "aria-hidden": true }),
-    el("span", { class: "switch-text", text: label }),
+    localizedTextNode("span", "switch-text", labelKey),
   ]);
-  return el("div", {
+  const row = el("div", {
     class: `server-config-row server-config-toggle${supported ? "" : " is-disabled"}`,
-    title: hint || label,
     "aria-disabled": supported ? null : "true",
   }, [
     switchControl,
-    hint ? el("small", { class: "server-config-hint", text: hint }) : null,
+    supported ? null : localizedTextNode("small", "server-config-hint", hintKey),
   ].filter(Boolean));
+  return window.AgentHubInterfaceLanguage.bind(row, supported ? labelKey : hintKey, null, ["title"]);
 }
 
 /* Настройки применяются одной кнопкой: у каждой плитки своя кнопка «Сохранить»
@@ -15470,16 +15493,14 @@ function syncServerConfigActions() {
   actions.hidden = false;
   const save = actions.querySelector("[data-server-config-save]");
   if (save) {
-    save.textContent = count > 1 ? `Сохранить · ${count}` : "Сохранить";
+    window.AgentHubInterfaceLanguage.bind(save, count > 1 ? "server.panel.saveCount" : "common.save", { count });
     save.disabled = count === 0;
   }
   const discard = actions.querySelector("[data-server-config-discard]");
   if (discard) discard.hidden = count === 0;
   const note = actions.querySelector(".server-config-actions-note");
   if (note) {
-    note.textContent = count
-      ? "Изменения применяются только по кнопке."
-      : "Настройки применяются кнопкой «Сохранить».";
+    window.AgentHubInterfaceLanguage.bind(note, count ? "server.panel.saveRemind" : "server.configurationSaveHint");
   }
 }
 
@@ -15528,6 +15549,10 @@ function syncServerConfigDependencyVisibility() {
 }
 
 function prepareServerConfigVisibility(node, entry) {
+  const tooltipKey = entry.hintKey ?? entry.nameKey;
+  if (tooltipKey && node.hasAttribute("title")) {
+    window.AgentHubInterfaceLanguage.bind(node, tooltipKey, null, ["title"]);
+  }
   const conditions = Array.isArray(entry.visibleWhenAll)
     ? entry.visibleWhenAll
     : entry.visibleWhen ? [entry.visibleWhen] : [];
@@ -15549,7 +15574,7 @@ function renderServerConfigLayout(autostart, entries) {
       ...SERVER_CONFIG_LEFT_KEYS.map(renderKey),
     ].filter(Boolean)),
     el("div", { class: "server-config-column" }, [
-      el("h3", { class: "server-config-column-title", text: "Оптимизация Codex" }),
+      localizedTextNode("h3", "server-config-column-title", "server.panel.codexOptimization"),
       ...SERVER_CONFIG_RIGHT_KEYS.map(renderKey),
     ].filter(Boolean)),
   ]);
@@ -15557,10 +15582,7 @@ function renderServerConfigLayout(autostart, entries) {
     class: "server-config-advanced",
     open: serverAdvancedOpen,
   }, [
-    el("summary", {
-      class: "server-config-advanced-summary",
-      text: "Странные константы, трогать не рекомендую",
-    }),
+    localizedTextNode("summary", "server-config-advanced-summary", "server.panel.advanced"),
     el("div", { class: "server-config-advanced-grid" }, SERVER_CONFIG_ADVANCED_COLUMNS.map((keys) => (
       el("div", { class: "server-config-advanced-column" }, keys.map(renderKey).filter(Boolean))
     ))),
@@ -15571,11 +15593,20 @@ function renderServerConfigLayout(autostart, entries) {
   return [primary, renderKey("usageSyncServerUrl"), renderKey("journalSyncEnabled"), advanced].filter(Boolean);
 }
 
+function serverConfigText(tag, className, key, fallback) {
+  return key ? localizedTextNode(tag, className, key) : el(tag, { class: className, text: fallback });
+}
+
+function bindServerConfigName(input, entry) {
+  if (entry.nameKey) window.AgentHubInterfaceLanguage.bind(input, entry.nameKey, null, ["aria-label"]);
+  return input;
+}
+
 function renderServerConfigCopy(entry, { showHint = true } = {}) {
   return el("div", { class: "server-config-copy" }, [
-    el("span", { class: "server-config-name", text: entry.name ?? "" }),
+    serverConfigText("span", "server-config-name", entry.nameKey, entry.name ?? ""),
     showHint && entry.hint
-      ? el("small", { class: "server-config-hint", text: entry.hint })
+      ? serverConfigText("small", "server-config-hint", entry.hintKey, entry.hint)
       : null,
   ].filter(Boolean));
 }
@@ -15598,24 +15629,21 @@ function renderServerConfigNumberControl(entry, { inline = false } = {}) {
   const control = el("div", {
     class: `server-config-number-row${inline ? " server-config-inline-value" : ""}`,
   }, [
-    inline ? el("span", { class: "server-config-inline-label", text: entry.name ?? "" }) : null,
-    input,
-    entry.unit ? el("small", { class: "server-config-unit", text: entry.unit }) : null,
+    inline ? serverConfigText("span", "server-config-inline-label", entry.nameKey, entry.name ?? "") : null,
+    bindServerConfigName(input, entry),
+    entry.unit ? serverConfigText("small", "server-config-unit", entry.unitKey, entry.unit) : null,
   ].filter(Boolean));
   return prepareServerConfigVisibility(control, entry);
 }
 
 function renderServerConfigEntry(entry = {}, { inlineEntry = null } = {}) {
-  const pendingNote = entry.pending ? el("small", {
-    class: "server-config-pending",
-    text: "Применится после перезапуска",
-  }) : null;
-  const hint = entry.hint ? el("small", { class: "server-config-hint", text: entry.hint }) : null;
+  const pendingNote = entry.pending ? localizedTextNode("small", "server-config-pending", "server.panel.pendingRestart") : null;
+  const hint = entry.hint ? serverConfigText("small", "server-config-hint", entry.hintKey, entry.hint) : null;
   if (entry.type === "url") {
     const input = el("input", { type: "url", value: entry.value ?? "", maxlength: 2048,
       "aria-label": entry.name, autocomplete: "off", spellcheck: "false" });
     input.addEventListener("input", () => noteServerConfigDraft(entry.key, input.value));
-    return el("label", { class: "server-config-row server-config-url" }, [renderServerConfigCopy(entry), input, pendingNote].filter(Boolean));
+    return el("label", { class: "server-config-row server-config-url" }, [renderServerConfigCopy(entry), bindServerConfigName(input, entry), pendingNote].filter(Boolean));
   }
   const accessModeToggle = entry.type === "choice" && entry.presentation === "access-toggle";
   if (entry.type === "boolean" || accessModeToggle) {
@@ -15632,9 +15660,9 @@ function renderServerConfigEntry(entry = {}, { inlineEntry = null } = {}) {
         : input.checked,
     ));
     const switchControl = el("label", { class: "server-config-switch-control" }, [
-      input,
+      bindServerConfigName(input, entry),
       el("span", { class: "switch-track", "aria-hidden": true }),
-      el("span", { class: "switch-text", text: entry.name ?? "" }),
+      serverConfigText("span", "switch-text", entry.nameKey, entry.name ?? ""),
     ]);
     const row = el("div", {
       class: [
@@ -15658,18 +15686,21 @@ function renderServerConfigEntry(entry = {}, { inlineEntry = null } = {}) {
       class: "server-config-number",
       "aria-label": entry.name ?? "Параметр конфигурации",
       disabled: entry.disabled === true,
-    }, (Array.isArray(entry.choices) ? entry.choices : []).map((choice) => el("option", {
-      value: choice.value ?? "",
-      text: choice.label ?? choice.value ?? "",
-      selected: choice.value === entry.value,
-    })));
+    }, (Array.isArray(entry.choices) ? entry.choices : []).map((choice) => {
+      const option = el("option", {
+        value: choice.value ?? "",
+        text: choice.label ?? choice.value ?? "",
+        selected: choice.value === entry.value,
+      });
+      return choice.labelKey ? window.AgentHubInterfaceLanguage.bind(option, choice.labelKey) : option;
+    }));
     input.addEventListener("change", () => noteServerConfigDraft(entry.key, input.value));
     return prepareServerConfigVisibility(el("div", {
       class: `server-config-row${entry.disabled ? " is-disabled" : ""}`,
       title: entry.hint || entry.name || "",
     }, [
       renderServerConfigCopy(entry),
-      input,
+      bindServerConfigName(input, entry),
       pendingNote,
     ].filter(Boolean)), entry);
   }
