@@ -16569,7 +16569,7 @@ const AgentHub = {
     renderConnectionBanner();
   },
   /** Полный список задач. Каждая задача: { id, title, provider, agentLabel,
-   *  modelLabel, reasoningLabel, modeLabel, runtimeLabel, project, status, statusLabel,
+   *  modelLabel, runtimeLabel, project, status, statusLabel,
    *  lastActivity, unread, running, selected }. */
   setTasks(tasks, railTraceContext = null) {
     activityRailTraceContext = railTraceContext;
