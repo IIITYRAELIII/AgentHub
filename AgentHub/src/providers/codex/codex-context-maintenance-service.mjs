@@ -102,6 +102,7 @@ export class CodexContextMaintenanceService {
     this.defer = defer;
     this.logger = logger;
     this.recycleInFlight = null;
+    this.estimateRecoveries = new Map();
   }
 
   async start(target, {
@@ -364,25 +365,52 @@ export class CodexContextMaintenanceService {
 
   async restoreCompactionEstimate(threadId, compactionId) {
     const record = this.compactions.get(threadId);
-    if (record?.id !== compactionId || record.status !== "completed" || !record.turnId) return null;
+    if (!record || record.id !== compactionId || record.status !== "completed" || !record.turnId) return null;
     if (record.measurementKind === "estimated" && record.measurementStatus === "completed") return record;
-    const rolloutPath = await Promise.resolve(this.knownRolloutPath(threadId, record.startedAt)).catch(() => "");
+    const pending = this.estimateRecoveries.get(compactionId);
+    if (pending) return pending;
+    const recovery = this.#readCompactionEstimate(threadId, record)
+      .finally(() => this.estimateRecoveries.delete(compactionId));
+    this.estimateRecoveries.set(compactionId, recovery);
+    return recovery;
+  }
+
+  async #readCompactionEstimate(threadId, record) {
+    const rolloutPath = await Promise.resolve(this.knownRolloutPath(threadId, record.startedAt, {
+      allowColdDiscovery: true,
+    })).catch(() => "");
     if (!rolloutPath) return null;
     const estimate = await this.readCompactionEstimate(rolloutPath, {
       turnId: record.turnId, notBefore: record.startedAt,
     }).catch(() => null);
     if (!estimate) return null;
-    return this.compactions.annotate(threadId, compactionId, {
+    const current = this.compactions.get(threadId);
+    if (current?.id !== record.id || current.turnId !== record.turnId
+      || current.startedAt !== record.startedAt || current.status !== "completed") return null;
+    if (current.measurementKind === "estimated" && current.measurementStatus === "completed") return current;
+    return this.compactions.annotate(threadId, record.id, {
       afterPercent: (estimate.usedTokens / estimate.modelContextWindow) * 100,
       measurementStatus: "completed", measurementKind: "estimated",
     });
+  }
+
+  recoverCompactionEstimate(threadId, turnId = null) {
+    const record = this.compactions.get(threadId);
+    if (this.isStopping() || !record || (turnId && turnId !== record.turnId)) return;
+    // History and provider notifications do not wait for rollout I/O or rotation.
+    void this.restoreCompactionEstimate(threadId, record.id).catch(() => {});
+  }
+
+  #completeAndRecoverEstimate(threadId, details) {
+    const completed = this.compactions.complete(threadId, details);
+    if (completed?.status === "completed") this.recoverCompactionEstimate(threadId, completed.turnId);
   }
 
   beginCompactionCleanup(threadId, details = {}) {
     const key = normalizedId(threadId);
     if (!key) return;
     if (!this.contextCleanupEnabled() || !this.compactionTriggeredCleanupEnabled) {
-      this.compactions.complete(key, {
+      this.#completeAndRecoverEstimate(key, {
         turnId: details.turnId,
         itemId: details.itemId,
         completedAt: details.compactedAt,
@@ -425,7 +453,7 @@ export class CodexContextMaintenanceService {
       result = await this.recycleForManualCompaction(key, rolloutPath, result) ?? result;
     }
     if (result.applied || result.reason === "below-threshold") {
-      this.compactions.complete(key, {
+      this.#completeAndRecoverEstimate(key, {
         turnId: state.turnId,
         itemId: state.itemId,
       });

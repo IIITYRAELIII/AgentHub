@@ -597,6 +597,7 @@ export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
   backgroundVisibility = () => null,
+  recoverCompactionEstimate = () => {},
   historyReader,
   readLocalInterruptions = () => new Map(),
   runs,
@@ -1154,6 +1155,11 @@ export function createDesktopTaskHistoryFactory({
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
       return { provider, threadId: selectedThreadId,
         tracePage: { ...tracePage, groups, ...(activityTimeline ? { activityTimeline } : {}) } };
+    }
+    if (provider === "codex" && params.before == null
+      && (!params.knownVersion || params.coldHistory === true || params.focusTurnId)
+      && threadBindings.some((thread) => thread.provider === provider && thread.threadId === selectedThreadId)) {
+      recoverCompactionEstimate(selectedThreadId, params.focusTurnId);
     }
     const history = [];
     let citationSourceReceipts;

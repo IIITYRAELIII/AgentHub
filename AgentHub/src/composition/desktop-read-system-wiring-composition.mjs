@@ -185,6 +185,7 @@ export function createDesktopReadSystemWiring({
     },
     history: {
       backgroundVisibility: services.backgroundVisibility,
+      recoverCompactionEstimate: services.recoverCompactionEstimate,
       readLocalInterruptions: services.readLocalInterruptions,
       selection: {
         activeProvider: state.activeProvider,

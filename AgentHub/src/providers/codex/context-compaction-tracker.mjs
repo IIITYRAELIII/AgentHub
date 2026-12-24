@@ -118,6 +118,7 @@ export class ContextCompactionTracker {
     this.waiters = new Map();
     this.rawItemWaiters = new Map();
     this.mutations = new Map();
+    this.revision = 0;
   }
 
   async mutate(threadId, operation, { onTiming = null } = {}) {
@@ -568,6 +569,7 @@ export class ContextCompactionTracker {
       this.cancelTimeout(oldest);
       this.entries.delete(oldest);
     }
+    this.revision += 1;
     try {
       this.onChanged({ threadId: key, record: value });
     } catch {
