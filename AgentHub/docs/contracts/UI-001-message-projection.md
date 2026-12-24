@@ -752,7 +752,10 @@ provider, Stream, Thread, turn and item; repeated item/terminal observations
 reuse that identity. A pending question remains visible in its Stream after
 turn completion, refresh and restart. It always permits a custom answer and
 never submits a default choice automatically. Background snapshot updates do
-not replace an unchanged form or erase its draft.
+not replace an unchanged form or erase its draft. Each asynchronous question
+or Hub dialog can collapse independently to one line above the composer.
+The pending indicator and draft remain intact. Ordinary chat messages can
+be sent without answering or expanding the card.
 
 An explicit answer durably freezes its content, destination and canonical
 client message identity before message intake. Intake uses the ordinary message

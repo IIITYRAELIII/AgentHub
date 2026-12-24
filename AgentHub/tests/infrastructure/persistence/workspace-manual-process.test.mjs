@@ -12,26 +12,30 @@ const publishedBoundary = "Changes or corrections after an already published rel
 test("manual process restores complete Task requirements and publication identity boundary", () => {
   const workspace = policy.effectiveWorkspaceDeveloperRules("raw workspace", { releaseWorkflowEnabled: true });
   const manager = policy.effectiveStreamDeveloperRules("raw stream", { releaseManager: true });
-  assert.ok(workspace.includes(titleRule));
-  assert.ok(workspace.includes("dependency_mode=ensure; use verify for suspected damage"));
-  assert.ok(workspace.includes("inspect ALL existing Tasks"));
-  assert.ok(workspace.includes("open, Done and archived Tasks"));
-  assert.ok(workspace.includes("Continue and supplement a matching unfinished Task"));
-  assert.match(workspace, /closed manually with Close at any time/u);
-  assert.match(workspace, /closes included Tasks after the release/u);
-  assert.match(workspace, /Every Close deletes the entire Task working folder and its Git branch/u);
+  const operations = policy.CONTEXT_LINK_RULES.find(rule => rule.id === "builtin-task-operations");
+  assert.ok(workspace.includes("[Task Operations](#/context/rule/" + operations.id + ")"));
+  assert.ok(!workspace.includes(titleRule) && !workspace.includes(publishedBoundary));
+  assert.ok(operations.content.includes(titleRule));
+  assert.ok(operations.content.includes("inspect ALL existing Tasks"));
+  assert.ok(operations.content.includes("open, Done and archived Tasks"));
+  assert.ok(operations.content.includes("Continue and supplement a matching unfinished Task"));
+  assert.match(operations.content, /releasing one requires another's result/u);
+  assert.match(operations.content, /immediately before testing/u);
+  assert.match(workspace, /dependency_mode=ensure.*verify for suspected damage/u);
+  assert.match(workspace, /Close deletes the entire Task worktree and branch/u);
+  assert.match(workspace, /executor must run Integrate.*after approval/u);
+  assert.match(workspace, /install from it and verify the running version/u);
   assert.match(manager, /A Close command does not require publication evidence, a cleanup preview or a clean working tree/u);
-  for (const rules of [workspace, manager]) {
-    assert.ok(rules.includes(publishedBoundary));
-    assert.match(rules, /directly in the release checkout/u);
-    assert.match(rules, /Defer, Accept or an explicit "релизим как есть"/u);
-    assert.doesNotMatch(rules, /PreRelease/u);
-    assert.match(rules, /install.*from.*installer/iu);
-    assert.match(rules, /synchroniz.*main into dev/u);
-    assert.match(rules, /GitHub Release/u);
-    assert.ok(rules.includes("Publish a GitHub Release with the checked files and consolidated notes only when the Workspace rules require it."));
-    assert.doesNotMatch(rules, /hub_release_(?:run|get|continue)|Run the Workspace-prescribed release pipeline/u);
-  }
+  assert.ok(manager.includes(publishedBoundary));
+  assert.match(manager, /directly in the release checkout/u);
+  assert.match(manager, /Defer, Accept or an explicit "релизим как есть"/u);
+  assert.doesNotMatch(manager, /PreRelease/u);
+  assert.match(manager, /install.*from.*installer/iu);
+  assert.match(manager, /synchroniz.*main into dev/u);
+  assert.match(manager, /GitHub Release/u);
+  assert.ok(manager.includes("Publish a GitHub Release with the checked files and consolidated notes only when the Workspace rules require it."));
+  assert.doesNotMatch(manager, /hub_release_(?:run|get|continue)|Run the Workspace-prescribed release pipeline/u);
+  assert.doesNotMatch(workspace, /PreRelease|hub_release_(?:run|get|continue)|Run the Workspace-prescribed release pipeline/u);
   assert.equal(policy.effectiveWorkspaceDeveloperRules("raw", { releaseWorkflowEnabled: false }), "raw");
   assert.equal(policy.effectiveWorkspaceDeveloperRules("raw", { releaseWorkflowEnabled: "true" }), "raw");
   assert.equal(policy.effectiveStreamDeveloperRules("raw", { releaseManager: false }), "raw");
@@ -58,7 +62,8 @@ test("canonical catalog injects independent settings across rotation and restart
   const assertContext = context => {
     assert.equal(context.workspace.content, `${policy.RELEASE_WORKFLOW_DEVELOPER_RULES}\n\n${policy.AUTO_REVIEW_DEVELOPER_RULES}\n\n${rawWorkspace}`);
     assert.equal(context.stream.content, `${policy.RELEASE_MANAGER_RELEASE_DEVELOPER_RULES}\n\n${policy.TEAM_LEAD_DEVELOPER_RULES}\n\n${rawStream}`);
-    assert.ok(context.workspace.content.includes(titleRule));
+    assert.ok(!context.workspace.content.includes(titleRule));
+    assert.ok(context.workspace.content.includes("#/context/rule/builtin-task-operations"));
     assert.ok(context.stream.content.includes(publishedBoundary));
   };
   assertContext(store.developerRulesForThread({ provider: "codex", threadId: "old-policy-thread" }));

@@ -18,6 +18,24 @@
     return { title: match[1].trim(), body: match[2].trim(), decision };
   }
 
+  function questionHeader(el, dialog, first) {
+    const title = dialog?.title || first?.question || first?.header || "Вопрос агента";
+    const button = el("button", {
+      type: "button", class: "approval-head question-header", "aria-expanded": "true",
+      "aria-label": "Свернуть: " + title,
+    }, [
+      el("span", { class: "approval-kind", text: dialog ? "Диалог" : "Вопрос агента" }),
+      el("strong", { text: title }),
+    ]);
+    // Keep the form mounted. Only an explicit answer or dismissal resolves a question.
+    button.addEventListener("click", () => {
+      const collapsed = approvalContainer(button).classList.toggle("question-collapsed");
+      button.setAttribute("aria-expanded", String(!collapsed));
+      button.setAttribute("aria-label", (collapsed ? "Развернуть: " : "Свернуть: ") + title);
+    });
+    return button;
+  }
+
   function questionToggle(el) {
     const button = el("button", {
       type: "button", class: "dialog-passage", "aria-expanded": "false", "aria-pressed": "false",
@@ -143,6 +161,6 @@
   }
 
   window.AgentHubApprovalForm = Object.freeze({
-    dialogView, foldQuestionTitle, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
+    dialogView, questionHeader, foldQuestionTitle, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
   });
 })();

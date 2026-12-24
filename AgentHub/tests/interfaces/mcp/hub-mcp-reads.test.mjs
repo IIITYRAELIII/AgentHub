@@ -201,6 +201,14 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.equal(entry.name, "Spec-Driven Development");
     assert.ok(entry.content.includes("[Task Requirements](#/context/rule/builtin-task-requirements)"));
     assert.ok(entry.content.includes("[Task Specification](#/context/rule/builtin-task-specification)"));
+    assert.match(entry.content, /receiving review findings/u);
+    const workflow = await call("hub_rule_read", { link: "#/context/rule/builtin-release-workflow" });
+    const operationsLink = workflow.content.match(/\[Task Operations\]\(([^)]+)\)/u)?.[1];
+    assert.equal(operationsLink, "#/context/rule/builtin-task-operations");
+    const operations = await call("hub_rule_read", { link: operationsLink });
+    assert.equal(operations.name, "Task Operations");
+    assert.ok(operations.content.includes("inspect ALL existing Tasks"));
+    assert.ok(!workflow.content.includes("inspect ALL existing Tasks"));
     const link = "https://hub.example/#/context/rule/builtin-task-requirements";
     const original = await call("hub_rule_read", { link });
     assert.equal(original.name, "Task Requirements");
@@ -219,7 +227,12 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.ok(specification.content.includes("only the approved specification in the specification field"));
     assert.ok(specification.content.includes("continue all work that does not depend on their decision"));
     assert.ok(specification.content.includes("Do not report the task as complete while the issue is unresolved"));
+    assert.match(specification.content, /separate hub_dialog question per finding/u);
+    assert.ok(specification.content.includes("both the change and the approach"));
     for (const rule of [original, specification]) {
+      assert.ok(rule.content.includes("never repeat unchanged text"));
+      assert.ok(rule.content.includes("Before → After"));
+      assert.ok(rule.content.includes("Save the complete approved text"));
       assert.ok(rule.content.includes("The user may override this rule"));
     }
     assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");

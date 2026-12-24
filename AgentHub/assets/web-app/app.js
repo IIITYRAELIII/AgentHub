@@ -11478,10 +11478,10 @@ function renderApprovals() {
       return field;
     });
     return el("div", { class: dialog ? "approval approval-dialog" : "approval", "data-approval-id": approval.id }, [
-      el("div", { class: "approval-head" }, [
-        el("span", { class: "approval-kind", text: dialog ? "Диалог" : asyncQuestion ? "Вопрос агента" : approval.kind || "Подтверждение" }),
-        dialog ? el("strong", { text: dialog.title }) : null,
-      ]),
+      asyncQuestion ? window.AgentHubApprovalForm.questionHeader(el, dialog, questions[0]) :
+        el("div", { class: "approval-head" }, [
+          el("span", { class: "approval-kind", text: approval.kind || "Подтверждение" }),
+        ]),
       dialog && !dialog.body ? null : el("div", { class: "approval-text", text: dialog?.body || approval.text || "" }),
       ...questionFields,
       frozen ? el("div", { class: "approval-text", text: "Ответ сохранён. Доставка уточняется; повтор отправит тот же ответ." }) : null,

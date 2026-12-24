@@ -416,7 +416,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
     ["Релизный процесс", "Spec-Driven Development", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид",
-      "Task RequirementsТолько по ссылке", "Task SpecificationТолько по ссылке", "Формат"]);
+      "Task RequirementsТолько по ссылке", "Task SpecificationТолько по ссылке", "Task OperationsТолько по ссылке", "Формат"]);
   await library.getByRole("button", { name: "Spec-Driven Development" }).click();
   const sharedCard = view.locator("[data-context-shared-card]");
   await sharedCard.getByRole("heading", { name: "Spec-Driven Development" }).waitFor();
@@ -424,6 +424,10 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   for (const name of ["Task Requirements", "Task Specification"]) {
     await sharedCard.getByRole("button", { name: "Открыть " + name }).waitFor();
   }
+  await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
+  await sharedCard.getByRole("button", { name: "Открыть Task Operations" }).click();
+  await sharedCard.getByRole("heading", { name: "Task Operations", exact: true }).waitFor();
+  await sharedCard.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor();
   const help = sharedCard.locator("[data-context-shared-help]");
   for (const [name, description] of [
     ["Релизный процесс", /Defer убирает фактический результат/u],
@@ -452,17 +456,19 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
     const layout = await editor.evaluate(form => {
       const bounds = element => element.getBoundingClientRect();
       const name = bounds(form.elements.name);
-      const buttons = [...form.querySelectorAll("button")].map(bounds);
+      const buttons = [...form.querySelectorAll(".context-shared-actions button")].map(bounds);
+      const reference = bounds(form.querySelector(".context-rule-references button"));
       const switches = [...form.querySelectorAll(".setting-switch:not([hidden])")].map(bounds);
       const content = bounds(form.elements.content);
       return {
-        toolbar: buttons.every(button => button.left >= name.right && button.top < name.bottom && button.bottom > name.top),
+        toolbar: buttons.length > 0 && buttons.every(button => button.left >= name.right && button.top < name.bottom && button.bottom > name.top),
+        referenceBelowText: reference.top >= content.bottom && reference.height > 0,
         switches: switches.length === 2 && switches[0].top === switches[1].top && switches[0].right <= switches[1].left
           && switches[0].top >= Math.max(...buttons.map(button => button.bottom)) && switches.every(control => control.bottom <= content.top),
         fits: form.scrollWidth <= form.clientWidth,
       };
     });
-    assert.deepEqual(layout, { toolbar: true, switches: true, fits: true }, `rule editor at ${width}px`);
+    assert.deepEqual(layout, { toolbar: true, switches: true, referenceBelowText: true, fits: true }, `rule editor at ${width}px`);
   }
   await page.setViewportSize({ width: 1280, height: 850 });
   await library.getByRole("button", { name: "Формат", exact: true }).click();

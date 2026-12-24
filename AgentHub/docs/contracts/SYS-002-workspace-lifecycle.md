@@ -197,7 +197,7 @@ commands remain valid. Context Management edits those same records with an
 expected revision. Shared rules retain their identities across edits, and
 association changes affect one exact rule and scope.
 
-The four predefined policies, Spec-Driven Development and two link-only instructions
+The four predefined policies, Spec-Driven Development and three link-only instructions
 have stable identities and precede authored rules
 in the library. Spec-Driven Development appears immediately below the release
 workflow in rule lists. It uses ordinary shared-rule links and remains off
@@ -218,11 +218,14 @@ authored there. The 32 KiB UTF-8 limit applies to assignable rules. Saving
 a link-only rule skips that limit. Switching it to an assignable scope checks
 the submitted text before changing the saved rule or its connections.
 A link in another rule stays literal. The connected repository
-owner can collect changes to all seven predefined entries in one Dashboard
+owner can collect changes to all eight predefined entries in one Dashboard
 Task without publishing them. Context links to the active card by ID. Explicit
 refresh replaces only its generated block. Close, Delete or Done ends the
 binding. See [ADR-HUB-805](../decisions/ADR-HUB-805-rule-links.md) and
 [ADR-HUB-805-card](../decisions/ADR-HUB-805-rule-change-card.md).
+The release workflow links to Task Operations. Spec-Driven Development links
+to Task Requirements and Task Specification. See
+[ADR-HUB-805-operations](../decisions/ADR-HUB-805-task-operations.md).
 
 The folder editor can submit its rule draft with the normal checked folder
 update. The owner commits metadata, changed text, exact connection changes and
