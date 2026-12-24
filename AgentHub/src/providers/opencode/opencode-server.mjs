@@ -18,11 +18,12 @@ import { atomicAccountFile } from "../../infrastructure/filesystem/github-accoun
 import { writeTextAtomic } from "../../infrastructure/persistence/state-store.mjs";
 import { readManagedOpenCodeRelease, stageManagedOpenCodeUpdate, verifyManagedOpenCodeUpdate } from "./opencode-installation.mjs";
 import {
-  managedOpenCodeExecutable, openCodeV2ReleaseForDigest, OPEN_CODE_MANAGED_RELEASE, OPEN_CODE_V2_VERSION, usesManagedOpenCode,
+  managedOpenCodeExecutable, openCodeV2ReleaseForDigest, OPEN_CODE_MANAGED_RELEASE, OPEN_CODE_V2_VERSION,
 } from "./opencode-release.mjs";
 
 export const OPEN_CODE_VERSION = "1.17.13";
 export { OPEN_CODE_V2_VERSION };
+export { openCodeSettings } from "./opencode-settings.mjs";
 export const OPEN_CODE_MODEL = "gpt-6.2-sol";
 export const OPEN_CODE_MODEL_LABEL = "GPT-6.2 Sol";
 const WINDOWS_X64_SHA256 = "f8c45bae73a8f1e2088023fdd34dc2fe0a7f93f505f073e0703e4e1a19afe8ff";
@@ -54,20 +55,6 @@ async function assertV2HubPlugin(request, directory, signal, expected) {
     if (!budget.aborted || signal.aborted) throw error;
   }
   throw new Error("OpenCode не загрузил приватный модуль Hub.");
-}
-
-export function openCodeSettings(value, configDirectory) {
-  if (value?.enabled !== true) return null;
-  if (typeof value.executable !== "string" || !value.executable.trim()) {
-    throw new Error("OpenCode requires an executable");
-  }
-  const managed = usesManagedOpenCode(value);
-  return {
-    ...(managed && { managedDirectory: configDirectory }),
-    ...(!managed && { recoveryDirectory: configDirectory }),
-    executable: path.resolve(configDirectory, value.executable),
-    allowTools: value.allowTools === true,
-  };
 }
 
 function serverConfiguration(allowTools, baseURL, providerEndpoints, hubTools) {
