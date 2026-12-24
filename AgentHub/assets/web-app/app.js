@@ -6208,8 +6208,8 @@ function renderWorkspaceContextSwitches(workspace) {
   workspaceCardAutoReview.checked = workspace?.settings?.autoReviewEnabled === true;
   workspaceCardAutoReview.disabled = inherited.includes("autoReviewEnabled") || policies?.autoReviewEnabled?.scope === "stream";
   workspaceCardAutoReview.closest("[data-workspace-auto-review-field]").hidden = policies?.autoReviewEnabled?.scope === "stream";
-  contextSwitchName(workspaceCardTaskWorkflow, policies?.releaseWorkflowEnabled?.name, "Релизный процесс");
-  contextSwitchName(workspaceCardAutoReview, policies?.autoReviewEnabled?.name, "Авто-ревью");
+  contextSwitchName(workspaceCardTaskWorkflow, policies?.releaseWorkflowEnabled?.name, "Release workflow");
+  contextSwitchName(workspaceCardAutoReview, policies?.autoReviewEnabled?.name, "Auto-review");
 }
 
 function openWorkspaceCard(workspaceId) {
@@ -14825,10 +14825,10 @@ function renderDialogSettings() {
   dialogAutoReview.checked = autoInherited || settings?.autoReviewEnabled === true;
   dialogAutoReview.disabled = autoInherited || !autoInScope || (!newStream && !streamId);
   dialogAutoReview.closest("[data-dialog-auto-review-field]").hidden = !autoInherited && !autoInScope;
-  contextSwitchName(dialogReleaseWorkflow, policyRules?.releaseWorkflowEnabled?.name, "Релизный процесс");
-  contextSwitchName(dialogAutoReview, policyRules?.autoReviewEnabled?.name, "Авто-ревью");
-  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "Роль: Релиз-менеджер");
-  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "Роль: Тим-лид");
+  contextSwitchName(dialogReleaseWorkflow, policyRules?.releaseWorkflowEnabled?.name, "Release workflow");
+  contextSwitchName(dialogAutoReview, policyRules?.autoReviewEnabled?.name, "Auto-review");
+  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "Role: Release manager (RM)");
+  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "Role: Team lead (TL)");
   const pinned = window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, streamId);
   if (streamCardPin) {
     streamCardPin.textContent = window.AgentHubStreamTabs.pinnedStreamActionLabel(pinned);

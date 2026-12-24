@@ -240,7 +240,7 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
       assert.match(rule.content, /For an existing Task.*hub_task_get.*complete approved text.*one hub_task_update.*both requirements and specification.*Verify.*hub_task_get/u);
       assert.ok(rule.content.includes("The user may override this rule"));
     }
-    assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
+    assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Auto-review");
     for (const ruleId of ["review", "review.v2", "review.v2!'()* /тест"]) {
       const content = "Свободный текст " + ruleId;
       await catalog.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "Обычное", content });

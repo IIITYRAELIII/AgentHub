@@ -133,11 +133,11 @@ export const SPEC_DRIVEN_DEVELOPMENT = Object.freeze({
 });
 
 export const PREDEFINED_CONTEXT_RULES = Object.freeze([
-  { id: "builtin-release-workflow", setting: RELEASE_WORKFLOW_SETTING, name: "Релизный процесс", content: RELEASE_WORKFLOW_DEVELOPER_RULES, scope: "workspace", scopeLocked: true },
+  { id: "builtin-release-workflow", setting: RELEASE_WORKFLOW_SETTING, name: "Release workflow", content: RELEASE_WORKFLOW_DEVELOPER_RULES, scope: "workspace", scopeLocked: true },
   SPEC_DRIVEN_DEVELOPMENT,
-  { id: "builtin-auto-review", setting: "autoReviewEnabled", name: "Авто-ревью", content: AUTO_REVIEW_DEVELOPER_RULES, scope: "all", scopeLocked: false },
-  { id: "builtin-release-manager", setting: "releaseManager", name: "Роль: Релиз-менеджер", content: RELEASE_MANAGER_RELEASE_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
-  { id: "builtin-team-lead", setting: "teamLead", name: "Роль: Тим-лид", content: TEAM_LEAD_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
+  { id: "builtin-auto-review", setting: "autoReviewEnabled", name: "Auto-review", content: AUTO_REVIEW_DEVELOPER_RULES, scope: "all", scopeLocked: false },
+  { id: "builtin-release-manager", setting: "releaseManager", name: "Role: Release manager (RM)", content: RELEASE_MANAGER_RELEASE_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
+  { id: "builtin-team-lead", setting: "teamLead", name: "Role: Team lead (TL)", content: TEAM_LEAD_DEVELOPER_RULES, scope: "stream", scopeLocked: true },
   ...CONTEXT_LINK_RULES,
 ]);
 

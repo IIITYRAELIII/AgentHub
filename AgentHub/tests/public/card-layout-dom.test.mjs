@@ -178,7 +178,7 @@ for (const width of [1440, 390]) test(`переключатели ролей р�
     assert.equal(page.url(), "http://agent-hub.test/");
     assert.equal(await page.title(), "Agent Hub");
     const releaseManager = page.locator("[data-dialog-stream-task-acceptance]");
-    assert.equal(await page.locator(".stream-task-acceptance-setting .switch-text").textContent(), "Роль: Релиз-менеджер");
+    assert.equal(await page.locator(".stream-task-acceptance-setting .switch-text").textContent(), "Role: Release manager (RM)");
     assert.equal(await releaseManager.isChecked(), false);
 
     assert.equal(await page.locator(".stream-task-acceptance-setting .switch-track").isVisible(), true,
@@ -228,7 +228,7 @@ test("переключатель веток задач Workspace кликает�
     const modal = page.locator("[data-workspace-card-modal]");
     const release = modal.locator("[data-workspace-task-workflow]");
     assert.equal(await release.isChecked(), false);
-    assert.equal(await modal.locator(".workspace-task-workflow-switch .switch-text").textContent(), "Релизный процесс");
+    assert.equal(await modal.locator(".workspace-task-workflow-switch .switch-text").textContent(), "Release workflow");
     assert.equal(await page.getByLabel("Что включает релизный процесс", { exact: true }).count(), 0);
 
     await modal.locator(".workspace-task-workflow-switch .switch-track").click();

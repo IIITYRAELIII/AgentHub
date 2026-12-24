@@ -181,8 +181,8 @@ test("Workspace card saves only intended fields when folder policy changes in an
   await page.addInitScript(() => { window.__fixtureFolderControl = window.__saveWorkspacePolicyCard; });
   const errors = await openFixture(page, { fixtureSnapshot: readSnapshot() });
   const modal = page.locator("[data-workspace-card-modal]");
-  const release = modal.getByRole("switch", { name: "Релизный процесс" });
-  const review = modal.getByRole("switch", { name: "Авто-ревью" });
+  const release = modal.getByRole("switch", { name: "Release workflow" });
+  const review = modal.getByRole("switch", { name: "Auto-review" });
   const submit = modal.locator("[data-workspace-card-submit]");
   await openWorkspace(page);
   for (const toggle of [release, review]) {
@@ -206,8 +206,8 @@ test("Workspace card saves only intended fields when folder policy changes in an
     assert.equal(await toggle.isChecked(), false);
     assert.equal(await toggle.isDisabled(), false);
   }
-  await modal.getByText("Релизный процесс", { exact: true }).click();
-  await modal.getByText("Авто-ревью", { exact: true }).click();
+  await modal.getByText("Release workflow", { exact: true }).click();
+  await modal.getByText("Auto-review", { exact: true }).click();
   await submit.click();
   await modal.waitFor({ state: "hidden" });
   assert.deepEqual(calls[1], {
