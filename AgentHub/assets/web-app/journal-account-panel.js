@@ -86,6 +86,58 @@
     return normalizeAccountKeys([...list, ...keys]);
   }
 
+  const periodKeys = Object.freeze({
+    today: "journal.accounts.today",
+    "24h": "journal.accounts.lastDay",
+    "7d": "journal.accounts.lastWeek",
+    "15d": "journal.accounts.lastFortnight",
+    "30d": "journal.accounts.lastMonth",
+    all: "statistics.limits.allTime",
+  });
+  const accountCaptionSelectors = Object.freeze({
+    "[data-work-log-account-panel-caption]": "journal.accounts.caption",
+    "[data-work-log-account-panel-note]": "journal.accounts.evidenceNote",
+    "[data-work-log-account-column=provider]": "journal.accounts.provider",
+    "[data-work-log-account-column=share]": "journal.accounts.share",
+    "[data-work-log-account-column=turns]": "journal.metricTurns",
+    "[data-work-log-account-column=credits]": "journal.metricCredits",
+    "[data-work-log-account-empty]": "journal.accounts.empty",
+  });
+
+  function bindAccountPanelLabels(panel) {
+    const language = window.AgentHubInterfaceLanguage;
+    for (const [selector, key] of Object.entries(accountCaptionSelectors)) {
+      for (const element of panel.querySelectorAll(selector)) language.bind(element, key);
+    }
+    for (const element of panel.querySelectorAll("[data-work-log-account-period-title], [data-work-log-account-period-headline-title], [data-work-log-account-column=account]")) {
+      const key = periodKeys[element.closest("[data-account-range]")?.dataset.accountRange];
+      if (!key) continue;
+      if (element.dataset.workLogAccountColumn === "account") {
+        language.bind(element, () => language.text("journal.accounts.column", {
+          period: language.text(key).toLocaleLowerCase(language.language()),
+        }));
+      } else {
+        language.bind(element, key);
+      }
+    }
+    for (const [attribute, key] of [
+      ["data-account-total-count", "journal.accounts.accounts"],
+      ["data-account-compact-turns", "journal.turnList.compactCount"],
+      ["data-account-device-count", "journal.accounts.devices"],
+    ]) {
+      for (const element of panel.querySelectorAll(`[${attribute}]`)) {
+        const count = Number(element.getAttribute(attribute));
+        if (Number.isSafeInteger(count) && count >= 0) language.bind(element, key, { count });
+      }
+    }
+    for (const element of panel.querySelectorAll("[data-account-quality-copy]")) {
+      let parts;
+      try { parts = JSON.parse(element.dataset.accountQualityCopy); } catch { continue; }
+      if (!Array.isArray(parts)) continue;
+      language.bind(element, () => parts.map(([key, count]) => language.text("journal.accounts." + key, { count })).join(" · "));
+    }
+  }
+
   function devicesToggleLabel(current, accountKeys) {
     const expanded = allAccountsExpanded(current, accountKeys);
     return window.AgentHubInterfaceLanguage?.text(expanded ? "journal.turnList.hideDevices" : "journal.turnList.showDevices")
@@ -119,6 +171,7 @@
     RANGE_SEQUENCE,
     RANGE_STORAGE_KEY,
     allAccountsExpanded,
+    bindAccountPanelLabels,
     devicesToggleLabel,
     freshAccountPanelSource,
     normalizeRange,

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { durationStartForRecord } from "../domain/turn-duration-recovery.mjs";
 import path from "node:path";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 
 import {
   estimateMissingCodexUsage,
@@ -1195,20 +1196,26 @@ function accountUsageAmountParts(credits) {
   return match ? { amount: match[1], unit: match[2] } : { amount: text, unit: "" };
 }
 
-function formatAccountQuality(account) {
-  if (account.noCost) {
-    return account.noCostTurns ? `без расхода ${account.noCostTurns}` : "без расхода";
-  }
-  const parts = [];
-  if (account.exactTurns) parts.push(`точно ${account.exactTurns}`);
+function accountQualityParts(account) {
+  if (account.noCost) return account.noCostTurns ? [["noUsage", account.noCostTurns]] : [["noUsageBare"]];
   const deviceRecoveredTurns = Math.max(0, Number(account.deviceRecoveredTurns) || 0);
   const otherInferredTurns = Math.max(0, (Number(account.inferredTurns) || 0) - deviceRecoveredTurns);
-  if (deviceRecoveredTurns) parts.push(`Восстановлено устройством ${deviceRecoveredTurns}`);
-  if (otherInferredTurns) parts.push(`восст. ${otherInferredTurns}`);
-  if (account.unknownTurns) parts.push(`без ключа ${account.unknownTurns}`);
-  if (account.noCostTurns) parts.push(`без расхода ${account.noCostTurns}`);
-  if (account.syncedTurns) parts.push(`sync ${account.syncedTurns}`);
-  return parts.join(" · ") || "нет данных";
+  const parts = [
+    ["exact", account.exactTurns],
+    ["deviceRecovered", deviceRecoveredTurns],
+    ["inferred", otherInferredTurns],
+    ["noKey", account.unknownTurns],
+    ["noUsage", account.noCostTurns],
+    ["sync", account.syncedTurns],
+  ].filter(([, count]) => count);
+  return parts.length ? parts : [["noData"]];
+}
+
+function formatAccountQualitySpan(account, marker) {
+  const language = interfaceLocalization.forLocale("ru");
+  const parts = accountQualityParts(account);
+  const text = parts.map(([key, count]) => language.text("journal.accounts." + key, { count })).join(" · ");
+  return `<span data-account-quality-copy="${escapeHtmlAttribute(JSON.stringify(parts))}" ${marker}>${escapeHtmlText(text)}</span>`;
 }
 
 function accountDevices(account) {
@@ -1302,9 +1309,9 @@ function formatAccountUsageRow(account, totalCredits, groupId) {
     + '<span data-work-log-account-caret aria-hidden="true"></span>'
     + "<span data-work-log-account-identity>"
     + `<span data-work-log-account-label>${escapeHtmlText(account.label)}</span>`
-    + `<span data-work-log-account-quality>${escapeHtmlText(formatAccountQuality(account))}</span>`
+    + formatAccountQualitySpan(account, "data-work-log-account-quality")
     + (devices.length
-      ? `<span data-work-log-account-device-count>${escapeHtmlText(pluralizeDevices(devices.length))}</span>`
+      ? `<span data-account-device-count="${devices.length}" data-work-log-account-device-count>${escapeHtmlText(pluralizeDevices(devices.length))}</span>`
       : "")
     + "</span>"
     + "</span>"
@@ -1342,7 +1349,7 @@ function formatAccountDeviceRow(account, device, index) {
     + (shortId ? `<span data-work-log-account-device-id>${escapeHtmlText(shortId)}</span>` : "")
     + `<span data-work-log-account-device-origin>${escapeHtmlText(deviceSourceLabel(device))}</span>`
     + "</span>"
-    + `<span data-work-log-account-device-quality>${escapeHtmlText(formatAccountQuality(device))}</span>`
+    + formatAccountQualitySpan(device, "data-work-log-account-device-quality")
     + "</span>"
     + "</span>"
     + formatAccountProvider(device.providers)
@@ -1386,8 +1393,8 @@ function formatAccountUsagePeriodTab(range, active) {
     + `<span data-work-log-account-period-amount>${escapeHtmlText(amount)}</span>`
     + `<span data-work-log-account-period-unit>${escapeHtmlText(unit)}</span>`
     + "</span>"
-    + `<span data-work-log-account-period-turns>${range.totalTurns} ход.</span>`
-    + `<span data-work-log-account-period-quality>${escapeHtmlText(formatAccountQuality(range))}</span>`
+    + `<span data-account-compact-turns="${range.totalTurns}" data-work-log-account-period-turns>${range.totalTurns} ход.</span>`
+    + formatAccountQualitySpan(range, "data-work-log-account-period-quality")
     + "</button>";
 }
 
@@ -1397,7 +1404,7 @@ function formatAccountUsagePeriodHeadline(range) {
   const { amount, unit } = accountUsageAmountParts(range.totalCredits);
   return "<div data-work-log-account-period-headline>"
     + `<span data-work-log-account-period-headline-title>${escapeHtmlText(range.title)}</span>`
-    + `<span data-work-log-account-period-headline-quality>${escapeHtmlText(formatAccountQuality(range))}</span>`
+    + formatAccountQualitySpan(range, "data-work-log-account-period-headline-quality")
     + '<span data-work-log-account-period-value data-work-log-account-period-headline-value '
     + `data-account-credits="${escapeHtmlAttribute(String(range.totalCredits))}" `
     + `data-account-qu="${escapeHtmlAttribute(String(range.totalQuotaUnits))}" `
@@ -1405,7 +1412,7 @@ function formatAccountUsagePeriodHeadline(range) {
     + `<span data-work-log-account-period-amount>${escapeHtmlText(amount)}</span>`
     + `<span data-work-log-account-period-unit>${escapeHtmlText(unit)}</span>`
     + "</span>"
-    + `<span data-work-log-account-period-headline-turns>${range.totalTurns} ход.</span>`
+    + `<span data-account-compact-turns="${range.totalTurns}" data-work-log-account-period-headline-turns>${range.totalTurns} ход.</span>`
     + "</div>";
 }
 
@@ -1459,7 +1466,7 @@ function formatAccountUsagePanel(summary) {
     + '<section data-work-log-account-panel>'
     + '<div data-work-log-account-panel-head>'
     + '<span data-work-log-account-panel-caption>Расход по аккаунтам</span>'
-    + `<span data-work-log-account-panel-total>${pluralizeAccounts(accountCount)}</span>`
+    + `<span data-account-total-count="${accountCount}" data-work-log-account-panel-total>${pluralizeAccounts(accountCount)}</span>`
     + '<span data-work-log-account-panel-note>exact — текущие записи · inferred — восстановлено · sync — другие устройства</span>'
     + '<button type="button" data-work-log-account-devices-toggle aria-pressed="false">'
     + "Показать устройства</button>"

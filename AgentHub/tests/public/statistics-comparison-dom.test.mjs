@@ -165,7 +165,10 @@ test("account panel and current limits stay visible while either chart changes p
     beforeNavigation: async () => {
       await page.route(url => url.pathname === "/api/journal", async route => {
         journalViews.push(new URL(route.request().url()).searchParams.get("view"));
-        await route.fulfill({ json: { view: "statistics", html: '<section data-work-log-account-panel>Account totals</section>' } });
+        await route.fulfill({ json: { view: "statistics", html: `<section data-work-log-account-panel>
+          <span>Account totals</span><span data-work-log-account-panel-caption>Расход по аккаунтам</span>
+          <span data-account-quality-copy='[["exact",2],["inferred",1]]'>точно 2 · восст. 1</span>
+        </section>` } });
       });
       await page.route(url => url.pathname === "/api/control", async route => {
         const { action, params } = route.request().postDataJSON();
@@ -202,6 +205,9 @@ test("account panel and current limits stay visible while either chart changes p
   const chartRequests = charts.length;
   await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
   assert.match(await limitPanel.locator("[data-limits-subtitle]").textContent(), /Quota usage/);
+  const accountPanel = page.locator("[data-statistics-account-panel-host]");
+  assert.equal(await accountPanel.locator("[data-work-log-account-panel-caption]").textContent(), "Usage by account");
+  assert.equal(await accountPanel.locator("[data-account-quality-copy]").textContent(), "exact 2 · inferred 1");
   assert.match(await limitPanel.locator("[data-limits-chart]").getAttribute("aria-label"), /^Quota usage over time/);
   assert.equal(await limitPanel.locator('[data-range="7d"]').getAttribute("aria-pressed"), "true");
   assert.equal(charts.length, chartRequests);

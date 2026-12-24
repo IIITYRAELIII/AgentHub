@@ -21985,6 +21985,7 @@ function applyAccountPanelState(panel) {
 function decorateAccountPanel(scope = journal) {
   const panel = scope.querySelector("[data-work-log-account-panel]");
   if (!panel) return;
+  JournalAccountPanel.bindAccountPanelLabels(panel);
   for (const segment of panel.querySelectorAll(
     "[data-work-log-account-bar-segment], [data-work-log-account-bar-device-fill]",
   )) {

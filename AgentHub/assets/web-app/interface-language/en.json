@@ -1836,5 +1836,32 @@
   "journal.sync.nameSaved": "Device nickname saved",
   "journal.sync.nameFailed": "Could not save the device nickname: {detail}",
   "journal.sync.nameSavedRefreshFailed": "Nickname saved. Could not refresh the journal: {detail}",
-  "journal.sync.settingName": "Nickname…"
+  "journal.sync.settingName": "Nickname…",
+  "journal.accounts.caption": "Usage by account",
+  "journal.accounts.evidenceNote": "exact — current records · inferred — reconstructed · sync — other devices",
+  "journal.accounts.today": "Today",
+  "journal.accounts.lastDay": "24 hours",
+  "journal.accounts.lastWeek": "7 days",
+  "journal.accounts.lastFortnight": "15 days",
+  "journal.accounts.lastMonth": "30 days",
+  "journal.accounts.column": "Account · {period}",
+  "journal.accounts.provider": "Provider",
+  "journal.accounts.share": "Share of usage",
+  "journal.accounts.empty": "No recorded usage in this period.",
+  "journal.accounts.accounts": {
+    "one": "{count} account",
+    "other": "{count} accounts"
+  },
+  "journal.accounts.exact": "exact {count}",
+  "journal.accounts.deviceRecovered": "Recovered by device {count}",
+  "journal.accounts.inferred": "inferred {count}",
+  "journal.accounts.noKey": "no key {count}",
+  "journal.accounts.noUsage": "no usage {count}",
+  "journal.accounts.sync": "sync {count}",
+  "journal.accounts.noData": "no data",
+  "journal.accounts.noUsageBare": "no usage",
+  "journal.accounts.devices": {
+    "one": "{count} device",
+    "other": "{count} devices"
+  }
 }

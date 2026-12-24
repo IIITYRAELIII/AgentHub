@@ -1825,5 +1825,30 @@
   "journal.sync.nameSaved": "设备昵称已保存",
   "journal.sync.nameFailed": "无法保存设备昵称：{detail}",
   "journal.sync.nameSavedRefreshFailed": "昵称已保存。无法刷新日志：{detail}",
-  "journal.sync.settingName": "昵称…"
+  "journal.sync.settingName": "昵称…",
+  "journal.accounts.caption": "按账号统计用量",
+  "journal.accounts.evidenceNote": "exact — 当前记录 · inferred — 已推断 · sync — 其他设备",
+  "journal.accounts.today": "今天",
+  "journal.accounts.lastDay": "24 小时",
+  "journal.accounts.lastWeek": "7 天",
+  "journal.accounts.lastFortnight": "15 天",
+  "journal.accounts.lastMonth": "30 天",
+  "journal.accounts.column": "账号 · {period}",
+  "journal.accounts.provider": "提供方",
+  "journal.accounts.share": "用量占比",
+  "journal.accounts.empty": "此时段没有记录到用量。",
+  "journal.accounts.accounts": {
+    "other": "{count} 个账号"
+  },
+  "journal.accounts.exact": "准确记录 {count}",
+  "journal.accounts.deviceRecovered": "设备恢复 {count}",
+  "journal.accounts.inferred": "推断 {count}",
+  "journal.accounts.noKey": "无密钥 {count}",
+  "journal.accounts.noUsage": "无用量 {count}",
+  "journal.accounts.sync": "sync {count}",
+  "journal.accounts.noData": "暂无数据",
+  "journal.accounts.noUsageBare": "无用量",
+  "journal.accounts.devices": {
+    "other": "{count} 台设备"
+  }
 }

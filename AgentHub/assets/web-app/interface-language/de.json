@@ -1836,5 +1836,32 @@
   "journal.sync.nameSaved": "Gerätespitzname gespeichert",
   "journal.sync.nameFailed": "Gerätespitzname konnte nicht gespeichert werden: {detail}",
   "journal.sync.nameSavedRefreshFailed": "Spitzname gespeichert. Journal konnte nicht aktualisiert werden: {detail}",
-  "journal.sync.settingName": "Spitzname…"
+  "journal.sync.settingName": "Spitzname…",
+  "journal.accounts.caption": "Verbrauch nach Konto",
+  "journal.accounts.evidenceNote": "exact — aktuelle Einträge · inferred — rekonstruiert · sync — andere Geräte",
+  "journal.accounts.today": "Heute",
+  "journal.accounts.lastDay": "24 Stunden",
+  "journal.accounts.lastWeek": "7 Tage",
+  "journal.accounts.lastFortnight": "15 Tage",
+  "journal.accounts.lastMonth": "30 Tage",
+  "journal.accounts.column": "Konto · {period}",
+  "journal.accounts.provider": "Anbieter",
+  "journal.accounts.share": "Verbrauchsanteil",
+  "journal.accounts.empty": "In diesem Zeitraum wurde kein Verbrauch erfasst.",
+  "journal.accounts.accounts": {
+    "one": "{count} Konto",
+    "other": "{count} Konten"
+  },
+  "journal.accounts.exact": "genau {count}",
+  "journal.accounts.deviceRecovered": "Vom Gerät wiederhergestellt {count}",
+  "journal.accounts.inferred": "rekonstruiert {count}",
+  "journal.accounts.noKey": "ohne Schlüssel {count}",
+  "journal.accounts.noUsage": "ohne Verbrauch {count}",
+  "journal.accounts.sync": "sync {count}",
+  "journal.accounts.noData": "keine Daten",
+  "journal.accounts.noUsageBare": "ohne Verbrauch",
+  "journal.accounts.devices": {
+    "one": "{count} Gerät",
+    "other": "{count} Geräte"
+  }
 }

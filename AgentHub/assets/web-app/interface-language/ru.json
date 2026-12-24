@@ -1858,5 +1858,36 @@
   "journal.sync.nameSaved": "Никнейм устройства сохранён",
   "journal.sync.nameFailed": "Не удалось сохранить ник устройства: {detail}",
   "journal.sync.nameSavedRefreshFailed": "Ник сохранён, но журнал не обновился: {detail}",
-  "journal.sync.settingName": "Ник…"
+  "journal.sync.settingName": "Ник…",
+  "journal.accounts.caption": "Расход по аккаунтам",
+  "journal.accounts.evidenceNote": "exact — текущие записи · inferred — восстановлено · sync — другие устройства",
+  "journal.accounts.today": "Сегодня",
+  "journal.accounts.lastDay": "24 часа",
+  "journal.accounts.lastWeek": "7 дней",
+  "journal.accounts.lastFortnight": "15 дней",
+  "journal.accounts.lastMonth": "30 дней",
+  "journal.accounts.column": "Аккаунт · {period}",
+  "journal.accounts.provider": "Провайдер",
+  "journal.accounts.share": "Доля расхода",
+  "journal.accounts.empty": "За период нет записанного расхода.",
+  "journal.accounts.accounts": {
+    "one": "{count} аккаунт",
+    "few": "{count} аккаунта",
+    "many": "{count} аккаунтов",
+    "other": "{count} аккаунтов"
+  },
+  "journal.accounts.exact": "точно {count}",
+  "journal.accounts.deviceRecovered": "Восстановлено устройством {count}",
+  "journal.accounts.inferred": "восст. {count}",
+  "journal.accounts.noKey": "без ключа {count}",
+  "journal.accounts.noUsage": "без расхода {count}",
+  "journal.accounts.sync": "sync {count}",
+  "journal.accounts.noData": "нет данных",
+  "journal.accounts.noUsageBare": "без расхода",
+  "journal.accounts.devices": {
+    "one": "{count} устройство",
+    "few": "{count} устройства",
+    "many": "{count} устройств",
+    "other": "{count} устройств"
+  }
 }

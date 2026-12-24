@@ -1847,5 +1847,34 @@
   "journal.sync.nameSaved": "Apodo del dispositivo guardado",
   "journal.sync.nameFailed": "No se pudo guardar el apodo del dispositivo: {detail}",
   "journal.sync.nameSavedRefreshFailed": "Se guardó el apodo. No se pudo actualizar el registro: {detail}",
-  "journal.sync.settingName": "Apodo…"
+  "journal.sync.settingName": "Apodo…",
+  "journal.accounts.caption": "Consumo por cuenta",
+  "journal.accounts.evidenceNote": "exact — registros actuales · inferred — reconstruido · sync — otros dispositivos",
+  "journal.accounts.today": "Hoy",
+  "journal.accounts.lastDay": "24 horas",
+  "journal.accounts.lastWeek": "7 días",
+  "journal.accounts.lastFortnight": "15 días",
+  "journal.accounts.lastMonth": "30 días",
+  "journal.accounts.column": "Cuenta · {period}",
+  "journal.accounts.provider": "Proveedor",
+  "journal.accounts.share": "Porcentaje del consumo",
+  "journal.accounts.empty": "No hay consumo registrado en este período.",
+  "journal.accounts.accounts": {
+    "one": "{count} cuenta",
+    "many": "{count} cuentas",
+    "other": "{count} cuentas"
+  },
+  "journal.accounts.exact": "exactos {count}",
+  "journal.accounts.deviceRecovered": "Recuperados por el dispositivo {count}",
+  "journal.accounts.inferred": "reconstruidos {count}",
+  "journal.accounts.noKey": "sin clave {count}",
+  "journal.accounts.noUsage": "sin consumo {count}",
+  "journal.accounts.sync": "sync {count}",
+  "journal.accounts.noData": "sin datos",
+  "journal.accounts.noUsageBare": "sin consumo",
+  "journal.accounts.devices": {
+    "one": "{count} dispositivo",
+    "many": "{count} dispositivos",
+    "other": "{count} dispositivos"
+  }
 }

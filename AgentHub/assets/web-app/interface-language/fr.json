@@ -1847,5 +1847,34 @@
   "journal.sync.nameSaved": "Surnom de l’appareil enregistré",
   "journal.sync.nameFailed": "Impossible d’enregistrer le surnom de l’appareil : {detail}",
   "journal.sync.nameSavedRefreshFailed": "Surnom enregistré. Impossible d’actualiser le journal : {detail}",
-  "journal.sync.settingName": "Surnom…"
+  "journal.sync.settingName": "Surnom…",
+  "journal.accounts.caption": "Consommation par compte",
+  "journal.accounts.evidenceNote": "exact — données actuelles · inferred — reconstitué · sync — autres appareils",
+  "journal.accounts.today": "Aujourd’hui",
+  "journal.accounts.lastDay": "24 heures",
+  "journal.accounts.lastWeek": "7 jours",
+  "journal.accounts.lastFortnight": "15 jours",
+  "journal.accounts.lastMonth": "30 jours",
+  "journal.accounts.column": "Compte · {period}",
+  "journal.accounts.provider": "Fournisseur",
+  "journal.accounts.share": "Part de la consommation",
+  "journal.accounts.empty": "Aucune consommation enregistrée sur cette période.",
+  "journal.accounts.accounts": {
+    "one": "{count} compte",
+    "many": "{count} comptes",
+    "other": "{count} comptes"
+  },
+  "journal.accounts.exact": "exacts {count}",
+  "journal.accounts.deviceRecovered": "Récupérés par l’appareil {count}",
+  "journal.accounts.inferred": "reconstitués {count}",
+  "journal.accounts.noKey": "sans clé {count}",
+  "journal.accounts.noUsage": "sans consommation {count}",
+  "journal.accounts.sync": "sync {count}",
+  "journal.accounts.noData": "aucune donnée",
+  "journal.accounts.noUsageBare": "sans consommation",
+  "journal.accounts.devices": {
+    "one": "{count} appareil",
+    "many": "{count} appareils",
+    "other": "{count} appareils"
+  }
 }
