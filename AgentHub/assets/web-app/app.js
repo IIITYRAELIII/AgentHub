@@ -18528,19 +18528,18 @@ function usagePeriodHours(payload) {
 }
 
 function formatUsageRate(credits, hours) {
-  if (!(hours > 0)) return "—/ч";
-  const perHour = credits / hours;
-  return `${formatUsageValue(perHour)}/ч`;
+  const value = hours > 0 ? formatUsageValue(credits / hours) : "—";
+  return usageCopy("perHour", { value });
 }
 
 function formatUsageIntensity(credits, durationSeconds) {
   const perMinute = durationSeconds > 0 ? credits / durationSeconds * 60 : 0;
-  return `${formatUsageValue(perMinute)}/мин`;
+  return usageCopy("perMinute", { value: formatUsageValue(perMinute) });
 }
 
 function formatUsageMinuteRate(creditsPerMinute) {
   if (creditsPerMinute == null || !Number.isFinite(Number(creditsPerMinute))) return "—";
-  return `${formatUsageValue(Math.max(0, Number(creditsPerMinute) || 0))}/мин`;
+  return usageCopy("perMinute", { value: formatUsageValue(Math.max(0, Number(creditsPerMinute) || 0)) });
 }
 
 function usageRateCredits(source) {
@@ -18555,8 +18554,12 @@ function usageRateHours(source, calendarHours) {
     : calendarHours;
 }
 
+function usageCopy(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("statistics.usage." + key, parameters);
+}
+
 function usageRateBasisLabel() {
-  return usageState.rateBasis === "task" ? "по времени задач" : "по календарному времени";
+  return usageCopy(usageState.rateBasis === "task" ? "taskBasis" : "wallBasis");
 }
 
 function usageBurnRateAnalysis(payload) {
@@ -18568,7 +18571,7 @@ function usageHistoryDevices(source) {
   const devices = (Array.isArray(source?.devices) ? source.devices : [])
     .map((device) => ({
       deviceId: String(device?.deviceId ?? "").trim(),
-      label: String(device?.label ?? "").trim() || "Устройство",
+      label: String(device?.label ?? "").trim() || usageCopy("device"),
       source: device?.source === "local" ? "local" : "sync",
       credits: Math.max(0, Number(device?.credits) || 0),
       timedCredits: Math.max(0, Number(device?.timedCredits) || 0),
@@ -18578,7 +18581,7 @@ function usageHistoryDevices(source) {
   if (devices.length) return devices;
   return [{
     deviceId: "local",
-    label: "Это устройство",
+    label: usageCopy("thisDevice"),
     source: "local",
     credits: Math.max(0, Number(source?.localCredits ?? source?.credits ?? source?.totalCredits) || 0),
     timedCredits: Math.max(0, Number(source?.localTimedCredits ?? source?.timedCredits) || 0),
@@ -18621,21 +18624,14 @@ function usagePayloadPeriodMinutes(payload) {
 
 function formatUsageMinutes(value) {
   const minutes = Math.max(0, Number(value) || 0);
-  if (minutes < 120) return `${Math.round(minutes)} мин`;
-  const hours = minutes / 60;
-  return `${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(hours)} ч`;
+  const language = window.AgentHubInterfaceLanguage;
+  if (minutes < 120) return language.text("time.minutes", { minutes: Math.round(minutes) });
+  return language.text("time.hours", { hours: language.formatNumber(minutes / 60, { maximumFractionDigits: 1 }) });
 }
 
-const usageBurnSummaryHelp = {
-  "EMA сейчас": "Формула: EMAₙ = α × bucketRateₙ + (1 − α) × EMAₙ₋₁, где α считается из полураспада; bucketRate = расход bucket / минуты bucket.",
-  "Средняя за день": "Формула: средняя = расход с 00:00 / минуты с 00:00 до текущего момента.",
-  "Средняя диапазона": "Формула: средняя = расход выбранного диапазона / длительность выбранного диапазона в минутах.",
-  "Рабочая интенсивность": "Формула: рабочая интенсивность = сумма расхода ходов с известной длительностью / сумма длительностей этих ходов.",
-  "Прогноз суток": "Формула: прогноз = уже потрачено сегодня + EMA сейчас × оставшиеся минуты суток.",
-};
-
-function usageBurnSummaryCard(name, value, detail, status = "") {
-  const help = usageBurnSummaryHelp[name] ?? "";
+function usageBurnSummaryCard(key, value, detail, status = "") {
+  const name = usageCopy(key);
+  const help = usageCopy(key + "Help");
   return el("section", { class: `usage-burn-summary-card${status ? ` ${status}` : ""}` }, [
     el("span", { class: "usage-burn-summary-name-row" }, [
       el("span", { class: "usage-burn-summary-name", text: name }),
@@ -18662,7 +18658,7 @@ function renderUsageBurnSummary(payload, analysis = usageBurnRateAnalysis(payloa
     return;
   }
   const periodRate = analysis.totalCredits / usagePayloadPeriodMinutes(payload);
-  const averageName = analysis.forecastAvailable ? "Средняя за день" : "Средняя диапазона";
+  const averageKey = analysis.forecastAvailable ? "dayAverage" : "rangeAverage";
   const averageValue = formatUsageMinuteRate(
     analysis.forecastAvailable ? analysis.calendarDayRate : periodRate,
   );
@@ -18670,27 +18666,27 @@ function renderUsageBurnSummary(payload, analysis = usageBurnRateAnalysis(payloa
     ? formatUsageValue(analysis.forecastDay)
     : "—";
   const forecastDetail = analysis.forecastAvailable
-    ? `по EMA, осталось ${formatUsageMinutes(analysis.remainingDayMinutes)}`
-    : "прогноз доступен на диапазоне 24 ч";
+    ? usageCopy("forecastTime", { duration: formatUsageMinutes(analysis.remainingDayMinutes) })
+    : usageCopy("forecastRange");
   usageBurnSummary.hidden = false;
   usageBurnSummary.replaceChildren(
     usageBurnSummaryCard(
-      "EMA сейчас",
+      "ema",
       formatUsageMinuteRate(analysis.emaRate),
-      `календарно, полураспад ${analysis.halfLifeMinutes} мин`,
+      usageCopy("halfLife", { count: analysis.halfLifeMinutes }),
     ),
     usageBurnSummaryCard(
-      averageName,
+      averageKey,
       averageValue,
-      analysis.forecastAvailable ? "расход / время с полуночи" : "расход / выбранный период",
+      usageCopy(analysis.forecastAvailable ? "dayDivision" : "periodDivision"),
     ),
     usageBurnSummaryCard(
-      "Рабочая интенсивность",
+      "workIntensity",
       analysis.workRate == null ? "—" : formatUsageMinuteRate(analysis.workRate),
-      "только ходы с известной длительностью",
+      usageCopy("knownDuration"),
     ),
     usageBurnSummaryCard(
-      "Прогноз суток",
+      "dailyForecast",
       forecastValue,
       forecastDetail,
       analysis.forecastAvailable ? "is-forecast" : "is-muted",
@@ -18699,8 +18695,8 @@ function renderUsageBurnSummary(payload, analysis = usageBurnRateAnalysis(payloa
 }
 
 function usagePointMetric(value) {
-  if (usageState.mode === "rate") return `${formatUsageValue(value)}/ч`;
-  if (usageState.mode === "intensity") return `${formatUsageValue(value)}/мин`;
+  if (usageState.mode === "rate") return usageCopy("perHour", { value: formatUsageValue(value) });
+  if (usageState.mode === "intensity") return usageCopy("perMinute", { value: formatUsageValue(value) });
   return formatUsageValue(value);
 }
 
@@ -18712,7 +18708,7 @@ function showUsageTooltip(point, fx, fy, daily = false, hours = 0) {
     el("span", { class: "limits-tooltip-time", text: formatUsagePointDate(point, daily) }),
     el("span", {
       class: "limits-tooltip-row",
-      text: `Всего: ${usagePointMetric(total)}`,
+      text: usageCopy("totalValue", { value: usagePointMetric(total) }),
     }),
     ...deviceValues.map((device) => el("span", { class: "limits-tooltip-row" }, [
       el("i", {
@@ -18806,7 +18802,7 @@ function buildUsageChart(payload) {
   const hours = usageBucketHours(payload);
   const valueOf = (point) => usageChartValue(point, hours);
   const formatValue = (value) => (
-    rate ? `${formatUsageValue(value)}/ч` : intensity ? `${formatUsageValue(value)}/мин` : formatUsageValue(value)
+    rate ? usageCopy("perHour", { value: formatUsageValue(value) }) : intensity ? usageCopy("perMinute", { value: formatUsageValue(value) }) : formatUsageValue(value)
   );
   // весь период влезает в карточку: горизонтальная прокрутка графику не нужна
   const W = chartWidth(usageChart);
@@ -18986,10 +18982,9 @@ function buildUsageChart(payload) {
   usageChart.setAttribute(
     "aria-label",
     rate
-      ? `Скорость расхода ${usageRateBasisLabel()} за ${formatUsagePeriod(payload)}.`
-      : intensity
-        ? `EMA-поглощение расхода за ${formatUsagePeriod(payload)}.`
-        : `Учётный расход: ${formatUsageValue(payload.totalCredits)} за ${formatUsagePeriod(payload)}.`,
+      ? usageCopy("chartRate", { basis: usageRateBasisLabel(), period: formatUsagePeriod(payload) })
+      : intensity ? usageCopy("chartIntensity", { period: formatUsagePeriod(payload) })
+        : usageCopy("chartTotal", { value: formatUsageValue(payload.totalCredits), period: formatUsagePeriod(payload) }),
   );
   svg.style.width = "100%";
   usageChart.replaceChildren(svg);
@@ -19008,7 +19003,7 @@ function renderUsageHistoryContent() {
   usageChartWrap.hidden = status !== "ready";
   hideUsageTooltip();
   if (status === "error") {
-    usageErrorText.textContent = usageState.error || "Не удалось загрузить учётный расход.";
+    usageErrorText.textContent = usageState.error || window.AgentHubInterfaceLanguage.text("statistics.usageFailed");
   }
   const payload = selectedUsagePayload(usageState.payload);
   const rate = usageState.mode === "rate";
@@ -19016,10 +19011,8 @@ function renderUsageHistoryContent() {
   const burnAnalysis = intensity && payload && !payload.error ? usageBurnRateAnalysis(payload) : null;
   if (usageTitle) {
     usageTitle.textContent = rate
-      ? "Скорость учётного расхода"
-      : intensity
-        ? "Поглощение учётного расхода"
-        : "Учётный расход";
+      ? usageCopy("rate") : intensity ? usageCopy("intensity")
+        : window.AgentHubInterfaceLanguage.text("statistics.recordedUsage");
   }
   for (const button of usageModes?.querySelectorAll("[data-usage-mode]") ?? []) {
     const active = button.dataset.usageMode === usageState.mode;
@@ -19027,7 +19020,7 @@ function renderUsageHistoryContent() {
     button.toggleAttribute("data-active", active);
   }
   usageSubtitle.textContent = payload && !payload.error
-    ? `${formatUsagePeriod(payload)}${rate ? ` · ${usageRateBasisLabel()}` : intensity ? " · календарная EMA 60 мин" : ""}`
+    ? `${formatUsagePeriod(payload)}${rate ? ` · ${usageRateBasisLabel()}` : intensity ? " · " + usageCopy("calendarEma") : ""}`
     : statisticsRangeLabel(usageState.range);
   /* В режиме скорости итог за период бессмыслен: показывается средний расход
      в час, то есть та же величина, что и на столбиках. */
@@ -19047,15 +19040,14 @@ function renderUsageHistoryContent() {
     renderUsageBurnSummary(payload, burnAnalysis);
     const undated = payload.undatedUsage;
     const undatedNote = undated?.turnCount > 0
-      ? ` Время завершения неизвестно у ${undated.turnCount} ход(ов). Расход вне графика: ${
-        formatUsageValue(usageUnit === "qu" ? undated.quotaUnits : undated.credits, usageUnit)
-      }${undated.unpricedCount ? `, без тарифа: ${undated.unpricedCount}` : ""}.` : "";
-    const scopeNote = "Учтён весь локальный расход; расход других устройств — только в интервалы активности того же аккаунта на этом компьютере."
-      + undatedNote;
+      ? usageCopy("outside", {
+        count: undated.turnCount,
+        value: formatUsageValue(usageUnit === "qu" ? undated.quotaUnits : undated.credits, usageUnit),
+        unpriced: undated.unpricedCount ? usageCopy("unpricedSuffix", { count: undated.unpricedCount }) : "",
+      }) : "";
+    const scopeNote = [usageCopy("scope"), undatedNote].filter(Boolean).join(" ");
     if (intensity) {
-      usageNote.textContent = burnAnalysis?.forecastAvailable
-        ? `${scopeNote} EMA считает календарный темп расхода cr/мин; прогноз суток не использует неизвестные лимиты Codex или Claude.`
-        : `${scopeNote} EMA считает календарный темп cr/мин. Суточный прогноз показывается только на диапазоне 24 ч, где известен расход с полуночи.`;
+      usageNote.textContent = scopeNote + " " + usageCopy(burnAnalysis?.forecastAvailable ? "forecastNote" : "noForecastNote");
     } else {
       renderUsageBurnSummary(null, null);
       const unpriced = Math.max(0, Number(payload.unpricedCount) || 0);
@@ -19064,22 +19056,23 @@ function renderUsageHistoryContent() {
       const syncedDevices = usageHistoryDevices(payload)
         .filter((device) => device.source === "sync" && device.credits > 0);
       if (syncedDevices.length) {
-        notes.push(`Отдельные цвета устройств: ${syncedDevices.map((device) => (
-          `${device.label} — ${formatUsageValue(device.credits)}`
-        )).join("; ")}.`);
+        const devices = syncedDevices.map(device => `${device.label} — ${formatUsageValue(device.credits)}`).join("; ");
+        notes.push(usageCopy("deviceColors", { devices }));
       }
-      if (unpriced) notes.push(`Вне суммы из-за неполных данных или отсутствия тарифа: ${unpriced}.`);
+      if (unpriced) notes.push(usageCopy("excluded", { count: unpriced }));
       if (rate && usageState.rateBasis === "task" && untimed) {
-        notes.push(`Без длительности и вне скорости по времени задач: ${untimed}.`);
+        notes.push(usageCopy("untimed", { count: untimed }));
       }
       if (usageUnit === "qu") {
         const incomplete = Math.max(0, Number(payload.uncalibratedCount) || 0);
-        notes.push(`Калибровка ${payload.quotaCalibrationVersion || "предварительная"}; без подтверждённого QU-коэффициента: ${incomplete} ход(ов).`);
+        notes.push(usageCopy("calibration", {
+          version: payload.quotaCalibrationVersion || usageCopy("preliminary"), count: incomplete,
+        }));
         if (payload.totalApiEstimateCredits > 0) {
-          notes.push(`Для моделей без эмпирической QU-ставки учтена предварительная оценка по опоре GPT-6 Sol; API-основа: ${formatUsageValue(payload.totalApiEstimateCredits, "cr")}. Это не подтверждённый коэффициент подписочной квоты.`);
+          notes.push(usageCopy("estimate", { value: formatUsageValue(payload.totalApiEstimateCredits, "cr") }));
         }
       }
-      usageNote.textContent = `${scopeNote} ${notes.join(" ") || "Все показанные ходы тарифицированы и имеют длительность."}`;
+      usageNote.textContent = `${scopeNote} ${notes.join(" ") || usageCopy("priced")}`;
     }
   }
 }
@@ -23334,7 +23327,11 @@ window.addEventListener("agenthub:interface-language-confirmed", () => {
   refreshTaskDurations();
   mobileDialogs?.sync();
   renderCurrentLimits();
-  if (root.dataset.view === "statistics" && activeStatisticsPage() === "limits") renderLimits();
+  if (root.dataset.view === "statistics") {
+    const page = activeStatisticsPage();
+    if (page === "limits") renderLimits();
+    if (page === "usage" && usageSource?.value !== "opencode") renderUsageHistory();
+  }
 });
 AgentHub.setConnection(telegramMode ? "online" : "connecting");
 
