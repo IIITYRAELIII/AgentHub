@@ -326,7 +326,12 @@ test("a tool detail is read by exact call without putting arguments in the ordin
     internal_chat_message_metadata_passthrough: { turn_id: nativeTurn },
   } });
   await writeFile(file, jsonl([meta, started("foreign-turn"), call("second-call", "foreign", "foreign-turn"),
-    started(turnId), row(1), call("first-call", "git diff", turnId), call("second-call", "git status --short", turnId)]));
+    started(turnId), row(1), call("first-call", "git diff", turnId), call("second-call", "git status --short", turnId),
+    { type: "event_msg", payload: { type: "item_completed", turn_id: turnId,
+      item: { id: "search", type: "mcpToolCall", server: "agent_hub", tool: "hub_messages_search",
+        arguments: { query: "SYNTHETIC_QUERY", context_token: "SYNTHETIC_TOKEN", mode: "phrase",
+          role: "user", limit: 4, offset: 0 } } } },
+  ]));
   const identity = { turnId, expectedSessionId: meta.payload.id, sourceProof: "turn-range-v1" };
   const summary = await readCodexTracePageInWorker(file, identity);
   assert.doesNotMatch(JSON.stringify(summary), /git diff|git status|foreign/);
@@ -334,6 +339,9 @@ test("a tool detail is read by exact call without putting arguments in the ordin
   assert.equal(detail.activityId, "item:second-call");
   assert.deepEqual(detail.activityDetail, { toolCommand: "git status --short" });
   assert.equal(detail.groups, undefined);
+  assert.doesNotMatch(JSON.stringify(summary), /SYNTHETIC_|mode = phrase/u);
+  const search = await readCodexTracePageInWorker(file, { ...identity, activityId: "item:search" });
+  assert.deepEqual(search.activityDetail, { toolParameters: "mode = phrase\nrole = user\nlimit = 4\noffset = 0" });
   await appendFile(file, jsonl([call("second-call", "duplicate", turnId)]));
   await assert.rejects(readCodexTracePageInWorker(file, { ...identity, activityId: "item:second-call" }), /ambiguous/u);
 });

@@ -702,17 +702,22 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   const turnId = "lazy-tool-turn";
   const first = { id: "first-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", status: "completed" };
   const second = { id: "second-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", status: "completed" };
-  const activityGroups = [{ id: "tool-series-group", activities: [first, second] }];
+  const search = { ...first, id: "search-tool", detail: "mcp__agent_hub__hub_messages_search",
+    action: "searchMessages", parameters: "mode = phrase" };
+  const wrapper = { ...first, id: "code-wrapper", detail: "exec", action: "code" };
+  const calls = [first, second, search, wrapper];
+  const activityGroups = [{ id: "tool-series-group", activities: calls }];
   const held = Promise.withResolvers();
   const requests = [];
   const errors = await openFixture(page, { fixtureSnapshot: snapshot(),
     activityPageReader: async ({ activityPage }) => {
       requests.push(activityPage.activityId);
       if (activityPage.activityId === first.id) await held.promise;
-      const entries = activityPage.activityId ? [{
-        id: activityPage.activityId, toolName: "exec_command", action: "command", status: "completed",
-        parameters: activityPage.activityId === second.id ? "git status --short" : "git diff",
-      }] : [first, second].map(({ id, type, status }) => ({ id, type, status, action: "command" }));
+      const summarize = ({ id, type, status, action = "command", detail }) => ({ id, type, status, action, toolName: detail });
+      const call = calls.find(({ id }) => id === activityPage.activityId);
+      const entries = call ? [{ ...summarize(call),
+        parameters: call === first ? "git diff" : call === second ? "git status --short" : call.parameters,
+      }] : calls.map(summarize);
       return { ...identity, activityPage: { ...activityPage, generation: "tools-generation", entries, nextOffset: null } };
     },
   });
@@ -722,6 +727,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   }), { identity, turnId, preview: turnActivityPreview({ activityGroups }) });
   const group = page.locator("[data-chat-live] .activity-feed");
   await group.waitFor();
+  await page.evaluate(() => { document.documentElement.lang = "en"; });
   assert.deepEqual(requests, []);
   await group.locator(":scope > summary").click();
   const rows = group.locator(".activity-tool-call");
@@ -740,5 +746,14 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   await rows.nth(1).locator("summary").click();
   await rows.nth(1).getByText("git status --short", { exact: true }).waitFor();
   assert.deepEqual(requests, [undefined, first.id, second.id, second.id]);
+  const searchRow = rows.nth(2);
+  assert.equal(await searchRow.locator(".activity-tool-title").textContent(), "Searched messages");
+  assert.doesNotMatch(await searchRow.textContent(), /mode = phrase|mcp__agent_hub/u);
+  await searchRow.locator("summary").click();
+  await searchRow.getByText("mode = phrase", { exact: true }).waitFor();
+  const wrapperRow = rows.nth(3);
+  await wrapperRow.locator("summary").click();
+  await wrapperRow.getByText("No details available for this call", { exact: true }).waitFor();
+  assert.deepEqual(requests, [undefined, first.id, second.id, second.id, search.id, wrapper.id]);
   assert.deepEqual(errors, []);
 });
