@@ -31,6 +31,12 @@ export function receiptHasAttachmentCaption(receipt, identity) {
     && ATTACHMENT_ONLY_DISPLAY.has(display.text));
 }
 
+export function retainedReceiptUserDisplay(receipt, identity) {
+  const display = receiptUserDisplay(receipt, identity);
+  // Persist the empty body of an attachment-only input. History supplies the caption at read time.
+  return display && receiptHasAttachmentCaption(receipt, identity) ? { ...display, text: "" } : display;
+}
+
 // The accepted receipt already owns the authoritative interstream origin of its
 // exact message. Reading it under the same identity guard as the display text
 // lets the first projected frame name its source instead of waiting for the

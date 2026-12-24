@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { applyTerminalFailureFields, retainedTerminalFailure } from "../domain/provider-terminal-failure.mjs";
 import { codexAssistantResponseProjection } from "../domain/codex-response-annotation.mjs";
-import { receiptUserDisplay } from "../domain/user-message-display.mjs";
+import { retainedReceiptUserDisplay } from "../domain/user-message-display.mjs";
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
 import { providerTurnTelemetrySnapshot } from "../domain/task-runs.mjs";
 import { providerReceiptTraceInput } from "../domain/command-trace-span.mjs";
@@ -121,7 +121,7 @@ export class ManagedRunHistoryService {
           provider: run.provider, threadId: run.threadId,
           clientUserMessageId: message.clientUserMessageId,
         };
-        const display = receiptUserDisplay(this.receiptForMessage(identity), identity);
+        const display = retainedReceiptUserDisplay(this.receiptForMessage(identity), identity);
         if (display) message.userDisplay = display;
       }
       advancePreparePhase?.("historyFinalizeMs");

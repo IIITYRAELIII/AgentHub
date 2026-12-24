@@ -1,4 +1,4 @@
-import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
+import { retainedReceiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -864,7 +864,7 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
         attachments = appendRecoveredUserFiles(attachments, observed?.attachments);
       }
     }
-    const display = receiptUserDisplay(receipt, { provider, threadId, clientUserMessageId: id }) ?? current?.userDisplay;
+    const display = retainedReceiptUserDisplay(receipt, { provider, threadId, clientUserMessageId: id }) ?? current?.userDisplay;
     const metadata = responseAnnotationFields({
       responseAnnotations: current?.responseAnnotations?.length === 0
         ? current.responseAnnotations : message.responseAnnotations ?? current?.responseAnnotations,
