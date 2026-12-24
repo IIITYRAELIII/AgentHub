@@ -11458,6 +11458,7 @@ function renderApprovals() {
       const choices = Array.isArray(question.options) ? question.options : [];
       const decision = dialog?.decision === question;
       const frozenAnswer = frozen ? String(approval.answers?.[questionId]?.[0] ?? "") : "";
+      const selectedIndex = frozen ? window.AgentHubApprovalForm.selectedOptionIndex(question, approval.answers) : -1;
       const field = el("fieldset", {
         class: "approval-question",
         "data-approval-question": questionId,
@@ -11473,7 +11474,8 @@ function renderApprovals() {
             type: "radio",
             name: `approval-${approval.id}-${questionId}`,
             value: choice.label,
-            checked: frozen ? frozenAnswer === choice.label : !asyncQuestion && choiceIndex === 0,
+            "data-choice-index": choiceIndex,
+            checked: frozen ? selectedIndex === choiceIndex : !asyncQuestion && choiceIndex === 0,
           }),
           el("span", {}, [
             el("strong", { text: choice.label }),
@@ -11488,7 +11490,7 @@ function renderApprovals() {
           "data-approval-other": "",
           placeholder: dialog ? "Свой ответ" : choices.length ? "Другой ответ" : "Ваш ответ",
           autocomplete: question.isSecret ? "off" : "on",
-          value: frozen && !choices.some((choice) => choice.label === frozenAnswer) ? frozenAnswer : "",
+          value: frozen && selectedIndex === -1 ? frozenAnswer : "",
         });
         if (dialog) {
           other.addEventListener("input", () => {
@@ -11532,6 +11534,8 @@ function renderApprovals() {
           text: frozen ? "Повторить отправку" : approval.dialog ? "Отправить ответ" : dialog ? "Отправить решение" : "Ответить",
         })] : [])),
     ]);
+    if (asyncQuestion) card.dataset.asyncQuestion = "true";
+    if (frozen) card.frozenAnswers = approval.answers;
     if (approval.dialog) window.AgentHubApprovalForm.attachDialog(el, card, approval, renderMarkdown);
     return card;
   });

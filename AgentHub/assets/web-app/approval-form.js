@@ -150,6 +150,15 @@
     return surfaces;
   }
 
+  function selectedOptionIndex(question, answers) {
+    const index = answers.optionIndexes?.[question.id];
+    if (index !== undefined) return index ?? -1;
+    // Only legacy answers lack origin. Their stored text cannot tell a
+    // typed answer apart from a button with the same label.
+    const value = answers[question.id]?.[0];
+    return (question.options ?? []).findIndex(choice => choice.label.trim() === value);
+  }
+
   // Reuse the text and folding of the live form without attaching an editor.
   function answeredCard(el, answer, renderMarkdown) {
     const { dialog, text, questions, answers } = answer;
@@ -171,16 +180,15 @@
       ]);
       foldQuestionTitle(el, field);
       const value = answers[question.id]?.[0];
-      let matched = false;
-      for (const choice of question.options) {
-        const selected = !matched && choice.label.trim() === value;
-        matched ||= selected;
+      const selectedIndex = selectedOptionIndex(question, answers);
+      for (const [index, choice] of question.options.entries()) {
+        const selected = index === selectedIndex;
         field.append(el("span", { class: "approval-choice" + (selected ? " answered-selected" : "") }, [
           selected ? el("strong", { text: "✓", "aria-label": "Выбрано" }) : null,
           el("span", { text: choice.label }),
         ]));
       }
-      if (!matched) field.append(el("span", {
+      if (selectedIndex === -1) field.append(el("span", {
         class: value ? "approval-choice answered-selected" : "answered-skip",
         text: value ? "Ответ: " + value : "Без ответа",
       }));
@@ -197,7 +205,6 @@
     const list = el("div", { class: "dialog-comments" });
     actions.before(list);
     if (approval.state === "dispatching") {
-      card.frozenComments = approval.answers?.comments;
       for (const { quote, comment } of approval.answers?.comments ?? []) {
         list.append(el("blockquote", { text: quote }), el("div", { text: comment }));
       }
@@ -302,14 +309,14 @@
 
   function submission(trigger) {
     const card = approvalContainer(trigger);
+    if (card.frozenAnswers) {
+      const frozen = card.frozenAnswers;
+      return frozen.comments ? { ...frozen, dialogId: card.dataset.approvalId } : frozen;
+    }
     const answers = collectAnswers(trigger);
     const entries = dialogs.get(card)?.entries.filter(entry => entry.input.value.trim()) ?? [];
-    if (!entries.length && !card.frozenComments) return answers;
+    if (!entries.length) return answers;
     answers.dialogId = card.dataset.approvalId;
-    if (card.frozenComments) {
-      answers.comments = card.frozenComments;
-      return answers;
-    }
     answers.commentSurfaces = {};
     answers.comments = entries.map(({ surface, start, end, quote, original, range, input }) => {
       const part = surface.dataset.dialogPart;
@@ -328,9 +335,14 @@
     for (const field of approval?.querySelectorAll?.("[data-approval-question]") ?? []) {
       const id = String(field?.dataset?.approvalQuestion ?? "").trim();
       if (!id) continue;
-      const selected = field.querySelector?.("input[type='radio']:checked")?.value ?? "";
+      const selected = field.querySelector?.("input[type='radio']:checked");
       const other = field.querySelector?.("[data-approval-other]")?.value?.trim() ?? "";
-      answers[id] = [field.closest?.(".approval-dialog") ? selected || other : other || selected].filter(Boolean);
+      const useChoice = selected && (!other || field.closest?.(".approval-dialog"));
+      answers[id] = [useChoice ? selected.value : other].filter(Boolean);
+      if (approval.dataset?.asyncQuestion && answers[id].length) {
+        answers.optionIndexes ??= {};
+        answers.optionIndexes[id] = useChoice ? Number(selected.dataset.choiceIndex) : null;
+      }
     }
     return answers;
   }
@@ -403,6 +415,6 @@
 
   window.AgentHubApprovalForm = Object.freeze({
     dialogView, questionHeader, foldQuestionTitle, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
-    attachDialog, answeredCard, submission,
+    attachDialog, answeredCard, selectedOptionIndex, submission,
   });
 })();

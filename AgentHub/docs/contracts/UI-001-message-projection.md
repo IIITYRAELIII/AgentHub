@@ -792,6 +792,10 @@ For a canonical answer, the matching frozen form and answers may replace
 the text presentation in place with a single read-only question or dialog.
 The lookup requires the exact client message ID and claimed destination.
 The card preserves options, selection, free text, comments and navigation.
+New asynchronous forms freeze the selected option index or explicit free
+entry for each answer. A typed label stays free text through retry and
+reload. Resolve by label only for records without this metadata, until
+those records and clients are retired. Delivery text stays unchanged.
 Missing forms or identity retain the existing message presentation. Never
 infer a form from prose or replay a command to reconstruct one.
 See [read-only answer cards](../decisions/ADR-HUB-805-answer-history.md).

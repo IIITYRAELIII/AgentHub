@@ -60,6 +60,10 @@ function dialogComments(question, { comments, commentSurfaces, dialogId } = {}) 
 function normalizedAnswers(question, submitted) {
   const answers = {};
   const comments = dialogComments(question, submitted);
+  // A retry from an older client can omit origin. Keep the claim immutable
+  // and never invent metadata for a legacy claim.
+  const indexes = question.answers && !question.answers.optionIndexes
+    ? undefined : submitted?.optionIndexes ?? question.answers?.optionIndexes;
   for (const field of question.questions) {
     const raw = submitted?.[field.id];
     const values = (Array.isArray(raw) ? raw : [raw]).map((value) => String(value ?? "").trim()).filter(Boolean);
@@ -67,6 +71,14 @@ function normalizedAnswers(question, submitted) {
       throw new Error(`Ответьте на вопрос "${field.header}"`);
     }
     answers[field.id] = values;
+    if (indexes && values.length) {
+      const index = indexes[field.id];
+      if (index !== null && (!Number.isInteger(index) || field.options[index]?.label.trim() !== values[0])) {
+        throw new Error("Выбранный вариант не соответствует ответу");
+      }
+      answers.optionIndexes ??= {};
+      answers.optionIndexes[field.id] = index;
+    }
   }
   if (comments.length) answers.comments = comments;
   return answers;

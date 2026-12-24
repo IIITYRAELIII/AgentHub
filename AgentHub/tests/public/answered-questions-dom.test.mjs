@@ -7,6 +7,87 @@ import { AsyncUserQuestionService } from "../../src/application/async-user-quest
 import { AsyncUserQuestionStore } from "../../src/infrastructure/persistence/async-user-question-store.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
+  " keeps a typed label distinct from the chosen button after retry and reload", { timeout: 30000 }, async t => {
+  await mkdir("WIP", { recursive: true });
+  const dataDir = await mkdtemp(path.resolve("WIP", "answer-origin-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const target = { provider: "codex", streamId: "stream-a", threadId: "thread-a" };
+  const sent = [];
+  async function reopen() {
+    const store = new AsyncUserQuestionStore({ dataDir });
+    await store.load();
+    return new AsyncUserQuestionService({ store, resolveTarget: async () => target,
+      sendAnswer: async params => { sent.push(params); return { accepted: sent.length > 1 }; } });
+  }
+  let service = await reopen();
+  const questions = [{ title: "Туда?", options: ["Курьером", "Почтой"] },
+    { title: "Обратно?", options: ["Курьером", "Курьером"] }];
+  if (dialog) await service.openDialog({ ...target, requestId: "delivery", title: "Доставка", questions });
+  else await service.observe({ type: "agentMessage", id: "delivery", questions }, { ...target, turnId: "source" });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const mobile = !dialog;
+  const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1280, height: 844 }, isMobile: mobile, hasTouch: mobile });
+  page.setDefaultTimeout(5000);
+  const initial = snapshot();
+  initial.pendingApprovals = service.snapshot();
+  const errors = await openFixture(page, { fixtureSnapshot: initial, surface: "web", localWeb: true,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action === "read-question-answers") return route.fulfill({ json: { ok: true, result: service.readAnswers(params) } });
+      if (action !== "resolve-approval") return route.fallback();
+      try {
+        const result = await service.resolve(params.key, params.decision, params);
+        await route.fulfill({ json: { ok: true, result } });
+      } catch (error) {
+        await route.fulfill({ json: { ok: false, error: error.message } });
+      }
+    }) });
+  const chat = page.locator('[data-mobile-dialogs-tab="chat"]');
+  if (mobile) await chat.click();
+  const form = page.locator("[data-approvals] .approval");
+  const fields = form.locator("fieldset");
+  const own = fields.first().locator("[data-approval-other]");
+  if (dialog) await fields.first().getByLabel("Курьером").check();
+  await own.fill("Курьером");
+  await fields.last().locator("input[type=radio]").last().check();
+  const response = page.waitForResponse(r => r.url().includes("/api/control") && r.request().postDataJSON()?.action === "resolve-approval");
+  await form.locator("[data-action=approval-submit]").click();
+  assert.match((await (await response).json()).error, /Приём ответа/u);
+  service = await reopen();
+  await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)),
+    { ...initial, version: "retry", pendingApprovals: service.snapshot() });
+  await page.reload();
+  if (mobile) await chat.click();
+  const retry = form.getByRole("button", { name: "Повторить отправку" });
+  await retry.waitFor();
+  assert.equal(await fields.first().locator(":checked").count(), 0);
+  assert.equal(await own.inputValue(), "Курьером");
+  assert.ok(await fields.last().locator("input[type=radio]").last().isChecked());
+  await retry.click();
+  await form.waitFor({ state: "detached" });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], sent[0]);
+  service = await reopen();
+  await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)), snapshot());
+  const { clientUserMessageId, displayText } = sent[0];
+  await page.addInitScript(stored => document.addEventListener("DOMContentLoaded", () => {
+    window.__agentHubFixture.history = stored;
+  }), { ...target, start: 0, end: 1, total: 1, messageTotal: 2, nextBefore: null, version: "origin",
+    items: [{ id: "history", completed: true, terminalRevision: 1, messages: [
+      { role: "user", itemId: "user", clientUserMessageId, text: displayText },
+      { role: "agent", itemId: "agent", phase: "final", text: "Получено" },
+    ] }] });
+  await page.reload();
+  if (mobile) await chat.click();
+  const archive = page.locator(".answered-card");
+  await archive.waitFor();
+  assert.deepEqual(await archive.locator(".approval-choice").allTextContents(),
+    ["Курьером", "Почтой", "Ответ: Курьером", "Курьером", "✓Курьером"]);
+  assert.deepEqual(errors, []);
+});
+
 for (const width of [1280, 390]) test("read-only answers in live chat and retained history at " + width, { timeout: 35000 }, async t => {
   await mkdir("WIP", { recursive: true });
   const dataDir = await mkdtemp(path.resolve("WIP", "answer-history-"));

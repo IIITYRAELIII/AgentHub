@@ -323,7 +323,8 @@ for (const width of [1280, 390]) test("chat agreement keeps the exact question a
   await page.waitForFunction(() => window.__agentHubFixture.log.some(entry => entry.action === "resolve-approval"));
   const [submitted] = await bridgeCalls(page, "resolve-approval");
   assert.equal(submitted.params.key, request.key);
-  assert.deepEqual(submitted.params.answers, { "0": [width === 390 ? "Запятая" : "Табуляция"], "1": [decision] });
+  assert.deepEqual(submitted.params.answers, { "0": [width === 390 ? "Запятая" : "Табуляция"], "1": [decision],
+    optionIndexes: { 0: width === 390 ? 1 : null, 1: width === 390 ? 0 : 1 } });
   assert.deepEqual(errors, []);
 });
 
