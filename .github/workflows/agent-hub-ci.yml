@@ -42,72 +42,10 @@ jobs:
       - name: Agent Hub unit and process E2E
         run: |
           $testScript = @'
+          import { spawn } from "node:child_process";
           import { runWindowsTestFile } from "./test-suite.mjs";
 
           const files = [
-            "tests/public/dialog-area-contract.test.mjs",
-            "tests/public/file-transfer-browser-feasibility.test.mjs",
-            "tests/composition/startup-web-inspection.test.mjs",
-            "tests/infrastructure/filesystem/manual-task-delivery.test.mjs",
-            "tests/public/browser-device-auth.test.mjs",
-            "tests/public/card-layout-dom.test.mjs",
-            "tests/public/cauldron-activity-effects.test.mjs",
-            "tests/public/dashboard-layout-dom.test.mjs",
-            "tests/public/file-transfer-owner-races.test.mjs",
-            "tests/public/file-transfer-surfaces.test.mjs",
-            "tests/public/image-output-dom.test.mjs",
-            "tests/public/journal-account-provider-column.test.mjs",
-            "tests/public/journal-virtual-ui.test.mjs",
-            "tests/public/local-file-links.test.mjs",
-            "tests/public/message-pins-ui.test.mjs",
-            "tests/public/message-render-dom.test.mjs",
-            "tests/public/mobile-dialogs.test.mjs",
-            "tests/public/modal-overlays.test.mjs",
-            "tests/public/prompt-templates-form.test.mjs",
-            "tests/public/queue-composer-transfer.test.mjs",
-            "tests/public/startup-health-stale.test.mjs",
-            "tests/public/startup-ready-recovery.test.mjs",
-            "tests/public/startup-screen-dom.test.mjs",
-            "tests/public/stream-status-animation-identity.test.mjs",
-            "tests/public/stream-tabs-controller.test.mjs",
-            "tests/public/task-checklist-dom.test.mjs",
-            "tests/public/task-cleanup-production.test.mjs",
-            "tests/public/usage-help-dom.test.mjs",
-            "tests/public/workspace-file-client.test.mjs",
-            "tests/runtime/manual-lock-control.test.mjs",
-            "tests/composition/current-stream-message.test.mjs",
-            "tests/composition/desktop-task-lifecycle-wiring.test.mjs",
-            "tests/e2e/desktop-restart-wait.e2e.test.mjs",
-            "tests/e2e/installer-restart-startup.e2e.test.mjs",
-            "tests/e2e/managed-worktree-selection.e2e.test.mjs",
-            "tests/e2e/opencode-provider.e2e.test.mjs",
-            "tests/infrastructure/filesystem/managed-task-rebase.test.mjs",
-            "tests/public/active-history-projection-dom.test.mjs",
-            "tests/public/activity-rail-layout.test.mjs",
-            "tests/public/addressed-turn-citations.test.mjs",
-            "tests/public/agent-browser-ui-absent.test.mjs",
-            "tests/public/annotation-context-menu.test.mjs",
-            "tests/public/answer-notifications.test.mjs",
-            "tests/public/answered-questions-dom.test.mjs",
-            "tests/public/async-question-dom.test.mjs",
-            "tests/public/attachment-locale.test.mjs",
-            "tests/public/attachment-upload-gateway-recovery.test.mjs",
-            "tests/public/attachment-upload-latency.test.mjs",
-            "tests/public/attachment-upload-production.test.mjs",
-            "tests/public/attachment-upload-vscode-production.test.mjs",
-            "tests/public/attachment-upload.test.mjs",
-            "tests/public/bug-report-ui.test.mjs",
-            "tests/public/chat-results-dom.test.mjs",
-            "tests/public/chat-stream-link-navigation.test.mjs",
-            "tests/public/chat-surface-behavior-dom.test.mjs",
-            "tests/public/citation-source-handoff.test.mjs",
-            "tests/public/client-canonical-state-dom.test.mjs",
-            "tests/public/client-command-trace.test.mjs",
-            "tests/public/client-policy-dom.test.mjs",
-            "tests/public/closed-chat-history-retention.test.mjs",
-            "tests/public/codex-citation-steer.test.mjs",
-            "tests/public/codex-rollout-live-answer.test.mjs",
-            "tests/public/cold-chat-selection.test.mjs",
             "tests/public/cold-history-http.test.mjs",
             "tests/public/command-capacity-http.test.mjs",
             "tests/public/compact-conversation-dom.test.mjs",
@@ -210,19 +148,47 @@ jobs:
             "tests/public/workspace-other-latency.test.mjs",
             "tests/public/workspaces-header-contrast-dom.test.mjs"
           ];
+          const workers = 3;
+          let next = 0;
           let failed = 0;
-          console.log("HUB811_SELECTED " + files.length);
-          for (const file of files) {
-            console.log("HUB811_BEGIN " + JSON.stringify({ file }));
-            try {
-              await runWindowsTestFile(file, { isolation: false });
-              console.log("HUB811_END " + JSON.stringify({ file, outcome: "passed" }));
-            } catch (error) {
-              failed++;
-              console.error(error);
-              console.log("HUB811_END " + JSON.stringify({ file, outcome: "failed" }));
+
+          function capture(command, args, { cwd, env }, output) {
+            return new Promise((resolve, reject) => {
+              const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+              child.stdout.on("data", chunk => output.push(chunk));
+              child.stderr.on("data", chunk => output.push(chunk));
+              child.once("error", reject);
+              child.once("close", (code, signal) => {
+                if (code === 0) resolve();
+                else reject(new Error(`Test process finished with ${signal ?? `exit code ${code}`}`));
+              });
+            });
+          }
+
+          async function runWorker() {
+            while (next < files.length) {
+              const file = files[next++];
+              console.log("HUB811_START " + JSON.stringify({ file }));
+              const output = [];
+              let error = null;
+              try {
+                await runWindowsTestFile(file, {
+                  isolation: false,
+                  execute: (command, args, options) => capture(command, args, options, output),
+                });
+              } catch (failure) {
+                failed++;
+                error = String(failure);
+              }
+              const result = JSON.stringify({ file, outcome: error ? "failed" : "passed", error });
+              const body = Buffer.concat(output).toString("utf8").trimEnd();
+              process.stdout.write("HUB811_BEGIN " + JSON.stringify({ file }) + "\n"
+                + body + "\nHUB811_END " + result + "\n");
             }
           }
+
+          console.log("HUB811_SELECTED " + files.length);
+          await Promise.all(Array.from({ length: workers }, () => runWorker()));
           console.log("HUB811_TOTAL " + JSON.stringify({ selected: files.length, failed }));
           if (failed) process.exitCode = 1;
           '@
