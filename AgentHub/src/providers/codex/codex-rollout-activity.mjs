@@ -865,7 +865,8 @@ function rolloutToolDetails(tool, input, wrapped = false) {
   const command = ["exec_command", "shell_command", "bash", "shell"].includes(name);
   const readablePath = ["read", "read_file"].includes(name);
   const task = ["hub_task_get", "hub_task_status_update", "hub_task_operation_get"].includes(name);
-  if (!command && !readablePath && !task) return {};
+  const messageSearch = name === "hub_messages_search";
+  if (!command && !readablePath && !task && !messageSearch) return {};
   let value;
   if (wrapped) value = staticExecToolArguments(input, tool);
   else {
@@ -879,6 +880,15 @@ function rolloutToolDetails(tool, input, wrapped = false) {
   if (readablePath) {
     const source = value.path ?? value.filePath ?? value.file_path;
     return typeof source === "string" && source ? { toolParameters: source.slice(0, 2_000) } : {};
+  }
+  if (messageSearch) {
+    const filters = [];
+    if (["terms", "phrase", "regex"].includes(value.mode)) filters.push("mode = " + value.mode);
+    if (["user", "agent"].includes(value.role)) filters.push("role = " + value.role);
+    for (const key of ["limit", "offset"]) {
+      if (Number.isSafeInteger(value[key]) && value[key] >= 0) filters.push(key + " = " + value[key]);
+    }
+    return filters.length ? { toolParameters: filters.join("\n") } : {};
   }
   const fields = ["task_id", "operation_request_id", "status"]
     .filter(key => typeof value[key] === "string" && /^[\w.-]{1,150}$/u.test(value[key]))

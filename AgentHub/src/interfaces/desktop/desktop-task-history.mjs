@@ -81,7 +81,7 @@ const toolActivityActions = new Map(Object.entries({
   exec_command: "command", shell_command: "command", bash: "command", shell: "command",
   read: "readFile", read_file: "readFile", apply_patch: "changeFiles",
   hub_task_get: "readTask", hub_task_operation_get: "readTaskOperation",
-  hub_task_status_update: "updateTaskStatus", exec: "code",
+  hub_task_status_update: "updateTaskStatus", hub_messages_search: "searchMessages", exec: "code",
 }));
 
 function isToolActivity(activity) {

@@ -3836,6 +3836,7 @@ test("tool summaries omit parameters and exact detail returns only the addressed
       status: "completed" },
     { id: "other-tool", type: "tool", label: "Ошибка", detail: "shell", toolName: "shell",
       status: "failed" },
+    { id: "message-search", type: "tool", detail: "mcp__agent_hub__hub_messages_search", status: "completed" },
   ];
   const turn = { id: "tools-turn", completed: true, terminalRevision: 1, activities: calls, messages: [] };
   const detailReads = [];
@@ -3851,7 +3852,7 @@ test("tool summaries omit parameters and exact detail returns only the addressed
   const request = { turnId: turn.id, scope: "turn", offset: 0, summaryOnly: true };
   const read = activityPage => desktopTaskHistory({ ...identity, activityPage }).then(result => result.activityPage);
   const list = await read(request);
-  assert.deepEqual(list.entries.map(entry => entry.action), ["command", "command"]);
+  assert.deepEqual(list.entries.map(entry => entry.action), ["command", "command", "searchMessages"]);
   assert.doesNotMatch(JSON.stringify(list), /git status|SYNTHETIC_PRIVATE/);
   assert.deepEqual(detailReads, []);
   const first = await read({ ...request, activityId: "first-tool" });

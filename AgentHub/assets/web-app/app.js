@@ -9757,16 +9757,17 @@ function renderActivityDisclosureSummary(summary, options) {
 }
 
 const toolActivityText = Object.freeze({
-  ru: ["Запустил команду", "Прочитал файл", "Изменил файлы", "Посмотрел задачу", "Проверил состояние операции", "Обновил статус задачи", "Запустил код", "Вызов инструмента", "Выполняется", "Ожидает", "Завершён", "Ошибка", "Загрузка…", "Не удалось загрузить вызов", "Повторить"],
-  en: ["Ran a command", "Read a file", "Changed files", "Read a task", "Checked an operation", "Updated a task status", "Ran code", "Tool call", "Running", "Waiting", "Completed", "Failed", "Loading…", "Could not load the tool call", "Retry"],
-  es: ["Ejecutó un comando", "Leyó un archivo", "Cambió archivos", "Consultó una tarea", "Comprobó una operación", "Actualizó el estado de una tarea", "Ejecutó código", "Llamada a herramienta", "En curso", "En espera", "Completada", "Error", "Cargando…", "No se pudo cargar la llamada", "Reintentar"],
-  fr: ["A exécuté une commande", "A lu un fichier", "A modifié des fichiers", "A consulté une tâche", "A vérifié une opération", "A mis à jour le statut d’une tâche", "A exécuté du code", "Appel d’outil", "En cours", "En attente", "Terminé", "Échec", "Chargement…", "Impossible de charger l’appel d’outil", "Réessayer"],
-  de: ["Befehl ausgeführt", "Datei gelesen", "Dateien geändert", "Aufgabe gelesen", "Vorgang geprüft", "Aufgabenstatus geändert", "Code ausgeführt", "Werkzeugaufruf", "Läuft", "Wartet", "Abgeschlossen", "Fehlgeschlagen", "Wird geladen…", "Werkzeugaufruf konnte nicht geladen werden", "Erneut versuchen"],
-  "zh-Hans": ["执行了命令", "读取了文件", "修改了文件", "查看了任务", "检查了操作", "更新了任务状态", "执行了代码", "工具调用", "运行中", "等待中", "已完成", "失败", "正在加载…", "无法加载工具调用", "重试"],
+  ru: ["Запустил команду", "Прочитал файл", "Изменил файлы", "Посмотрел задачу", "Проверил состояние операции", "Обновил статус задачи", "Запустил код", "Вызов инструмента", "Выполняется", "Ожидает", "Завершён", "Ошибка", "Загрузка…", "Не удалось загрузить вызов", "Повторить", "Искал сообщения", "Подробности этого вызова недоступны"],
+  en: ["Ran a command", "Read a file", "Changed files", "Read a task", "Checked an operation", "Updated a task status", "Ran code", "Tool call", "Running", "Waiting", "Completed", "Failed", "Loading…", "Could not load the tool call", "Retry", "Searched messages", "No details available for this call"],
+  es: ["Ejecutó un comando", "Leyó un archivo", "Cambió archivos", "Consultó una tarea", "Comprobó una operación", "Actualizó el estado de una tarea", "Ejecutó código", "Llamada a herramienta", "En curso", "En espera", "Completada", "Error", "Cargando…", "No se pudo cargar la llamada", "Reintentar", "Buscó mensajes", "No hay detalles disponibles para esta llamada"],
+  fr: ["A exécuté une commande", "A lu un fichier", "A modifié des fichiers", "A consulté une tâche", "A vérifié une opération", "A mis à jour le statut d’une tâche", "A exécuté du code", "Appel d’outil", "En cours", "En attente", "Terminé", "Échec", "Chargement…", "Impossible de charger l’appel d’outil", "Réessayer", "A recherché des messages", "Aucun détail disponible pour cet appel"],
+  de: ["Befehl ausgeführt", "Datei gelesen", "Dateien geändert", "Aufgabe gelesen", "Vorgang geprüft", "Aufgabenstatus geändert", "Code ausgeführt", "Werkzeugaufruf", "Läuft", "Wartet", "Abgeschlossen", "Fehlgeschlagen", "Wird geladen…", "Werkzeugaufruf konnte nicht geladen werden", "Erneut versuchen", "Nach Nachrichten gesucht", "Keine Details zu diesem Aufruf verfügbar"],
+  "zh-Hans": ["执行了命令", "读取了文件", "修改了文件", "查看了任务", "检查了操作", "更新了任务状态", "执行了代码", "工具调用", "运行中", "等待中", "已完成", "失败", "正在加载…", "无法加载工具调用", "重试", "搜索了消息", "此调用没有可用详情"],
 });
 const toolActivityTextIndex = new Map(Object.entries({
   command: 0, readFile: 1, changeFiles: 2, readTask: 3, readTaskOperation: 4, updateTaskStatus: 5,
   code: 6, tool: 7, running: 8, waiting: 9, completed: 10, failed: 11, loading: 12, error: 13, retry: 14,
+  searchMessages: 15, noDetails: 16,
 }));
 
 function toolActivityCopy(key) {
@@ -9796,8 +9797,7 @@ function activityToolNode(activity, readActivity) {
         call.toolName ? el("code", { text: call.toolName }) : null,
         call.parameters ? el("pre", { text: call.parameters }) : null,
         call.failure ? el("span", { text: call.failure }) : null,
-        !call.toolName && !call.parameters && !call.failure
-          ? el("span", { text: toolActivityCopy(call.status) || toolActivityCopy(activity.action) }) : null,
+        !call.parameters && !call.failure ? el("span", { text: toolActivityCopy("noDetails") }) : null,
       ].filter(Boolean));
     } catch {
       if (!current()) return;
