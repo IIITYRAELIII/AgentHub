@@ -376,7 +376,7 @@ export class TurnEndDeliveryService {
   }
 
   async #persistTerminalHistory(history, completion, body, {
-    historyOnly = false, historyPriority = null, onHistoryWriteTiming,
+    historyOnly = false, historyPriority = null, onHistoryWriteTiming, missingTurnOnly = false,
   } = {}) {
     const result = await this.persistHistory(history, {
       answer: completion.status === "failed" ? completion.finalAnswer || "" : body,
@@ -385,6 +385,7 @@ export class TurnEndDeliveryService {
       ...(completion.terminalFailureDetail ? { terminalFailureDetail: completion.terminalFailureDetail } : {}),
       turnId: completion.turnId, terminalRevision: completion.terminalRevision, completedAt: completion.completedAt,
       ...(historyOnly ? { historyOnly: true } : {}),
+      ...(missingTurnOnly ? { missingTurnOnly: true } : {}),
       ...(historyPriority ? { historyPriority } : {}),
       ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
     });
@@ -410,6 +411,7 @@ export class TurnEndDeliveryService {
     if (await this.readHistoryProjection?.(identity)) return;
     const projected = await this.#persistTerminalHistory(history, completion, body, {
       historyOnly: true,
+      missingTurnOnly: identity.provider === "codex",
       historyPriority: interactiveRecovery ? "interactive" : null,
       onHistoryWriteTiming: timing?.sqliteMutation?.("history-missing-turn-replay-sqlite"),
     });

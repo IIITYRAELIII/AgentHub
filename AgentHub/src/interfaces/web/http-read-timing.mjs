@@ -63,10 +63,14 @@ export function createHttpReadTiming({ commandId, route, response, record,
     sqliteMutation(stage) {
       const at = clock();
       return ({ queueDepth, queueWaitMs, executionMs, persistenceMs, contentionWaitMs, attempts, outcome,
-        mutationPriority, overtook, timesOvertaken }) => {
+        mutationPriority, overtook, timesOvertaken, captureMs, workerRoundTripMs, workerExecutionMs, transactionMs }) => {
         emit(stage, outcome === "ok" ? "succeeded" : "failed", at,
           { ...(Number.isInteger(queueDepth) ? { queueDepth } : {}),
             queueWaitMs, executionMs, persistenceMs, contentionWaitMs, attempts,
+            ...(Number.isFinite(captureMs) ? { captureMs } : {}),
+            ...(Number.isFinite(workerRoundTripMs) ? { workerRoundTripMs } : {}),
+            ...(Number.isFinite(workerExecutionMs) ? { workerExecutionMs } : {}),
+            ...(Number.isFinite(transactionMs) ? { transactionMs } : {}),
             ...(mutationPriority ? { mutationPriority, overtook, timesOvertaken } : {}) }, queueWaitMs + executionMs);
       };
     },

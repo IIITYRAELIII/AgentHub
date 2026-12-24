@@ -304,6 +304,36 @@ test("concurrent terminal history writes retain both turns from the same Thread"
     [[run.turnId, completion.answer], [later.turnId, "Another final"]]);
 });
 
+test("missing terminal recovery merges in the writer without rewriting unchanged rows", async t => {
+  const { store, writer, service, run, completion } = await sqliteHistoryFixture(t);
+  const before = { ...run, turnId: "first" };
+  const after = { ...run, turnId: "last" };
+  await service.persist(before, { ...completion, answer: "First result", completedAt: "2026-08-05T11:00:00.000Z" });
+  await service.persist(after, { ...completion, answer: "Last result", completedAt: "2026-08-05T11:02:00.000Z" });
+  for (const [table, column] of [["task_read_model_turns", "id"], ["task_message_search_documents", "turn_id"]]) {
+    for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+      const row = event === "DELETE" ? "OLD" : "NEW";
+      writer.exec(`CREATE TRIGGER forbid_${table}_${event} AFTER ${event} ON ${table}
+        WHEN ${row}.${column} = 'first'
+        BEGIN SELECT RAISE(ABORT, 'unchanged projection rewritten'); END`);
+    }
+  }
+  const readHistory = store.history.bind(store);
+  store.history = () => assert.fail("Recovery must not read the entire Thread in the caller");
+  const recovery = { ...completion, answer: "Recovered result", completedAt: "2026-08-05T11:01:00.000Z",
+    historyOnly: true, missingTurnOnly: true };
+  const writes = await Promise.all([
+    service.persist(run, recovery),
+    service.persist(run, { ...recovery, answer: "Stale retry" }),
+  ]);
+  assert.ok(writes.every(result => !result.failed));
+  assert.deepEqual(readHistory(run).map(turn => [turn.id, turn.answer]),
+    [["first", "First result"], [run.turnId, "Recovered result"], ["last", "Last result"]]);
+  const search = store.searchMessages({ references: [run], query: "Recovered", role: "agent" });
+  assert.deepEqual(new Set(search.results.map(row => row.turnId)), new Set([run.turnId]));
+  assert.equal(store.searchMessages({ references: [run], query: "Stale" }).total, 0);
+});
+
 test("prepare trace retains the revision wait and the failing history read under the original ID", async (t) => {
   const { store, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
   const revision = Promise.withResolvers();
