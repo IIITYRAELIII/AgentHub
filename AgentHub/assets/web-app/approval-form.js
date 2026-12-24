@@ -68,8 +68,12 @@
     let button = null;
     let width = 0;
     function measure() {
-      if (!field.clientWidth || width === field.clientWidth) return;
-      width = field.clientWidth;
+      // Reading layout inside a closed details forces Chromium to lay out
+      // the hidden form. ResizeObserver will report the field on disclosure.
+      if (field.closest(".turn-input:not([open])")) return;
+      const currentWidth = field.clientWidth;
+      if (!currentWidth || width === currentWidth) return;
+      width = currentWidth;
       legend.classList.add("measuring");
       const line = parseFloat(getComputedStyle(content).lineHeight);
       const fold = content.offsetHeight > 2 * line + 1;
