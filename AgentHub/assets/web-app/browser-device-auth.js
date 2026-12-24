@@ -1,6 +1,8 @@
 "use strict";
 
 (() => {
+  const t = (key) => (window.AgentHubInterfaceLanguage
+    ?? window.AgentHubInterfaceLocalization.forLocale(document.documentElement.lang || "ru")).text(key);
   const telegramInitData = String(window.Telegram?.WebApp?.initData ?? "");
   const LOCAL_ACCESS_PATTERN = /^#access=([A-Za-z0-9_-]{43,128})$/u;
   const localAccessSecret = () => LOCAL_ACCESS_PATTERN.exec(window.location.hash)?.[1] ?? "";
@@ -15,7 +17,7 @@
       body: "{}",
       cache: "no-store",
     });
-    if (!response.ok) throw new Error("Не удалось открыть защищённую локальную сессию Agent Hub.");
+    if (!response.ok) throw new Error(t("auth.localSessionFailed"));
     window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
   }
 
@@ -116,7 +118,7 @@
       ?? (/Edg\//u.test(navigator.userAgent) ? "Edge"
         : /Chrome\//u.test(navigator.userAgent) ? "Chrome"
           : /Firefox\//u.test(navigator.userAgent) ? "Firefox"
-            : /Safari\//u.test(navigator.userAgent) ? "Safari" : "Браузер");
+            : /Safari\//u.test(navigator.userAgent) ? "Safari" : t("auth.browser"));
     return `${brand} · ${platformLabel()}`.slice(0, 80);
   }
 
@@ -129,8 +131,8 @@
         }
       });
       request.addEventListener("success", () => resolve(request.result), { once: true });
-      request.addEventListener("error", () => reject(request.error ?? new Error("IndexedDB недоступна")), { once: true });
-      request.addEventListener("blocked", () => reject(new Error("Хранилище браузера занято другой вкладкой")), { once: true });
+      request.addEventListener("error", () => reject(request.error ?? new Error(t("auth.databaseUnavailable"))), { once: true });
+      request.addEventListener("blocked", () => reject(new Error(t("auth.storageBusy"))), { once: true });
     });
   }
 
@@ -192,7 +194,7 @@
       });
     } catch (error) {
       if (controller.signal.aborted) {
-        throw new Error("Agent Hub не ответил за 15 секунд. Проверьте соединение и повторите попытку.");
+        throw new Error(t("auth.hubTimeout"));
       }
       throw error;
     } finally {
@@ -224,15 +226,15 @@
   }
 
   async function authenticate(value, reportProgress = null) {
-    reportProgress?.("Запрашиваем проверку ключа…");
+    reportProgress?.(t("auth.requestingChallenge"));
     const challenge = await requestJson("/api/device/challenge", { deviceId: value.deviceId });
-    reportProgress?.("Подписываем проверку…");
+    reportProgress?.(t("auth.signing"));
     const signature = await crypto.subtle.sign(
       { name: "ECDSA", hash: "SHA-256" },
       value.privateKey,
       textEncoder.encode(sessionMessage(value.deviceId, challenge.challengeId, challenge.challenge)),
     );
-    reportProgress?.("Создаём защищённую сессию…");
+    reportProgress?.(t("auth.creatingSession"));
     const session = await requestJson("/api/device/session", {
       deviceId: value.deviceId,
       challengeId: challenge.challengeId,
@@ -241,9 +243,9 @@
     // The session itself travels back as an HttpOnly cookie; the page keeps only
     // the expiry so it can refresh in time.
     sessionExpiresAt = Number(session.expiresAt) || 0;
-    if (sessionExpiresAt <= Date.now()) throw new Error("Agent Hub не создал сессию браузера");
+    if (sessionExpiresAt <= Date.now()) throw new Error(t("auth.sessionMissing"));
     sessionActive = true;
-    reportProgress?.("Вход выполнен. Загружаем Agent Hub…");
+    reportProgress?.(t("auth.loggedIn"));
     hidePairing();
     scheduleRefresh();
     resolveReady();
@@ -255,7 +257,7 @@
   }
 
   function startAuthentication(reportProgress = null) {
-    if (!credential) return Promise.reject(new Error("Браузер ещё не добавлен в доверенные устройства"));
+    if (!credential) return Promise.reject(new Error(t("auth.notTrusted")));
     if (!authentication) {
       authentication = authenticate(credential, reportProgress).finally(() => {
         authentication = null;
@@ -284,7 +286,7 @@
       if (!force && sessionExpiresAt - Date.now() > 0) return;
       if (await refreshLocalSession()) return;
       showPairing();
-      throw new Error("Локальная сессия Agent Hub больше не действует. Откройте ссылку доступа заново.");
+      throw new Error(t("auth.sessionExpired"));
     }
     const remainingMs = sessionExpiresAt - Date.now();
     if (!force && sessionActive && remainingMs > 0) {
@@ -335,7 +337,7 @@
     overlay.hidden = false;
     document.documentElement.dataset.browserAuth = "checking";
     if (form) form.hidden = true;
-    setStatus("Проверяем доверие к браузеру…");
+    setStatus(t("auth.checkingTrust"));
   }
 
   function hidePairing() {
@@ -350,13 +352,13 @@
     const deviceName = String(name?.value ?? "").trim();
     const pairingCode = String(code?.value ?? "").toUpperCase().replace(/[^A-Z2-7]/gu, "");
     if (!deviceName || pairingCode.length !== PAIRING_CODE_LENGTH) {
-      setStatus("Укажите название браузера и код сопряжения.", "error");
+      setStatus(t("auth.nameAndCode"), "error");
       return;
     }
     if (submit) submit.disabled = true;
     if (name) name.disabled = true;
     if (code) code.disabled = true;
-    setStatus("Создаём ключ браузера…");
+    setStatus(t("auth.creatingKey"));
     try {
       const keys = await crypto.subtle.generateKey(
         { name: "ECDSA", namedCurve: "P-256" },
@@ -364,7 +366,7 @@
         ["sign", "verify"],
       );
       const publicKey = base64Url(await crypto.subtle.exportKey("spki", keys.publicKey));
-      setStatus("Проверяем код сопряжения…");
+      setStatus(t("auth.checkingCode"));
       const paired = await requestJson("/api/device/pair", {
         code: pairingCode,
         name: deviceName,
@@ -378,12 +380,12 @@
         name: deviceName,
         createdAt: Date.now(),
       };
-      if (!credential.deviceId) throw new Error("Agent Hub не вернул идентификатор устройства");
-      setStatus("Сохраняем ключ в браузере…");
+      if (!credential.deviceId) throw new Error(t("auth.noDeviceId"));
+      setStatus(t("auth.savingKey"));
       await withTimeout(
         storeCredential(credential),
         STORAGE_TIMEOUT_MS,
-        "Браузер не завершил сохранение ключа. Обновите страницу: если ключ сохранился, вход продолжится автоматически.",
+        t("auth.keySaveFailed"),
       );
       await ensureSession(true, (message) => setStatus(message));
       window.location.reload();
@@ -433,13 +435,13 @@
         return;
       }
       if (!window.isSecureContext || !crypto?.subtle || !window.indexedDB) {
-        showPairing("Этот браузер не поддерживает безопасное хранилище ключей.");
+        showPairing(t("auth.keyStoreUnsupported"));
         return;
       }
       credential = await withTimeout(
         storedCredential(),
         STORAGE_TIMEOUT_MS,
-        "Браузер не смог прочитать сохранённый ключ за 10 секунд.",
+        t("auth.keyReadTimeout"),
       );
       if (!credential?.deviceId || !credential?.privateKey) {
         credential = null;

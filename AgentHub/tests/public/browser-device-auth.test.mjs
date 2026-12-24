@@ -40,13 +40,13 @@ async function openDeviceClient(page, { localSession }) {
           + '<form data-browser-auth-form><input data-browser-auth-name>'
           + '<input data-browser-auth-code><button data-browser-auth-submit></button>'
           + '<p data-browser-auth-status></p></form></div>'
-          + '<script src="/browser-device-auth.js"></script>',
+          + '<script src="/interface-language.js"></script><script src="/browser-device-auth.js"></script>',
       });
     }
-    if (url.pathname === "/browser-device-auth.js") {
+    if (["/browser-device-auth.js", "/interface-language.js"].includes(url.pathname)) {
       return route.fulfill({
         contentType: "text/javascript; charset=utf-8",
-        body: await readFile(new URL("browser-device-auth.js", WEB_APP_ROOT)),
+        body: await readFile(new URL(url.pathname.slice(1), WEB_APP_ROOT)),
       });
     }
     return route.abort();

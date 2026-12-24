@@ -379,7 +379,8 @@ async function openFixture(page, {
           "create-workspace", "update-workspace-settings", "rename-workspace", "update-workspace-rules",
           "read-context-rules",
           "board-column-move", "board-column-comment",
-        ].includes(message.action)) {
+        ].includes(message.action) || (typeof window.__fixtureFolderControl === "function"
+            && message.action === "update-setting" && message.params?.name === "interfaceLanguage")) {
           void window.__fixtureFolderControl(message).then(result => {
             if (result?.workspaceFolders) {
               fixture.snapshot = result; write("fixture:snapshot",result);

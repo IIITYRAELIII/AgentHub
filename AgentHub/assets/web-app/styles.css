@@ -11649,7 +11649,7 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
 
 .setting-switch[data-pending] .switch-text::after {
   color: var(--text-muted);
-  content: "Обновляю журнал…";
+  content: var(--i18n-journal-updating, "Обновляю журнал…");
   display: block;
   font-size: 0.72rem;
   margin-top: 0.2rem;
@@ -13171,7 +13171,7 @@ details:not([open]) > summary[data-journal-ledger-summary] [data-journal-ledger-
 [data-journal-virtual-turns][aria-busy="true"] [data-journal-turn-table]::before,
 [data-journal-virtual-flat-turns][aria-busy="true"] [data-journal-turn-table]::before {
   color: var(--text-muted);
-  content: "Загрузка ходов…";
+  content: var(--i18n-journal-loadingTurns, "Загрузка ходов…");
   display: block;
   padding: 0.8rem;
 }
@@ -14472,7 +14472,7 @@ html[data-surface="mobile"] [data-work-log-account-row] > [data-work-log-account
 }
 
 html[data-surface="mobile"] [data-work-log-account-row] > [data-work-log-account-turns]::after {
-  content: " ход.";
+  content: var(--i18n-journal-turnAbbr, " ход.");
 }
 
 html[data-surface="mobile"] [data-work-log-account-device-count] {
@@ -14556,7 +14556,7 @@ html[data-surface="mobile"] [data-work-log-account-device-row] > [data-work-log-
 }
 
 html[data-surface="mobile"] [data-work-log-account-device-row] > [data-work-log-account-turns]::after {
-  content: " ход.";
+  content: var(--i18n-journal-turnAbbr, " ход.");
 }
 
 html[data-surface="mobile"] [data-work-log-account-device-row] > [data-work-log-account-share] {
@@ -14765,10 +14765,10 @@ html[data-surface="mobile"] [data-work-log-account-empty] {
     text-transform: uppercase;
   }
 
-  [data-journal-ledger-metric="turns"]::before { content: "Ходы"; }
-  [data-journal-ledger-metric="credits"]::before { content: "Расход"; }
-  [data-journal-ledger-metric="duration"]::before { content: "Время"; }
-  [data-journal-ledger-metric="gaps"]::before { content: "Пробелы"; }
+  [data-journal-ledger-metric="turns"]::before { content: var(--i18n-journal-metricTurns, "Ходы"); }
+  [data-journal-ledger-metric="credits"]::before { content: var(--i18n-journal-metricCredits, "Расход"); }
+  [data-journal-ledger-metric="duration"]::before { content: var(--i18n-journal-metricDuration, "Время"); }
+  [data-journal-ledger-metric="gaps"]::before { content: var(--i18n-journal-metricGaps, "Пробелы"); }
 
   [data-journal-ledger-expanded],
   [data-journal-day-expanded] {

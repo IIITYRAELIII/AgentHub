@@ -1,11 +1,12 @@
 (() => {
   "use strict";
 
+  const t = (key, params) => (window.AgentHubInterfaceLanguage
+    ?? window.AgentHubInterfaceLocalization.forLocale("ru")).text(key, params);
+
   function restartWaitingMessage(blockingCount) {
     const count = Math.max(0, Number(blockingCount) || 0);
-    return count
-      ? `Agent Hub ожидает завершения блокирующей работы: ${count}.`
-      : "Перезапуск Agent Hub запрошен; ожидается начало.";
+    return count ? t("connection.restartBlocked", { count }) : t("connection.restartWaiting");
   }
 
   function transientFailureDecision({
@@ -45,7 +46,7 @@
     const reason = `${failure?.error ?? ""}`.trim();
     return Object.freeze({
       operationId,
-      message: `Перезапуск Agent Hub не выполнен: ${reason || "причина не сохранена"}.`,
+      message: t("connection.restartFailed", { reason: reason || t("connection.reasonMissing") }),
     });
   }
 

@@ -298,6 +298,7 @@ export function createDesktopCommandWiring({
       setAutoApprove: state.setAutoApprove,
       getIncludeClaudeUsage: services.getIncludeClaudeUsage,
       setIncludeClaudeUsage: services.setIncludeClaudeUsage,
+      interfaceLanguageSetting: services.interfaceLanguageSetting,
       getActivityRecentMinutes: services.getActivityRecentMinutes,
       setActivityRecentMinutes: services.setActivityRecentMinutes,
       getStreamOrderMode: services.getStreamOrderMode,

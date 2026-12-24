@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 
 async function connectionBannerApi() {
   const source = await readFile(new URL("../../assets/web-app/connection-banner.js", import.meta.url), "utf8");
-  const window = {};
+  const window = { AgentHubInterfaceLocalization: interfaceLocalization };
   vm.runInNewContext(source, { Number, Object, window });
   return window.AgentHubConnectionBanner;
 }

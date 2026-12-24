@@ -1,48 +1,49 @@
 <!doctype html>
-<html lang="ru">
+<html lang="__PANEL_LANGUAGE__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="panel-token" content="__PANEL_TOKEN__">
-  <title lang="ru">Управление Agent Hub</title>
+  <title data-panel-i18n="title">Управление Agent Hub</title>
   <link rel="icon" type="image/png" href="/agent-hub-mark.png">
   <link rel="stylesheet" href="/panel.css">
+  <script src="/interface-language.js" defer></script>
   <script src="/panel.js" defer></script>
 </head>
 <body>
   <main>
     <section aria-labelledby="management-heading">
-      <h1 id="management-heading" lang="ru">Управление Agent Hub</h1>
-      <p id="state" class="state" aria-live="polite">Проверяем состояние Hub…</p>
+      <h1 id="management-heading" data-panel-i18n="title">Управление Agent Hub</h1>
+      <p id="state" class="state" aria-live="polite" data-panel-i18n="checkingState">Проверяем состояние Hub…</p>
       <dl class="runtime">
-        <div><dt>Сборка</dt><dd id="release">—</dd></div>
-        <div><dt>Коммит</dt><dd><code id="commit">—</code></dd></div>
+        <div><dt data-panel-i18n="release">Сборка</dt><dd id="release">—</dd></div>
+        <div><dt data-panel-i18n="commit">Коммит</dt><dd><code id="commit">—</code></dd></div>
       </dl>
       <div class="controls">
-        <button id="restart" class="danger" disabled>Перезапустить сейчас</button>
-        <button id="stop" class="danger" disabled>Завершить Hub</button>
+        <button id="restart" class="danger" disabled data-panel-i18n="restartNow">Перезапустить сейчас</button>
+        <button id="stop" class="danger" disabled data-panel-i18n="stopHub">Завершить Hub</button>
       </div>
-      <p class="hint">Перезапуск и остановка Hub прервут активные ходы.</p>
+      <p class="hint" data-panel-i18n="stopHint">Перезапуск и остановка Hub прервут активные ходы.</p>
       <div id="runtime-feedback">
         <div id="command-feedback" class="feedback" hidden>
           <p id="operation" role="status" hidden></p>
           <p id="operation-error" class="error" role="alert" hidden></p>
-          <button id="reconcile" hidden>Проверить результат</button>
+          <button id="reconcile" hidden data-panel-i18n="reconcile">Проверить результат</button>
         </div>
       </div>
       <p id="runtime-error" class="error" role="alert" hidden></p>
       <p id="runtime-command-error" class="error" role="alert" hidden></p>
     </section>
     <section aria-labelledby="branch-heading">
-      <h2 id="branch-heading">Запуск ветки</h2>
-      <label class="field" for="branch">Ветка</label>
-      <select id="branch" aria-describedby="selection" disabled><option value="">Загружаем ветки…</option></select>
+      <h2 id="branch-heading" data-panel-i18n="launchBranch">Запуск ветки</h2>
+      <label class="field" for="branch" data-panel-i18n="branch">Ветка</label>
+      <select id="branch" aria-describedby="selection" disabled><option value="" data-panel-i18n="loadingBranches">Загружаем ветки…</option></select>
       <p class="hint" id="selection"></p>
       <p class="hint" id="branch-warning" role="status" hidden></p>
       <div class="controls">
-        <button id="launch" class="primary" disabled>Запустить ветку</button>
-        <button id="launch-after-turns" disabled>Запустить ветку после ходов</button>
-        <button id="branches">Обновить список веток</button>
+        <button id="launch" class="primary" disabled data-panel-i18n="launch">Запустить ветку</button>
+        <button id="launch-after-turns" disabled data-panel-i18n="launchAfter">Запустить ветку после ходов</button>
+        <button id="branches" data-panel-i18n="refreshBranches">Обновить список веток</button>
       </div>
       <div id="branch-feedback"></div>
       <p id="branch-command-error" class="error" role="alert" hidden></p>

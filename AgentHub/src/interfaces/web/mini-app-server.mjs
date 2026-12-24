@@ -653,6 +653,7 @@ export class PublicAuthAttemptLimiter {
 
 export class MiniAppServer {
   #startupOnly;
+  #interfaceLanguageSetting;
   #runtimeConfigured;
   #activeHandlers = new Set();
   #allowedUserIds;
@@ -745,7 +746,9 @@ export class MiniAppServer {
     health = agentHubRuntimeHealth,
     handlerCloseTimeoutMs = 1_000,
     startupOnly = false,
+    interfaceLanguageSetting = this.#interfaceLanguageSetting,
   } = {}) {
+    this.#interfaceLanguageSetting = interfaceLanguageSetting;
     this.#host = String(host);
     this.#health = health && typeof health.snapshot === "function" ? health : agentHubRuntimeHealth;
     this.#handlerCloseTimeoutMs = Math.max(0, Number(handlerCloseTimeoutMs) || 0);
@@ -951,7 +954,9 @@ export class MiniAppServer {
       ? await readFile(target)
       : await readFile(target, "utf8");
     if (pathname !== "/") return body;
-    const html = renderThemeHtml(body, bundle.themeRegistry, { nonce });
+    const locale = this.#interfaceLanguageSetting?.snapshot().language ?? "ru";
+    const source = body.replace('<html lang="ru"', '<html lang="' + locale + '"');
+    const html = renderThemeHtml(source, bundle.themeRegistry, { nonce });
     if (!this.#startupOnly) return html;
     const { startup } = this.#health.snapshot();
     if (!startup) return html;

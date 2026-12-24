@@ -208,6 +208,7 @@ export function createExecutionBootstrapPhase({
   const telegramRuntime = createTelegramRuntimeComposition({
     shell: {
       taskPicker: {
+        getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
         refreshCatalog: api.refreshTaskCatalog,
         selectedTask: telegramTasks.selectedTask,
         pageSize: settings.taskPickerPageSize,

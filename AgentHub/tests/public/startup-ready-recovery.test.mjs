@@ -69,13 +69,13 @@ test("real DOM: degraded ready, slow health, queued restart, replacement and tar
       if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body:
         '<title>Hub startup recovery fixture</title><link rel="stylesheet" href="/startup-screen.css">'
         + '<main><button id="chat">Chat works</button><textarea id="draft">unsent draft</textarea><p id="history">Retained history</p></main>'
-        + '<script type="module" src="/startup-screen.js"></script>' });
+        + '<script src="/interface-language.js"></script><script type="module" src="/startup-screen.js"></script>' });
       if (url.pathname === "/health") {
         if (hold) await new Promise((resolve) => { pending = resolve; });
         return route.fulfill({ json: health });
       }
       const name = url.pathname.slice(1);
-      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png"].includes(name)) return route.abort();
+      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "interface-language.js"].includes(name)) return route.abort();
       return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "image/png",
         body: await readFile(new URL(`../../assets/web-app/${name}`, import.meta.url)) });
     });
@@ -156,9 +156,9 @@ test("real DOM: cancelled transitions leave a fresh unready stage title visible"
       if (url.hostname !== "startup.test") return route.abort();
       if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body:
         '<title>Startup transition fixture</title><link rel="stylesheet" href="/startup-screen.css">'
-        + '<button>Chat</button><script type="module" src="/startup-screen.js"></script>' });
+        + '<button>Chat</button><script src="/interface-language.js"></script><script type="module" src="/startup-screen.js"></script>' });
       const name = url.pathname.slice(1);
-      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png"].includes(name)) return route.abort();
+      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "interface-language.js"].includes(name)) return route.abort();
       return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "image/png",
         body: await readFile(new URL(`../../assets/web-app/${name}`, import.meta.url)) });
     });

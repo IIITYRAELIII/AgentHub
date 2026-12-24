@@ -768,6 +768,11 @@
     return Math.max(loaded, total);
   }
 
+  function localizeTurnText(element, key, fallback) {
+    element.setAttribute("data-i18n", key);
+    element.textContent = window.AgentHubInterfaceLanguage?.text(key) ?? fallback;
+  }
+
   function syncTurnStatus(head, message) {
     if (!head) return;
     const status = message?.role === "agent" && message?.kind !== "subagent"
@@ -786,15 +791,20 @@
       head.append(label);
     }
     label.setAttribute("data-turn-status", interrupted ? "interrupted" : status);
-    label.textContent = interrupted ? "Прерван" : status === "failed" ? "Ошибка" : "Остановлен";
+    if (interrupted) localizeTurnText(label, "chat.status.interrupted", "Прерван");
+    else if (status === "failed") localizeTurnText(label, "chat.status.failed", "Ошибка");
+    else localizeTurnText(label, "chat.status.stopped", "Остановлен");
     if (interrupted || status === "cancelled") {
       reason?.remove();
       return;
     }
     let detail = message.terminalFailureDetail;
+    let detailKey;
     if (message.terminalFailureCode === "cyber_policy") {
+      detailKey = "chat.failure.policy";
       detail = "Codex отклонил запрос по правилам кибербезопасности.";
     } else if (message.terminalFailureCode === "api_key_spend_limit_exceeded") {
+      detailKey = "chat.failure.spendLimit";
       detail = "Достигнут лимит расходов API-ключа (api_key_spend_limit_exceeded)";
     }
     if (!detail) {
@@ -806,7 +816,11 @@
       reason.className = "msg-turn-failure-reason";
       head.append(reason);
     }
-    reason.textContent = detail;
+    if (detailKey) localizeTurnText(reason, detailKey, detail);
+    else {
+      reason.removeAttribute("data-i18n");
+      reason.textContent = detail;
+    }
   }
 
   function sameRenderedMessage(left, right) {

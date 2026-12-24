@@ -253,6 +253,7 @@ export async function createHubInfrastructure({
     agentHubRuntimeHealth.startOperation("database");
     if (config.miniApp.enabled) {
       miniAppServer = new MiniAppServer({ ...config.miniApp, startupOnly: true,
+        interfaceLanguageSetting: config.interfaceLanguageSetting,
         telegramRuntime: config.components.telegram === true,
         localAccessSecret: localWebSecret,
         localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
@@ -278,6 +279,7 @@ export async function createHubInfrastructure({
       });
       if (config.miniApp.quickTunnel.enabled) {
         publicMiniAppServer = new MiniAppServer({ host: config.miniApp.host,
+          interfaceLanguageSetting: config.interfaceLanguageSetting,
           port: config.miniApp.quickTunnel.publicPort, startupOnly: true, requireTelegramAuth: true,
           telegramRuntime: config.components.telegram === true });
       }

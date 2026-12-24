@@ -136,6 +136,7 @@ export function createTelegramControllerComposition({
 
   const telegramSettingsCallbacks = new TelegramSettingsCallbackService({
     telegram,
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
     dispatchSetting: dispatchTelegramSetting,
     sendMessage,
     formatApprovalMode,
@@ -242,6 +243,7 @@ export function createTelegramControllerComposition({
   });
 
   const telegramCommandService = new TelegramCommandService({
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
     sendMessage,
     providerTitle,
     sendAgentPicker,

@@ -85,8 +85,8 @@
 }
 html[data-surface="mobile"] .task-workspace-folder-members-toggle { min-height: 44px; }
 html[data-surface="mobile"] .folder-catalog-dialog .eyebrow { display: block; }
-[data-folder-move-busy] > .task-workspace-name::after { content: " · Сохраняем…"; color: var(--text-soft); }
-[data-folder-move-unknown] > .task-workspace-name::after { content: " · Результат не подтверждён"; }
+[data-folder-move-busy] > .task-workspace-name::after { content: var(--i18n-saving, " · Сохраняем…"); color: var(--text-soft); }
+[data-folder-move-unknown] > .task-workspace-name::after { content: var(--i18n-unconfirmed, " · Результат не подтверждён"); }
 [data-folder-operation-pending] .task-workspace-folder-count { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 620px) {
   .folder-catalog-dialog > footer { align-items: stretch; flex-direction: column; }

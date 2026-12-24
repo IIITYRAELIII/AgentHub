@@ -9,6 +9,10 @@ import {
 } from "./startup-screen-model.js";
 
 const root = document.documentElement;
+const localization = () => window.AgentHubInterfaceLanguage
+  ?? window.AgentHubInterfaceLocalization.forLocale(root.lang || "ru");
+const t = (...args) => localization().text(...args);
+const formatDate = (...args) => localization().formatDate(...args);
 const agentHubMarkUrl = new URL("./agent-hub-mark.png", import.meta.url).href;
 const screen = document.createElement("section");
 screen.className = "hub-startup-screen";
@@ -20,8 +24,8 @@ screen.innerHTML = `
     <section class="hub-startup-hero">
       <canvas class="hub-startup-flow" aria-hidden="true"></canvas>
       <div class="hub-startup-hero-content">
-        <div class="hub-startup-eyebrow">Agent Hub запускается</div>
-        <h1 class="hub-startup-title">Проверка состояния</h1>
+        <div class="hub-startup-eyebrow">${t("startup.starting")}</div>
+        <h1 class="hub-startup-title">${t("startup.checkStatus")}</h1>
         <div class="hub-startup-dial" aria-hidden="true">
           <div class="hub-startup-dial-halo"></div>
           <div class="hub-startup-dial-orbit"></div>
@@ -44,24 +48,24 @@ screen.innerHTML = `
         <div class="hub-startup-meta">
           <span class="hub-startup-timer">00:00:00</span>
           <span class="hub-startup-meta-separator"></span>
-          <span class="hub-startup-stage-count">0 из 0 этапов</span>
+          <span class="hub-startup-stage-count">${t("startup.stageCount", { current: 0, total: 0 })}</span>
         </div>
         <p class="hub-startup-connection-status"></p>
       </div>
     </section>
     <section class="hub-startup-completed">
-      <div class="hub-startup-section-label">Завершено</div>
+      <div class="hub-startup-section-label">${t("startup.completed")}</div>
       <div class="hub-startup-completed-list"></div>
     </section>
     <section class="hub-startup-queue">
-      <div class="hub-startup-section-label">Далее</div>
+      <div class="hub-startup-section-label">${t("startup.next")}</div>
       <ol class="hub-startup-queue-list"></ol>
     </section>
     <section class="hub-startup-recovery">
       <div class="hub-startup-errors"></div>
       <div class="hub-startup-actions">
-        <button type="button" data-startup-retry>Повторить упавшие этапы</button>
-        <button type="button" data-startup-restart>Перезапустить Хаб</button>
+        <button type="button" data-startup-retry>${t("startup.retryFailed")}</button>
+        <button type="button" data-startup-restart>${t("startup.restart")}</button>
       </div>
       <p class="hub-startup-action-status" role="status"></p>
     </section>
@@ -76,7 +80,7 @@ const diagnosticSummary = document.createElement("summary");
 const diagnosticErrors = document.createElement("div");
 const diagnosticRetry = document.createElement("button");
 diagnosticRetry.type = "button";
-diagnosticRetry.textContent = "Повторить упавшие этапы";
+diagnosticRetry.textContent = t("startup.retryFailed");
 const diagnosticStatus = document.createElement("p");
 diagnosticStatus.setAttribute("role", "status");
 diagnostics.append(diagnosticSummary, diagnosticErrors, diagnosticRetry, diagnosticStatus);
@@ -106,7 +110,7 @@ function requestRecovery(action) {
   retryButton.disabled = true;
   restartButton.disabled = true;
   diagnosticRetry.disabled = true;
-  actionStatus.textContent = "Отправляю запрос…";
+  actionStatus.textContent = t("startup.sending");
   diagnosticStatus.textContent = actionStatus.textContent;
   document.dispatchEvent(new CustomEvent("agenthub:startup-recovery", {
     detail: { action, startedAtMs: currentModel?.startedAtMs },
@@ -274,19 +278,19 @@ function applyModel(model) {
   title.textContent = model.title;
   timer.textContent = model.elapsed;
   stageCount.textContent = model.stageLabel
-    ?? `${model.stageNumber} из ${model.stageTotal} этапов`;
+    ?? t("startup.stageCount", { current: model.stageNumber, total: model.stageTotal });
   connectionStatus.textContent = model.connectionStatus ?? "";
   if (model.stale && Number(model.lastConfirmedAtMs) > 0) {
-    connectionStatus.textContent += ` Последний ответ: ${new Date(model.lastConfirmedAtMs).toLocaleTimeString("ru-RU")}.`;
+    connectionStatus.textContent += " " + t("startup.lastResponse", { time: formatDate(model.lastConfirmedAtMs, { timeStyle: "medium" }) });
   }
   errorsList.replaceChildren(...(model.failedOperations ?? []).map((operation) => {
     const detail = document.createElement("p");
-    detail.textContent = `${operation.label}: ${operation.error || "Этап не завершён. Повторите или перезапустите Хаб."}`;
+    detail.textContent = `${operation.label}: ${operation.error || t("startup.stageIncomplete")}`;
     return detail;
   }));
   retryButton.disabled = recoveryPending || !model.finished || !model.failed || model.connectionLost;
   restartButton.disabled = recoveryPending || model.connectionLost || model.maintenanceActive;
-  retryButton.title = !model.finished ? "Повтор доступен после завершения остальных этапов" : "";
+  retryButton.title = !model.finished ? t("startup.waitBeforeRetry") : "";
   renderCompleted(model);
   renderQueue(model);
   renderSegments(model);
@@ -420,10 +424,10 @@ function renderStartupDiagnostics(model) {
   const failures = model.ready ? (model.operations ?? []).filter((operation) => operation.state === "failed") : [];
   diagnostics.hidden = failures.length === 0;
   diagnosticSummary.textContent = failures.length
-    ? `Недоступны интеграции: ${failures.map((operation) => operation.label).join(", ")}` : "";
+    ? t("startup.integrationsUnavailable", { names: failures.map((operation) => operation.label).join(", ") }) : "";
   diagnosticErrors.replaceChildren(...failures.map((operation) => {
     const detail = document.createElement("p");
-    detail.textContent = `${operation.label}: ${operation.error || "Недоступно"}`;
+    detail.textContent = `${operation.label}: ${operation.error || t("common.unavailable")}`;
     return detail;
   }));
   diagnosticRetry.disabled = recoveryPending;

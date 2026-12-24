@@ -688,9 +688,9 @@ function phoneComposerMode() {
 
 function syncComposerInputMode() {
   root.toggleAttribute("data-phone-composer", phoneComposerMode());
-  composerInput.placeholder = "Сообщение агенту…";
+  composerInput.placeholder = window.AgentHubInterfaceLanguage.text("chat.composer.placeholder");
   composerInput.removeAttribute("title");
-  composerSend.title = "Отправить";
+  composerSend.title = window.AgentHubInterfaceLanguage.text("chat.send");
 }
 
 syncComposerInputMode();
@@ -4752,10 +4752,11 @@ function streamPresentation(task) {
   return { provider, agentLabel, running, answerReady, time, statusLabel };
 }
 
-function streamAttentionIcon(kind, label, geometry) {
+function streamAttentionIcon(kind, labelKey, geometry) {
   return svgEl("svg", {
     class: `stream-attention-icon stream-attention-${kind}`,
-    role: "img", "aria-label": label, viewBox: "0 0 24 24",
+    role: "img", "aria-label": window.AgentHubInterfaceLanguage.text(labelKey),
+    "data-i18n-aria-label": labelKey, viewBox: "0 0 24 24",
     fill: "none", stroke: "currentColor", "stroke-width": 2,
     "stroke-linecap": "round", "stroke-linejoin": "round",
   }, geometry);
@@ -4763,7 +4764,7 @@ function streamAttentionIcon(kind, label, geometry) {
 
 // Lucide circle-x and message-circle-question-mark. See THIRD_PARTY_NOTICES.md.
 function openQuestionIcon() {
-  return streamAttentionIcon("question", "Открытый вопрос", [
+  return streamAttentionIcon("question", "chat.question.open", [
     svgEl("path", { d: "M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" }),
     svgEl("path", { d: "M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5" }),
     svgEl("path", { d: "M12 17h.01" }),
@@ -4772,7 +4773,7 @@ function openQuestionIcon() {
 
 function streamAttentionTitle(title, task) {
   const error = window.AgentHubStreamTabs.streamHasFailedTurn(task)
-    ? streamAttentionIcon("failure", "Ошибка хода", [
+    ? streamAttentionIcon("failure", "notice.failed", [
       svgEl("circle", { cx: 12, cy: 12, r: 10 }),
       svgEl("path", { d: "m15 9-6 6" }),
       svgEl("path", { d: "m9 9 6 6" }),
@@ -5213,7 +5214,8 @@ function renderStreamTabs() {
     };
     const lastActivity = task?.lastActivity;
     const answerIdentity = cardAnswerIdentity(task ? [task] : []);
-    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity, Boolean(task?.openQuestion)]);
+    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity,
+      Boolean(task?.openQuestion), root.lang]);
     const oldGroup = retainLayout ? existingTrack.children[index] : null;
     const oldButton = oldGroup?.querySelector(".stream-tab");
     if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
@@ -5223,7 +5225,8 @@ function renderStreamTabs() {
       ...statusAnimationSnapshot(oldButton),
       answerIdentity: renderedCardAnswerIdentities.get(oldButton) ?? "",
     });
-    const timeTitle = lastActivity ? new Date(lastActivity).toLocaleString("ru-RU") : "";
+    const timeTitle = lastActivity ? window.AgentHubInterfaceLanguage.formatDate(new Date(lastActivity),
+      { dateStyle: "short", timeStyle: "medium" }) : "";
     const content = () => [
       el("span", {
         class: "provider-dot",
@@ -5376,10 +5379,12 @@ function renderAnswerQueue(list, task) {
     const batch = answers.slice(count, count + 32);
     count += batch.length;
     list.append(...batch.map(final => {
-      const label = final.status === "failed" ? "Ошибка хода"
-        : final.interstreamOnly ? "Межпоточный ответ" : final.title || "Ответ готов";
+      const key = final.status === "failed" ? "notice.failed"
+        : final.interstreamOnly ? "notice.interstream" : final.title ? "" : "notice.ready";
+      const label = key ? window.AgentHubInterfaceLanguage.text(key) : final.title;
       const button = el("button", { type: "button", class: "chat-scroll-down", text: label,
-        title: label + " · " + new Date(final.completedAt).toLocaleTimeString(),
+        ...(key ? { "data-i18n": key } : {}),
+        title: label + " · " + window.AgentHubInterfaceLanguage.formatDate(new Date(final.completedAt), { timeStyle: "medium" }),
         "data-ready-turn": final.turnId });
       button.addEventListener("click", () => emit("answer:open", { id: task.id, final }));
       return button;
@@ -15995,15 +16000,7 @@ const AgentHub = {
     renderConnectionQuality();
     renderStreamChatHeader(currentTask());
     root.dataset.connection = value;
-    const messages = {
-      connecting: "Подключение к Agent Hub…",
-      "restart-waiting": window.AgentHubConnectionBanner.restartWaitingMessage(blockingCount),
-      "restart-recovery": "Перезапуск остановлен. Для восстановления открой независимую панель Agent Hub.",
-      restarting: "Agent Hub перезапускается…",
-      offline: "Нет связи с Agent Hub.",
-    };
-    connectionBanner.textContent = messages[value] ?? "";
-    connectionBanner.hidden = value === "online";
+    renderConnectionBanner();
   },
   /** Полный список задач. Каждая задача: { id, title, provider, agentLabel,
    *  modelLabel, reasoningLabel, modeLabel, runtimeLabel, project, status, statusLabel,
@@ -23228,6 +23225,26 @@ if (vscodeMode) {
 
 /* ------------------------------------------------------------- инициализация */
 
+function renderConnectionBanner() {
+  const language = window.AgentHubInterfaceLanguage;
+  const status = state.connection;
+  const keys = {
+    connecting: "connection.connecting",
+    "restart-recovery": "connection.recovery",
+    restarting: "connection.restarting",
+    offline: "connection.offline",
+  };
+  connectionBanner.textContent = status === "restart-waiting"
+    ? window.AgentHubConnectionBanner.restartWaitingMessage(state.connectionBlockingCount)
+    : keys[status] ? language.text(keys[status]) : "";
+  connectionBanner.hidden = status === "online";
+}
+
+window.addEventListener("agenthub:interface-language-confirmed", () => {
+  renderConnectionBanner();
+  syncComposerInputMode();
+  renderStreamTabs();
+});
 AgentHub.setConnection(telegramMode ? "online" : "connecting");
 
 mobileDialogs = window.AgentHubMobileDialogs.create({

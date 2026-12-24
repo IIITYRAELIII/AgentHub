@@ -237,6 +237,7 @@ export async function createClientInterfaceComposition({
     collaborationModeLabels,
     callbackData: uiCallback,
     sendMessage,
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
   });
   const rateLimitTelemetry = new RateLimitTelemetryService({
     resolveClaudeInvocation,

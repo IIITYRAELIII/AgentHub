@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import { rateLimitResetCreditSummary } from "../../infrastructure/persistence/rate-limit-history.mjs";
 import { taskViewCallbackData } from "./task-view-callback.mjs";
 
@@ -130,18 +131,20 @@ export function formatStatusMessage({
   project,
   limits,
   showTaskButtons = false,
+  language = "ru",
 }) {
+  const t = interfaceLocalization.forLocale(language).text;
   const running = Array.isArray(runningTasks)
     ? runningTasks
     : Array.from({ length: Number(runningTasks) || 0 }, () => "");
   const taskHeading = showTaskButtons
-    ? `\n\n<b>🧵НЕДАВНИЕ ПОТОКИ (${running.length})🧵</b>`
+    ? `\n\n<b>${t("telegram.status.recentStreams", { count: running.length })}</b>`
     : "";
-  const projectLine = project ? `\nКаталог: ${escapeTelegramHtml(project)}` : "";
+  const projectLine = project ? `\n${t("telegram.status.directory", { path: escapeTelegramHtml(project) })}` : "";
   return `${escapeTelegramHtml(provider)}: ${escapeTelegramHtml(model)} - ${escapeTelegramHtml(reasoning)}\n` +
-    `${escapeTelegramHtml(mode)} | ${busy ? "Выполняет выбранный поток" : "Готов"}\n\n` +
-    `Текущий поток: ${escapeTelegramHtml(task)}${projectLine}\n\n` +
-    `Лимиты:\n${escapeTelegramHtml(limits)}${taskHeading}`;
+    `${escapeTelegramHtml(mode)} | ${t(busy ? "telegram.status.busy" : "telegram.status.ready")}\n\n` +
+    `${t("telegram.status.stream", { task: escapeTelegramHtml(task) })}${projectLine}\n\n` +
+    `${t("telegram.status.limits")}\n${escapeTelegramHtml(limits)}${taskHeading}`;
 }
 
 export function formatProgressHeading({
@@ -174,44 +177,49 @@ export function formatRestartCompleteMessage({
   provider,
   task,
   runningTasks = 0,
+  language = "ru",
 }) {
+  const t = interfaceLocalization.forLocale(language).text;
   const count = Math.max(0, Number(runningTasks) || 0);
-  return "✅ <b>AGENT HUB ПЕРЕЗАПУЩЕН</b>\n\n" +
-    `Агент: ${escapeTelegramHtml(provider)}\n` +
-    `Текущий поток: ${escapeTelegramHtml(task || "Не выбран")}\n` +
-    `Активных потоков восстановлено: ${count}`;
+  return `✅ <b>${t("telegram.restart.done")}</b>\n\n` +
+    `${t("telegram.status.agent", { agent: escapeTelegramHtml(provider) })}\n` +
+    `${t("telegram.status.stream", { task: escapeTelegramHtml(task || t("telegram.status.noSelectedRestart")) })}\n` +
+    t("telegram.restart.restored", { count });
 }
 
-export function formatArchiveMessage({ archivedTask, activeTask }) {
-  const archived = `❌ Поток "${archivedTask}" архивирован.`;
+export function formatArchiveMessage({ archivedTask, activeTask, language = "ru" }) {
+  const t = interfaceLocalization.forLocale(language).text;
+  const archived = t("telegram.notice.archived", { task: archivedTask });
   const active = activeTask
-    ? `🟢 Поток "${activeTask}" активен.`
-    : "⚪ Активных потоков нет.";
+    ? t("telegram.notice.active", { task: activeTask })
+    : t("telegram.notice.noActive");
   return `${archived}\n${active}`;
 }
 
-export function formatTaskSwitchMessage({ task, project, showProject, model, reasoning }) {
+export function formatTaskSwitchMessage({ task, project, showProject, model, reasoning, language = "ru" }) {
+  const heading = interfaceLocalization.forLocale(language).text("telegram.notice.switched");
   const taskText = escapeTelegramHtml(task);
   const settingsText = model && reasoning
     ? `\n${escapeTelegramHtml(model)} - ${escapeTelegramHtml(reasoning)}`
     : "";
-  if (!showProject) return `🔄 Текущий поток изменён.\n\n<b>${taskText}</b>${settingsText}`;
-  return `🔄 Текущий поток изменён.\n\n<b>${escapeTelegramHtml(project)}</b>\n<i>${taskText}</i>${settingsText}`;
+  if (!showProject) return `${heading}\n\n<b>${taskText}</b>${settingsText}`;
+  return `${heading}\n\n<b>${escapeTelegramHtml(project)}</b>\n<i>${taskText}</i>${settingsText}`;
 }
 
-export function formatTaskAlreadySelectedMessage({ task, project, showProject, model, reasoning }) {
+export function formatTaskAlreadySelectedMessage({ task, project, showProject, model, reasoning, language = "ru" }) {
+  const heading = interfaceLocalization.forLocale(language).text("telegram.notice.alreadySelected");
   const taskText = escapeTelegramHtml(task);
   const settingsText = model && reasoning
     ? `\n${escapeTelegramHtml(model)} - ${escapeTelegramHtml(reasoning)}`
     : "";
-  if (!showProject) return `✅ Текущий поток уже выбран.\n\n<b>${taskText}</b>${settingsText}`;
-  return `✅ Текущий поток уже выбран.\n\n<b>${escapeTelegramHtml(project)}</b>\n<i>${taskText}</i>${settingsText}`;
+  if (!showProject) return `${heading}\n\n<b>${taskText}</b>${settingsText}`;
+  return `${heading}\n\n<b>${escapeTelegramHtml(project)}</b>\n<i>${taskText}</i>${settingsText}`;
 }
 
-export function showLastMessageReplyMarkup(binding = null) {
+export function showLastMessageReplyMarkup(binding = null, language = "ru") {
   return {
     inline_keyboard: [[{
-      text: "👀 Показать сообщение",
+      text: interfaceLocalization.forLocale(language).text("telegram.notice.showMessage"),
       callback_data: taskViewCallbackData({ action: "show", ...binding }) ?? "show-message",
     }]],
   };

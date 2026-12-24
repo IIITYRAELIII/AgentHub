@@ -38,7 +38,7 @@
     "contracts:check": "node --no-warnings --experimental-vm-modules syntax-check.mjs --contracts-only",
     "contracts:affected": "node contract-registry-cli.mjs affected",
     "rate-limits:backfill": "node rate-limit-backfill.mjs",
-    "check": "node --no-warnings --experimental-vm-modules syntax-check.mjs",
+    "check": "node tools/build-interface-language.mjs --check && node --no-warnings --experimental-vm-modules syntax-check.mjs",
     "pretest": "node test-suite.mjs architecture",
     "test": "node test-suite.mjs unit",
     "test:installer": "python -m unittest install_test.py",

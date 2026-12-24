@@ -147,8 +147,13 @@
       .join("\n");
   }
 
+  const t = (key, fallback, parameters) =>
+    window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
+
   function quickMessagesCountLabel(value) {
     const count = Math.max(0, Math.trunc(Number(value)) || 0);
+    const localized = window.AgentHubInterfaceLanguage?.text("settings.quickMessageTemplates", { count });
+    if (localized) return localized;
     const mod10 = count % 10;
     const mod100 = count % 100;
     const noun = mod10 === 1 && mod100 !== 11
@@ -319,21 +324,21 @@
     if (task?.activityUnknown || task?.preparing) return {
       preview: answer, status: streamStatusPresentation(task).statusLabel,
     };
-    if (task?.status === "unknown") return { preview: answer, status: "Статус неизвестен" };
+    if (task?.status === "unknown") return { preview: answer, status: t("chat.status.unknown", "Статус неизвестен") };
     if (task?.running) {
       const responding = currentLive && (text(live.text) || text(live.reasoning)
         || live.activityCount || live.activities?.length || live.activityGroups?.length);
       return {
-        preview: text(user) ? `Вы: ${text(user)}` : answer,
-        status: responding ? "Отвечает"
-          : task.provider === "codex" && task.providerAccepted === true ? "Ожидает Codex" : "Готовит ответ",
+        preview: text(user) ? t("chat.preview.you", `Вы: ${text(user)}`, { message: text(user) }) : answer,
+        status: responding ? t("chat.status.responding", "Отвечает")
+          : task.provider === "codex" && task.providerAccepted === true ? t("chat.status.waitingCodex", "Ожидает Codex") : t("chat.status.preparingReply", "Готовит ответ"),
       };
     }
     const failed = task?.failed || task?.error || ["failed", "cancelled"].includes(task?.status);
-    if (failed) return { preview: answer || "Ответ не получен",
-      status: task?.status === "cancelled" ? "Отменено" : "Ошибка" };
+    if (failed) return { preview: answer || t("chat.status.noReply", "Ответ не получен"),
+      status: task?.status === "cancelled" ? t("chat.status.cancelled", "Отменено") : t("chat.status.failed", "Ошибка") };
     if (answer) return { preview: answer, status: "" };
-    if (last?.role === "user" && text(last)) return { preview: `Вы: ${text(last)}`, status: "" };
+    if (last?.role === "user" && text(last)) return { preview: t("chat.preview.you", `Вы: ${text(last)}`, { message: text(last) }), status: "" };
     return { preview: "", status: "" };
   }
 
@@ -595,10 +600,10 @@
     const answerReady = Boolean(task?.unread);
     const statusLabel = [
       maintenanceStatusLabel(task),
-      task?.activityUnknown ? "Состояние уточняется" : "",
-      task?.preparing ? "Подготовка хода" : "",
-      running ? "Ход выполняется" : "",
-      streamHasFailedTurn(task) ? "Ошибка хода" : answerReady ? "Ответ готов" : "",
+      task?.activityUnknown ? t("chat.status.checking", "Состояние уточняется") : "",
+      task?.preparing ? t("chat.status.preparing", "Подготовка хода") : "",
+      running ? t("chat.status.running", "Ход выполняется") : "",
+      streamHasFailedTurn(task) ? t("notice.failed", "Ошибка хода") : answerReady ? t("notice.ready", "Ответ готов") : "",
     ].filter(Boolean).join(" · ") || String(task?.statusLabel ?? "");
     return { running, answerReady, statusLabel };
   }

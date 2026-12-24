@@ -782,10 +782,61 @@ namespace AgentHub.RuntimeHost
 
         private static void ShowChromiumShortcutFailure(string root, string reason)
         {
-            string message = "Could not open the Agent Hub window.\n\n" + reason
-                + "\n\nLauncher log: " + Path.Combine(root, "launcher-error.log");
-            WriteLaunchError(message);
-            if (HasBrowserDesktop()) MessageBox(IntPtr.Zero, message, "Agent Hub Window", 0x00010010);
+            string logPath = Path.Combine(root, "launcher-error.log");
+            WriteLaunchError("Could not open the Agent Hub window.\n\n" + reason + "\n\nLauncher log: " + logPath);
+            if (HasBrowserDesktop())
+            {
+                string[] words = LauncherInterfaceWords(ReadLauncherInterfaceLanguage(root));
+                string message = words[0] + "\n\n" + reason + "\n\n" + words[2].Replace("{path}", logPath);
+                MessageBox(IntPtr.Zero, message, words[1], 0x00010010);
+            }
+        }
+
+        private static string ReadLauncherInterfaceLanguage(string root)
+        {
+            string value = null;
+            foreach (string filename in new[] { "interface-language.json", "config.json" })
+            {
+                try
+                {
+                    object candidate;
+                    var record = ReadJsonObject(Path.Combine(root, filename));
+                    if (record.TryGetValue(filename == "config.json" ? "interfaceLanguage" : "value", out candidate))
+                        value = candidate as string;
+                    if (value != null) break;
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException || error is ArgumentException
+                        || error is InvalidOperationException)) throw;
+                }
+            }
+            if (value == "system")
+            {
+                string name = CultureInfo.CurrentCulture.Name.ToLowerInvariant();
+                if (name == "zh" || name.StartsWith("zh-hans") || name == "zh-cn" || name == "zh-sg")
+                    return "zh-Hans";
+                value = CultureInfo.CurrentCulture.TwoLetterISOLanguageName;
+                if (value != "ru" && value != "es" && value != "fr" && value != "de") return "en";
+            }
+            return value == "en" || value == "es" || value == "fr" || value == "de" || value == "zh-Hans"
+                ? value : "ru";
+        }
+
+        private static string[] LauncherInterfaceWords(string language)
+        {
+            switch (language)
+            {
+            // BEGIN GENERATED INTERFACE LANGUAGE
+            case "ru": return new[] { "Could not open the Agent Hub window.", "Agent Hub Window", "Launcher log: {path}" };
+            case "en": return new[] { "Could not open the Agent Hub window.", "Agent Hub Window", "Launcher log: {path}" };
+            case "es": return new[] { "No se pudo abrir la ventana de Agent Hub.", "Ventana de Agent Hub", "Registro de inicio: {path}" };
+            case "fr": return new[] { "Impossible d’ouvrir la fenêtre d’Agent Hub.", "Fenêtre Agent Hub", "Journal du lanceur : {path}" };
+            case "de": return new[] { "Das Agent Hub-Fenster konnte nicht geöffnet werden.", "Agent Hub-Fenster", "Startprotokoll: {path}" };
+            case "zh-Hans": return new[] { "无法打开 Agent Hub 窗口。", "Agent Hub 窗口", "启动日志：{path}" };
+            // END GENERATED INTERFACE LANGUAGE
+            default: return LauncherInterfaceWords("ru");
+            }
         }
 
         private static void WriteLaunchError(string message)

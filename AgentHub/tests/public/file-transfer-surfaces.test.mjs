@@ -8,6 +8,7 @@ const ownerCss = await readFile(new URL("../../assets/web-app/styles.css", impor
 const appHtml = await readFile(new URL("../../assets/web-app/index.html", import.meta.url), "utf8");
 const recipientHtml = await readFile(new URL("../../assets/web-app/file-transfer.html", import.meta.url), "utf8");
 const recipientSource = await readFile(new URL("../../assets/web-app/file-transfer-recipient.js", import.meta.url), "utf8");
+const interfaceLanguage = await readFile(new URL("../../assets/web-app/interface-language.js", import.meta.url), "utf8");
 const recipientCss = await readFile(new URL("../../assets/web-app/file-transfer-recipient.css", import.meta.url), "utf8");
 const capability = "#v1.transfer-v1.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee." + "s".repeat(43);
 const captureDirectory = String(process.env.AGENT_HUB_TRANSFER_CAPTURE_DIR ?? "").trim();
@@ -277,7 +278,7 @@ async function recipientPage(browser, {
   claimHttpFailureStatus = 502,
   downloadFails = false, planDelayMs = 0, colorScheme = "light", width = 390, fragment = capability,
 } = {}) {
-  const context = await browser.newContext({ viewport: { width, height: 760 }, colorScheme });
+  const context = await browser.newContext({ locale: "ru-RU", viewport: { width, height: 760 }, colorScheme });
   await context.addInitScript(({ webview, picker }) => {
     if (webview) Object.defineProperty(navigator, "userAgent", { value: "VSCode WebView", configurable: true });
     if (picker) {
@@ -303,6 +304,9 @@ async function recipientPage(browser, {
     const url = new URL(request.url());
     if (url.pathname === "/transfer/" || url.pathname === "/transfer") {
       await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: recipientHtml }); return;
+    }
+    if (url.pathname === "/transfer/interface-language.js") {
+      await route.fulfill({ status: 200, contentType: "text/javascript", body: interfaceLanguage }); return;
     }
     if (url.pathname === "/transfer/app.js") {
       await route.fulfill({ status: 200, contentType: "text/javascript", body: recipientSource }); return;
@@ -491,7 +495,7 @@ test("recipient retries only the byte-identical claim after ambiguous transport,
 
 test("two recipient tabs keep distinct scoped sessions through interleaved resume", { timeout: 60_000 }, async () => {
   await withBrowser(async (browser) => {
-    const context = await browser.newContext({ viewport: { width: 390, height: 760 } });
+    const context = await browser.newContext({ locale: "ru-RU", viewport: { width: 390, height: 760 } });
     await context.addInitScript(() => {
       window.showSaveFilePicker = async () => ({ createWritable: async () => ({
         write: async () => {}, close: async () => {}, abort: async () => {},
@@ -510,6 +514,9 @@ test("two recipient tabs keep distinct scoped sessions through interleaved resum
       const url = new URL(request.url());
       if (["/transfer", "/transfer/"].includes(url.pathname)) {
         await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: recipientHtml }); return;
+      }
+      if (url.pathname === "/transfer/interface-language.js") {
+        await route.fulfill({ status: 200, contentType: "text/javascript", body: interfaceLanguage }); return;
       }
       if (url.pathname === "/transfer/app.js") {
         await route.fulfill({ status: 200, contentType: "text/javascript", body: recipientSource }); return;

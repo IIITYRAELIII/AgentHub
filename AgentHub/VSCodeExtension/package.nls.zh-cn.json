@@ -1,0 +1,5 @@
+{
+  "vscode.description": "Agent Hub：任务、聊天和自动更新的工作日志。",
+  "vscode.open": "打开 Agent Hub",
+  "vscode.refresh": "刷新 Agent Hub"
+}

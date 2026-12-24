@@ -185,5 +185,6 @@
   "deferredInputTtlHours": 168,
   "progressStartDelayMs": 500,
   "dataDir": "data",
+  "interfaceLanguage": "system",
   "usageSyncServerUrl": ""
 }

@@ -36,6 +36,7 @@ export class DesktopSettingsService {
       throw new Error("Настройка относится уже не к выбранному потоку; обновите карточку");
     }
     let changed = false;
+    let interfaceLanguage;
     if (name === "provider") {
       ({ changed } = await d.switchProvider(value));
     } else if (name === "model") {
@@ -149,6 +150,8 @@ export class DesktopSettingsService {
       changed = d.getQuickMessageActionMode() !== value;
       d.setQuickMessageActionMode(value);
       await d.saveState();
+    } else if (name === "interfaceLanguage" && d.interfaceLanguageSetting) {
+      ({ changed, ...interfaceLanguage } = await d.interfaceLanguageSetting.update(value));
     } else if (name === "voiceInputLanguage") {
       changed = await this.#updateVoiceLanguage(value, params.initialize === true);
     } else if (name === "textPreviewWordWrap") {
@@ -166,7 +169,9 @@ export class DesktopSettingsService {
     if (changed && ["provider", "model", "reasoning", "mode"].includes(name)) {
       await d.rememberStreamAgentSettings?.();
     }
-    return { ...await d.snapshot({ refresh: true }), setting: { name, value, changed } };
+    return { ...await d.snapshot({ refresh: true }), setting: { name, value, changed, ...(
+      interfaceLanguage ? { interfaceLanguage } : {}
+    ) } };
   }
 
   #updateVoiceLanguage(value, initialize) {

@@ -1,0 +1,5 @@
+{
+  "vscode.description": "Agent Hub: задачи, чаты и автоматически обновляемый журнал работ.",
+  "vscode.open": "Открыть Agent Hub",
+  "vscode.refresh": "Обновить Agent Hub"
+}

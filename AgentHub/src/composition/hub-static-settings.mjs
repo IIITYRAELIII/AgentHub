@@ -1,4 +1,5 @@
 import path from "node:path";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 
 import { CODEX_REASONING_EFFORTS } from "../providers/codex/codex-settings.mjs";
 import { orderCodexModels } from "../domain/codex-model-order.mjs";
@@ -42,32 +43,28 @@ export function createHubStaticSettings(config, agentHubRoot) {
     ? config.codexReasoningEffort
     : "high";
   const agentIcon = AGENT_ICONS[Math.floor(Math.random() * AGENT_ICONS.length)];
+  const currentLanguage = () => config.interfaceLanguageSetting?.snapshot().language ?? "ru";
   const botCommands = [
-    { command: "menu", description: "Показать панель кнопок" },
-    { command: "agent", description: "Переключить Claude Code/Codex" },
-    { command: "model", description: "Сменить модель" },
-    { command: "reasoning", description: "Сменить мощь дум (Codex/Claude)" },
-    { command: "mode", description: "Переключить Plan/Work (Codex/Claude)" },
-    { command: "projects", description: "Сменить активный проект" },
-    { command: "new", description: "Новый контекст" },
-    { command: "streams", description: "Список потоков" },
-    { command: "resume", description: "Выбрать существующий поток" },
-    { command: "rename", description: "Закрепить название текущего потока" },
-    { command: "archive", description: "Архивировать текущий поток" },
-    { command: "status", description: "Статус и текущий поток" },
-    { command: "approvals", description: "Режим подтверждений" },
-    { command: "restart", description: "Перезапустить бота" },
-    { command: "diff", description: "Последние изменения" },
-    { command: "cancel", description: "Остановить текущий поток" },
-    { command: "help", description: "Справка" },
+    "menu", "agent", "model", "reasoning", "mode", "projects", "new", "streams", "resume", "rename",
+    "archive", "status", "approvals", "restart", "diff", "cancel", "help",
+  ].map(command => ({
+    command,
+    get description() {
+      return interfaceLocalization.forLocale(currentLanguage()).text(`telegram.command.${command}`);
+    },
+  }));
+  const keyboardLayout = [
+    [[agentIcon, "agent"], ["🎛", "model"], ...(config.showProjectButton ? [["📁", "project"]] : [])],
+    [["🧠", "reasoning"], ["🛠", "mode"]],
+    [["📋", "streams"], ["ℹ️", "status"], ["🔐", "approvals"]],
+    [["⛔", "cancel"], ["❓", "help"], ["🔄", "restart"]],
   ];
+  const keyboardText = (translator, icon, key) => `${icon} ${translator.text(`telegram.keyboard.${key}`)}`;
   const botMenu = {
-    keyboard: [
-      [{ text: `${agentIcon} Агент` }, { text: "🎛 Модель" }, ...(config.showProjectButton ? [{ text: "📁 Проект" }] : [])],
-      [{ text: "🧠 Мощь дум" }, { text: "🛠 Plan/Work" }],
-      [{ text: "📋 Потоки" }, { text: "ℹ️ Статус" }, { text: "🔐 Доступ" }],
-      [{ text: "⛔ Стоп" }, { text: "❓ Помощь" }, { text: "🔄 Рестарт" }],
-    ],
+    get keyboard() {
+      const translator = interfaceLocalization.forLocale(currentLanguage());
+      return keyboardLayout.map(row => row.map(([icon, key]) => ({ text: keyboardText(translator, icon, key) })));
+    },
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -86,6 +83,17 @@ export function createHubStaticSettings(config, agentHubRoot) {
     ["🔄 Перезапустить", "/restart"], ["🔄 Рестарт", "/restart"],
     ["⛔ Стоп", "/cancel"], ["⛔ Остановить", "/cancel"],
     ["❓ Помощь", "/help"],
+    ...interfaceLocalization.languages.flatMap(language => {
+      const translator = interfaceLocalization.forLocale(language);
+      const project = ["📁", "project"];
+      const keys = [...keyboardLayout.flat(), project];
+      return [
+        ...keys.map(([icon, key]) => [
+          keyboardText(translator, icon, key), key === "project" ? "/projects" : `/${key}`,
+        ]),
+        ...AGENT_ICONS.map(icon => [keyboardText(translator, icon, "agent"), "/agent"]),
+      ];
+    }),
   ]);
 
   return {

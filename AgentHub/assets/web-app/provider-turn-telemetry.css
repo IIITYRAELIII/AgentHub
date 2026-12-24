@@ -117,7 +117,7 @@
 }
 
 .provider-turn-timeline[data-empty]::after {
-  content: "Подробные этапы появятся в следующем ходе.";
+  content: var(--i18n-no-telemetry, "Подробные этапы появятся в следующем ходе.");
   color: var(--text-muted, #9ca3af);
 }
 

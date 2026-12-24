@@ -362,8 +362,9 @@ const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
     const settings = noticePreferences.get();
     if (!settings.enabled || !settings[kind]) return;
     const stream = [task.workspaceName, task.streamName].filter(Boolean).join(" - ") || taskDisplayTitle(task);
-    const titles = { reply: "Ответ готов", question: "Вопрос агента", interstream: "Межпоточный ответ" };
-    const label = `${failed ? "Ошибка хода" : titles[kind]} · ${stream}`;
+    const titles = { reply: "notice.ready", question: "notice.question", interstream: "notice.interstream" };
+    const title = window.AgentHubInterfaceLanguage.text(failed ? "notice.failed" : titles[kind]);
+    const label = `${title} · ${stream}`;
     const playing = playAnswerSound(kind, settings);
     if (!settings.system) return;
     if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind, ...(failed ? { failed: true } : {}) });
@@ -3915,6 +3916,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   if (!snapshot) return;
   if (!materialized) snapshot = materializeSnapshot(lastSnapshot, snapshot);
   if (observeServerIdentity(snapshot)) return;
+  window.AgentHubInterfaceLanguage?.accept(snapshot.settings?.interfaceLanguage);
   settleCatalogReadbacks(snapshot, false);
   const priorSnapshotForTrace = lastSnapshot;
   const acceptedQueuePaints = [];
@@ -7487,6 +7489,34 @@ function applyTextPreviewWordWrapSave(result, value) {
   if (lastSnapshot) lastSnapshot = { ...lastSnapshot, version: "" };
   void refresh();
 }
+
+window.addEventListener("agenthub:interface-language-confirmed", ({ detail: language }) => {
+  if (vscode) vscode.postMessage({ type: "agenthub:interface-language", language });
+  window.AgentHubAndroid?.onInterfaceLanguageConfirmed?.();
+});
+
+window.addEventListener("agenthub:interface-language-request", ({ detail: { value, settled } }) => {
+  void runAction(async () => {
+    const result = await control("update-setting", { name: "interfaceLanguage", value });
+    const saved = result?.setting?.interfaceLanguage;
+    if (result?.setting?.name !== "interfaceLanguage" || saved?.value !== value) {
+      throw new Error(window.AgentHubInterfaceLanguage.text("settings.interfaceLanguageUnconfirmed"));
+    }
+    const responseOwner = snapshotServerKey(serverIdentity(result));
+    const currentOwner = snapshotServerKey(observedServerIdentity);
+    if (responseOwner && currentOwner && responseOwner !== currentOwner) {
+      applySnapshot(result);
+      return;
+    }
+    if (!snapshotResponseIsStale(result)) {
+      applySnapshot(result);
+      appliedSnapshotGeneration += 1;
+      window.AgentHubInterfaceLanguage.accept(saved);
+    }
+    if (lastSnapshot) lastSnapshot = { ...lastSnapshot, version: "" };
+    void refresh();
+  }).finally(settled);
+});
 
 agentHub.on("selection:set", async ({ key, value, mutationId = "", settled }) => {
   const names = {

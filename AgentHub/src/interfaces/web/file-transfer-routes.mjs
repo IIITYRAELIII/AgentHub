@@ -18,6 +18,7 @@ const PUBLIC_ASSETS = new Map([
   ["/transfer", ["file-transfer.html", "text/html; charset=utf-8"]],
   ["/transfer/", ["file-transfer.html", "text/html; charset=utf-8"]],
   ["/transfer/app.js", ["file-transfer-recipient.js", "text/javascript; charset=utf-8"]],
+  ["/transfer/interface-language.js", ["interface-language.js", "text/javascript; charset=utf-8"]],
   ["/transfer/styles.css", ["file-transfer-recipient.css", "text/css; charset=utf-8"]],
 ]);
 

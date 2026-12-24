@@ -34,6 +34,18 @@ test("Telegram command service dispatches task creation with client context", as
   assert.deepEqual(created[0], [{ clientId: "telegram:1" }]);
 });
 
+test("the Telegram chat uses the current installation language for every recipient", async () => {
+  let language = "de";
+  const { instance, calls } = service({ getInterfaceLanguage: () => language });
+  await instance.handle({ chat: { id: 1, type: "private" }, from: { language_code: "es" } }, "/new");
+  await instance.handle({ chat: { id: 2, type: "group" }, from: { language_code: "ru" } }, "/new");
+  assert.equal(calls[1][0], "Neuer Kontext für Codex erstellt.");
+  assert.equal(calls[3][0], calls[1][0]);
+  language = "fr";
+  await instance.handle({ chat: { id: 1, type: "private" } }, "/new");
+  assert.equal(calls[5][0], "Un nouveau contexte Codex a été créé.");
+});
+
 test("Telegram command service opens streams through the canonical command and legacy alias", async () => {
   const opened = [];
   const { instance } = service({

@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import {
   formatClaudeRateLimits,
   formatCodexRateLimits,
@@ -91,7 +92,9 @@ export class TelegramStatusController {
       );
       catalog = mergeTaskCatalog(catalog, this.currentTaskRuns());
     }
-    let task = "Не выбрана";
+    const language = this.config.interfaceLanguageSetting?.snapshot().language ?? "ru";
+    const t = interfaceLocalization.forLocale(language).text;
+    let task = t("telegram.status.noSelected");
     if (snapshot.threadId) {
       const current = catalog.find((entry) => catalogEntryIsSelected(entry, selected));
       task = current ? taskDisplayTitle(current) : snapshot.taskTitle
@@ -107,7 +110,7 @@ export class TelegramStatusController {
         `Cannot read ${codexSelected ? "Codex" : "Claude"} limits for status:`,
         error?.message ?? error,
       );
-      limits = `Не удалось получить: ${error?.message ?? error}`;
+      limits = t("telegram.status.limitsFailed", { detail: error?.message ?? error });
     }
 
     const runningTasks = catalog
@@ -123,6 +126,7 @@ export class TelegramStatusController {
       showProject: this.config.showProjectButton,
     });
     const statusText = formatStatusMessage({
+      language,
       provider: codexSelected ? "CODEX" : "CLAUDE",
       busy: selectedBusy,
       runningTasks,
