@@ -10466,7 +10466,7 @@ function turnInputPreview(message) {
   return { text, key: key || (!text ? "board.task.attachment" : null) };
 }
 
-function compactTurnInput(article, label, preview, previewKey) {
+function compactTurnInput(article, preview, label, previewKey) {
   let panel = article.querySelector(":scope > .turn-input");
   if (!panel) {
     const head = article.querySelector(":scope > .msg-head");
@@ -10482,10 +10482,41 @@ function compactTurnInput(article, label, preview, previewKey) {
       if (panel.open) openTurnInput(article);
     });
   }
-  panel.querySelector(".msg-author").textContent = label;
-  const previewNode = panel.querySelector(".turn-input-preview");
-  window.AgentHubInterfaceLanguage.bind(previewNode, previewKey);
-  if (!previewKey) previewNode.textContent = preview.replace(/\s+/gu, " ").trim();
+  if (label) panel.querySelector(".msg-author").textContent = label;
+  const target = panel.querySelector(".turn-input-preview");
+  window.AgentHubInterfaceLanguage.bind(target, previewKey);
+  if (previewKey) return;
+  if (typeof preview === "string") target.textContent = preview.replace(/\s+/gu, " ").trim();
+  else target.replaceWith(preview);
+}
+
+// A folded title has no layout for innerText. Preserve Markdown block
+// boundaries while leaving adjacent inline text (including emphasis) intact.
+function questionPreviewText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.data;
+  const text = Array.from(node.childNodes, questionPreviewText).join("");
+  return node.matches?.("p, br, li, blockquote, pre, div, h1, h2, h3, h4, h5, h6, td, th")
+    ? " " + text + " " : text;
+}
+
+function submittedAnswerPreview(card, { questions, answers }) {
+  // Use the rendered question text without copying interactive Markdown into the summary.
+  const titles = new Map(Array.from(card.querySelectorAll(".dialog-question-title"),
+    node => [node.dataset.dialogPart, questionPreviewText(node)]));
+  const rows = [];
+  for (const { id, question } of questions) {
+    const title = (titles.get(id) || question).replace(/\s+/gu, " ").trim();
+    for (const reply of answers[id] ?? []) {
+      if (!reply) continue;
+      rows.push(el("span", { class: "turn-input-pair" }, [
+        el("span", { class: "turn-input-question", text: title }),
+        el("span", { text: " · " }),
+        el("strong", { text: reply.replace(/\s+/gu, " ").trim() }),
+      ]));
+    }
+  }
+  return rows.length ? el("span", { class: "turn-input-rows" }, rows)
+    : answers.comments?.[0]?.comment || "Без ответа";
 }
 
 function openTurnInput(article) {
@@ -10539,9 +10570,7 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
     const attachments = bubble.querySelector(":scope > .attachment-strip");
     bubble.replaceWith(card);
     if (attachments) card.after(attachments);
-    const replies = answer.questions.flatMap(question => answer.answers[question.id] ?? []).filter(Boolean);
-    compactTurnInput(article, article.dataset.answerKind,
-      replies.join(" · ") || answer.answers.comments?.[0]?.comment || "Без ответа");
+    compactTurnInput(article, submittedAnswerPreview(card, answer), article.dataset.answerKind);
     if (liveAnswers?.open.has(article.dataset.messageKey)) openTurnInput(article);
   }
   // Frozen answers belong only to this Stream, provider, Thread and turn.
@@ -10698,7 +10727,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   const actions = readOnly || message.traceOnly || retainedTranscript ? null : renderMessageActions(message, role, task);
   if (followUp) {
     const preview = turnInputPreview(message);
-    compactTurnInput(article, "Ты", preview.text, preview.key);
+    compactTurnInput(article, preview.text, undefined, preview.key);
   }
   if (role === "user") showQuestionAnswer(article, actions, message, task, liveAnswers);
   if (subagent) {

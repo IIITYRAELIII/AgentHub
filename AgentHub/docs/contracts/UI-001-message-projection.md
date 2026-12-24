@@ -794,9 +794,11 @@ The lookup requires the exact client message ID and claimed destination.
 Reserve a single line ("Ответ · Загрузка…") during the first lookup.
 Reuse loaded forms within the same active turn and preserve each panel's
 open state across live updates without flashing the delivery text.
-The submitted form starts folded to a one-line panel with its type and
-the user's answers in question order, or a comment preview for a comments-only
-reply. Opening it reveals options, selection, free text, comments and navigation.
+The submitted form starts folded. Show its type and available timestamp
+above one line per submitted answer in question order. Pair each question
+with its answer by question ID. Truncate the question first to keep short
+answers visible. A comments-only reply keeps its comment preview.
+Opening the panel reveals options, selection, free text, comments and navigation.
 New asynchronous forms freeze the selected option index or explicit free
 entry for each answer. A typed label stays free text through retry and
 reload. Resolve by label only for records without this metadata, until
@@ -825,8 +827,9 @@ once in the card's visible timeline. A known current action appears as one
 line at the bottom of the card. With a final answer, the action timeline
 including tool steps and Inter-Stream entries folds under "Выполненные действия".
 The user's own follow-ups delivered into that turn, including submitted
-forms, appear once in delivery order as independently expandable one-line
-panels between the folded actions and final body. Expanding the actions
+forms, appear once in delivery order as independently expandable panels
+between the folded actions and final body. Text follow-ups keep the usual
+message author label and a one-line preview. Expanding the actions
 moves these same panels into the existing order of turn events. Folding
 returns them to the group with their disclosure state intact. Moving
 panels neither changes the action count nor reloads forms.

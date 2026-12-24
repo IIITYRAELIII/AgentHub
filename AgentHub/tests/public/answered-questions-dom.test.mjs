@@ -82,7 +82,12 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   await page.reload();
   if (mobile) await chat.click();
   const archive = page.locator(".answered-card");
-  await page.locator(".turn-input > summary").click();
+  const summary = page.locator(".turn-input > summary");
+  await summary.waitFor();
+  assert.deepEqual(await summary.locator(".turn-input-pair").allTextContents(),
+    ["Туда? · Курьером", "Обратно? · Курьером"]);
+  await summary.locator(".turn-input-pair").last().click();
+  assert.equal(await summary.locator(".turn-input-rows").isVisible(), false);
   await archive.waitFor();
   assert.deepEqual(await archive.locator(".approval-choice").allTextContents(),
     ["Курьером", "Почтой", "Ответ: Курьером", "Курьером", "✓Курьером"]);
@@ -119,6 +124,19 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const second = await service.observe({ type: "agentMessage", id: "another-question",
     questions: [{ title: "Перенести?", options: ["Сейчас", "Позже"] }] }, from);
   await service.resolve(second.key, "submit", { answers: { 0: ["Позже"] } });
+  const prompts = ["Убрать скачок плашек этим способом?", "Сделать фон кнопки и панели комментария непрозрачным?"];
+  const fix = "Исправить так";
+  const fixes = await service.openDialog({ ...from, requestId: "fixes", title: "Две правки",
+    questions: prompts.map(title => ({ title, options: [fix] })) });
+  await service.resolve(fixes.id, "submit", { answers: { 0: [fix], 1: [fix], dialogId: fixes.id } });
+  const longReply = "Предлагаю другой вариант. ".repeat(20).trim();
+  const long = await service.observe({ type: "agentMessage", id: "long-question",
+    questions: [{ title: "Как исправить?" }] }, from);
+  await service.resolve(long.key, "submit", { answers: { 0: [longReply] } });
+  const formatted = await service.openDialog({ ...from, requestId: "formatted", title: "Уточнения",
+    questions: [{ title: "Первый абзац.\n\n**Второй** аб**за**ц?" }, { title: "Что?" }] });
+  await service.resolve(formatted.id, "submit", { answers: { 0: [fix], 1: ["Предлагаю другой вариант."],
+    dialogId: formatted.id } });
   const readStore = new AsyncUserQuestionStore({ dataDir });
   await readStore.load();
   const reader = new AsyncUserQuestionService({ store: readStore });
@@ -185,15 +203,26 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
       assert.equal(await commentOnly.evaluate(node => Boolean(node.closest(".msg-agent > .turn-inputs"))), true);
       assert.equal(await chat.locator('details[data-turn-history] [data-item-id="steer"]').count(), 0);
     }
-    for (const [article, preview] of [[commentOnly, "Надо доработать"], [question, "Позже"],
-      [dialog, "Сегодня · После обеда"]]) {
+    for (const [article, preview] of [[commentOnly, ["Надо доработать"]], [question, ["Как открыть? · Позже"]],
+      [dialog, ["Когда? Есть варианты. Укажи день. · Сегодня", "Время? · После обеда"]]]) {
       const summary = article.locator(".turn-input > summary");
-      assert.equal(await summary.locator(".turn-input-preview").textContent(), preview);
+      assert.deepEqual(await summary.locator(".turn-input-preview, .turn-input-pair").allTextContents(), preview);
       if (await article.locator(".turn-input").evaluate(node => node.open)) {
         assert.ok(switched);
         await summary.click();
       }
       assert.ok(await summary.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      assert.ok(await summary.evaluate(node => {
+        let bottom = node.querySelector(".msg-author").getBoundingClientRect().bottom;
+        return [...node.querySelectorAll(".turn-input-pair")].every(pair => {
+          const rect = pair.getBoundingClientRect();
+          const reply = pair.querySelector("strong");
+          const below = rect.top >= bottom;
+          bottom = rect.bottom;
+          return below && rect.height > 0 && pair.scrollWidth <= pair.clientWidth + 1
+            && reply.scrollWidth <= reply.clientWidth + 1;
+        });
+      }));
       assert.equal(await article.locator(".answered-card").isVisible(), false);
       if (mobile) await summary.tap(); else await summary.click();
     }
@@ -253,7 +282,8 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const next = structuredClone(initial);
   const advance = async (itemId, clientUserMessageId, text) => {
     next.version = "same-turn-" + itemId;
-    next.tasks[0].run.userMessages.push({ role: "user", itemId, turnUserSlot: "steer", clientUserMessageId, text });
+    next.tasks[0].run.userMessages.push({ role: "user", itemId, turnUserSlot: "steer", clientUserMessageId, text,
+      time: new Date().toISOString() });
     await page.evaluate(value => {
       window.__agentHubFixture.snapshot = value;
       localStorage.setItem("fixture:snapshot", JSON.stringify(value));
@@ -269,6 +299,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   };
   await advance("second", sent[3].clientUserMessageId, sent[3].displayText);
   assert.deepEqual(await openPanels(), { steer: true, second: false });
+  assert.equal(await questionPanel.locator(".turn-input-pair").textContent(), "Перенести? · Позже");
   await notesPanel.locator("summary").click();
   await questionPanel.locator("summary").click();
   await live.evaluate(node => {
@@ -302,6 +333,48 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await advance("last", "last-client", "Ещё одно уточнение");
   assert.deepEqual(await openPanels(), { steer: true, second: true });
 
+  await advance("fixes", sent[4].clientUserMessageId, sent[4].displayText);
+  const fixesSummary = live.locator('[data-item-id="fixes"] .turn-input > summary');
+  await fixesSummary.waitFor();
+  assert.ok(await fixesSummary.evaluate(node => {
+    const author = node.querySelector(".msg-author").getBoundingClientRect();
+    const time = node.querySelector(".msg-time").getBoundingClientRect();
+    const first = node.querySelector(".turn-input-pair").getBoundingClientRect();
+    return time.width > 0 && time.left > author.right && time.top < author.bottom && time.bottom <= first.top;
+  }));
+  assert.deepEqual(await fixesSummary.locator(".turn-input-pair").allTextContents(),
+    prompts.map(prompt => prompt + " · " + fix));
+  assert.ok(await fixesSummary.locator(".turn-input-pair strong").evaluateAll(nodes =>
+    nodes.every(node => node.clientWidth > 0 && node.scrollWidth <= node.clientWidth + 1)));
+  if (mobile) assert.ok(await fixesSummary.locator(".turn-input-question").last().evaluate(node =>
+    node.clientWidth > 0 && node.scrollWidth > node.clientWidth && getComputedStyle(node).textOverflow === "ellipsis"));
+  if (process.env.AGENT_HUB_TEST_SCREENSHOT) {
+    await fixesSummary.screenshot({ path: path.resolve("WIP", "pairs-" + width + ".png") });
+  }
+  await advance("long", sent[5].clientUserMessageId, sent[5].displayText);
+  const longForm = live.locator('[data-item-id="long"] .turn-input');
+  assert.ok(await longForm.locator(".turn-input-pair strong").evaluate(node =>
+    node.clientWidth > 0 && node.scrollWidth > node.clientWidth && getComputedStyle(node).textOverflow === "ellipsis"));
+  await longForm.locator("summary").click();
+  assert.equal(await longForm.locator(".answered-selected").textContent(), "Ответ: " + longReply);
+
+  await advance("formatted", sent[6].clientUserMessageId, sent[6].displayText);
+  const formattedForm = live.locator('[data-item-id="formatted"] .turn-input');
+  await formattedForm.waitFor();
+  const pairs = formattedForm.locator(".turn-input-pair");
+  assert.deepEqual(await pairs.allTextContents(),
+    ["Первый абзац. Второй абзац? · " + fix, "Что? · Предлагаю другой вариант."]);
+  const geometry = await pairs.last().evaluate(row => {
+    const [question, separator, answer] = row.children;
+    return { available: row.clientWidth, needed: question.scrollWidth + separator.scrollWidth + answer.scrollWidth,
+      questionFits: question.scrollWidth <= question.clientWidth + 1,
+      answerFits: answer.scrollWidth <= answer.clientWidth + 1 };
+  });
+  assert.ok(geometry.needed <= geometry.available && geometry.questionFits && geometry.answerFits,
+    JSON.stringify(geometry));
+  await pairs.first().click();
+  assert.equal(await formattedForm.locator(".dialog-question-title p strong").last().textContent(), "за");
+
   turns.push(answer);
   await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)), snapshot());
   await page.addInitScript(stored => {
@@ -331,6 +404,6 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const rule = catalog.contextSharedRule("builtin-task-requirements");
   await page.getByRole("heading", { name: rule.name, exact: true }).waitFor();
   assert.equal(await page.locator("[data-context-shared] textarea").inputValue(), rule.content);
-  assert.equal(sent.length, 4);
+  assert.equal(sent.length, 7);
   assert.deepEqual(errors, []);
 });
