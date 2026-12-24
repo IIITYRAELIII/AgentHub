@@ -1,5 +1,5 @@
 {
-  "settings.interfaceLanguage": "Oberflächensprache",
+  "settings.interfaceLanguage": "Sprache",
   "settings.interfaceLanguageSystem": "Wie im System",
   "settings.interfaceLanguageUnknown": "Unbekannte Oberflächensprache",
   "settings.interfaceLanguageUnconfirmed": "Hub hat die Oberflächensprache nicht bestätigt.",
@@ -2136,5 +2136,18 @@
   "chat.inputs.downloadAttachment": "{name} herunterladen",
   "chat.inputs.unavailableAttachment": "{name} ist nicht verfügbar",
   "chat.inputs.unnamedFile": "Datei",
-  "chat.inputs.unnamedAttachment": "Anhang"
+  "chat.inputs.unnamedAttachment": "Anhang",
+  "context.rules.editorName": "Name",
+  "context.rules.editorText": "Regeltext",
+  "context.rules.linkOnly": "Nur per Link",
+  "context.rules.savedLinkNeeded": "Speichere die Regel, um einen Link zu erhalten.",
+  "context.rules.linkOnlyHelp": "Der Agent liest den gespeicherten Text über den Link mit MCP hub_rule_read. Der Text wird nicht automatisch zum Kontext hinzugefügt.",
+  "chat.inputs.quoteComment": "Dieses Zitat kommentieren…",
+  "chat.inputs.quoteCommentAria": "Kommentar zu Zitat {index}",
+  "settings.streamPin": "Stream anheften",
+  "settings.streamUnpin": "Stream lösen",
+  "settings.streamPinTitle": "Diesen Stream in den Tabs dieses Arbeitsbereichs zuerst anzeigen",
+  "settings.streamUnpinTitle": "Diesen Stream wieder in der normalen Tab-Reihenfolge anzeigen",
+  "board.task.requirements": "Anforderungen",
+  "board.task.specification": "Spezifikation"
 }

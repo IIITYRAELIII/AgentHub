@@ -74,7 +74,7 @@ test("the confirmed installation language switches in place and preserves the co
   await page.waitForFunction(() => document.documentElement.lang === "de");
   assert.equal(await language.inputValue(), "de");
   assert.equal(await composer.inputValue(), "Черновик не переводится");
-  assert.equal(await page.locator('[data-i18n="settings.interfaceLanguage"]').first().textContent(), "Oberflächensprache");
+  assert.equal(await page.locator('[data-i18n="settings.interfaceLanguage"]').first().textContent(), "Sprache");
   await queued.getByRole("button", { name: "Fortsetzen" }).waitFor();
   assert.match(await queued.locator(".queue-status").textContent(), /Nachricht pausiert/u);
   assert.equal(await duration.first().textContent(), "1 Std. 8 Min.");
@@ -83,14 +83,24 @@ test("the confirmed installation language switches in place and preserves the co
   assert.equal(await answer.inputValue(), "Незаконченный ответ");
   assert.equal(await retained.locator(".msg-body").first().innerText(), "Содержимое завершённого хода");
   assert.equal(await queued.locator(".queue-text").innerText(), "Не меняй исходное сообщение");
+  await page.locator('button[data-panel-open="settings"]').first().click();
   await page.setViewportSize({ width: 390, height: 850 });
+  const appearanceSelects = ["data-interface-language", "data-theme-select", "data-theme-variant-select", "data-background-select"];
   for (const [locale, label, resume] of [
-    ["es", "Idioma de la interfaz", "Reanudar"], ["en", "Interface language", "Resume"],
-    ["fr", "Langue de l’interface", "Reprendre"], ["zh-Hans", "界面语言", "继续"],
+    ["es", "Idioma", "Reanudar"], ["en", "Language", "Resume"],
+    ["fr", "Langue", "Reprendre"], ["zh-Hans", "语言", "继续"],
   ]) {
     await selectLanguage(locale);
     await page.waitForFunction(expected => document.documentElement.lang === expected, locale);
     assert.equal(await page.locator('[data-i18n="settings.interfaceLanguage"]').first().textContent(), label);
+    const positions = await page.evaluate(attributes => attributes.map(attribute => {
+      const button = document.querySelector(`[${attribute}]`).parentElement.querySelector(".themed-select-button");
+      const { left, right, width } = button.getBoundingClientRect();
+      return { left, right, width };
+    }), appearanceSelects);
+    assert.ok(positions.every(position => position.width > 0));
+    assert.ok(positions.every(({ left, right }) => Math.abs(left - positions[0].left) <= 1 && Math.abs(right - positions[0].right) <= 1),
+      "the language, theme, variant and background selectors align");
     assert.equal(await composer.inputValue(), "Черновик не переводится");
     const queueLabel = page.locator('[data-queue-id="language-queued"].queue-item [data-action="queue-resume"]').first();
     assert.equal(await queueLabel.getAttribute("aria-label"), resume);

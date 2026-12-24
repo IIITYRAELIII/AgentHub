@@ -1052,13 +1052,13 @@
   }
 
   function pinnedStreamActionLabel(pinned) {
-    return pinned ? "Открепить поток" : "Закрепить поток";
+    return pinned ? t("settings.streamUnpin", "Открепить поток") : t("settings.streamPin", "Закрепить поток");
   }
 
   function pinnedStreamActionTitle(pinned) {
     return pinned
-      ? "Вернуть поток в обычный порядок вкладок"
-      : "Показывать поток первым во вкладках этого Workspace";
+      ? t("settings.streamUnpinTitle", "Вернуть поток в обычный порядок вкладок")
+      : t("settings.streamPinTitle", "Показывать поток первым во вкладках этого Workspace");
   }
 
   function reconcileOpenStreamIds(previousIds, availableIds, fallbackId, limit = 4) {

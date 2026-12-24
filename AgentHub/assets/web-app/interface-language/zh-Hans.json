@@ -1,5 +1,5 @@
 {
-  "settings.interfaceLanguage": "界面语言",
+  "settings.interfaceLanguage": "语言",
   "settings.interfaceLanguageSystem": "跟随系统",
   "settings.interfaceLanguageUnknown": "未知的界面语言",
   "settings.interfaceLanguageUnconfirmed": "Hub 未确认界面语言。",
@@ -2122,5 +2122,18 @@
   "chat.inputs.downloadAttachment": "下载 {name}",
   "chat.inputs.unavailableAttachment": "无法打开 {name}",
   "chat.inputs.unnamedFile": "文件",
-  "chat.inputs.unnamedAttachment": "附件"
+  "chat.inputs.unnamedAttachment": "附件",
+  "context.rules.editorName": "名称",
+  "context.rules.editorText": "规则文本",
+  "context.rules.linkOnly": "仅通过链接",
+  "context.rules.savedLinkNeeded": "保存规则后即可获取链接。",
+  "context.rules.linkOnlyHelp": "代理通过 MCP hub_rule_read 读取链接中的已保存文本。该文本不会自动添加到上下文。",
+  "chat.inputs.quoteComment": "评论此引用…",
+  "chat.inputs.quoteCommentAria": "引用 {index} 的评论",
+  "settings.streamPin": "固定流",
+  "settings.streamUnpin": "取消固定流",
+  "settings.streamPinTitle": "在此工作区的标签页中优先显示此流",
+  "settings.streamUnpinTitle": "将此流恢复到常规标签页顺序",
+  "board.task.requirements": "需求",
+  "board.task.specification": "规格说明"
 }

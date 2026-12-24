@@ -13014,17 +13014,23 @@ function renderAnnotations() {
 
 function appendAnnotation(annotation, index) {
   const pending = index == null;
+  const language = window.AgentHubInterfaceLanguage;
+  const comment = pending
+    ? el("small", { role: "status", text: language.text("chat.inputs.checkingQuote") })
+    : el("textarea", {
+      class: "annotation-comment",
+      "data-annotation-comment-index": index,
+      rows: 1,
+      text: annotation.annotation ?? "",
+    });
+  if (!pending) {
+    language.bind(comment, "chat.inputs.quoteComment", undefined, ["placeholder"]);
+    language.bind(comment, "chat.inputs.quoteCommentAria", { index: index + 1 }, ["aria-label"]);
+  }
   const card = el("div", { class: "annotation" }, [
     el("div", { class: "annotation-content" }, [
       el("span", { class: "annotation-quote", tabindex: "0", text: annotation.quote }),
-      pending ? el("small", { role: "status", text: window.AgentHubInterfaceLanguage.text("chat.inputs.checkingQuote") }) : el("textarea", {
-        class: "annotation-comment",
-        "data-annotation-comment-index": index,
-        rows: 1,
-        placeholder: "Комментарий к этой цитате…",
-        "aria-label": `Комментарий к цитате ${index + 1}`,
-        text: annotation.annotation ?? "",
-      }),
+      comment,
     ]),
     el("button", {
       type: "button", class: "annotation-remove", "data-annotation-index": index,

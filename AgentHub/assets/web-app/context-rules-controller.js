@@ -137,6 +137,7 @@
     function renderLibrary() {
       library.replaceChildren(...(catalog?.rules ?? []).map(rule => {
         const item = button(rule.name, () => void openShared(rule.id));
+        if (rule.scope === "link") item.append(translated("small", "context.rules.linkOnly"));
         if (shared?.id === rule.id) item.setAttribute("aria-current", "true");
         return item;
       }));
