@@ -9997,9 +9997,10 @@ function turnHistoryPlan(owner, exchangeUsers, { transcript = false } = {}) {
   return { items, groups, perPhaseActions, hasToolTimeline };
 }
 
-function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask(), actionFeeds } = {}) {
+function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask(), actionFeeds, inputs } = {}) {
   const omission = traceOmissionNode(history.groups, owner);
-  const nodes = history.items.map(item => turnHistoryEntryNode(item, history, owner, { readOnly, task, actionFeeds }))
+  const nodes = history.items.map(item => inputs?.get(item)?.slot
+    ?? turnHistoryEntryNode(item, history, owner, { readOnly, task, actionFeeds }))
     .filter(Boolean);
   return omission ? [omission, ...nodes] : nodes;
 }
@@ -10018,7 +10019,8 @@ function turnHistoryEntryNode({ user, group, activity, series }, history, owner,
       ...(actions ? [actions] : []),
     ]);
   }
-  const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
+  const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) },
+    { readOnly, task, liveAnswers: history.liveAnswers });
   return turnHistoryUserNode(user, node);
 }
 
@@ -10052,11 +10054,12 @@ function savedTurnHistorySummary(items, actionOptions) {
 
 function savedTurnHistoryNode(history, owner, options) {
   const actionOptions = turnHistoryActionOptions(history, owner);
-  if (!options.transcript && !actionOptions && !history.items.length
+  const actionsOnly = options.inputs?.size ? history.items.filter(item => !options.inputs.has(item)) : history.items;
+  if (!options.transcript && !actionOptions && !actionsOnly.length
     && history.groups.every(group => !group.omittedGroupsBefore && !group.omittedActivities)) return null;
   const content = el("div", { class: "turn-history-items turn-trace-groups", "data-deferred-disclosure-content": "" });
   const details = el("details", { class: "turn-trace", "data-turn-history": "" }, [
-    activityDisclosureSummary(savedTurnHistorySummary(history.items, actionOptions)),
+    activityDisclosureSummary(savedTurnHistorySummary(actionsOnly, actionOptions)),
     content,
   ]);
   if (options.transcript) {
@@ -10071,7 +10074,7 @@ function savedTurnHistoryNode(history, owner, options) {
     target.replaceChildren(...turnHistoryEntries(history, owner, options));
     if (actions) target.append(actions);
   };
-  if (history.items.some(item => item.user)) {
+  if (actionsOnly.some(item => item.user)) {
     // Exact user messages must be addressable by pins, search and citations
     // while the completed turn's history is closed.
     render(content);
@@ -10083,6 +10086,21 @@ function savedTurnHistoryNode(history, owner, options) {
     configureActionDisclosure(details, actions, owner, actionOptions.scope, "", undefined, { inline: true });
   }
   return details;
+}
+
+function attachTurnInputs(article, trace, inputs) {
+  const group = el("div", { class: "turn-inputs turn-history-items" });
+  article.append(group);
+  // The timeline can be discarded on collapse. Keep the actual panels,
+  // including their open state and any pending form reads, across toggles.
+  const place = () => {
+    for (const { slot, panel } of inputs.values()) {
+      if (trace?.open && slot.parentNode) slot.after(panel);
+      else group.append(panel);
+    }
+  };
+  trace?.addEventListener("toggle", place);
+  place();
 }
 
 function patchSavedTranscript(details, spec, task) {
@@ -10477,8 +10495,9 @@ const liveAnswerDisclosures = new WeakMap();
 function captureLiveAnswers(trace, owner) {
   const previous = liveAnswerDisclosures.get(trace);
   if (previous?.owner !== owner) {
-    liveAnswerDisclosures.set(trace, { owner, open: new Set() });
-    return;
+    const current = { owner, open: new Set(), forms: new Map() };
+    liveAnswerDisclosures.set(trace, current);
+    return current;
   }
   // Reads of the frozen forms can span several updates. Only a rendered
   // panel can replace the last known choice for its exact client message.
@@ -10487,15 +10506,17 @@ function captureLiveAnswers(trace, owner) {
     if (panel.open) previous.open.add(key);
     else previous.open.delete(key);
   }
+  return previous;
 }
 
-function showQuestionAnswer(article, actions, message, task) {
+function showQuestionAnswer(article, actions, message, task, liveAnswers) {
   const { provider, threadId, clientUserMessageId } = message;
   if (!provider || !threadId || !/^question-answer:[a-f0-9]{64}$/.test(clientUserMessageId)) return;
   const identity = { provider, threadId, clientUserMessageId, streamId: message.streamId || task?.streamId };
   const edit = actions?.querySelector("[data-message-edit]");
   if (edit) edit.disabled = true;
-  emitIntent("history:question-answer", { identity, resolve(answer) {
+  function resolve(answer) {
+    article.querySelector(":scope > .turn-input-loading")?.remove();
     // A cached Stream can be detached while its read completes. Update the
     // original article only, never a lookalike in the newly selected chat.
     if (!answer || article.dataset.threadId !== threadId || article.dataset.provider !== provider) {
@@ -10504,6 +10525,7 @@ function showQuestionAnswer(article, actions, message, task) {
     }
     const bubble = article.querySelector(".msg-user-bubble");
     if (!bubble) return;
+    liveAnswers?.forms.set(clientUserMessageId, answer);
     const card = window.AgentHubApprovalForm.answeredCard(el, answer,
       (target, source) => renderMarkdown(target, source, currentFileLinkContext(task)));
     article.dataset.answerKind = answer.dialog ? "Диалог" : "Вопрос";
@@ -10514,13 +10536,23 @@ function showQuestionAnswer(article, actions, message, task) {
     const replies = answer.questions.flatMap(question => answer.answers[question.id] ?? []).filter(Boolean);
     compactTurnInput(article, article.dataset.answerKind,
       replies.join(" · ") || answer.answers.comments?.[0]?.comment || "Без ответа");
-    const disclosures = liveAnswerDisclosures.get(article.closest("[data-live-trace]"));
-    if (disclosures?.open.has(article.dataset.messageKey)) openTurnInput(article);
-  } });
+    if (liveAnswers?.open.has(article.dataset.messageKey)) openTurnInput(article);
+  }
+  // Frozen answers belong only to this Stream, provider, Thread and turn.
+  const known = liveAnswers?.forms.get(clientUserMessageId);
+  if (known) resolve(known);
+  else {
+    article.append(el("div", { class: "turn-input-loading", role: "status" }, [
+      el("div", { class: "msg-head" }, [
+        el("span", { class: "turn-input-preview", text: "Ответ · Загрузка…" }),
+      ]),
+    ]));
+    emitIntent("history:question-answer", { identity, resolve });
+  }
 }
 
 function renderMessage(message, { readOnly = false, task = currentTask(), transcriptEntry = false, retainedTranscript = null,
-  followUp = false } = {}) {
+  followUp = false, liveAnswers } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
   const interstream = role === "user" && message.kind === "interstream";
@@ -10619,31 +10651,26 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   }
   if (!transcriptEntry) {
     const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
-    // Keep the live and interrupted timelines intact. Only the completed
-    // reply separates the user's follow-ups from the action disclosure.
-    let history = message.turnHistory;
-    const inputs = [];
+    const history = message.turnHistory;
+    const inputs = new Map();
     if (history && !retainedTranscript && !message.traceOnly) {
-      const items = [];
       for (const item of history.items) {
-        if (item.user && item.user.kind !== "interstream") inputs.push(item.user);
-        else items.push(item);
+        const { user } = item;
+        if (!user || user.kind === "interstream") continue;
+        const panel = turnHistoryUserNode(user, renderMessage({ ...user, messageKey: MessageView.messageKey(user) },
+          { readOnly, task, followUp: true }));
+        inputs.set(item, { panel, slot: document.createComment("turn input") });
       }
-      history = { ...history, items };
     }
     const trace = history
-      ? savedTurnHistoryNode(history, traceIdentity, { readOnly, task, transcript: retainedTranscript })
+      ? savedTurnHistoryNode(history, traceIdentity, { readOnly, task, transcript: retainedTranscript, inputs })
       : turnTraceNode(traceIdentity);
     if (trace) article.append(trace);
     else {
       const activity = activityFeedNode(message.activities, { count: message.activityCount, identity: traceIdentity });
       if (activity) article.append(activity);
     }
-    if (inputs.length) {
-      article.append(el("div", { class: "turn-inputs turn-history-items" }, inputs.map(user =>
-        turnHistoryUserNode(user, renderMessage({ ...user, messageKey: MessageView.messageKey(user) },
-          { readOnly, task, followUp: true })))));
-    }
+    if (inputs.size) attachTurnInputs(article, trace, inputs);
   }
   const attachmentStrip = Array.isArray(message.attachments) && message.attachments.length > 0
     ? renderAttachmentStrip(message.attachments, {
@@ -10664,7 +10691,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   }
   const actions = readOnly || message.traceOnly || retainedTranscript ? null : renderMessageActions(message, role, task);
   if (followUp) compactTurnInput(article, "Ты", turnInputPreview(message));
-  if (role === "user") showQuestionAnswer(article, actions, message, task);
+  if (role === "user") showQuestionAnswer(article, actions, message, task, liveAnswers);
   if (subagent) {
     if (actions) article.append(actions);
     return article;
@@ -11486,11 +11513,11 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       history.groups.map(({ id, activityCount, omittedGroupsBefore, omittedActivities }) =>
         [id, activityCount, omittedGroupsBefore, omittedActivities])]
       : { ...renderParts.trace, owner: traceOwner, activityTimeline: live.activityTimeline }, () => {
-    captureLiveAnswers(liveTrace, JSON.stringify(traceOwner));
+    const liveAnswers = captureLiveAnswers(liveTrace, JSON.stringify(traceOwner));
     const actionFeeds = new Map(Array.from(liveTrace.querySelectorAll("details[data-trace-group-id]"),
       details => [details.dataset.traceGroupId, details]));
     if (history) {
-      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage, { actionFeeds });
+      const entries = turnHistoryEntries({ ...history, items: historyItems, liveAnswers }, liveMessage, { actionFeeds });
       const activity = turnHistoryActionFeed(history, liveMessage, actionFeeds);
       if (activity) entries.push(activity);
       liveTrace.replaceChildren(...(entries.length

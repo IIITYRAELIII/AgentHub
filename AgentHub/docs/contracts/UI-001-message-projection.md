@@ -791,6 +791,9 @@ eviction. It does not rewrite raw stored input or supply missing identity.
 For a canonical answer, the matching frozen form and answers may replace
 the text presentation in place with a single read-only question or dialog.
 The lookup requires the exact client message ID and claimed destination.
+Reserve a single line ("Ответ · Загрузка…") during the first lookup.
+Reuse loaded forms within the same active turn and preserve each panel's
+open state across live updates without flashing the delivery text.
 The submitted form starts folded to a one-line panel with its type and
 the user's answers in question order, or a comment preview for a comments-only
 reply. Opening it reveals options, selection, free text, comments and navigation.
@@ -823,7 +826,11 @@ line at the bottom of the card. With a final answer, the action timeline
 including tool steps and Inter-Stream entries folds under "Выполненные действия".
 The user's own follow-ups delivered into that turn, including submitted
 forms, appear once in delivery order as independently expandable one-line
-panels between the actions and final body. A message that starts a turn
+panels between the folded actions and final body. Expanding the actions
+moves these same panels into the existing order of turn events. Folding
+returns them to the group with their disclosure state intact. Moving
+panels neither changes the action count nor reloads forms.
+A message that starts a turn
 stays above it, including an answer to a form from another turn. Interrupted
 transcripts without a final answer retain their timeline. See
 [turn input panels](../decisions/ADR-HUB-805-turn-input-panels.md).
