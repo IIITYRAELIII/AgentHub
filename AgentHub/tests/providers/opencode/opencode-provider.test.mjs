@@ -79,17 +79,24 @@ test("OpenCode V1 retries belong to the accepted input, directory and next nativ
   assert.equal(task.providerStart.connection.reason, "timeout");
   await send("message.updated", { info: { role: "assistant", sessionID, id: "foreign", parentID: "different" } });
   await send("message.part.delta", { sessionID, messageID: "foreign", partID: "foreign-part", field: "text", delta: "Foreign" });
-  assert.equal(task.providerStart.connection.state, "retrying");
+  const ambiguous = { sessionID, status: { ...retry.status, attempt: 3, next: retry.status.next + 1000 } };
+  await send("session.status", ambiguous);
+  assert.equal(task.providerStart.connection, null);
   await send("message.updated", { info: { role: "assistant", sessionID, id: "matching", parentID: id } });
+  await send("session.status", ambiguous);
+  assert.equal(task.providerStart.connection, null);
   await send("message.part.delta", {
     sessionID, messageID: "matching", partID: "matching-part", field: "text", delta: "Continued",
   });
   assert.equal(task.providerStart.connection, null);
   assert.equal(task.responseText, "Continued");
-  await send("session.status", retry);
+  await send("session.status", ambiguous);
   assert.equal(task.providerStart.connection, null);
+  await send("session.status", { sessionID, status: { ...ambiguous.status, attempt: 4, next: ambiguous.status.next + 1000 } });
+  assert.equal(task.providerStart.connection.attempt, 4);
   reply.resolve(Response.json(assistant(sessionID, id, "Continued")));
   assert.equal((await completed.promise).status, "completed");
+  assert.equal(task.providerStart.connection, null);
   feed.close();
 });
 

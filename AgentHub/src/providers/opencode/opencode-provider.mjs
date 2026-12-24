@@ -480,12 +480,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const props = event?.properties;
     const info = props?.info;
     if (event?.type === "session.status" && props?.sessionID === run.threadId
-      && state.accepted && !state.v1ForeignInput && props.status?.type === "retry") {
+      && state.accepted && props.status?.type === "retry") {
       const next = props.status.next;
       if (Number.isSafeInteger(next)) {
         if (next <= (state.v1RetryNext ?? 0)) return;
         state.v1RetryNext = next;
       }
+      if (state.v1RetryAmbiguous) return;
       updateConnection(state, {
         state: "retrying", providerId: state.model.providerID, attempt: props.status.attempt,
         reason: providerRetryReason({ message: props.status.message }),
@@ -494,13 +495,18 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
     if (event?.type === "message.updated" && info?.sessionID === run.threadId) {
       if (info.id === turnId && info.role === "user") state.accept(info.time?.created);
-      if (state.accepted && info.role === "user" && info.id !== turnId) state.v1ForeignInput = true;
-      if (info.parentID === turnId && info.role === "assistant") assistantIds.add(info.id);
-      if (isAssistantForTurn(info, run.threadId, turnId) && info.providerID === "openai") {
+      const exactAssistant = isAssistantForTurn(info, run.threadId, turnId);
+      const foreignAssistant = info.role === "assistant" && Boolean(info.parentID) && !exactAssistant;
+      if (foreignAssistant) assistantIds.delete(info.id);
+      if (state.accepted && ((info.role === "user" && info.id !== turnId) || foreignAssistant)) {
+        state.v1RetryAmbiguous = true;
+        if (run.providerStart?.connection?.state === "retrying") updateConnection(state, null);
+      }
+      if (exactAssistant) assistantIds.add(info.id);
+      if (exactAssistant && info.providerID === "openai") {
         state.spendAssistantStarts?.set(info.id, info.time?.created);
       }
-      if (state.posting && info.error && info.time?.completed && info.finish !== "tool-calls"
-        && isAssistantForTurn(info, run.threadId, turnId)) {
+      if (state.posting && exactAssistant && info.error && info.time?.completed && info.finish !== "tool-calls") {
         state.accept();
         const terminal = finishFromMessage({ info }, run.threadId, turnId);
         void settleTurn(state, terminal).catch(() => warn("OpenCode terminal persistence failed"));
@@ -519,22 +525,28 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (event.type === "message.part.delta" && part.field === "text" && part.delta) {
       parts.set(part.partID, (parts.get(part.partID) ?? "") + part.delta);
       run.responseText = [...parts.values()].join("\n");
-      updateConnection(state, null);
+      continueV1Turn(state);
       progress(run);
     } else if (event.type === "message.part.updated" && part.type === "text") {
-      if (part.text && parts.get(part.id) !== part.text) updateConnection(state, null);
+      if (part.text && parts.get(part.id) !== part.text) continueV1Turn(state);
       parts.set(part.id, part.text ?? "");
       run.responseText = [...parts.values()].join("\n");
       progress(run);
     } else if (event.type === "message.part.updated" && part.type === "tool") {
-      updateConnection(state, null);
-      const status = part.state?.status;
+      const nativeStatus = part.state?.status;
+      const status = nativeStatus === "completed" ? "completed" : nativeStatus === "error" ? "failed" : "running";
+      if (run.activities?.find(activity => activity.id === part.id)?.status !== status) continueV1Turn(state);
       appendRunActivity(run, {
         id: part.id, type: "tool", label: part.tool,
-        status: status === "completed" ? "completed" : status === "error" ? "failed" : "running",
+        status,
       });
       progress(run);
     }
+  }
+
+  function continueV1Turn(state) {
+    state.v1RetryAmbiguous = false;
+    updateConnection(state, null);
   }
 
   function updateConnection(state, observation) {

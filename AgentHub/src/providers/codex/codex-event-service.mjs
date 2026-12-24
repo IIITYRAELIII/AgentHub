@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import {
   codexTerminalTraceInput,
@@ -185,6 +185,30 @@ function contextUsagePercent(context) {
 export class CodexEventService {
   #d;
   #exchangeOrder = new WeakMap();
+  #connectionSignals = new WeakMap();
+
+  #newConnectionSignal(run, message, turnId) {
+    const { method, id, params } = message;
+    const { error, reason, willRetry } = params;
+    const info = error?.codexErrorInfo ?? error?.codex_error_info;
+    const [code, detail] = typeof info === "string" ? [info, null] : Object.entries(info ?? {})[0] ?? [];
+    const boundedText = value => typeof value === "string" ? value.slice(0, 1000) : null;
+    // Keep evidence for the owning turn after the visible state is cleared.
+    // Hash only the native signal, independent of receipt time and UI state.
+    const key = createHash("sha256").update(JSON.stringify([
+      method, id, willRetry, boundedText(reason), boundedText(params.message),
+      boundedText(error?.message), boundedText(error?.additionalDetails),
+      boundedText(code), detail?.httpStatusCode,
+    ])).digest("hex");
+    let seen = this.#connectionSignals.get(run);
+    if (seen?.turnId !== turnId || seen.threadId !== run.threadId) {
+      seen = { threadId: run.threadId, turnId, keys: new Set() };
+      this.#connectionSignals.set(run, seen);
+    }
+    if (seen.keys.has(key)) return false;
+    seen.keys.add(key);
+    return true;
+  }
 
   #observeExchangeOrder(run, message, turnId) {
     const { method, params = {} } = message;
@@ -320,7 +344,8 @@ export class CodexEventService {
       const previous = run.providerStart?.connection;
       const update = codexConnectionUpdate(method, params, previous);
       if (run.providerStart?.turnId === eventTurnId
-        && (update || method === "turn/completed" || resumesCodexResponse(method, params))
+        && (update ? this.#newConnectionSignal(run, message, eventTurnId)
+          : method === "turn/completed" || resumesCodexResponse(method, params))
         && setProviderConnection(run, update, { at: receivedAt })) {
         d.reindexRun(run, { turnId: run.turnId });
         saveStateBestEffort(d);

@@ -937,6 +937,12 @@ test("exact structured retry is persisted and cleared by response or terminal, f
   await service.handle({ method: "item/plan/delta", params: { ...identity, itemId: "plan", delta: "continued" } });
   assert.equal(run.providerStart.connection, null);
   assert.equal(run.responseText, "Partial response");
+  const resumedRevision = run.providerStart.connectionRevision;
+  await retry("Reconnecting... 3/5");
+  assert.equal(providerConnectionView(run), null);
+  assert.equal(run.providerStart.connectionRevision, resumedRevision);
+  await retry("Reconnecting... 4/5");
+  assert.match(providerConnectionView(run).label, /попытка 4\/5 · WebSocket/u);
   await service.handle({ method: "error", params: { ...identity, willRetry: false } });
   assert.match(providerConnectionView(run).label, /уточняю исход хода/u);
   await service.handle({ method: "turn/completed", params: { threadId: run.threadId, turn: { id: run.turnId, status: "failed", items: [] } } });
