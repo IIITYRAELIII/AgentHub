@@ -1142,6 +1142,7 @@ function mergeLiveUserMessages(messages, {
   turnId,
   userMessages = [],
   prompt = "",
+  promptAttachmentCaption = false,
   promptAuthor = "",
   promptOrigin = null,
   clientUserMessageId = "",
@@ -1159,6 +1160,7 @@ function mergeLiveUserMessages(messages, {
           itemId: `${String(turnId ?? "active-turn")}:live:user`,
           clientUserMessageId,
           text: prompt,
+          attachmentCaption: promptAttachmentCaption,
           ...(promptOrigin ? { kind: "interstream", origin: promptOrigin } : {}),
         }]
       : [];
@@ -1196,6 +1198,7 @@ function mergeLiveUserMessages(messages, {
       role,
       author,
       text,
+      ...(message.attachmentCaption === true ? { attachmentCaption: true } : {}),
       ...(message?.kind ? { kind: String(message.kind) } : {}),
       ...(message?.agentThreadId ? { agentThreadId: String(message.agentThreadId) } : {}),
       ...(message?.model ? { model: String(message.model) } : {}),
@@ -2150,6 +2153,7 @@ function createHistoryMessageProjection({
       ...(message.model ? { model: message.model } : {}),
       author: conversationMessageAuthor(message, itemProvider),
       text: message.text,
+      ...(message.attachmentCaption === true ? { attachmentCaption: true } : {}),
       ...(message.transportOriginalTextSha256
         ? { transportOriginalTextSha256: message.transportOriginalTextSha256 } : {}),
       ...(message.role === "user" ? {

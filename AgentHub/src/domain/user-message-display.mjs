@@ -18,6 +18,25 @@ export function receiptUserDisplay(receipt, identity) {
   };
 }
 
+const ATTACHMENT_ONLY_DISPLAY = new Set(["Вложение", "Вложения", "Изображение", "Изображения"]);
+
+// Older browser receipts store a caption in displayText and the exact typed input separately.
+export function receiptHasAttachmentCaption(receipt, identity) {
+  const display = receiptUserDisplay(receipt, identity);
+  const result = receipt?.result;
+  return Boolean(display && !result.origin
+    && (result.clientProjectionIntent === "conversation" || result.clientProjectionIntent === "queue")
+    && result.responseAnnotationRequest === "" && !result.responseAnnotations?.length
+    && Array.isArray(result.attachments) && result.attachments.some(attachment => attachment && attachment.kind !== "task")
+    && ATTACHMENT_ONLY_DISPLAY.has(display.text));
+}
+
+export function retainedReceiptUserDisplay(receipt, identity) {
+  const display = receiptUserDisplay(receipt, identity);
+  // Persist the empty body of an attachment-only input. History supplies the caption at read time.
+  return display && receiptHasAttachmentCaption(receipt, identity) ? { ...display, text: "" } : display;
+}
+
 // The accepted receipt already owns the authoritative interstream origin of its
 // exact message. Reading it under the same identity guard as the display text
 // lets the first projected frame name its source instead of waiting for the

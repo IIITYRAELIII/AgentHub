@@ -4,7 +4,7 @@ import { responseAnnotationFields } from "../../domain/response-annotation-promp
 import { turnActivityPreview } from "../../domain/run-activity.mjs";
 import { providerConnectionView } from "../../domain/provider-turn-connection.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "../../providers/opencode/opencode-server.mjs";
-import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
+import { receiptHasAttachmentCaption, receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
 import {
   dashboardStartPrompt,
@@ -423,6 +423,7 @@ export function createDesktopSnapshotFactory({
         deliveredAt: result.deliveredAt ?? null,
         message: reason !== result.reason ? null : result.message ?? null,
         displayText: envelope?.text ?? displayText,
+        ...(receiptHasAttachmentCaption(receipt, { provider, threadId, clientUserMessageId }) ? { attachmentCaption: true } : {}),
         // The receipt leaves this owner already confirmed: a raw stored origin
         // that its own message cannot confirm never reaches the client, so every
         // surface downstream shares one trust rule instead of re-deriving it.
@@ -561,6 +562,7 @@ export function createDesktopSnapshotFactory({
       ...(run.providerStart ? { providerStart: structuredClone(run.providerStart) } : {}),
       ...(isInterstreamOnlyTurn(run) ? { interstreamOnly: true } : {}),
       prompt,
+      ...(!assignment && receiptHasAttachmentCaption(promptReceipt, run) ? { promptAttachmentCaption: true } : {}),
       ...(promptOrigin ? {
         promptAuthor: interstreamOriginAuthor(promptOrigin),
         promptOrigin,
@@ -636,6 +638,8 @@ export function createDesktopSnapshotFactory({
             : {}),
           role,
           text,
+          ...(role === "user" && !rootAssignment && receiptHasAttachmentCaption(receipt, displayIdentity)
+            ? { attachmentCaption: true } : {}),
           ...(message?.kind || origin
             ? { kind: message?.kind ? String(message.kind) : "interstream" }
             : {}),

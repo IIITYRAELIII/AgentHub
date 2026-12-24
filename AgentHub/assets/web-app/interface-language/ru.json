@@ -2204,5 +2204,8 @@
   "board.task.specification": "Спецификация",
   "chat.activity.toolCalls": "Вызовы инструментов",
   "chat.activity.codexWaiting": "Ожидаем обновления от Codex…",
-  "chat.activity.codexAccepted": "Codex принял ход. Ожидаем обновления…"
+  "chat.activity.codexAccepted": "Codex принял ход. Ожидаем обновления…",
+  "chat.approval.moreWhileWorking": "Вопрос от агента. Можно ответить, пока он продолжает работу.",
+  "chat.message.imageOnly": "Изображение",
+  "chat.message.imagesOnly": "Изображения"
 }

@@ -1,4 +1,4 @@
-import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
+import { receiptHasAttachmentCaption, receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -588,7 +588,9 @@ function historyMessagePresentation(message, identity, receipt, { auditedOrigin 
   // the generated file/service wrapper. Retain the legacy wire display text.
   const bodyText = user ? stripUserServiceMarkup(annotationFields.responseAnnotations?.length
     ? annotationFields.responseAnnotationRequest ?? "" : visibleText) : visibleText;
-  return { sourceText, text, visibleText, bodyText, annotationFields, origin,
+  const attachmentCaption = user && !origin && !assignment && attachments.length > 0 && !taskReferencesOnly
+    && (!text || receiptHasAttachmentCaption(receipt, identity));
+  return { sourceText, text, visibleText, bodyText, annotationFields, origin, attachmentCaption,
     author: interstreamOriginAuthor(origin) || String(message.author ?? "").trim(),
     messageKind: origin ? "interstream" : String(message.kind ?? "").trim() };
 }
@@ -1841,7 +1843,7 @@ export function createDesktopTaskHistoryFactory({
               const auditedOrigin = role === "user" && identityClientUserMessageId
                 ? auditedOriginForClientMessage(identityClientUserMessageId)
                 : null;
-              const { text, visibleText, annotationFields, origin, author, messageKind } = historyMessagePresentation(
+              const { text, visibleText, annotationFields, origin, author, messageKind, attachmentCaption } = historyMessagePresentation(
                 message, displayIdentity, receipt, { attachments, auditedOrigin, assignment });
               if (!["user", "agent"].includes(role) || (!text && !attachments.length)) return [];
               const userSubmittedAt = role === "user"
@@ -1867,6 +1869,7 @@ export function createDesktopTaskHistoryFactory({
                   : {}),
                 role,
                 text: role === "agent" ? visibleText.slice(0, maxAnswerChars) : visibleText,
+                ...(attachmentCaption ? { attachmentCaption: true } : {}),
                 ...(author ? { author } : {}),
                 ...(messageKind ? { kind: messageKind } : {}),
                 ...(origin ? { origin } : {}),

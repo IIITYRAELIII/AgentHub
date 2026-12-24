@@ -1278,6 +1278,7 @@ function liveUserMessagesSignature(run) {
     String(run?.turnId ?? ""),
     String(run?.clientUserMessageId ?? ""),
     String(run?.prompt ?? "").length,
+    run?.promptAttachmentCaption === true,
     String(run?.promptAuthor ?? ""),
     run?.promptOrigin ?? null,
     String(run?.startedAt ?? ""),
@@ -1288,6 +1289,7 @@ function liveUserMessagesSignature(run) {
       String(message?.clientUserMessageId ?? ""),
       String(message?.sourceOccurrenceId ?? ""),
       String(message?.text ?? "").length,
+      message?.attachmentCaption === true,
       String(message?.author ?? ""),
       String(message?.kind ?? ""),
       message?.origin ?? null,
@@ -1746,6 +1748,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
         ...(receiptOrigin ? { origin: receiptOrigin, kind: "interstream" } : {}),
         author: (receiptOrigin && String(receipt.author ?? "").trim()) || "Вы",
         text: restoredText,
+        ...(receipt.attachmentCaption === true ? { attachmentCaption: true } : {}),
         responseAnnotations: restoredAnnotations,
         responseAnnotationRequest: restoredRequest,
         submittedAt: projection.submittedAt ?? null,
@@ -2267,6 +2270,7 @@ function updateLiveMessage(taskIdValue, selected, inboxSteers = []) {
     turnId: String(run.turnId ?? ""),
     userMessages: run.userMessages ?? [],
     prompt: run.prompt ?? "",
+    promptAttachmentCaption: run.promptAttachmentCaption === true,
     promptAuthor: run.promptAuthor ?? "",
     promptOrigin: run.promptOrigin ?? null,
     clientUserMessageId: run.clientUserMessageId ?? "",
@@ -6154,7 +6158,10 @@ function sendUserMessage(request, frozenParams = null) {
     knownBusy,
   });
   const clientProjectionIntent = usesQueueOptimistically ? "queue" : "conversation";
-  const visibleText = String(request.text ?? "").trim()
+  const typedText = String(request.text ?? "").trim();
+  const attachmentCaption = !typedText && !request.annotations?.length
+    && visibleAttachments.some(attachment => attachment?.kind !== "task");
+  const visibleText = typedText
     || ((request.annotations ?? []).length
       ? `Аннотации к ответу: ${(request.annotations ?? []).length}`
       : window.AgentHubMessageLifecycle.attachmentOnlyText(visibleAttachments));
@@ -6175,6 +6182,7 @@ function sendUserMessage(request, frozenParams = null) {
     role: "user",
     author: "Вы",
     text: visibleText,
+    ...(attachmentCaption ? { attachmentCaption: true } : {}),
     responseAnnotations: normalizedResponseAnnotations(request.annotations),
     responseAnnotationRequest: String(request.text ?? "").trim(),
     submittedAt,

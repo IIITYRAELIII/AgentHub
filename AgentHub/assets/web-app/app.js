@@ -59,6 +59,7 @@ const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
+const responseAnnotationCaptionBindings = new WeakMap();
 const retainedAnnotationCards = new WeakMap();
 const responseAnnotationBodyOwners = new WeakMap();
 let chatSelectionRender = null;
@@ -10456,13 +10457,16 @@ function syncAnswerEnd(article, message) {
 }
 
 function turnInputPreview(message) {
-  return message.responseAnnotationRequest?.trim()
+  const annotation = message.responseAnnotationRequest?.trim()
     || message.responseAnnotations?.find(item => item.annotation)?.annotation
-    || message.responseAnnotations?.[0]?.text
-    || message.text?.trim() || message.attachments?.[0]?.name || "Вложение";
+    || message.responseAnnotations?.[0]?.text;
+  if (annotation) return { text: annotation };
+  const key = attachmentMessageCaptionKey(message);
+  const text = message.text?.trim() || message.attachments?.[0]?.name;
+  return { text, key: key || (!text ? "board.task.attachment" : null) };
 }
 
-function compactTurnInput(article, label, preview) {
+function compactTurnInput(article, label, preview, previewKey) {
   let panel = article.querySelector(":scope > .turn-input");
   if (!panel) {
     const head = article.querySelector(":scope > .msg-head");
@@ -10479,7 +10483,9 @@ function compactTurnInput(article, label, preview) {
     });
   }
   panel.querySelector(".msg-author").textContent = label;
-  panel.querySelector(".turn-input-preview").textContent = preview.replace(/\s+/gu, " ").trim();
+  const previewNode = panel.querySelector(".turn-input-preview");
+  window.AgentHubInterfaceLanguage.bind(previewNode, previewKey);
+  if (!previewKey) previewNode.textContent = preview.replace(/\s+/gu, " ").trim();
 }
 
 function openTurnInput(article) {
@@ -10690,7 +10696,10 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
     if (attachmentStrip) article.append(attachmentStrip);
   }
   const actions = readOnly || message.traceOnly || retainedTranscript ? null : renderMessageActions(message, role, task);
-  if (followUp) compactTurnInput(article, "Ты", turnInputPreview(message));
+  if (followUp) {
+    const preview = turnInputPreview(message);
+    compactTurnInput(article, "Ты", preview.text, preview.key);
+  }
   if (role === "user") showQuestionAnswer(article, actions, message, task, liveAnswers);
   if (subagent) {
     if (actions) article.append(actions);
@@ -10827,9 +10836,26 @@ document.addEventListener("click", (event) => {
   }));
 });
 
+const attachmentMessageCaptionKeys = new Map([
+  ["Вложение", "board.task.attachment"],
+  ["Вложения", "ui.attachments"],
+  ["Изображение", "chat.message.imageOnly"],
+  ["Изображения", "chat.message.imagesOnly"],
+]);
+
+function attachmentMessageCaptionKey(message, role = message.role) {
+  return role === "user" && message.attachmentCaption === true
+    ? attachmentMessageCaptionKeys.get(message.text) : null;
+}
+
 function renderMessageBody(target, message, task, { role = message.role } = {}) {
   target.replaceChildren();
   if (renderResponseAnnotations(target, message)) return;
+  const captionKey = attachmentMessageCaptionKey(message, role);
+  if (captionKey) {
+    target.append(localizedTextNode("p", "", captionKey));
+    return;
+  }
   if (role === "agent" && (message.provider || task?.provider) === "codex"
     && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
     visualizationResponseOwners.set(target, {
@@ -10855,6 +10881,10 @@ function renderResponseAnnotations(body, message) {
     const comment = String(item?.annotation ?? "").trim();
     if (!text && !comment && !replying) return;
     const control = MessageView.responseAnnotationCardControl(item);
+    const captionKey = replying ? "chat.queue.reply" : "chat.queue.quote";
+    const parameters = { index: index + 1 };
+    const caption = localizedTextNode("div", "msg-annotation-label", captionKey, parameters);
+    responseAnnotationCaptionBindings.set(caption, { key: captionKey, parameters });
     const content = el(control.tagName, {
       class: "msg-annotation-content",
       tabIndex: -1,
@@ -10866,7 +10896,7 @@ function renderResponseAnnotations(body, message) {
         title: replying ? "Открыть исходное сообщение" : "Перейти к исходному фрагменту",
       } : {}),
     }, [
-      el("div", { class: "msg-annotation-label", text: replying ? "Ответ на сообщение" : `Цитата ${index + 1}` }),
+      caption,
       text ? el("div", { class: "msg-annotation-quote", text }) : null,
     ]);
     if (comment) {
@@ -11208,15 +11238,52 @@ async function verifiedCitationSurface(surface, source, contentDigest) {
     && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash });
 }
 
-async function matchingCitationRange(message, surface, source) {
-  const contentDigest = responseAnnotationSha256(responseAnnotationSourceContent(message, source));
-  if (await verifiedCitationSurface(surface, source, contentDigest)) return source;
+async function matchingLocalizedAnnotationRange(surface, source, contentDigest, matchSourceRange) {
+  if (source.role !== "user" || source.surfaceKind !== "message-body") return null;
+  const selector = ".msg-annotation-label";
+  const labels = Array.from(surface.querySelectorAll(selector));
+  const bindings = labels.map(label => responseAnnotationCaptionBindings.get(label));
+  if (!bindings.some(Boolean) || await contentDigest !== source.contentHash) return null;
+  const displayed = surface.textContent;
+  const original = surface.cloneNode(true);
+  const originalLabels = original.querySelectorAll(selector);
+  const localization = window.AgentHubInterfaceLocalization;
+  // Legacy exact links include generated captions in their rendered offsets.
+  for (const language of localization.languages) {
+    const translator = localization.forLocale(language);
+    const captions = [];
+    bindings.forEach((binding, index) => {
+      if (!binding) return;
+      const label = labels[index];
+      const text = translator.text(binding.key, binding.parameters);
+      originalLabels[index].textContent = text;
+      if (text !== label.textContent) captions.push({ label, text, binding });
+    });
+    if (!captions.length) continue;
+    const matched = await verifiedCitationSurface(original, source, contentDigest)
+      ? source : await matchSourceRange?.(original, source, contentDigest);
+    if (matched) return { start: matched.start, end: matched.end, displayed, captions };
+  }
+  return null;
+}
+
+async function matchingRuleCitationRange(surface, source, contentDigest) {
   const rendered = surface.textContent;
   const mapped = ruleCitationRange(surface, source, true);
   if (mapped && await contentDigest === source.contentHash
       && await responseAnnotationSha256(mapped.text) === source.surfaceHash
       && await responseAnnotationSha256(mapped.quote) === source.selectionHash
       && surface.textContent === rendered) return mapped;
+  return null;
+}
+
+async function matchingCitationRange(message, surface, source) {
+  const contentDigest = responseAnnotationSha256(responseAnnotationSourceContent(message, source));
+  if (await verifiedCitationSurface(surface, source, contentDigest)) return source;
+  const mapped = await matchingRuleCitationRange(surface, source, contentDigest);
+  if (mapped) return mapped;
+  const localized = await matchingLocalizedAnnotationRange(surface, source, contentDigest, matchingRuleCitationRange);
+  if (localized) return localized;
 
   // A receipt can update an inline card without changing the saved answer.
   // Verify the old offsets against its reconstructed presentation, then
@@ -11371,8 +11438,22 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     article.querySelector("[data-citation-trace]")?.remove();
     article.append(el("section", { "data-citation-trace": "" }, [surface]));
   }
+  const captions = range.captions ?? [];
+  if (captions.length && (surface.textContent !== range.displayed
+    || captions.some(({ label }) => !surface.contains(label)))) return false;
+  for (const { label, text } of captions) label.textContent = text;
+  const restoreCaptions = () => {
+    for (const { label, text, binding } of captions) {
+      if (label.textContent === text) {
+        label.textContent = window.AgentHubInterfaceLanguage.text(binding.key, binding.parameters);
+      }
+    }
+  };
   const highlight = highlightResponseAnnotationRange(surface, range.start, range.end);
-  if (!highlight) return false;
+  if (!highlight) {
+    restoreCaptions();
+    return false;
+  }
   const previousTabIndex = surface.getAttribute("tabindex");
   const previousLabel = surface.getAttribute("aria-label");
   surface.tabIndex = -1;
@@ -11387,6 +11468,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   const cleanup = () => {
     if (timeout) window.clearTimeout(timeout);
     highlight.cleanup();
+    restoreCaptions();
     if (previousTabIndex == null) surface.removeAttribute("tabindex");
     else surface.setAttribute("tabindex", previousTabIndex);
     if (previousLabel == null) surface.removeAttribute("aria-label");
@@ -11688,6 +11770,8 @@ function renderApprovals() {
   const approvals = state.approvals.get(state.selectedId) ?? [];
   window.AgentHubApprovalForm.reconcileApprovals(approvalsBox, approvals, (approval) => {
     const asyncQuestion = approval.kind === "async-user-input";
+    const hubQuestion = asyncQuestion && /^question:[a-f0-9]{64}$/u.test(approval.id);
+    const hubQuestionHint = hubQuestion && approval.text === "Вопрос от агента. Можно ответить, пока он продолжает работу.";
     const frozen = asyncQuestion && approval.state === "dispatching";
     const dialog = window.AgentHubApprovalForm.dialogView(approval);
     const questions = Array.isArray(approval.questions) ? approval.questions : [];
@@ -11708,7 +11792,8 @@ function renderApprovals() {
       }, [
         decision ? localizedTextNode("legend", "approval-question-header", "chat.approval.decision")
           : dialog ? el("legend", { text: question.question })
-          : question.header ? el("legend", { text: question.header })
+          : question.header && !(hubQuestion && question.header === `Вопрос ${index + 1}`)
+            ? el("legend", { text: question.header })
           : localizedTextNode("legend", "approval-question-header", "telegram.approval.question", { index: index + 1 }),
         dialog ? null : el("div", { class: "approval-question-text", text: question.question || "" }),
       ]);
@@ -11759,7 +11844,8 @@ function renderApprovals() {
           approval.kind ? el("span", { class: "approval-kind", text: approval.kind })
             : localizedTextNode("span", "approval-kind", "chat.approval.confirmation"),
         ]),
-      dialog && !dialog.body ? null : el("div", { class: "approval-text", text: dialog?.body || approval.text || "" }),
+      !dialog && hubQuestionHint ? localizedTextNode("div", "approval-text", "chat.approval.moreWhileWorking")
+        : dialog && !dialog.body ? null : el("div", { class: "approval-text", text: dialog?.body || approval.text || "" }),
       ...questionFields,
       frozen ? localizedTextNode("div", "approval-text", "chat.approval.replyRetained") : null,
       el("div", { class: "approval-actions" }, options.map((option) => {
