@@ -5813,12 +5813,14 @@ function workspaceSearchSnippet(text, query) {
 }
 
 function renderWorkspaceMessageSearch() {
+  const language = window.AgentHubInterfaceLanguage;
   const search = state.workspaceMessageSearch;
   if (!workspaceMessageSearch) return;
   workspaceMessageSearch.hidden = !search.open;
   root.toggleAttribute("data-workspace-message-search-open", search.open);
   if (!search.open) return;
-  workspaceMessageSearchCount.textContent = search.total ? `${search.total} совп.` : "";
+  language.bind(workspaceMessageSearchCount, () => search.total
+    ? language.text("workspace.searchMessages.matches", { count: search.total }) : "");
   workspaceMessageSearchResults.replaceChildren();
   const groups = new Map();
   for (const result of search.results) {
@@ -5830,29 +5832,29 @@ function renderWorkspaceMessageSearch() {
     const first = values[0];
     const group = el("section", { class: "workspace-message-search-group" }, [
       el("header", { class: "workspace-message-search-group-head" }, [
-        el("strong", { text: first.streamName || `Поток ${first.streamOrdinal || 1}` }),
-        el("span", { text: String(values.length) }),
+        language.bind(el("strong"), () => first.streamName || language.text("chat.streamList.ordinal", { number: first.streamOrdinal || 1 })),
+        language.bind(el("span"), () => language.formatNumber(values.length)),
       ]),
     ]);
     for (const result of values) {
       const occurred = result.occurredAt ? new Date(result.occurredAt) : null;
-      group.append(el("button", {
+      const hit = el("button", {
         type: "button",
         class: "workspace-message-search-hit",
         "data-workspace-message-search-result": result.id,
-        title: "Открыть сообщение",
       }, [
         el("span", { class: "workspace-message-search-hit-meta" }, [
-          el("strong", { text: result.author || (result.role === "user" ? "Вы" : providerLabels[result.provider] ?? "Codex") }),
-          el("span", { text: occurred && Number.isFinite(occurred.getTime())
-            ? occurred.toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" })
-            : "" }),
+          language.bind(el("strong"), () => result.author || (result.role === "user"
+            ? language.text("workspace.searchMessages.you") : providerLabels[result.provider] ?? "Codex")),
+          language.bind(el("span"), () => occurred && Number.isFinite(occurred.getTime())
+            ? language.formatDate(occurred, { dateStyle: "short", timeStyle: "short" }) : ""),
           result.matchedField === "attachment"
-            ? el("span", { class: "workspace-message-search-field", text: "Вложение" })
+            ? language.bind(el("span", { class: "workspace-message-search-field" }), "board.task.attachment")
             : null,
         ]),
         workspaceSearchSnippet(result.snippet, search.query),
-      ]));
+      ]);
+      group.append(language.bind(hit, "workspace.searchMessages.openMessage", undefined, ["title"]));
     }
     workspaceMessageSearchResults.append(group);
   }
@@ -5862,27 +5864,30 @@ function renderWorkspaceMessageSearch() {
   const indexingPartial = indexing.state === "partial";
   workspaceMessageSearchStatus.hidden = Boolean(search.results.length)
     && !search.loading && !search.error && !indexingActive && !indexingPartial;
-  workspaceMessageSearchStatus.textContent = search.error
-    || (shortQuery ? "Введите минимум два символа."
-      : search.loading ? "Ищем во всех потоках…"
-        : indexingActive
-          ? `Индексируем историю: ${indexing.completedThreads ?? 0} из ${indexing.totalThreads ?? 0} потоков.`
-          : indexingPartial
-            ? `Индекс готов частично: ${indexing.failedThreads ?? 0} потоков пока недоступно.`
-        : search.results.length ? "" : "Ничего не найдено.");
+  language.bind(workspaceMessageSearchStatus, () => {
+    if (search.error) return search.error;
+    if (shortQuery) return language.text("workspace.searchMin");
+    if (search.loading) return language.text("workspace.searchMessages.searching");
+    if (indexingActive) return language.text("workspace.searchMessages.indexing", {
+      completed: indexing.completedThreads ?? 0, total: indexing.totalThreads ?? 0,
+    });
+    if (indexingPartial) return language.text("workspace.searchMessages.partial", { count: indexing.failedThreads ?? 0 });
+    return search.results.length ? "" : language.text("workspace.searchMessages.nothing");
+  });
   workspaceMessageSearchMore.hidden = search.nextOffset == null || search.loading;
 }
 
 function openWorkspaceMessageSearch(requestedWorkspaceId = "") {
+  const language = window.AgentHubInterfaceLanguage;
   const task = currentTask();
   const workspaceId = String(typeof requestedWorkspaceId === "string" && requestedWorkspaceId
     || task?.workspaceId || "").trim();
-  if (!workspaceId) return showToast("Сначала выберите Workspace");
+  if (!workspaceId) return showToast(language.text("workspace.searchMessages.chooseFirst"));
   const search = state.workspaceMessageSearch;
   search.open = true;
   search.workspaceId = workspaceId;
   const name = workspaceCatalogItem(workspaceId)?.name || task?.workspaceName || task?.title || "Workspace";
-  workspaceMessageSearchTitle.textContent = `Поиск в «${name}»`;
+  language.bind(workspaceMessageSearchTitle, "workspace.searchMessages.scope", { name });
   renderWorkspaceMessageSearch();
   window.requestAnimationFrame(() => workspaceMessageSearchInput?.focus());
 }
