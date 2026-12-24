@@ -21,6 +21,26 @@ async function fixture(t, sender = async () => ({ accepted: true, pending: false
   return { dataDir, store, service, question };
 }
 
+test("dialog comments are bound to one dialog, surface and occurrence, and retry cannot edit them", async t => {
+  const { service, store } = await fixture(t, async () => ({ accepted: false }));
+  const { id } = await service.openDialog({ ...identity, requestId: "reviews", title: "Текст",
+    text: "один один", questions: [{ title: "Проверить?" }] });
+  const a = { part: "body", start: 5, end: 9, quote: "один", comment: "Заменить" };
+  const draft = { dialogId: id, comments: [a], commentSurfaces: { body: "один один" } };
+  for (const answers of [{ ...draft, dialogId: "wrong" }, { ...draft, comments: [{ ...a, part: "1" }] },
+    { ...draft, comments: [{ ...a, start: 1 }] }, { ...draft, comments: [{ ...a, quote: "два" }] },
+    { ...draft, comments: [{ ...a, comment: "x".repeat(100000) }] }]) {
+    await assert.rejects(service.resolve(id, "submit", { answers }), /Проверь выделенный|общий лимит/u);
+    assert.equal(store.get(id).state, "pending");
+  }
+  await assert.rejects(service.resolve(id, "submit", { answers: draft }), /Приём ответа/u);
+  const frozen = store.get(id).answers;
+  assert.equal(frozen.commentSurfaces, undefined);
+  const moved = { ...draft, comments: [{ ...a, start: 0, end: 4 }] };
+  await assert.rejects(service.resolve(id, "submit", { answers: moved }), /тем же содержимым/u);
+  assert.deepEqual(store.get(id).answers, frozen);
+});
+
 test("oversized combined reply stays editable before any intake claim", async (t) => {
   let sends = 0;
   const { store, service } = await fixture(t, async () => { sends += 1; });

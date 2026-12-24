@@ -18,6 +18,24 @@
     return { title: match[1].trim(), body: match[2].trim(), decision };
   }
 
+  function questionHeader(el, dialog, first) {
+    const title = dialog?.title || first?.question || first?.header || "Вопрос агента";
+    const button = el("button", {
+      type: "button", class: "approval-head question-header", "aria-expanded": "true",
+      "aria-label": "Свернуть: " + title,
+    }, [
+      el("span", { class: "approval-kind", text: dialog ? "Диалог" : "Вопрос агента" }),
+      el("strong", { text: title }),
+    ]);
+    // Keep the form mounted. Only an explicit answer or dismissal resolves a question.
+    button.addEventListener("click", () => {
+      const collapsed = approvalContainer(button).classList.toggle("question-collapsed");
+      button.setAttribute("aria-expanded", String(!collapsed));
+      button.setAttribute("aria-label", (collapsed ? "Развернуть: " : "Свернуть: ") + title);
+    });
+    return button;
+  }
+
   function questionToggle(el) {
     const button = el("button", {
       type: "button", class: "dialog-passage", "aria-expanded": "false", "aria-pressed": "false",
@@ -27,8 +45,13 @@
     button.addEventListener("pointerenter", event => {
       if (event.pointerType === "mouse") expand(true);
     });
-    button.addEventListener("pointerleave", () => expand(pinned));
-    button.addEventListener("click", () => {
+    button.addEventListener("pointerleave", () => {
+      const selection = document.getSelection();
+      if (!selection.isCollapsed && button.contains(selection.anchorNode)) return;
+      expand(pinned);
+    });
+    button.addEventListener("click", event => {
+      if (event.target.closest("a, [data-action]") || (event.detail && !document.getSelection().isCollapsed)) return;
       pinned = !pinned;
       button.setAttribute("aria-pressed", String(pinned));
       expand(pinned);
@@ -66,6 +89,193 @@
     requestAnimationFrame(measure);
   }
 
+  // Keep the source DOM intact. Controls live outside the measured text.
+  const dialogs = new WeakMap();
+  let activeSelection;
+  let listening = false;
+
+  function paintComments() {
+    if (!window.CSS?.highlights) return;
+    const marks = new Highlight();
+    for (const card of document.querySelectorAll(".approval-dialog")) {
+      for (const entry of dialogs.get(card)?.entries ?? []) {
+        const range = entry.range;
+        if (range) marks.add(range);
+      }
+    }
+    CSS.highlights.set("dialog-comments", marks);
+  }
+
+  function selectionChanged() {
+    const selection = document.getSelection();
+    if (activeSelection?.button.matches(":focus")) return;
+    activeSelection?.button.remove();
+    activeSelection = null;
+    if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
+    const card = range.startContainer.parentElement?.closest(".approval-dialog");
+    const dialog = dialogs.get(card);
+    if (!dialog) return;
+    const surface = dialog.surfaces.find(node => node.contains(range.startContainer) && node.contains(range.endContainer));
+    if (!surface) return;
+    const { domRangeOffsets, domRangeFromOffsets } = window.AgentHubMessageDisclosure;
+    const offsets = domRangeOffsets(surface, range);
+    if (!offsets) return;
+    const exact = domRangeFromOffsets(surface, offsets.start, offsets.end);
+    if (!exact || exact.toString() !== range.toString().trim()) return;
+    const quote = selection.toString().trim();
+    if (!quote) return;
+    const button = dialog.offer(surface, offsets, exact, quote);
+    activeSelection = { button };
+  }
+
+  function attachDialog(el, card, approval, renderMarkdown) {
+    const body = card.querySelector(".approval-text");
+    const titles = [...card.querySelectorAll(".dialog-question-title")];
+    const sources = new Map(approval.questions.map(field => [field.id, field.question]));
+    if (approval.text) sources.set("body", approval.text);
+    const surfaces = approval.text ? [body, ...titles] : titles;
+    for (const surface of surfaces) {
+      const part = surface.closest("fieldset")?.dataset.approvalQuestion ?? "body";
+      surface.dataset.dialogPart = part;
+      surface.classList.add("msg-body");
+      renderMarkdown(surface, sources.get(part));
+      if (part !== "body" && surface.childNodes.length === 1 && surface.firstChild.matches?.("p")) {
+        surface.classList.remove("msg-body");
+        const paragraph = surface.firstChild;
+        for (const br of paragraph.querySelectorAll("br")) br.replaceWith("\n");
+        surface.replaceChildren(...paragraph.childNodes);
+      }
+    }
+    const actions = card.querySelector(".approval-actions");
+    const list = el("div", { class: "dialog-comments" });
+    actions.before(list);
+    if (approval.state === "dispatching") {
+      card.frozenComments = approval.answers?.comments;
+      for (const { quote, comment } of approval.answers?.comments ?? []) {
+        list.append(el("blockquote", { text: quote }), el("div", { text: comment }));
+      }
+      return;
+    }
+    const entries = [];
+    const panel = el("div", { class: "dialog-note", hidden: true });
+    actions.before(panel);
+    let editing;
+    function place(node, range) {
+      if (!range) return;
+      const rect = Array.from(range.getClientRects()).filter(rect => rect.height).at(-1);
+      if (!rect || !card.isConnected) return;
+      const bounds = card.getBoundingClientRect();
+      node.style.top = (rect.bottom - bounds.top + 4) + "px";
+      node.style.left = Math.max(4, Math.min(rect.left - bounds.left, card.clientWidth - node.offsetWidth - 6)) + "px";
+    }
+    function finish() {
+      if (!editing) return;
+      if (!editing.input.value.trim()) {
+        entries.splice(entries.indexOf(editing), 1);
+        editing.row.remove();
+      }
+      editing = null;
+      panel.hidden = true;
+      panel.replaceChildren();
+      paintComments();
+    }
+    function edit(entry) {
+      if (editing !== entry) finish();
+      editing = entry;
+      const done = el("button", { type: "button", class: "chip-button primary", text: "Готово" });
+      done.addEventListener("click", finish);
+      panel.replaceChildren(entry.input, done);
+      panel.hidden = false;
+      const toggle = entry.surface.closest(".dialog-passage");
+      if (toggle && toggle.getAttribute("aria-pressed") !== "true") toggle.click();
+      place(panel, entry.range);
+      entry.input.focus({ preventScroll: true });
+      const pane = card.parentElement;
+      const bottom = panel.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom;
+      if (bottom > 0) pane.scrollTop += bottom + 8;
+      if (panel.getBoundingClientRect().top < pane.getBoundingClientRect().top) {
+        pane.scrollTop += panel.getBoundingClientRect().top - pane.getBoundingClientRect().top - 40;
+      }
+    }
+    function offer(surface, offsets, range, quote) {
+      const button = el("button", { class: "dialog-comment-action chip-button primary", type: "button", text: "Комментировать" });
+      actions.before(button);
+      place(button, range);
+      button.addEventListener("pointerdown", event => event.preventDefault());
+      button.addEventListener("click", () => {
+        button.remove();
+        document.getSelection().removeAllRanges();
+        const input = el("textarea", { rows: 2, placeholder: "Твоя правка", "aria-label": "Комментарий к цитате" });
+        const preview = el("button", { type: "button", class: "dialog-note-preview" });
+        const remove = el("button", { type: "button", class: "chip-button", text: "Удалить" });
+        const row = el("div", { class: "dialog-note-row" }, [preview, remove]);
+        // Detaching a Stream moves live browser Range endpoints out of its DOM.
+        // Recover only inside the same retained surface with unchanged content.
+        const entry = { surface, ...offsets, quote, input, row, original: surface.textContent,
+          get range() {
+            if (surface.textContent !== this.original) return null;
+            return window.AgentHubMessageDisclosure.domRangeFromOffsets(surface, this.start, this.end);
+          },
+        };
+        const refresh = () => { preview.textContent = quote + " — " + input.value; };
+        input.addEventListener("input", refresh);
+        refresh();
+        preview.addEventListener("click", () => edit(entry));
+        remove.addEventListener("click", () => {
+          if (editing === entry) { input.value = ""; finish(); }
+          else { entries.splice(entries.indexOf(entry), 1); row.remove(); paintComments(); }
+        });
+        entries.push(entry);
+        list.append(row);
+        edit(entry);
+        paintComments();
+      });
+      return button;
+    }
+    panel.addEventListener("keydown", event => {
+      if (event.key === "Escape" || (event.key === "Enter" && (event.ctrlKey || event.metaKey))) {
+        event.preventDefault();
+        event.stopPropagation();
+        finish();
+      }
+    });
+    card.addEventListener("pointerdown", event => {
+      if (!panel.contains(event.target) && !event.target.closest(".dialog-note-row")) finish();
+    });
+    const observer = new ResizeObserver(() => {
+      if (editing) place(panel, editing.range);
+    });
+    observer.observe(card);
+    dialogs.set(card, { entries, surfaces, offer });
+    if (!listening) {
+      listening = true;
+      document.addEventListener("selectionchange", selectionChanged);
+    }
+  }
+
+  function submission(trigger) {
+    const card = approvalContainer(trigger);
+    const answers = collectAnswers(trigger);
+    const entries = dialogs.get(card)?.entries.filter(entry => entry.input.value.trim()) ?? [];
+    if (!entries.length && !card.frozenComments) return answers;
+    answers.dialogId = card.dataset.approvalId;
+    if (card.frozenComments) {
+      answers.comments = card.frozenComments;
+      return answers;
+    }
+    answers.commentSurfaces = {};
+    answers.comments = entries.map(({ surface, start, end, quote, original, range, input }) => {
+      const part = surface.dataset.dialogPart;
+      if (!range || range.toString() !== original.slice(start, end)) {
+        throw new Error("Выделенный фрагмент изменился. Выдели его заново.");
+      }
+      answers.commentSurfaces[part] = original;
+      return { part, start, end, quote, comment: input.value.trim() };
+    });
+    return answers;
+  }
+
   function collectAnswers(trigger) {
     const answers = {};
     const approval = approvalContainer(trigger);
@@ -74,7 +284,7 @@
       if (!id) continue;
       const selected = field.querySelector?.("input[type='radio']:checked")?.value ?? "";
       const other = field.querySelector?.("[data-approval-other]")?.value?.trim() ?? "";
-      answers[id] = [other || selected].filter(Boolean);
+      answers[id] = [field.closest?.(".approval-dialog") ? selected || other : other || selected].filter(Boolean);
     }
     return answers;
   }
@@ -119,16 +329,13 @@
     }));
   }
 
-  const renderedCards = new WeakMap();
+  // A Stream owns its pending questions even while another Stream is visible.
+  // Removed or replaced questions no longer retain a form.
+  const questionCards = new WeakMap();
   function reconcileApprovals(container, approvals, render) {
-    const previous = renderedCards.get(container) ?? new Map();
-    const next = new Map();
-    const nodes = approvals.map((approval) => {
-      const signature = JSON.stringify(approval);
-      const retained = previous.get(approval.id);
-      const card = retained?.signature === signature ? retained.node : render(approval);
-      next.set(approval.id, { signature, node: card });
-      return card;
+    const nodes = approvals.map(approval => {
+      if (!questionCards.has(approval)) questionCards.set(approval, render(approval));
+      return questionCards.get(approval);
     });
     // Reuse unchanged cards so a background update of another question cannot
     // erase a typed answer, the radio selection, caret or focus.
@@ -139,10 +346,17 @@
       if (container.children[index] !== node) container.insertBefore(node, container.children[index] ?? null);
     }
     container.hidden = nodes.length === 0;
-    renderedCards.set(container, next);
+    if (listening) {
+      if (activeSelection && !activeSelection.button.isConnected) {
+        activeSelection.button.remove();
+        activeSelection = null;
+      }
+      paintComments();
+    }
   }
 
   window.AgentHubApprovalForm = Object.freeze({
-    dialogView, foldQuestionTitle, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
+    dialogView, questionHeader, foldQuestionTitle, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
+    attachDialog, submission,
   });
 })();

@@ -752,7 +752,20 @@ provider, Stream, Thread, turn and item; repeated item/terminal observations
 reuse that identity. A pending question remains visible in its Stream after
 turn completion, refresh and restart. It always permits a custom answer and
 never submits a default choice automatically. Background snapshot updates do
-not replace an unchanged form or erase its draft.
+not replace an unchanged form or erase its draft. Each asynchronous question
+or Hub dialog can collapse independently to one line above the composer.
+The pending indicator and draft remain intact. Ordinary chat messages can
+be sent without answering or expanding the card. Pending forms retain their
+draft, selected options and collapse state across Stream switches within
+the page. In a Hub dialog an option takes precedence over a struck-through
+custom answer until the user edits it again. The dialog scrolls within the
+space left by the Stream header and composer.
+
+Hub dialog explanations and questions use chat Markdown. A selection comment
+belongs to that dialog and rendered part, with exact UTF-16 offsets and a
+fingerprint binding the source, rendered surface and quote. Comments may
+accompany answers or be submitted without approval. Both freeze together
+on the existing durable claim. See [dialog comments](../decisions/ADR-HUB-805-dialog-comments.md).
 
 An explicit answer durably freezes its content, destination and canonical
 client message identity before message intake. Intake uses the ordinary message

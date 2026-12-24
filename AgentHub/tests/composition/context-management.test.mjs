@@ -230,7 +230,7 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   assert.equal(catalog.contextSharedRule(requirements.id).content, edit.content);
   for (const scope of [parent, workspaceScope, streamScope]) {
     const result = catalog.contextRuleTarget({ ...scope, includeLibrary: true });
-    for (const ruleId of [scopeRuleId, requirements.id, specification.id]) {
+    for (const ruleId of [scopeRuleId, ...CONTEXT_LINK_RULES.map(rule => rule.id)]) {
       assert.ok(![...result.rules, ...result.target.policies, ...result.target.links].some(rule => rule.id === ruleId));
       await assert.rejects(catalog.setContextRuleLink({ ...scope, ruleId, enabled: true }), /недоступно/u);
     }
@@ -296,7 +296,8 @@ test("Spec-Driven Development keeps the shared rule identity, edits and explicit
   store.saveContextSharedRule({ ruleId, expectedRevision: 7, restore: true });
   assert.equal(effective(), SPEC_DRIVEN_DEVELOPMENT.content);
   for (const instruction of CONTEXT_LINK_RULES) {
-    assert.ok(effective().includes("#/context/rule/" + instruction.id));
+    const taskInstructions = ["builtin-task-requirements", "builtin-task-specification"];
+    assert.equal(effective().includes("#/context/rule/" + instruction.id), taskInstructions.includes(instruction.id));
     assert.ok(!effective().includes(instruction.content));
   }
   const edit = { ruleId, name: "Custom", content: "Stream text", expectedRevision: 8, scope: "stream" };

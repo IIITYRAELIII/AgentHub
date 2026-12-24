@@ -15,6 +15,56 @@ function question(key, streamId, overrides = {}) {
       options: [{ label: "Первый", description: "" }, { label: "Второй", description: "" }] }], ...overrides };
 }
 
+test("collapsed questions remain collapsed when returning to the same Stream without reloading", { timeout: 30000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(5000);
+
+  const initial = snapshot();
+  initial.pendingApprovals = [
+    question("ordinary-a", "stream-a"),
+    question("dialog-a", "stream-a", { dialog: { title: "Test dialog" } }),
+    question("ordinary-b", "stream-b"),
+  ];
+  await openFixture(page, { fixtureSnapshot: initial });
+
+  const a = page.locator('[data-approvals] .approval[data-approval-id="ordinary-a"]');
+  const dialog = page.locator('[data-approvals] .approval[data-approval-id="dialog-a"]');
+  const headers = [a.locator(".question-header"), dialog.locator(".question-header")];
+  const initialDocument = await page.evaluate(() => (window.__s3PageIdentity = "initial-document"));
+  await a.locator("[data-approval-other]").fill("Свой профиль");
+  for (const header of headers) await header.click();
+  const expanded = () => Promise.all(headers.map(header => header.getAttribute("aria-expanded")));
+  assert.deepEqual(await expanded(), ["false", "false"]);
+  await page.locator('[data-stream-task-id="stream-b"]').first().click();
+  await page.locator('[data-approvals] .approval[data-approval-id="ordinary-b"]').waitFor();
+  assert.equal(await a.count(), 0);
+
+  await page.locator('[data-stream-task-id="stream-a"]').first().click();
+  await a.waitFor();
+  await dialog.waitFor();
+  assert.equal(await page.evaluate(() => window.__s3PageIdentity), initialDocument);
+  assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
+  const reopened = await expanded();
+  const draft = await a.locator("[data-approval-other]").inputValue();
+  assert.equal(draft, "Свой профиль");
+  assert.deepEqual(reopened, ["false", "false"]);
+  await headers[1].click();
+  await dialog.locator("[data-approval-other]").fill("Сохранить текст");
+  await dialog.getByLabel("Второй").check();
+  await page.locator('[data-stream-task-id="stream-b"]').first().click();
+  await page.locator('[data-approval-id="ordinary-b"] .question-header').waitFor();
+  await page.locator('[data-stream-task-id="stream-a"]').first().click();
+  assert.deepEqual(await expanded(), ["false", "true"]);
+  assert.ok(await dialog.getByLabel("Второй").isChecked());
+  const custom = dialog.locator("[data-approval-other]");
+  assert.equal(await custom.inputValue(), "Сохранить текст");
+  assert.equal(await custom.evaluate(node => getComputedStyle(node).textDecorationLine), "line-through");
+  await custom.fill("Исправление");
+  assert.equal(await dialog.getByLabel("Второй").isChecked(), false);
+});
+
 for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and clears the Stream indicator at " + width, { timeout: 30000 }, async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-dialog-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -58,6 +108,35 @@ for (const width of [1280, 390]) test("Hub dialog shows arbitrary questions and 
   if (!mobile) await icon.waitFor();
   await card.getByLabel("Рок").check();
   await card.getByPlaceholder("Свой ответ").last().fill("ДДТ");
+  const header = card.locator(".question-header");
+  const toggleCard = () => mobile ? header.tap() : header.click();
+  const chat = page.locator("[data-chat-scroll]");
+  const previousHeight = (await chat.boundingBox()).height;
+  await toggleCard();
+  assert.equal(await header.getAttribute("aria-expanded"), "false");
+  assert.ok((await card.boundingBox()).height < 55);
+  assert.ok((await chat.boundingBox()).height > previousHeight);
+  assert.ok(await card.locator("fieldset").first().isHidden());
+  assert.ok(await card.locator(".approval-actions").isHidden());
+  if (!mobile) assert.ok(await icon.isVisible());
+  await page.evaluate(() => window.AgentHub.setMessages("stream-a", [{
+    id: "history", role: "agent", threadId: "thread-a", turnId: "history", text: "Длинная переписка. ".repeat(600),
+  }]));
+  await page.waitForFunction(() => document.querySelector("[data-chat-scroll]").scrollTop > 200);
+  const bottom = await chat.evaluate(node => node.scrollTop);
+  await chat.hover();
+  await page.mouse.wheel(0, -180);
+  await page.waitForFunction(y => document.querySelector("[data-chat-scroll]").scrollTop < y - 50, bottom);
+  assert.equal(await header.getAttribute("aria-expanded"), "false");
+  await page.evaluate(() => localStorage.setItem("fixture:send-mode", "accept"));
+  await page.locator("[data-composer-input]").fill("Отдельное сообщение");
+  await page.locator("[data-composer-send]").click();
+  await page.waitForFunction(() => window.__agentHubFixture.log.some(entry => entry.action === "send-message"));
+  assert.equal((await bridgeCalls(page, "send-message"))[0].params.text, "Отдельное сообщение");
+  assert.equal(await header.getAttribute("aria-expanded"), "false");
+  await toggleCard();
+  assert.equal(await card.getByLabel("Рок").isChecked(), true);
+  assert.equal(await card.getByPlaceholder("Свой ответ").last().inputValue(), "ДДТ");
   assert.equal(await toggle.getAttribute("aria-expanded"), "false");
   assert.equal(sent.length, 0);
   await card.getByRole("button", { name: "Отправить ответ" }).click();
@@ -264,12 +343,20 @@ test("async question cards retain drafts, follow Stream selection and retry only
     assert.equal(await card.locator('input[type="radio"]:checked').count(), 0);
     assert.equal(await card.locator('[data-decision="once"], [data-decision="session"]').count(), 0);
     await card.locator("[data-approval-other]").fill("Свой профиль");
+    const header = card.locator(".question-header");
+    await header.press("Enter");
+    assert.equal(await header.getAttribute("aria-expanded"), "false");
+    assert.equal(await header.locator("strong").innerText(), "Какой профиль использовать?");
+    assert.ok((await card.boundingBox()).height < 55);
     await page.evaluate(() => { window.savedQuestionNode = document.querySelector('[data-approval-id="question-a"]'); });
     const changed = structuredClone(initial);
     changed.version = "neighbor-added";
     changed.pendingApprovals.push(question("neighbor", "stream-a"));
     await applyFixtureSnapshot(page, changed);
     await page.locator('[data-approvals] [data-approval-id="neighbor"]').first().waitFor();
+    assert.equal(await header.getAttribute("aria-expanded"), "false");
+    assert.equal(await page.locator('.approval[data-approval-id="neighbor"] .question-header').getAttribute("aria-expanded"), "true");
+    await header.press("Space");
     assert.equal(await card.locator("[data-approval-other]").inputValue(), "Свой профиль");
     assert.equal(await page.evaluate(() => window.savedQuestionNode === document.querySelector('[data-approval-id="question-a"]')), true);
     assert.equal((await bridgeCalls(page, "resolve-approval")).length, 0);
