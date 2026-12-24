@@ -2144,5 +2144,11 @@
   "chat.inputs.someAttachmentsRejected": "Certains fichiers ont été refusés à cause d’un nom ou type non sûr.",
   "chat.inputs.checkingQuote": "Vérification de la source de la citation…",
   "chat.inputs.selectQuote": "Sélectionne un extrait du message ou du raisonnement.",
-  "chat.inputs.quoteAdded": "Cet extrait a déjà été ajouté."
+  "chat.inputs.quoteAdded": "Cet extrait a déjà été ajouté.",
+  "chat.inputs.openImage": "Ouvrir l’image",
+  "chat.inputs.openAttachment": "Ouvrir {name}",
+  "chat.inputs.downloadAttachment": "Télécharger {name}",
+  "chat.inputs.unavailableAttachment": "{name} est indisponible",
+  "chat.inputs.unnamedFile": "fichier",
+  "chat.inputs.unnamedAttachment": "pièce jointe"
 }

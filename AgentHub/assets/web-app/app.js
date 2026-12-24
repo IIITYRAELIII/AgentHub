@@ -12486,7 +12486,7 @@ function generatedThumbnailTrace(image, { message, taskId }) {
 }
 
 function attachmentThumbnail(item, source, generatedFinal) {
-  const image = el("img", { alt: item.name || "вложение", loading: "lazy" });
+  const image = el("img", { alt: item.name || window.AgentHubInterfaceLanguage.text("chat.inputs.unnamedAttachment"), loading: "lazy" });
   if (generatedFinal && /^codex-generated-/u.test(item.id ?? "")) generatedThumbnailTrace(image, generatedFinal);
   image.src = source;
   return image;
@@ -12510,11 +12510,13 @@ function observeAttachmentThumbnail(node, item, generatedFinal) {
           node.classList.add("attachment-missing");
           node.disabled = true;
           node.title = window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable");
-          node.setAttribute("aria-label", `${item.name || "Файл"} недоступен`);
+          node.setAttribute("aria-label", item.name
+            ? window.AgentHubInterfaceLanguage.text("chat.inputs.unavailableAttachment", { name: item.name })
+            : window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable"));
         }
         node.replaceChildren(el("span", {
           class: missing ? "attachment-missing-label" : "attachment-load-label",
-          text: missing ? window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable") : "Открыть",
+          text: window.AgentHubInterfaceLanguage.text(missing ? "chat.inputs.fileUnavailable" : "common.open"),
         }));
       },
     });
@@ -12635,18 +12637,20 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
     const previewable = image || documentPreview.canPreview(item);
     const missing = readOnly && (item.missing || (!source && !item.id));
     const queueThumbnail = queue && image && !missing;
+    const { text } = window.AgentHubInterfaceLanguage;
+    const actionKey = previewable ? "chat.inputs.openAttachment" : "chat.inputs.downloadAttachment";
     const thumb = el(readOnly ? "button" : "div", {
       class: `attachment${image ? " attachment-image" : " attachment-file"}${!missing && (readOnly || image) ? " attachment-open" : ""}${missing ? " attachment-missing" : ""}${queueThumbnail || (readOnly && image && !source && item.id) ? " attachment-loading" : ""}`,
       title: readOnly
-        ? (missing ? window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable") : image ? "Открыть изображение"
-          : `${previewable ? "Открыть" : "Скачать"} ${item.name || "файл"}`)
+        ? (missing ? text("chat.inputs.fileUnavailable") : image ? text("chat.inputs.openImage")
+          : text(actionKey, { name: item.name || text("chat.inputs.unnamedFile") }))
         : item.name || "",
       ...(readOnly ? {
         type: "button",
         disabled: missing,
         "aria-label": missing
-          ? `${item.name || "Файл"} недоступен`
-          : `${previewable ? "Открыть" : "Скачать"} ${item.name || "вложение"}`,
+          ? (item.name ? text("chat.inputs.unavailableAttachment", { name: item.name }) : text("chat.inputs.fileUnavailable"))
+          : text(actionKey, { name: item.name || text("chat.inputs.unnamedAttachment") }),
       } : {}),
     }, missing
       ? [el("span", { class: "attachment-missing-label", text: window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable") })]
@@ -12655,7 +12659,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
         : image
           ? [el("span", {
             class: "attachment-load-label",
-            text: queueThumbnail || (readOnly && item.id) ? "Загрузка" : "Открыть",
+            text: queueThumbnail || (readOnly && item.id) ? "Загрузка" : text("common.open"),
           })]
           : [el("span", { class: "attachment-file-card" }, [
             el("span", {

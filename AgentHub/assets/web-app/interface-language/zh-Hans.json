@@ -2116,5 +2116,11 @@
   "chat.inputs.someAttachmentsRejected": "部分文件因名称或类型不安全而被拒绝。",
   "chat.inputs.checkingQuote": "正在检查引用来源…",
   "chat.inputs.selectQuote": "请选择消息或推理中的一段文本。",
-  "chat.inputs.quoteAdded": "此片段已添加。"
+  "chat.inputs.quoteAdded": "此片段已添加。",
+  "chat.inputs.openImage": "打开图片",
+  "chat.inputs.openAttachment": "打开 {name}",
+  "chat.inputs.downloadAttachment": "下载 {name}",
+  "chat.inputs.unavailableAttachment": "无法打开 {name}",
+  "chat.inputs.unnamedFile": "文件",
+  "chat.inputs.unnamedAttachment": "附件"
 }

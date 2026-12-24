@@ -2144,5 +2144,11 @@
   "chat.inputs.someAttachmentsRejected": "Se rechazaron algunos archivos por tener un nombre o tipo no seguro.",
   "chat.inputs.checkingQuote": "Comprobando el origen de la cita…",
   "chat.inputs.selectQuote": "Selecciona un fragmento del mensaje o del razonamiento.",
-  "chat.inputs.quoteAdded": "Este fragmento ya se ha añadido."
+  "chat.inputs.quoteAdded": "Este fragmento ya se ha añadido.",
+  "chat.inputs.openImage": "Abrir imagen",
+  "chat.inputs.openAttachment": "Abrir {name}",
+  "chat.inputs.downloadAttachment": "Descargar {name}",
+  "chat.inputs.unavailableAttachment": "{name} no está disponible",
+  "chat.inputs.unnamedFile": "archivo",
+  "chat.inputs.unnamedAttachment": "adjunto"
 }

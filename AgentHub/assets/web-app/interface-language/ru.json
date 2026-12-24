@@ -2158,5 +2158,11 @@
   "chat.inputs.someAttachmentsRejected": "Часть файлов отклонена: небезопасное имя или тип.",
   "chat.inputs.checkingQuote": "Проверяем источник цитаты…",
   "chat.inputs.selectQuote": "Выделите фрагмент сообщения или рассуждения.",
-  "chat.inputs.quoteAdded": "Этот фрагмент уже добавлен."
+  "chat.inputs.quoteAdded": "Этот фрагмент уже добавлен.",
+  "chat.inputs.openImage": "Открыть изображение",
+  "chat.inputs.openAttachment": "Открыть {name}",
+  "chat.inputs.downloadAttachment": "Скачать {name}",
+  "chat.inputs.unavailableAttachment": "{name} недоступен",
+  "chat.inputs.unnamedFile": "файл",
+  "chat.inputs.unnamedAttachment": "вложение"
 }

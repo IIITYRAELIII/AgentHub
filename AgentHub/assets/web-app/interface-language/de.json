@@ -2130,5 +2130,11 @@
   "chat.inputs.someAttachmentsRejected": "Einige Dateien wurden wegen eines unsicheren Namens oder Typs abgelehnt.",
   "chat.inputs.checkingQuote": "Quelle des Zitats wird geprüft…",
   "chat.inputs.selectQuote": "Wähle einen Ausschnitt der Nachricht oder der Überlegung.",
-  "chat.inputs.quoteAdded": "Dieser Ausschnitt wurde bereits hinzugefügt."
+  "chat.inputs.quoteAdded": "Dieser Ausschnitt wurde bereits hinzugefügt.",
+  "chat.inputs.openImage": "Bild öffnen",
+  "chat.inputs.openAttachment": "{name} öffnen",
+  "chat.inputs.downloadAttachment": "{name} herunterladen",
+  "chat.inputs.unavailableAttachment": "{name} ist nicht verfügbar",
+  "chat.inputs.unnamedFile": "Datei",
+  "chat.inputs.unnamedAttachment": "Anhang"
 }

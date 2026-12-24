@@ -2130,5 +2130,11 @@
   "chat.inputs.someAttachmentsRejected": "Some files were rejected because of an unsafe name or type.",
   "chat.inputs.checkingQuote": "Checking the quote source…",
   "chat.inputs.selectQuote": "Select part of a message or reasoning.",
-  "chat.inputs.quoteAdded": "This excerpt has already been added."
+  "chat.inputs.quoteAdded": "This excerpt has already been added.",
+  "chat.inputs.openImage": "Open image",
+  "chat.inputs.openAttachment": "Open {name}",
+  "chat.inputs.downloadAttachment": "Download {name}",
+  "chat.inputs.unavailableAttachment": "{name} is unavailable",
+  "chat.inputs.unnamedFile": "file",
+  "chat.inputs.unnamedAttachment": "attachment"
 }
