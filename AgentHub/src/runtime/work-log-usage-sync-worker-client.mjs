@@ -17,7 +17,7 @@ const TRACE_MEASUREMENTS = [
   "historyMigrationReadMs", "historyMigrationConflicts", "historyFactCacheHit",
   "legacyAccountIndexMs", "legacyAccountUpdateMs", "legacyAccountRowsUpdated",
   "workerThreadId", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
-  "metadataReadMs", "recordReadMs", "fullTurnReadMs",
+  "metadataReadMs", "recordReadMs", "fullTurnReadMs", "fullTurnSqlMs", "fullTurnDecodeMs", "fullTurnRowsRead",
   "mutationOwnerWaitMs", "titleMetadataPointReads", "titleMetadataBatchReads", "titleMetadataDeltaReads", "titleMetadataRows",
   "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "factsPrepareMs", "accountCatalogReadMs", "renderMs",
   "lazyBuildMs", "commitMs", "aggregateMs", "reuseCheckMs", "reuseWindowMs", "factsRevisionReadMs", "reuseReceiptFailed",
@@ -137,6 +137,7 @@ export class WorkLogUsageSyncWorkerStore {
           ...Object.fromEntries(["conflict", "projectionDeferred", "projectionReused", "renderSkipped", "accountingBulkRead", "factsSourceRead"]
             .filter((key) => typeof value?.[key] === "boolean")
             .map((key) => [key, value[key]])),
+          ...(source?.scopeChanges ? { scopeChanges: source.scopeChanges } : {}),
         },
       })?.catch?.(() => {});
     } catch { /* Diagnostics never change a worker operation's result. */ }

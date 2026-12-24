@@ -674,6 +674,24 @@ export class RuntimeStateStore {
     return this.#messageCommands.reserveSteer(item);
   }
 
+  completeCodexSteer(item, result, commandId) {
+    const timing = {};
+    let span;
+    try {
+      span = this.#commandTrace?.startBestEffortSpan?.({
+        commandId: commandId || item.clientUserMessageId, stage: "deferred-steer-ledger",
+        transport: "desktop-control", metadata: { targetClientUserMessageId: item.clientUserMessageId },
+      });
+    } catch { /* Diagnostics do not own completion. */ }
+    let outcome = "failed";
+    try {
+      this.#messageCommands.completeCodexSteer(item, result, timing);
+      outcome = "succeeded";
+    } finally {
+      try { span?.finish({ outcome, metadata: timing }); } catch { /* Best effort diagnostics. */ }
+    }
+  }
+
   restoreDeferredSteerRetry(item) {
     this.#messageCommands.restoreSteerRetry(item);
   }

@@ -99,6 +99,10 @@ test("successful message admission renders the receipt without an acceptance toa
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
+    const traceEvents = [];
+    page.on("request", request => {
+      if (request.url().endsWith("/api/command-trace/client-events")) traceEvents.push(...request.postDataJSON().events);
+    });
     await openFixture(page);
     await page.evaluate(() => {
       localStorage.setItem("fixture:send-mode", "accept");
@@ -113,10 +117,27 @@ test("successful message admission renders the receipt without an acceptance toa
     await submit(page, { text: "quiet acceptance" });
     await page.waitForFunction(() => window.__finishedSendReceipt?.accepted === true);
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    assert.equal((await bridgeCalls(page, "send-message")).length, 1);
+    const sends = await bridgeCalls(page, "send-message");
+    assert.equal(sends.length, 1);
+    const clientId = sends[0].params.clientUserMessageId;
     assert.equal(await page.locator("[data-composer-input]").inputValue(), "");
     assert.match(await page.locator("[data-chat-pane]").textContent(), /quiet acceptance/u);
     assert.deepEqual(await page.evaluate(() => window.__toastHistory), []);
+    await page.evaluate(async () => {
+      const trace = window.AgentHubCommandTrace;
+      while (trace.diagnostics().pending || trace.diagnostics().flushing) {
+        await trace.flush();
+        if (trace.diagnostics().failedBatches) throw new Error("fixture trace reporter failed");
+        if (trace.diagnostics().flushing) await new Promise(requestAnimationFrame);
+      }
+    });
+    const result = traceEvents.find(event => event.commandId === clientId
+      && event.metadata?.action === "message-ack-projection" && event.outcome === "succeeded");
+    const observed = traceEvents.filter(event => event.commandId === clientId)
+      .map(event => [event.stage, event.metadata?.action, event.outcome]);
+    assert.ok(result, `the original send measures visible acknowledgement: ${JSON.stringify(observed)}`);
+    const ack = traceEvents.find(event => event.commandId === clientId && event.stage === "client-ack");
+    assert.ok(result.monotonicDurationMs >= ack.timing.clientAckMonotonicMs - ack.timing.submittedMonotonicMs);
   } finally { await browser.close(); }
 });
 

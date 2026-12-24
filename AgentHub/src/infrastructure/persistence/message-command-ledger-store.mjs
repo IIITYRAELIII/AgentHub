@@ -837,6 +837,29 @@ export class MessageCommandLedgerStore {
     return true;
   }
 
+  completeCodexSteer(item, result, timing) {
+    const record = this.get(item.clientUserMessageId);
+    if (record?.state === "completed" && record.result?.steered === true
+      && record.result.id === item.id && record.result.threadId === item.threadId
+      && record.result.turnId === result?.turnId) return;
+    if (item.provider !== "codex" || result?.providerAccepted !== true
+      || result.clientUserMessageId !== item.clientUserMessageId || result.id !== item.id
+      || result.threadId !== item.threadId || !result.turnId
+      || record?.item?.id !== item.id || record.item.threadId !== item.threadId
+      || record.item.manualAction !== "steer" || !record.item.codexSteerReadback
+      || record.occupancyKey !== taskOccupancyIdentity(item)?.key) {
+      throw Object.assign(new Error("Codex steer result does not match the durable reservation"), {
+        code: "ERR_DEFERRED_STEER_CONFLICT",
+      });
+    }
+    const receipt = projectedReceipt(record);
+    receipt.result = { ...receipt.result, ...result };
+    const outcome = this.#projectSnapshot({ desktopMessageReceipts: [receipt] }, record, timing);
+    if (outcome.changed !== 1) throw Object.assign(new Error("Codex steer outcome was not committed"), {
+      code: "ERR_DEFERRED_STEER_CONFLICT",
+    });
+  }
+
   reserveDispatch(item, receipt, timing = {}) {
     const started = performance.now();
     const record = this.get(item?.clientUserMessageId);
@@ -1059,7 +1082,11 @@ export class MessageCommandLedgerStore {
     } finally {
       if (timing) timing.sqliteMs = performance.now() - sqliteStarted;
     }
-    if (terminalChanged) this.#archiveTerminalPayloads();
+    if (terminalChanged) {
+      const archiveStarted = performance.now();
+      try { this.#archiveTerminalPayloads(); }
+      finally { if (timing) timing.archiveMs = performance.now() - archiveStarted; }
+    }
     return { scanned: records.length, changed };
   }
 

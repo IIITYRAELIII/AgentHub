@@ -245,6 +245,30 @@ test("a saturated ready-answer SQLite read cannot hold HTTP intake or the admitt
       const turn = state.threads.find(item => item.id === threadId)?.turns.find(item => item.id === steer.turnId);
       return turn?.items.some(item => item.clientId === steerId);
     }, "the ready clarification reached the exact provider turn", 5_000);
+    const queuedId = "queued-codex-steer-while-ready-read-is-held";
+    const queued = await control("send-message", { provider: "codex", threadId, clientUserMessageId: queuedId,
+      followUpMode: "queue", text: "same saved clarification" }, queuedId);
+    assert.equal(queued.queued, true);
+    const params = { id: queued.id, clientUserMessageId: queuedId, action: "steer" };
+    const steerStarted = performance.now();
+    const moved = await control("deferred-input", params, "manual-steer-during-repeat");
+    const manualSteerAckMs = performance.now() - steerStarted;
+    assert.equal(moved.steered, true);
+    assert.equal(moved.turnId, steer.turnId);
+    assert.equal(moved.clientUserMessageId, queuedId);
+    const retried = await control("deferred-input", params, "manual-steer-retry-during-repeat");
+    assert.equal(retried.turnId, moved.turnId);
+    assert.equal(retried.clientUserMessageId, queuedId);
+    const verify = new DatabaseSync(messageCommandLedgerPath(dataDir), { readOnly: true });
+    try {
+      const saved = verify.prepare("SELECT state, result_json FROM message_commands WHERE client_user_message_id=?").get(queuedId);
+      assert.equal(saved.state, "completed");
+      assert.equal(JSON.parse(saved.result_json).turnId, moved.turnId);
+    } finally { verify.close(); }
+    const provider = JSON.parse(await readFile(providerState, "utf8"));
+    const turn = provider.threads.find(item => item.id === threadId)?.turns.find(item => item.id === moved.turnId);
+    assert.equal(turn?.items.filter(item => item.clientId === queuedId).length, 1);
+    t.diagnostic(JSON.stringify({ kind: "manual-codex-steer", manualSteerAckMs, commandId: queuedId }));
     assert.equal(repeatSettled, false, "repeat snapshot completed before its SQLite read was released");
   } finally { await writeFile(marker("released"), ""); }
   const newer = await repeat;

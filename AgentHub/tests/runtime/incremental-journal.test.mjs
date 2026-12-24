@@ -4,9 +4,10 @@ import test from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { JournalDatabase } from '../../src/infrastructure/persistence/journal-database.mjs';
 import { WorkLogUsageSyncWorkerStore } from '../../src/runtime/work-log-usage-sync-worker-client.mjs';
-import { projectWorkLogUsage, normalizePersistedWorkLog } from '../../src/application/work-log-usage-projection.mjs';
+import { projectWorkLogUsage, normalizePersistedWorkLog, sameProjectRoot } from '../../src/application/work-log-usage-projection.mjs';
 import { buildLazyJournalPayload } from '../../src/application/journal-projection-data.mjs';
 import { journalProjectionVersion, renderJournalAtRevision } from '../../src/application/incremental-journal-projection.mjs';
 
@@ -124,12 +125,57 @@ test('a warm render scope change keeps accounting and reads complete bodies only
     assert.equal(stable.projected, true);
     assert.equal(stable.accountingRecordsRead, 1);
     assert.ok(Number.isFinite(stable.fullTurnReadMs));
+    assert.equal(stable.scopeChanges, 'resolveWorkspaces');
+    assert.equal(stable.fullTurnRowsRead, 1);
     assert.match(JSON.stringify((await journal.snapshot()).turns), /Answer from the concurrent write/u);
     const changedRoot = await worker.projectJournal({ ...options, defaultProjectRoot: path.join(root, 'other') });
     assert.equal(changedRoot.accountingBulkRead, true);
     assert.equal(changedRoot.accountingRecordsRead, 1);
   } finally {
     await worker.close();
+    journal.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('scoped journal bodies and expected revision share one SQLite snapshot', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ah-turn-snapshot-'));
+  const databaseFile = path.join(root, 'journal.sqlite');
+  const journal = new JournalDatabase(databaseFile);
+  let writer;
+  const identity = { provider: 'codex', threadId: 'thread', turnId: 'selected' };
+  const record = { ...identity, projectRoot: root + '/folder/..',
+    completedAt: '2026-09-08T12:00:00Z', body: 'old answer' };
+  try {
+    await journal.upsertRecords([record, { ...record, projectRoot: path.join(root, 'other'), turnId: 'excluded' },
+      { ...record, projectRoot: '', turnId: 'legacy' }]);
+    writer = new DatabaseSync(databaseFile);
+    const revision = await journal.currentRevision();
+    const measurements = {};
+    let updated = false;
+    const selectProjectRoot = candidate => {
+      if (!updated) {
+        writer.exec('BEGIN IMMEDIATE');
+        writer.prepare('UPDATE journal_records SET record_json = ? WHERE turn_id = ?')
+          .run(JSON.stringify({ ...record, body: 'new answer' }), identity.turnId);
+        writer.exec("UPDATE journal_store_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision'");
+        writer.exec('COMMIT');
+        updated = true;
+      }
+      return candidate === '' || sameProjectRoot(candidate, root);
+    };
+    const original = await journal.loadProjectionTurns({ expectedRevision: revision, selectProjectRoot, measurements });
+    assert.equal(original.revision, revision);
+    assert.deepEqual(Object.values(original.turns).map(turn => turn.turnId), ['legacy', 'selected']);
+    assert.equal(original.turns['codex\0thread\0selected'].body, 'old answer');
+    assert.equal(measurements.fullTurnRowsRead, 2);
+    const stale = await journal.loadProjectionTurns({ expectedRevision: revision,
+      selectProjectRoot: () => assert.fail('A stale request accessed the root index'), measurements: {} });
+    assert.deepEqual(stale, { conflict: true, revision: revision + 1 });
+    const retry = await journal.loadProjectionTurns({ expectedRevision: revision + 1, selectProjectRoot, measurements: {} });
+    assert.equal(retry.turns['codex\0thread\0selected'].body, 'new answer');
+  } finally {
+    writer?.close();
     journal.close();
     await rm(root, { recursive: true, force: true });
   }

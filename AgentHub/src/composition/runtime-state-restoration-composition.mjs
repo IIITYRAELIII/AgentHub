@@ -146,7 +146,7 @@ export async function createRuntimeStateRestorationComposition({
       // Only startup after acquiring the data-root lock can make an
       // interrupted manual steer eligible for an explicit retry.
       for (const savedItem of Array.isArray(saved.pendingInputs) ? saved.pendingInputs : []) {
-        if (savedItem?.manualAction !== "steer" || savedItem.provider === "opencode"
+        if (savedItem?.manualAction !== "steer" || savedItem.provider === "opencode" || savedItem.codexSteerReadback
           || !savedItem.clientUserMessageId) continue;
         const item = restoreContext.pendingInputs.get(savedItem.id)
           ?? restoreContext.queuedInputs.get(savedItem.id);

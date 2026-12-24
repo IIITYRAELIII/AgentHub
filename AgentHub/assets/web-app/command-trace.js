@@ -289,11 +289,60 @@
     };
   }
 
+  let scrollGesture = null;
+  const SCROLL_FRAME_MS = 1000 / 60;
+
+  function finishScrollGesture(outcome, timestamp = now()) {
+    const gesture = scrollGesture;
+    if (!gesture) return;
+    scrollGesture = null;
+    global.cancelAnimationFrame?.(gesture.frame);
+    record("ui-render", "chat-scroll-series", Math.max(0, timestamp - gesture.started), gesture.commandId, {
+      inputCount: gesture.inputCount, frameCount: gesture.frameCount, maxFrameGapMs: gesture.maxFrameGapMs,
+      estimatedMissedFrames60Hz: gesture.estimatedMissedFrames60Hz, snapshotCount: gesture.snapshotCount,
+      snapshotApplyMs: gesture.snapshotApplyMs, snapshotTraceId: gesture.snapshotTraceId,
+    }, Date.now(), outcome);
+  }
+
+  function noteScrollGesture(navigationId, isCurrent) {
+    const time = now();
+    if (scrollGesture?.navigationId === navigationId && scrollGesture.isCurrent()) {
+      scrollGesture.lastInput = time;
+      scrollGesture.inputCount += 1;
+      return;
+    }
+    finishScrollGesture("cancelled", time);
+    const gesture = { navigationId, commandId: navigationId || newId(), isCurrent, started: time,
+      lastInput: time, lastFrame: time, inputCount: 1, frameCount: 0, maxFrameGapMs: 0,
+      estimatedMissedFrames60Hz: 0, snapshotCount: 0, snapshotApplyMs: 0 };
+    scrollGesture = gesture;
+    const frame = timestamp => {
+      if (scrollGesture !== gesture) return;
+      if (!gesture.isCurrent() || global.document?.hidden) {
+        finishScrollGesture("cancelled", timestamp);
+        return;
+      }
+      const gap = Math.max(0, timestamp - gesture.lastFrame);
+      gesture.lastFrame = timestamp;
+      gesture.frameCount++;
+      gesture.maxFrameGapMs = Math.max(gesture.maxFrameGapMs, gap);
+      gesture.estimatedMissedFrames60Hz += Math.max(0, Math.round(gap / SCROLL_FRAME_MS) - 1);
+      if (timestamp - gesture.lastInput < 150 && timestamp - gesture.started < 2000) {
+        gesture.frame = global.requestAnimationFrame(frame);
+        return;
+      }
+      finishScrollGesture("succeeded", timestamp);
+    };
+    gesture.frame = global.requestAnimationFrame(frame);
+  }
+
   function measure(stage, action, operation, commandId = activeId || newId(), describeResult, metadata) {
     if (renderSampleStarted !== undefined) {
       if (action === "apply-snapshot") renderWork.snapshotApplyCount += 1;
       if (action === "message-projection") renderWork.messageProjectionCount += 1;
     }
+    const gesture = action === "apply-snapshot" ? scrollGesture : null;
+    const snapshotStarted = gesture ? now() : 0;
     const previous = activeId;
     activeId = commandId;
     const finish = begin(stage, action, commandId, now(), metadata);
@@ -318,7 +367,14 @@
       );
       return succeeded(result);
     } catch (error) { return failed(error); }
-    finally { activeId = previous; }
+    finally {
+      activeId = previous;
+      if (gesture && gesture.isCurrent()) {
+        gesture.snapshotCount += 1;
+        gesture.snapshotApplyMs += now() - snapshotStarted;
+        gesture.snapshotTraceId = commandId;
+      }
+    }
   }
 
   function upload(action, operation, { uploadId, uploadAttemptId, messageRequestId, httpRequestId, chunkIndex } = {}) {
@@ -464,6 +520,7 @@
   }
   global.document?.addEventListener("visibilitychange", () => {
     if (global.document.hidden) {
+      finishScrollGesture("cancelled");
       suspendRenderSamples();
       for (const entry of pendingPaints.values()) {
         global.cancelAnimationFrame?.(entry.frame);
@@ -477,11 +534,13 @@
   });
   global.addEventListener?.("pageshow", scheduleRenderSample);
   global.addEventListener?.("pagehide", () => {
+    finishScrollGesture("cancelled");
     suspendRenderSamples();
     void flush();
   });
 
   global.AgentHubCommandTrace = Object.freeze({
+    noteScrollGesture,
     record, measure, upload, afterPaint, watchResource, now, newId, surface,
     bindDocument(documentInstanceId, clientAssetRevision) {
       documentContext = { documentInstanceId, clientAssetRevision };

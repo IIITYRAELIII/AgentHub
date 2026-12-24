@@ -21,6 +21,7 @@ import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 import { readArchivedCodexInputInWorker, readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 import { validClaudeModel } from "../domain/agent-runtime-settings.mjs";
 import { previewHubDeveloperInstructions } from "./hub-developer-instructions-composition.mjs";
+import { steeredDeferredResult } from "../interfaces/desktop/deferred-input-presentation-service.mjs";
 
 export function createDesktopShellComposition({
   config, server = {}, diagnostics, limits, models, state, catalog,
@@ -739,6 +740,23 @@ export function createDesktopShellComposition({
       persistDeferredCancellation: (item, options) => runtimeStateStore.cancelDeferredInput(item, options),
       writeComposerReservation: (...args) => runtimeStateStore.writeComposerReservation(...args),
       reserveDeferredSteer: (item) => runtimeStateStore.reserveDeferredSteer(item),
+      completeCodexSteer: (item, result, commandId) => runtimeStateStore.completeCodexSteer(
+        item, steeredDeferredResult(item, result, desktopAttachmentDescriptors), commandId,
+      ),
+      findCompletedCodexSteer: (clientUserMessageId, itemId) => {
+        const record = runtimeStateStore.messageCommand(clientUserMessageId);
+        if (record?.state !== "completed" || record.result?.provider !== "codex"
+          || record.result.steered !== true || record.result.id !== itemId) return null;
+        return { ...record.result, clientUserMessageId: record.clientUserMessageId };
+      },
+      readCodexSteer: async (target, clientUserMessageId) => {
+        const turn = await agentProviders.call("codex", "findTurnByClientMessage", target, clientUserMessageId);
+        const turnId = String(turn?.id ?? turn?.turnId ?? "");
+        const run = taskRuns.forTask(target);
+        return turnId ? { accepted: true, steered: true, turnId, threadId: target.threadId,
+          runId: run?.turnId === turnId ? run.id : null,
+          clientUserMessageId } : null;
+      },
       findDurableDeferredInput: (identity) => runtimeStateStore.deferredInputForCancellation(identity),
       telegram,
       attachmentPaths: desktopAttachmentPaths,
