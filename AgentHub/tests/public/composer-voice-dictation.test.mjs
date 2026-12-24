@@ -403,8 +403,10 @@ for (const streaming of [false, true]) test(
     },
   });
   let loseResult = true;
+  const interfaceLanguage = streaming ? "en" : "ru";
   const bridge = {
     async control(action, params) {
+      assert.equal(params.language, "ru-RU");
       let result;
       try {
         if (action === "voice-dictation-chunk") {
@@ -430,7 +432,7 @@ for (const streaming of [false, true]) test(
     const opened = Promise.withResolvers();
     const capture = openVoiceCapture({
       bridge, runtimeRoot: root, signal: abort.signal,
-      recordingId: id, language: admission.language, ticket: admission.ticket, streaming,
+      recordingId: id, language: admission.language, interfaceLanguage, ticket: admission.ticket, streaming,
       openExternal(url) { opened.resolve(url); return true; },
     });
     void capture.catch(() => {});
@@ -465,18 +467,22 @@ for (const streaming of [false, true]) test(
       };
     }, { sample: value, streaming });
     await page.goto(await opened.promise);
-    await page.getByRole("button", { name: "Записать" }).click();
+    assert.equal(await page.locator("html").getAttribute("lang"), interfaceLanguage);
+    assert.equal(await page.title(), streaming ? "Dictation in Agent Hub" : "Диктовка в Agent Hub");
+    await page.getByRole("button", { name: streaming ? "Record" : "Записать" }).click();
     if (streaming) await page.locator("[data-voice-preview]").waitFor();
-    await page.getByRole("button", { name: "Распознать" }).click();
+    await page.getByRole("button", { name: streaming ? "Transcribe" : "Распознать" }).click();
     return { id, page, capture };
   };
   try {
     const first = await openWindow(0);
     await assert.rejects(first.capture, /почти нет звука/u);
-    await first.page.getByRole("status").filter({ hasText: "Новую запись можно начать в VS Code" }).waitFor();
+    await first.page.getByRole("status").filter({
+      hasText: streaming ? "You can start a new recording in VS Code" : "Новую запись можно начать в VS Code",
+    }).waitFor();
     assert.equal(await first.page.locator("button").isVisible(), false);
     const second = await openWindow(8);
-    const retry = second.page.getByRole("button", { name: "Повторить отправку" });
+    const retry = second.page.getByRole("button", { name: streaming ? "Retry upload" : "Повторить отправку" });
     await retry.waitFor();
     const firstUploadCount = uploaded.length;
     await retry.click();

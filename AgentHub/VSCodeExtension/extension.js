@@ -367,6 +367,7 @@ class WorkLogViewProvider {
         const result = await openVoiceCapture({
           bridge, runtimeRoot: await bridge.runtimeReleaseRoot(),
           recordingId: message.params?.recordingId,
+          interfaceLanguage: this.interfaceLanguage,
           language: message.params?.language,
           ticket: message.params?.ticket,
           streaming: message.params?.streaming === true,
