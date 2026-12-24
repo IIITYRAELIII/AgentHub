@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile, mkdir } from "node:fs/promises";
@@ -12,7 +13,7 @@ const health = (generation = INITIAL_GENERATION, ready = false) => ({ ready, sta
 
 async function fixture({ preferPublic = false } = {}) {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
-  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });

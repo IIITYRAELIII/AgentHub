@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import os from "node:os";
@@ -104,7 +105,7 @@ test("actual infrastructure serves the existing web shell while its database cop
     assert.equal((await fetch(first + "api/control", { method: "POST",
       headers: { "Content-Type": "application/json" }, body: "{}" })).status, 503);
     assert.equal((await fetch(first + "events")).status, 503);
-    browser = await chromium.launch({ channel: "msedge", headless: true });
+    browser = await launchTestChromium(chromium, { headless: true });
     const page = await browser.newPage();
     await page.route("**/*", route => {
       const url = new URL(route.request().url());

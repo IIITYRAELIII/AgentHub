@@ -1,3 +1,4 @@
+import { launchTestChromium } from '../../src/infrastructure/process/test-chromium.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
 import test, { before, after } from 'node:test';
@@ -6,7 +7,7 @@ import { chromium } from 'playwright';
 const source = await readFile(new URL('../../assets/web-app/file-transfer-owner.js', import.meta.url), 'utf8');
 const css = await readFile(new URL('../../assets/web-app/styles.css', import.meta.url), 'utf8');
 let browser;
-before(async () => { browser = await chromium.launch({ channel: 'msedge', headless: true }); });
+before(async () => { browser = await launchTestChromium(chromium, { headless: true }); });
 after(async () => { await browser?.close(); });
 
 async function pageFixture(t) {

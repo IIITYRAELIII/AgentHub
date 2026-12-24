@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import test from "node:test";
@@ -440,9 +441,7 @@ function messagePin(id, messageKey, preview) {
 
 test("production pin navigation replaces a history window without a second scroll excursion", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const surfaces = [
     { name: "web", surface: "web", viewport: { width: 1280, height: 800 } },
     { name: "vscode-webview-narrow", surface: "vscode", viewport: { width: 720, height: 900 } },
@@ -531,9 +530,7 @@ test("production pin navigation replaces a history window without a second scrol
 
 test("production pin navigation survives stale and fresh history until an explicit return", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const surfaces = [
     { surface: "web", viewport: { width: 1280, height: 800 } },
     { surface: "vscode", viewport: { width: 720, height: 900 } },
@@ -637,9 +634,7 @@ test("production pin navigation survives stale and fresh history until an explic
 
 test("production message pin UI exposes carousel, list, unavailable state, pin action and exact highlight", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     await openProductionUi(page);
@@ -687,9 +682,7 @@ test("production message pin UI exposes carousel, list, unavailable state, pin a
 
 test("mobile production pin list is a bottom sheet with touch-sized controls", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
     await openProductionUi(page);
@@ -712,9 +705,7 @@ test("mobile production pin list is a bottom sheet with touch-sized controls", a
 
 test("narrow VS Code WebView uses the shared responsive pin bottom sheet", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 720, height: 900 }, deviceScaleFactor: 2 });
     await page.addInitScript(() => {
@@ -733,9 +724,7 @@ test("narrow VS Code WebView uses the shared responsive pin bottom sheet", async
 
 test("pin mutations preserve deterministic carousel selection and rollback", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const pinA = messagePin("pin-a", "message:v1:a", "Закрепление A");
   const pinB = messagePin("pin-b", "message:v1:b", "Закрепление B");
   const pinC = messagePin("pin-c", "message:v1:c", "Закрепление C");

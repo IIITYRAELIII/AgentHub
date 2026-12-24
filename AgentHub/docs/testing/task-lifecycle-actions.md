@@ -26,7 +26,7 @@ node --test --test-name-pattern="архив и удаление" tests/public/ca
 node --test --test-concurrency=1 tests/public/task-card-sizing.test.mjs tests/public/task-board-attachments.test.mjs tests/public/task-board-completed-filter.test.mjs tests/public/task-operation-not-admitted-dom.test.mjs tests/public/task-operation-submission-dom.test.mjs tests/public/task-operation-interruption-dom.test.mjs
 ```
 
-The DOM suite runs shipped HTML/CSS/client code in Microsoft Edge with isolated
+The DOM suite runs shipped HTML/CSS/client code in Chromium with isolated
 fixture data, actual Web HTTP and WebView bridge controls. It covers desktop
 1280, narrow WebView 390/520, Mobile Web 320/390/430, Nebula/Orange, short height,
 text enlargement, keyboard trapping/return, explicit confirmation, pending,

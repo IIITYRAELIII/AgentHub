@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -211,7 +212,7 @@ test("native browser click downloads paired loopback artifacts through the real 
   let browser;
   try {
     const address = await server.start();
-    browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true });
+    browser = await launchTestChromium(chromium, { headless: true });
     const context = await browser.newContext();
     await context.addCookies([{ name: "agent_hub_device", value: token, url: address.url }]);
     const page = await context.newPage();

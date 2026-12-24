@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import { readFile } from "node:fs/promises";
 import { after } from "node:test";
 import vm from "node:vm";
@@ -134,9 +135,7 @@ function sharedBrowser() {
     const pending = (async () => {
       const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
         ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
-      return process.platform === "win32"
-        ? chromium.launch({ channel: "msedge", headless: true })
-        : chromium.launch({ headless: true });
+      return launchTestChromium(chromium, { headless: true });
     })();
     sharedBrowserPromise = pending;
     void pending.catch(() => {

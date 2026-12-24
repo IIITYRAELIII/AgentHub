@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -212,9 +213,7 @@ async function openProductionUi(page) {
 
 test("production app returns the exact queued draft to the main composer and exposes reorder buttons", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     await openProductionUi(page);
@@ -296,7 +295,7 @@ test("production app returns the exact queued draft to the main composer and exp
 
 test("the queue offers active steer only on a capable running OpenCode turn", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     await openProductionUi(page);

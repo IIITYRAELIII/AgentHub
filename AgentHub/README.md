@@ -158,13 +158,13 @@ SDK без пользовательского сообщения и вызова
 
 ### Браузерные проверки
 
-Для локальной автоматизации Web UI в `devDependencies` закреплён
-`playwright@1.62.1`. Он запускает установленный Microsoft Edge через канал
-`msedge`. Встроенный браузер Hub использует отдельный Chromium из версии
+Для локальной автоматизации Web UI Playwright запускает Chromium.
+Переменная `AGENT_HUB_TEST_CHROMIUM_EXECUTABLE` позволяет передать путь к уже
+установленному Chromium. Встроенный браузер Hub использует отдельный Chromium из версии
 Playwright, закреплённой официальным MCP. Hub скачивает его при первом
 открытии и хранит вместе со своим профилем в каталоге данных.
 
-Матрица `file-transfer-browser-feasibility.test.mjs` требует Edge и настоящий
+Матрица `file-transfer-browser-feasibility.test.mjs` требует Chromium и настоящий
 Google Chrome. Для изолированной QA-копии Chrome оператор может создать
 `release-qa-browsers.json` рядом с runtime-файлом `AGENT_HUB_CONFIG`:
 `schemaVersion: 1`, объект `chrome` с `executablePath` (абсолютный путь),

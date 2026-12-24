@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -93,6 +94,21 @@ export function isolatedTestEnvironment(environment, childRoot, platform = proce
   const result = Object.fromEntries(Object.entries(withoutGithubAccountEnvironment(environment)).map(([key, value]) =>
     [platform === "win32" ? key.toUpperCase() : key, value]));
   clearInheritedPublicationOwnership(result);
+  // Keep the installed browsers visible when the child's home and cache directories are isolated.
+  const browserCache = result.PLAYWRIGHT_BROWSERS_PATH
+    ?? result.npm_config_playwright_browsers_path ?? result.NPM_CONFIG_PLAYWRIGHT_BROWSERS_PATH;
+  const defaultCache = {
+    win32: result.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
+    darwin: path.join(os.homedir(), "Library", "Caches"),
+    linux: result.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"),
+  }[platform];
+  if (browserCache || defaultCache) {
+    result.PLAYWRIGHT_BROWSERS_PATH = browserCache === "0" ? "0"
+      : path.resolve(result.INIT_CWD || process.cwd(), browserCache || path.join(defaultCache, "ms-playwright"));
+  }
+  if (result.AGENT_HUB_TEST_CHROMIUM_EXECUTABLE) {
+    result.AGENT_HUB_TEST_CHROMIUM_EXECUTABLE = path.resolve(result.AGENT_HUB_TEST_CHROMIUM_EXECUTABLE);
+  }
   for (const key of ["LOCALAPPDATA", "APPDATA", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TEMP", "TMP", "TMPDIR"]) {
     result[key] = childRoot;
   }
@@ -150,7 +166,7 @@ export async function runIsolatedTestCommand(command, args, { cwd = ROOT, execut
           progress(facts.closedAt ? "child-closed" : facts.exitedAt ? "child-exited" : "child-starting", facts);
         } catch { /* Optional child observations cannot change execution. */ }
       },
-      // USERPROFILE remains the real OS identity (including Edge KnownFolder).
+      // USERPROFILE remains the real OS identity.
       env: isolatedTestEnvironment({ ...process.env, ...env }, childRoot),
     });
   } catch (error) {
@@ -197,18 +213,18 @@ async function testManifest() {
 async function declaredFingerprint(file, cwd, manifest, env) {
   const key = path.relative(ROOT, path.resolve(cwd, file)).split(path.sep).join("/");
   const declaration = manifest.version === 2 ? manifest.files[key] ?? null : null;
+  const environment = isolatedTestEnvironment({ ...process.env, ...env }, "<owned-per-child-temp>");
   let browserFile = "";
   if (declaration?.browser) {
-    if (process.platform === "win32") {
-      browserFile = path.join(process.env["ProgramFiles(x86)"] || process.env.ProgramFiles || "", "Microsoft", "Edge", "Application", "msedge.exe");
-    } else {
+    browserFile = environment.AGENT_HUB_TEST_CHROMIUM_EXECUTABLE ?? "";
+    if (!browserFile) {
       const { chromium } = await import("playwright");
       browserFile = chromium.executablePath();
     }
   }
   return explainTestInputFingerprint(file, {
     cwd, root: ROOT, declaration, browserFile, runnerFile: TEST_RUNNER_FILE, runnerInputs: RUNNER_INPUTS,
-    environment: isolatedTestEnvironment({ ...process.env, ...env }, "<owned-per-child-temp>"),
+    environment,
   });
 }
 

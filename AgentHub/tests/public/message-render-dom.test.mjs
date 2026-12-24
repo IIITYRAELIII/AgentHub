@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -119,9 +120,7 @@ async function seedMessages(page, messages, taskPatch = {}) {
 
 test.before(async () => {
   const { chromium } = await import("playwright");
-  browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  browser = await launchTestChromium(chromium, { headless: true });
 });
 
 test.after(async () => {

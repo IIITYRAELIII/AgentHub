@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -118,7 +119,7 @@ test("Mobile Workspace drawer contrast survives every shipped theme and backgrou
   const baseline = process.env.HUB111_DRAWER_BASELINE === "1";
   const directory = new URL("../../WIP/mobile-drawer-pencil-captures/", import.meta.url);
   await mkdir(directory, { recursive: true });
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const failures = [], measurements = [];
   try {
     for (const width of baseline ? [390] : [320, 360, 390, 430]) {
@@ -216,7 +217,7 @@ test("user corrections keep themed drawers, direct Stream creation and mobile de
   const registry = loadThemeRegistry(fileURLToPath(assets));
   const directory = new URL("../../WIP/mobile-user-corrective-captures/", import.meta.url);
   await mkdir(directory, { recursive: true });
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const measurements = [];
   try {
     for (const width of [320, 390, 430]) for (const theme of ["nebula", "orange"]) {
@@ -318,7 +319,7 @@ test("user corrections keep themed drawers, direct Stream creation and mobile de
 });
 
 test("Mobile dialogs scope, modal navigation, Back, drafts and responsive parity", async () => {
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   await mkdir(captures, { recursive: true });
   try {
     for (const width of [320, 360, 390, 430]) {
@@ -383,7 +384,7 @@ test("Mobile dialogs scope, modal navigation, Back, drafts and responsive parity
 });
 
 test("Workspace archive is the last row on desktop and in the mobile drawer", async () => {
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const mobile of [false, true]) {
       const context = await browser.newContext({
@@ -473,7 +474,7 @@ test("Workspace archive is the last row on desktop and in the mobile drawer", as
 
 test("mobile parity paths expose Workspace/archive, Stream actions and readable core glyphs", async () => {
   await mkdir(captures, { recursive: true });
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
   const save = async (name) => page.screenshot({ path: new URL(name, captures).pathname.replace(/^\/(?:([A-Z]:))/u, "$1") });
@@ -589,7 +590,7 @@ test("drawer action controls preserve edit, rename, focus and disclosure through
   const registry = loadThemeRegistry(fileURLToPath(assets));
   const directory = new URL("../../WIP/mobile-drawer-pencil-captures/", import.meta.url);
   await mkdir(directory, { recursive: true });
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const width of [320, 360, 390, 430]) for (const theme of ["orange", "orbit"]) {
       const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true,
@@ -745,7 +746,7 @@ test("drawer action controls preserve edit, rename, focus and disclosure through
 });
 
 test("mobile initial loading and failed-load retry keep explicit states", async () => {
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
   try {
@@ -769,7 +770,7 @@ test("mobile initial loading and failed-load retry keep explicit states", async 
 });
 
 test("real hub-client previews, creates in the chosen Workspace and restores an empty scope after reload", async () => {
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
   const commands = [];
@@ -830,7 +831,7 @@ test("real hub-client previews, creates in the chosen Workspace and restores an 
 });
 
 test("Desktop and wide VS Code host retain existing navigation and composer", async () => {
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const [width, vscode] of [[1280, false], [1000, true]]) {
       const context = await browser.newContext({ viewport: { width, height: 900 } });
@@ -867,7 +868,7 @@ test("Desktop and wide VS Code host retain existing navigation and composer", as
 });
 
 test("Mobile empty scope, long names, offline retry, focus containment and viewport height", async () => {
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const context = await browser.newContext({ viewport: { width: 320, height: 844 }, isMobile: true, hasTouch: true });
   const page = await context.newPage();
   try {
@@ -911,7 +912,7 @@ test("Mobile empty scope, long names, offline retry, focus containment and viewp
 
 
 test("direct conversation resolves current, saved, stale and empty scopes without a list history entry", async () => {
-  const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : undefined, headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const [selectedId, savedId, expected] of [["a1", "s2", "Дизайн"], [null, "s2", "Диалоги"], [null, "deleted", "Дизайн"], [null, null, "Дизайн"]]) {
       const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });

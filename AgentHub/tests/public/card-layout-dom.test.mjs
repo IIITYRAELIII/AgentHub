@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -29,11 +30,6 @@ function contentType(pathname) {
   if (/\.(?:js|mjs)$/u.test(pathname)) return "text/javascript; charset=utf-8";
   if (/\.png$/u.test(pathname)) return "image/png";
   return "application/octet-stream";
-}
-
-async function launchEdge(chromium) {
-  if (process.platform === "win32") return chromium.launch({ channel: "msedge", headless: true });
-  return chromium.launch({ headless: true });
 }
 
 async function openFixture(page) {
@@ -121,7 +117,7 @@ function openManagedRoleCard() {
 
 test("переключатели блока правил Stream стоят на одной вертикали", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
@@ -140,7 +136,7 @@ test("переключатели блока правил Stream стоят на 
 
 test("чип агента занимает ту же колонку, что селекты соседних строк", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
@@ -168,7 +164,7 @@ test("чип агента занимает ту же колонку, что се
 
 for (const width of [1440, 390]) test(`переключатели ролей работают без знаков вопроса ${width}px`, async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width, height: 1000 } });
     const errors = [];
@@ -220,7 +216,7 @@ for (const width of [1440, 390]) test(`переключатели ролей р�
 
 test("переключатель веток задач Workspace кликается и выровнен по правому краю", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
@@ -252,7 +248,7 @@ test("переключатель веток задач Workspace кликает�
 for (const width of [1440, 390]) {
   test(`Workspace auto-review can be saved, reopened and disabled independently at ${width}px`, async () => {
     const { chromium } = await import("playwright");
-    const browser = await launchEdge(chromium);
+    const browser = await launchTestChromium(chromium, { headless: true });
     try {
       const page = await browser.newPage({ viewport: { width, height: 1000 } });
       const errors = [];
@@ -343,7 +339,7 @@ for (const width of [1440, 390]) {
 
 test("действия идут в две колонки под логом, состояния открываются списком", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const viewport of [{ width: 1600, height: 1000 }, { width: 390, height: 600 }]) {
       const page = await browser.newPage({ viewport });
@@ -433,7 +429,7 @@ test("действия идут в две колонки под логом, со
 
 test("подписи полей во всех трёх карточках одного размера", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
@@ -573,7 +569,7 @@ async function assertHeadingTypography(browser, viewport) {
 
 test("заголовок чек-листа держит контраст и типографику секции на репрезентативном viewport", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     await assertHeadingTypography(browser, HEADING_TYPOGRAPHY_VIEWPORTS[0]);
   } finally {
@@ -583,7 +579,7 @@ test("заголовок чек-листа держит контраст и ти
 
 test("заголовок чек-листа следует типографике секций текущей темы в остальных viewport", cosmeticMatrix(), async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const viewport of HEADING_TYPOGRAPHY_VIEWPORTS.slice(1)) {
       await assertHeadingTypography(browser, viewport);
@@ -595,7 +591,7 @@ test("заголовок чек-листа следует типографике
 
 test("записи лога работы не рисуют вторую рамку внутри блока исполнения", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
@@ -630,7 +626,7 @@ test("записи лога работы не рисуют вторую рамк
 
 test("карточка Workspace не даёт вторую полосу прокрутки поверх полей", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
@@ -656,7 +652,7 @@ test("карточка Workspace не даёт вторую полосу про�
 
 test("на телефоне карточки остаются подписанными", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await openFixture(page);
@@ -691,7 +687,7 @@ test("на телефоне карточки остаются подписанн
 
 test("Prompt-шаблоны показывают значение в одной строке с подписью", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     await openFixture(page);
@@ -720,7 +716,7 @@ test("Prompt-шаблоны показывают значение в одной 
 
 test("Server account cards show live identity and preserve login controls at desktop and mobile widths", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const width of [1440, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 1000 } });

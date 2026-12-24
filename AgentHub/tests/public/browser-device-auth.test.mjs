@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -7,11 +8,6 @@ import test from "node:test";
 // These checks run the production script in a real browser against a stubbed
 // local-session endpoint using the fixture server.
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
-
-async function launchEdge(chromium) {
-  if (process.platform === "win32") return chromium.launch({ channel: "msedge", headless: true });
-  return chromium.launch({ headless: true });
-}
 
 async function openDeviceClient(page, { localSession }) {
   await page.addInitScript((responses) => {
@@ -58,7 +54,7 @@ async function openDeviceClient(page, { localSession }) {
 
 test("a live local session keeps access after a reload without the access secret", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     // 204 means the server still holds this browser's local session.
@@ -95,7 +91,7 @@ test("a live local session keeps access after a reload without the access secret
 
 test("a session that stopped being valid falls back to pairing instead of pretending", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     // Valid at startup, gone by the time the client re-checks it.
@@ -120,7 +116,7 @@ test("a session that stopped being valid falls back to pairing instead of preten
 
 test("without a local session the client still asks for pairing", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openDeviceClient(page, { localSession: [401] });

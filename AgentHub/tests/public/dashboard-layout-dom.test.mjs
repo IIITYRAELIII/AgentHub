@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import test from "node:test";
@@ -22,11 +23,6 @@ function contentType(pathname) {
   if (/\.(?:js|mjs)$/u.test(pathname)) return "text/javascript; charset=utf-8";
   if (/\.png$/u.test(pathname)) return "image/png";
   return "application/octet-stream";
-}
-
-async function launchEdge(chromium) {
-  if (process.platform === "win32") return chromium.launch({ channel: "msedge", headless: true });
-  return chromium.launch({ headless: true });
 }
 
 async function openFixture(page, { grouping = 'off' } = {}) {
@@ -100,7 +96,7 @@ const tasks = [
 
 test("Dashboard renders current cards on first reveal and updates only addressed rows", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const width of [1280, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 840 } });
@@ -171,7 +167,7 @@ test("Dashboard renders current cards on first reveal and updates only addressed
 
 test("Collapsed separate task column defers card updates but keeps its count current", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
     await page.addInitScript(() => localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true"));
@@ -241,7 +237,7 @@ test("Collapsed separate task column defers card updates but keeps its count cur
 
 test("Chat task sections share a Workspace split and collapse independently", { timeout: 45_000 }, async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     const errors = [];
@@ -387,7 +383,7 @@ test("Chat and Dashboard drag use the durable Task order and retain the Stream",
   const older = start(create("Older stream task"));
   const workspaceTask = create("Workspace task");
   const newer = start(create("Newer stream task"));
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
     await page.addInitScript(() => localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true"));
@@ -470,7 +466,7 @@ async function setBoard(page, boardWorkspaces = workspaces) {
 
 test("Busy and archived Task cards offer reassignment and address the original revision", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const width of [1440, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 860 } });
@@ -537,7 +533,7 @@ test("Busy and archived Task cards offer reassignment and address the original r
 
 test("Task card opens exact journal links and fences on-demand Git previews", { timeout: 30_000 }, async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const width of [1440, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
@@ -598,7 +594,7 @@ test("Task card opens exact journal links and fences on-demand Git previews", { 
 
 test("Task details keep a compact scrollable description and expand it within the card", { timeout: 30_000 }, async (t) => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 600 }]) {
       const page = await browser.newPage({ viewport });
@@ -769,7 +765,7 @@ test("Task previews expand independently and reset on another card", { timeout: 
 
 test("Task modal adapts to long checklist text and expanded descriptions", { timeout: 30_000 }, async (t) => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(5_000);
@@ -838,7 +834,7 @@ test("Task modal adapts to long checklist text and expanded descriptions", { tim
 
 test("the inert right panel keeps its compact description when the Task opens as a modal", { timeout: 20_000 }, async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.task-open", "both"));
@@ -873,7 +869,7 @@ test("the inert right panel keeps its compact description when the Task opens as
 
 test("deferred Task presentation cannot overwrite its description before an exact addressed read", { timeout: 20_000 }, async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await openFixture(page);
@@ -907,7 +903,7 @@ test("deferred Task presentation cannot overwrite its description before an exac
 
 test("Task description editor submits text beyond the former character limit", { timeout: 20_000 }, async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errors = [];
@@ -937,7 +933,7 @@ test("Task description editor submits text beyond the former character limit", {
 
 test("Task creation form submits complete long text", { timeout: 20_000 }, async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(5_000);
@@ -962,7 +958,7 @@ test("Task creation form submits complete long text", { timeout: 20_000 }, async
 
 test("Blocked Dashboard status is red and retains its prerequisite across snapshots", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const width of [1440, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
@@ -1021,7 +1017,7 @@ async function dropTask(page, taskId, target, { confirmMove = false } = {}) {
 
 test("Status drops choose ownership, confirm Workspace changes and await the exact move result", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1752, height: 1000 } });
     const errors = [];
@@ -1080,7 +1076,7 @@ test("Status drops choose ownership, confirm Workspace changes and await the exa
 
 test("Flat status drop from Backlog asks for a Workspace only when the destination is ambiguous", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1752, height: 1000 } });
     await openFixture(page);
@@ -1105,7 +1101,7 @@ test("Flat status drop from Backlog asks for a Workspace only when the destinati
 
 test("Dashboard keeps view and filters visible and restores Workspace grouping", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1487, height: 1058 } });
     await openFixture(page);
@@ -1158,7 +1154,7 @@ test("Dashboard keeps view and filters visible and restores Workspace grouping",
 
 test("Dashboard saves each task opening mode and retains drafts when switching", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1487, height: 1058 } });
     await openFixture(page);
@@ -1214,7 +1210,7 @@ test("Dashboard saves each task opening mode and retains drafts when switching",
 
 test("Native Task drag uses one bounded bitmap and delivers one Task in each board view", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const view of ['grouped', 'flat', 'legacy']) {
       const page = await browser.newPage({ viewport: { width: 1752, height: 1000 } });
@@ -1271,7 +1267,7 @@ test("Native Task drag uses one bounded bitmap and delivers one Task in each boa
 
 test("Backlog stays separate in every scope and hides status in docked and modal cards", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1487, height: 1058 } });
     await openFixture(page);
@@ -1307,7 +1303,7 @@ test("Backlog stays separate in every scope and hides status in docked and modal
 
 test("Dashboard preserves scope, create, filter and native drop commands", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1487, height: 1058 } });
     await openFixture(page);
@@ -1356,7 +1352,7 @@ test("Dashboard preserves scope, create, filter and native drop commands", async
 
 test("Dashboard detail is a theme-safe grid panel and becomes a modal on narrow screens", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1487, height: 1058 } });
     const errors = [];
@@ -1413,7 +1409,7 @@ test("Dashboard detail is a theme-safe grid panel and becomes a modal on narrow 
 
 test("Dashboard groups existing folders, selects their Workspaces and opens the standard card on double click", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1487, height: 1058 } });
     const errors = [];
@@ -1522,7 +1518,7 @@ test("Dashboard groups existing folders, selects their Workspaces and opens the 
 
 test("Status matrix groups by Workspace, preserves navigation and supports the optional flat view", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1752, height: 1000 } });
     const errors = [];
@@ -1612,7 +1608,7 @@ test("Status matrix groups by Workspace, preserves navigation and supports the o
 
 test("Status card surfaces survive theme overrides for open, started and completed Tasks", async () => {
   const { chromium } = await import('playwright');
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1752, height: 1000 } });
     await openFixture(page);
@@ -1665,7 +1661,7 @@ test("Status card surfaces survive theme overrides for open, started and complet
 
 test("activity rail keeps running effects and drags compact Tasks into the composer", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 2048, height: 1100 } });
     const errors = [];
@@ -1720,7 +1716,7 @@ test("activity rail keeps running effects and drags compact Tasks into the compo
 
 test("activity rail clips running effects to each card without horizontal overflow", async () => {
   const { chromium } = await import("playwright");
-  const browser = await launchEdge(chromium);
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 2048, height: 1100 } });
     await openFixture(page);

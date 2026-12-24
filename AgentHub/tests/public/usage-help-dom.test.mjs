@@ -1,12 +1,11 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { chromium } from "playwright";
 
 test("usage help exposes versioned exact Astra prices", async (context) => {
-  const browser = await chromium.launch(
-    process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true },
-  );
+  const browser = await launchTestChromium(chromium, { headless: true });
   context.after(() => browser.close());
   const page = await browser.newPage();
   const html = await readFile(

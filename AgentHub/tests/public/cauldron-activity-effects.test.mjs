@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
@@ -76,9 +77,7 @@ async function open(page) {
 
 async function launch() {
   const { chromium } = await import("playwright");
-  return chromium.launch(process.platform === "win32"
-    ? { executablePath: join(process.env["ProgramFiles(x86)"], "Microsoft/Edge/Application/msedge.exe"), headless: true }
-    : { headless: true });
+  return launchTestChromium(chromium, { headless: true });
 }
 
 async function paintChange(page, before, after, { inset = 8, minBrightContrast = 0 } = {}) {

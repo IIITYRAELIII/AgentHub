@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -181,8 +182,7 @@ async function openProductionJournal(page, {
 
 test("Journal mounts scope pages on demand and releases its tree outside the view", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.addInitScript(() => {
@@ -281,9 +281,7 @@ test("Journal mounts scope pages on demand and releases its tree outside the vie
 
 test("virtual Stream mode preserves overview profile and default-open semantics", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const requests = await openProductionJournal(page);
@@ -317,8 +315,7 @@ test("virtual Stream mode preserves overview profile and default-open semantics"
 
 test("QU keeps values and missing-data dashes without disclaimers in totals, turns and breakdowns", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const grouping of ["stream", "workspace", "date"]) {
       const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -395,8 +392,7 @@ test("QU keeps values and missing-data dashes without disclaimers in totals, tur
 
 test("returning from Chat and Statistics restores exact lazy turns and loaded turn pages", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const shell = (thread, children = "") => {
@@ -471,8 +467,7 @@ test("returning from Chat and Statistics restores exact lazy turns and loaded tu
 for (const replay of [false, true]) {
   test(`Journal keeps a turn closed during pending ${replay ? "replay" : "Show more"}`, async () => {
     const { chromium } = await import("playwright");
-    const browser = await chromium.launch(process.platform === "win32"
-      ? { channel: "msedge", headless: true } : { headless: true });
+    const browser = await launchTestChromium(chromium, { headless: true });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
       let secondPageGate;
@@ -540,8 +535,7 @@ for (const replay of [false, true]) {
 
 test("Journal restores a nested Stream only in its original day", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const requests = await openProductionJournal(page, {
@@ -573,8 +567,7 @@ test("Journal restores a nested Stream only in its original day", async () => {
 
 test("late 409 from an unmounted Journal cannot refresh the hidden or reopened view", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     for (const reopen of [false, true]) {
       const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -611,8 +604,7 @@ test("late 409 from an unmounted Journal cannot refresh the hidden or reopened v
 
 test("journal version conflict refreshes once and restores the open Stream without an error", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     let version = "journal-v1";
@@ -641,8 +633,7 @@ test("journal version conflict refreshes once and restores the open Stream witho
 
 test("late journal page from the previous version neither refreshes nor mutates the new scope", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     let version = "journal-v1";
@@ -685,8 +676,7 @@ test("late journal page from the previous version neither refreshes nor mutates 
 
 test("journal page service failures remain visible and do not trigger version reconciliation", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const journalRequests = [];
@@ -706,9 +696,7 @@ test("journal page service failures remain visible and do not trigger version re
 
 test("date week month and Workspace modes keep complete percentage metrics with either nesting", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32"
-    ? { channel: "msedge", headless: true }
-    : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const summaryBuckets = [
     bucket({ turnCount: 3, credits: 30, durationSeconds: 90 }),
     bucket({
@@ -774,7 +762,7 @@ test("date week month and Workspace modes keep complete percentage metrics with 
 
 test("bounded journal pages request the next cursor only on demand and preserve exact distinct turn identities", async () => {
   const { chromium } = await import("playwright");
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const requests = await openProductionJournal(page, { turnPageResponse: ({ payload, requestNumber }) => {

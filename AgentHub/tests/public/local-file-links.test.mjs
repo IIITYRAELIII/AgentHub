@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -1506,7 +1507,7 @@ test("a trusted browser previews historical workspace files from the Hub domain 
     const origin = `https://${host}:${proxy.address().port}`;
     const { chromium } = await import(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE
       ? pathToFileURL(process.env.AGENT_HUB_TEST_PLAYWRIGHT_MODULE).href : "playwright-core");
-    browser = await chromium.launch({ headless: true, ...(process.platform === "win32" && { channel: "msedge" }),
+    browser = await launchTestChromium(chromium, { headless: true,
       args: [`--host-resolver-rules=MAP ${host} 127.0.0.1`, "--no-proxy-server"] });
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();

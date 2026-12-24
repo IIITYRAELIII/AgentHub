@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -2233,7 +2234,7 @@ test("large Task archive preview reaches the real Desktop reader and confirmatio
     /preview reference differs/u);
 
   const { chromium } = await import("playwright-core");
-  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
     await page.route("http://localhost/archive-fixture", route => route.fulfill({

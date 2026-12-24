@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -180,7 +181,7 @@ test("shipped user image DOM survives native source refresh, SQLite reopen and c
     assert.equal(users.length, 1);
     assert.equal(users[0].clientUserMessageId, clientId);
     assert.deepEqual(users[0].attachments.map((attachment) => attachment.id), [id]);
-    browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true });
+    browser = await launchTestChromium(chromium, { headless: true });
     const errors = [];
     let resourceUnavailable = false;
     let opens = 0;
@@ -245,9 +246,7 @@ test("shipped user image DOM survives native source refresh, SQLite reopen and c
 
 test("the actual ImageGen thumbnail paint reaches SQLite under its exact root command", async (t) => {
   const { chromium } = await import("playwright");
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-actual-thumbnail-"));
   const databaseFile = path.join(directory, "trace.sqlite");
   const store = new CommandTraceWorkerStore({ databaseFile });
@@ -332,9 +331,7 @@ test("the actual ImageGen thumbnail paint reaches SQLite under its exact root co
 
 test("shipped Desktop DOM renders every durable ImageGen output and a missing placeholder", async () => {
   const { chromium } = await import("playwright");
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await openProductionAssets(page);
@@ -418,9 +415,7 @@ test("shipped Desktop DOM renders every durable ImageGen output and a missing pl
 
 test("the VS Code chat can open an original when thumbnail generation fails and retry the thumbnail", async (t) => {
   const { chromium } = await import("playwright");
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.addInitScript(() => {
@@ -489,9 +484,7 @@ test("the VS Code chat can open an original when thumbnail generation fails and 
 
 test("shipped remote viewer opens a production-sized image from its durable resource URL", async () => {
   const { chromium } = await import("playwright");
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   const fullBody = await readFile(new URL(
     "../../assets/wallpapers/telegram-gothic-void-desktop-v2.png",
     import.meta.url,
@@ -673,9 +666,7 @@ test("shipped Telegram viewer opens a user-upload through the production publish
     trustedUserId: () => "42",
     publisher: () => publisher,
   });
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     const browserErrors = [];
@@ -916,9 +907,7 @@ test("a delayed Telegram open cannot displace the current viewer generation", as
     trustedUserId: () => "42",
     publisher: () => publisher,
   });
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.addInitScript(() => {
@@ -1089,9 +1078,7 @@ test("Telegram fetch and image settlement share the viewer absolute deadline", a
     trustedUserId: () => "42",
     publisher: () => publisher,
   });
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.addInitScript(() => {
@@ -1213,9 +1200,7 @@ test("Telegram fetch and image settlement share the viewer absolute deadline", a
 
 test("image viewer leaves loading visibly on failure and timeout without accepting stale loads", async () => {
   const { chromium } = await import("playwright");
-  const browser = process.platform === "win32"
-    ? await chromium.launch({ channel: "msedge", headless: true })
-    : await chromium.launch({ headless: true });
+  const browser = await launchTestChromium(chromium, { headless: true });
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => { window.__agentHubAttachmentViewerLoadTimeoutMs = 160; });

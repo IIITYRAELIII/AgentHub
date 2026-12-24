@@ -1,3 +1,4 @@
+import { launchTestChromium } from "../../src/infrastructure/process/test-chromium.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -167,8 +168,7 @@ async function readState(page, { card, tab }) {
 }
 
 async function launch(chromium) {
-  if (process.platform === "win32") return chromium.launch({ channel: "msedge", headless: true });
-  return chromium.launch({ headless: true });
+  return launchTestChromium(chromium, { headless: true });
 }
 
 test("активная полоса переживает обновления снимка на обеих поверхностях", async () => {
