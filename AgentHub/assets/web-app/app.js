@@ -14069,20 +14069,20 @@ function removeBugReportAttachment(index) {
 
 function addBugReportAttachments(files) {
   if (bugReportSending) return;
-  let reason = "";
+  let statusKey = "";
   for (const file of files) {
-    if (bugReportAttachments.length === 8) { reason = "Можно приложить не больше 8 файлов."; break; }
+    if (bugReportAttachments.length === 8) { statusKey = "feedback.maxAttachments"; break; }
     const metadata = window.AgentHubComposerDraftReconciliation.safeAttachmentMetadata({
       name: file.name, type: file.type || "application/octet-stream", size: file.size,
     }, { maxBytes: BUG_REPORT_ATTACHMENT_MAX_BYTES });
     if (!metadata) {
-      reason = "Проверьте имя и размер файла. Лимит вложения отчёта — 20 МиБ.";
+      statusKey = "feedback.attachmentInvalid";
       continue;
     }
     bugReportAttachments.push({ ...metadata, file, url: URL.createObjectURL(file), uploadId: crypto.randomUUID() });
   }
   renderBugReportAttachments();
-  if (reason) setBugReportStatus(reason, "error");
+  if (statusKey) setBugReportStatus("", "error", null, statusKey);
 }
 
 bugReportAttach?.addEventListener("click", () => bugReportFileInput?.click());
@@ -14101,8 +14101,6 @@ bugReportAttachmentsBox?.addEventListener("click", (event) => {
   if (!bugReportSending && remove) removeBugReportAttachment(Number(remove.dataset.attachmentIndex));
 });
 
-const bugReportGitHubRecovering = "Восстанавливаем доступ к GitHub.";
-
 function feedbackGitHub() {
   const github = lastServerPayload?.githubAccount;
   const account = Number.isSafeInteger(github?.account?.id) && github.account.id > 0 ? github.account : null;
@@ -14113,22 +14111,29 @@ function feedbackGitHub() {
 function renderBugReportAccount() {
   const { account, ready, recovering } = feedbackGitHub();
   if (bugReportAccount) {
-    bugReportAccount.textContent = ready || recovering
-      ? "Автор в GitHub: " + account.login + (recovering ? ". " + bugReportGitHubRecovering : "")
-      : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
+    const language = window.AgentHubInterfaceLanguage;
+    language.bind(bugReportAccount, () => {
+      if (!ready && !recovering) return language.text("feedback.signInHint");
+      const author = language.text("feedback.author", { login: account.login });
+      return recovering ? author + ". " + language.text("feedback.recovering") : author;
+    });
   }
   if (bugReportLogin) bugReportLogin.hidden = ready || recovering;
   if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !ready;
 }
 
-function setBugReportStatus(message = "", state = "", link = null) {
+function setBugReportStatus(message = "", state = "", link = null, statusKey = "") {
   if (!bugReportStatus) return;
-  bugReportStatus.textContent = message;
-  bugReportStatus.hidden = !message && !link;
+  const language = window.AgentHubInterfaceLanguage;
+  const copy = el("span", { text: message });
+  if (statusKey) language.bind(copy, statusKey);
+  bugReportStatus.replaceChildren(copy);
+  bugReportStatus.hidden = !message && !statusKey && !link;
   if (state) bugReportStatus.dataset.state = state;
   else delete bugReportStatus.dataset.state;
   if (link) {
-    const anchor = el("a", { href: link.url, text: link.label, target: "_blank", rel: "noopener noreferrer" });
+    const anchor = language.bind(el("a", { href: link.url, target: "_blank", rel: "noopener noreferrer" }),
+      link.labelKey, link.parameters);
     if (vscodeMode) anchor.addEventListener("click", event => {
       event.preventDefault();
       emit("bug-report:open-issue", { href: link.url });
@@ -14141,7 +14146,8 @@ function applyBugReportFlowState(next) {
   bugReportSending = next.sending;
   if (bugReportTitle) bugReportTitle.disabled = next.sending;
   if (bugReportText) bugReportText.disabled = next.sending;
-  if (bugReportSubmit) bugReportSubmit.textContent = next.sending ? "Публикуем…" : "Опубликовать на GitHub";
+  if (bugReportSubmit) window.AgentHubInterfaceLanguage.bind(bugReportSubmit, next.sending
+    ? "feedback.publishing" : "feedback.publishGitHub");
   if (bugReportAttach) bugReportAttach.disabled = next.sending;
   renderBugReportAttachments();
   if (bugReportForm) {
@@ -14149,7 +14155,7 @@ function applyBugReportFlowState(next) {
     bugReportForm.setAttribute("aria-busy", String(next.sending));
   }
   bugReportToggle?.setAttribute("aria-expanded", String(next.expanded));
-  setBugReportStatus(next.status, next.statusState, next.link);
+  setBugReportStatus(next.status, next.statusState, next.link, next.statusKey);
   renderBugReportAccount();
   if ((next.focus || next.published) && bugReportStatus?.getClientRects().length) {
     bugReportStatus.scrollIntoView({ block: "center" });
@@ -14401,13 +14407,13 @@ bugReportForm?.addEventListener("submit", (event) => {
   const { account, ready, recovering } = feedbackGitHub();
   if (!ready) {
     renderBugReportAccount();
-    setBugReportStatus(recovering ? bugReportGitHubRecovering : "Войдите в GitHub, чтобы опубликовать отчёт.",
-      recovering ? "pending" : "error");
+    setBugReportStatus("", recovering ? "pending" : "error", null,
+      recovering ? "feedback.recovering" : "feedback.signInRequired");
     return;
   }
   const draft = currentBugReportDraft(account);
   if (!draft.title) {
-    setBugReportStatus("Укажите заголовок.", "error");
+    setBugReportStatus("", "error", null, "feedback.titleRequired");
     bugReportTitle?.focus();
     return;
   }
@@ -14433,8 +14439,8 @@ trustedDevicePairing?.addEventListener("click", (event) => {
   if (!copy) return;
   const code = String(copy.dataset.deviceCodeCopy ?? "");
   void navigator.clipboard?.writeText(code).then(
-    () => showToast("Код скопирован"),
-    () => showToast("Не удалось скопировать код"),
+    () => showToast(window.AgentHubInterfaceLanguage.text("devices.copied")),
+    () => showToast(window.AgentHubInterfaceLanguage.text("devices.copyFailed")),
   );
 });
 
@@ -14445,11 +14451,11 @@ const deviceEnrollmentAllowed = !telegramMode
 
 function renderTrustedDevices(payload = {}) {
   if (!trustedDeviceList || !trustedDevicePairing) return;
+  const language = window.AgentHubInterfaceLanguage;
   if (trustedDeviceCreate) {
     trustedDeviceCreate.hidden = !deviceEnrollmentAllowed;
-    trustedDeviceCreate.title = deviceEnrollmentAllowed
-      ? ""
-      : "Новое устройство добавляется через доверенный браузер Agent Hub";
+    if (deviceEnrollmentAllowed) trustedDeviceCreate.title = "";
+    else language.bind(trustedDeviceCreate, "devices.newBrowser", undefined, ["title"]);
   }
   const devices = Array.isArray(payload.devices) ? payload.devices : [];
   trustedDevicePairing.hidden = !payload.pairing?.code;
@@ -14458,23 +14464,21 @@ function renderTrustedDevices(payload = {}) {
     const expiresAt = Number(payload.pairing.expiresAt) || 0;
     trustedDevicePairing.append(
       el("div", { class: "trusted-device-pairing" }, [
-        el("span", { class: "setting-name", text: "Код сопряжения" }),
-        el("button", {
+        language.bind(el("span", { class: "setting-name" }), "devices.pairingCode"),
+        language.bind(el("button", {
           type: "button",
           class: "trusted-device-code",
           "data-device-code-copy": payload.pairing.code,
           text: payload.pairing.code,
-          title: "Скопировать код",
-        }),
-        el("span", {
-          class: "setting-hint",
-          text: expiresAt ? `Действует до ${new Date(expiresAt).toLocaleTimeString("ru-RU")}` : "",
-        }),
+        }), "devices.copyCode", undefined, ["title"]),
+        expiresAt ? language.bind(el("span", { class: "setting-hint" }), () => language.text("devices.validThrough", {
+          time: language.formatDate(expiresAt, { timeStyle: "medium" }),
+        })) : el("span", { class: "setting-hint" }),
       ]),
     );
   }
   if (payload.loading) {
-    trustedDeviceList.replaceChildren(el("span", { class: "setting-empty", text: "Загрузка…" }));
+    trustedDeviceList.replaceChildren(language.bind(el("span", { class: "setting-empty" }), "common.loading"));
     return;
   }
   if (payload.error) {
@@ -14482,19 +14486,19 @@ function renderTrustedDevices(payload = {}) {
     return;
   }
   if (!devices.length) {
-    trustedDeviceList.replaceChildren(el("span", { class: "setting-empty", text: "Устройств пока нет" }));
+    trustedDeviceList.replaceChildren(language.bind(el("span", { class: "setting-empty" }), "devices.empty"));
     return;
   }
   const active = devices.filter((device) => !device.revokedAt);
   const revoked = devices.filter((device) => device.revokedAt);
   const rows = active.length
     ? active.map((device) => trustedDeviceRow(device, false))
-    : [el("span", { class: "setting-empty", text: "Активных устройств нет" })];
+    : [language.bind(el("span", { class: "setting-empty" }), "devices.noActive")];
   /* Отозванные накапливаются и одинаковы на вид, поэтому лежат свёрнутой
      группой: активные устройства не должны тонуть в их списке. */
   if (revoked.length) {
     rows.push(el("details", { class: "trusted-device-archive" }, [
-      el("summary", { text: `Отозванные · ${revoked.length}` }),
+      language.bind(el("summary"), "devices.revokedGroup", { count: revoked.length }),
       el("div", { class: "trusted-device-list" }, revoked.map((device) => trustedDeviceRow(device, true))),
     ]));
   }
@@ -14502,22 +14506,22 @@ function renderTrustedDevices(payload = {}) {
 }
 
 function trustedDeviceRow(device, revoked) {
+  const language = window.AgentHubInterfaceLanguage;
   const lastSeen = Number(device.lastSeenAt) || Number(device.createdAt) || 0;
   return el("div", { class: "trusted-device-row", "data-revoked": revoked ? "" : null }, [
     el("span", { class: "trusted-device-info" }, [
       el("strong", { text: device.name || "Android" }),
-      el("small", {
-        text: revoked
-          ? `Доступ отозван${lastSeen ? ` · последний доступ ${new Date(lastSeen).toLocaleString("ru-RU")}` : ""}`
-          : `Последний доступ: ${lastSeen ? new Date(lastSeen).toLocaleString("ru-RU") : "—"}`,
-      }),
+      language.bind(el("small"), () => language.text(revoked
+        ? lastSeen ? "devices.revokedLastSeen" : "devices.revoked"
+        : "devices.lastSeen", {
+        date: lastSeen ? language.formatDate(lastSeen, { dateStyle: "short", timeStyle: "medium" }) : "—",
+      })),
     ]),
-    revoked ? null : el("button", {
+    revoked ? null : language.bind(el("button", {
       type: "button",
       class: "chip-button compact danger",
       "data-device-revoke": device.id,
-      text: "Отозвать",
-    }),
+    }), "devices.revoke"),
   ].filter(Boolean));
 }
 

@@ -1863,5 +1863,31 @@
   "journal.accounts.devices": {
     "one": "{count} Gerät",
     "other": "{count} Geräte"
-  }
+  },
+  "devices.copied": "Code kopiert",
+  "devices.copyFailed": "Code konnte nicht kopiert werden",
+  "devices.newBrowser": "Füge ein neues Gerät über einen vertrauenswürdigen Agent Hub-Browser hinzu",
+  "devices.pairingCode": "Kopplungscode",
+  "devices.copyCode": "Code kopieren",
+  "devices.validThrough": "Gültig bis {time}",
+  "devices.empty": "Noch keine Geräte",
+  "devices.noActive": "Keine aktiven Geräte",
+  "devices.revokedGroup": "Widerrufen · {count}",
+  "devices.revoked": "Zugriff widerrufen",
+  "devices.revokedLastSeen": "Zugriff widerrufen · letzter Zugriff: {date}",
+  "devices.lastSeen": "Letzter Zugriff: {date}",
+  "devices.revoke": "Widerrufen",
+  "feedback.maxAttachments": "Du kannst bis zu 8 Dateien anhängen.",
+  "feedback.attachmentInvalid": "Prüfe Dateiname und Größe. Pro Anhang sind höchstens 20 MiB zulässig.",
+  "feedback.recovering": "GitHub-Zugriff wird wiederhergestellt.",
+  "feedback.author": "GitHub-Autor: {login}",
+  "feedback.signInHint": "Melde dich zum Veröffentlichen unter Server → Konten bei GitHub an.",
+  "feedback.signInRequired": "Melde dich bei GitHub an, um den Bericht zu veröffentlichen.",
+  "feedback.publishing": "Wird veröffentlicht…",
+  "feedback.titleRequired": "Gib einen Titel ein.",
+  "feedback.pending": "Bericht wird auf GitHub veröffentlicht…",
+  "feedback.unconfirmed": "GitHub hat das Erstellen des Issues nicht bestätigt.",
+  "feedback.openIssues": "GitHub Issues öffnen",
+  "feedback.published": "Bericht veröffentlicht.",
+  "feedback.openIssue": "Issue #{number} öffnen"
 }

@@ -1850,5 +1850,31 @@
   "journal.accounts.noUsageBare": "无用量",
   "journal.accounts.devices": {
     "other": "{count} 台设备"
-  }
+  },
+  "devices.copied": "代码已复制",
+  "devices.copyFailed": "无法复制代码",
+  "devices.newBrowser": "请通过受信任的 Agent Hub 浏览器添加新设备",
+  "devices.pairingCode": "配对代码",
+  "devices.copyCode": "复制代码",
+  "devices.validThrough": "有效期至 {time}",
+  "devices.empty": "暂无设备",
+  "devices.noActive": "没有活动设备",
+  "devices.revokedGroup": "已撤销 · {count}",
+  "devices.revoked": "访问权限已撤销",
+  "devices.revokedLastSeen": "访问权限已撤销 · 上次访问 {date}",
+  "devices.lastSeen": "上次访问：{date}",
+  "devices.revoke": "撤销",
+  "feedback.maxAttachments": "最多可附加 8 个文件。",
+  "feedback.attachmentInvalid": "请检查文件名和大小。报告附件上限为 20 MiB。",
+  "feedback.recovering": "正在恢复 GitHub 访问权限。",
+  "feedback.author": "GitHub 作者：{login}",
+  "feedback.signInHint": "要发布报告，请在“服务器 → 账号”中登录 GitHub。",
+  "feedback.signInRequired": "请登录 GitHub 以发布报告。",
+  "feedback.publishing": "正在发布…",
+  "feedback.titleRequired": "请输入标题。",
+  "feedback.pending": "正在将报告发布到 GitHub…",
+  "feedback.unconfirmed": "GitHub 未确认已创建议题。",
+  "feedback.openIssues": "打开 GitHub Issues",
+  "feedback.published": "报告已发布。",
+  "feedback.openIssue": "打开议题 #{number}"
 }

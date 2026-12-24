@@ -19,7 +19,7 @@ test("bug report remains visible while GitHub publication is pending", () => {
     sending: true,
     formHidden: false,
     expanded: true,
-    status: "Публикуем отчёт в GitHub…",
+    statusKey: "feedback.pending",
     statusState: "pending",
     focus: false,
   });
@@ -139,6 +139,11 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       assert.equal(await form.isVisible(), false);
       assert.equal(await form.locator("[data-bug-report-title]").inputValue(), "");
       assert.equal(requests[2].commandId, requests[1].commandId);
+      await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+      assert.equal(await status.getByRole("link", { name: "Open issue #42" }).getAttribute("href"), issueUrl);
+      assert.match(await status.textContent(), /Report published\./u);
+      assert.equal(requests.length, 3);
+      await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 43 }));
       const [issuePage] = await Promise.all([page.waitForEvent("popup"), link.click()]);
       assert.equal(issuePage.url(), issueUrl);
       await issuePage.close();

@@ -1863,5 +1863,31 @@
   "journal.accounts.devices": {
     "one": "{count} device",
     "other": "{count} devices"
-  }
+  },
+  "devices.copied": "Code copied",
+  "devices.copyFailed": "Could not copy the code",
+  "devices.newBrowser": "Add a new device from a trusted Agent Hub browser",
+  "devices.pairingCode": "Pairing code",
+  "devices.copyCode": "Copy code",
+  "devices.validThrough": "Valid until {time}",
+  "devices.empty": "No devices yet",
+  "devices.noActive": "No active devices",
+  "devices.revokedGroup": "Revoked · {count}",
+  "devices.revoked": "Access revoked",
+  "devices.revokedLastSeen": "Access revoked · last access {date}",
+  "devices.lastSeen": "Last access: {date}",
+  "devices.revoke": "Revoke",
+  "feedback.maxAttachments": "Attach up to 8 files.",
+  "feedback.attachmentInvalid": "Check the file name and size. Report attachments are limited to 20 MiB.",
+  "feedback.recovering": "Restoring GitHub access.",
+  "feedback.author": "GitHub author: {login}",
+  "feedback.signInHint": "To publish the report, sign in to GitHub under Server → Accounts.",
+  "feedback.signInRequired": "Sign in to GitHub to publish the report.",
+  "feedback.publishing": "Publishing…",
+  "feedback.titleRequired": "Enter a title.",
+  "feedback.pending": "Publishing the report on GitHub…",
+  "feedback.unconfirmed": "GitHub did not confirm issue creation.",
+  "feedback.openIssues": "Open GitHub Issues",
+  "feedback.published": "Report published.",
+  "feedback.openIssue": "Open issue #{number}"
 }
