@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { previewHubDeveloperInstructions } from "../../src/composition/hub-developer-instructions-composition.mjs";
 import { PreTurnInstructionStore } from "../../src/infrastructure/persistence/pre-turn-instruction-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
-import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+import { withDurableMessageMetadata } from "../../src/domain/stream-message-pin.mjs";
+import { bridgeCalls, launchBrowser, openFixture, snapshot, submit } from "./composer-production.fixture.mjs";
 
 async function contextFixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-context-ui-"));
@@ -516,6 +517,145 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.deepEqual(errors, []);
 });
 
+for (const ruleId of ["review.v2", "review*part*tail"])
+for (const mobile of [false, true]) test("portable rule references in user history " + ruleId + (mobile ? " mobile" : " desktop"), async t => {
+  const { open, store } = await contextFixture(t);
+  const link = "#/context/rule/" + ruleId;
+  const other = "#/context/rule/builtin-task-requirements";
+  const plainText = "https://example.org/#/context/rule/review.v2 #/context/rule/review.missing #/context/rule/review%";
+  for (const id of ["review", ruleId]) {
+    store.saveContextSharedRule({ ruleId: id, name: id, content: "Текст " + id, expectedRevision: 0 });
+  }
+  const prompt = "До " + link + " и " + other + ", ещё " + link + "\n\n"
+    + "[Своя подпись](" + link + ") и `" + link + "`\n\n"
+    + plainText;
+  const { page, errors, view } = await open(mobile, undefined, undefined, {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    start: 0, end: 1, total: 1, messageTotal: 2, nextBefore: null, version: "portable",
+    items: [{ id: "portable", completed: true, terminalRevision: 1, prompt, answer: link }],
+  });
+  const body = page.locator('[data-chat-log] [data-role="user"] .msg-body').first();
+  const first = body.getByRole("link", { name: "Правило: " + ruleId, exact: true }).first();
+  await first.waitFor();
+  assert.deepEqual(await body.locator("a").allTextContents(),
+    ["Правило: " + ruleId, "Правило: Task Requirements", "Правило: " + ruleId, "Своя подпись"]);
+  assert.equal(await first.getAttribute("href"), link);
+  assert.equal(await body.locator("code").textContent(), link);
+  assert.ok((await body.textContent()).includes(plainText));
+  assert.equal(await page.locator('[data-chat-log] [data-role="agent"] a[data-agent-hub-rule-link]').count(), 0);
+  const clipboard = await body.evaluate(node => {
+    const range = document.createRange();
+    range.selectNodeContents(node.querySelector("p"));
+    return window.AgentHubMessageView.messageSelectionClipboard(node, range).text;
+  });
+  assert.equal(clipboard, prompt.split("\n")[0]);
+  if (mobile) await first.tap();
+  else await first.click();
+  await view.getByRole("heading", { name: "Правило", exact: true }).waitFor();
+  assert.equal(new URL(page.url()).hash, link);
+  assert.equal(await view.locator("[data-context-shared] textarea").inputValue(), "Текст " + ruleId);
+  store.saveContextSharedRule({ ruleId, name: "Новое имя", content: "Текст " + ruleId, expectedRevision: 1 });
+  if (mobile) await page.goBack();
+  else await page.locator('[data-view-button="chat"]:visible').first().click();
+  await body.getByRole("link", { name: "Правило: Новое имя" }).first().waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("new user messages use exact rule IDs, preserve code and survive unavailable names", async t => {
+  const { open, store } = await contextFixture(t);
+  const id = "review.v2!'()* /тест";
+  store.saveContextSharedRule({ ruleId: id, name: "Точное имя", content: "Текст", expectedRevision: 0 });
+  const link = "#/context/rule/" + encodeURIComponent(id);
+  const { page, errors } = await open(false);
+  const body = page.locator('[data-chat-pane] [data-role="user"] .msg-body').last();
+  // Hold the fake transport open to inspect the immediate user bubble.
+  await page.evaluate(() => localStorage.setItem("fixture:send-mode", "hold-reject"));
+  const text = link + " и #/context/rule/missing\n\n```\n" + link + "\n```";
+  await submit(page, { text });
+  const label = body.getByRole("link", { name: "Правило: Точное имя" });
+  assert.equal(await label.getAttribute("href"), link);
+  assert.equal((await bridgeCalls(page, "send-message"))[0].params.text, text);
+  assert.equal(await body.locator("pre").count(), 1);
+  assert.equal(await body.locator("a[data-agent-hub-rule-link]").count(), 1);
+  assert.equal(await body.locator("p").textContent(), "Правило: Точное имя и #/context/rule/missing");
+  assert.equal(await body.locator("pre code").textContent(), link);
+  assert.deepEqual(errors, []);
+});
+
+test("pasted rule IDs keep their stars beside emphasis and never fall back to a shorter rule", async t => {
+  const { open, store } = await contextFixture(t);
+  for (const ruleId of ["review", "review*part*tail"]) {
+    store.saveContextSharedRule({ ruleId, name: ruleId, content: "Текст " + ruleId, expectedRevision: 0 });
+  }
+  const { page, view, errors } = await open(false);
+  await page.evaluate(() => localStorage.setItem("fixture:send-mode", "hold-reject"));
+  const link = "#/context/rule/review*part*tail";
+  const missing = "#/context/rule/review*missing*tail и #/context/rule/review!";
+  const text = "*До* " + link + " *после* " + missing;
+  await submit(page, { text });
+  const body = page.locator('[data-chat-pane] [data-role="user"] .msg-body').last();
+  const label = body.getByRole("link", { name: "Правило: review*part*tail", exact: true });
+  assert.equal(await label.getAttribute("href"), link);
+  assert.equal((await bridgeCalls(page, "send-message"))[0].params.text, text);
+  assert.deepEqual(await body.locator("em").allTextContents(), ["До", "после"]);
+  assert.equal(await body.locator("a").count(), 1);
+  assert.ok((await body.textContent()).endsWith(missing));
+  await label.click();
+  await view.getByRole("heading", { name: "Правило", exact: true }).waitFor();
+  assert.equal(await view.locator("[data-context-shared] textarea").inputValue(), "Текст review*part*tail");
+  assert.deepEqual(errors, []);
+});
+
+test("quoting the second rule link keeps its address and finds it after a rename", async t => {
+  const { open, store } = await contextFixture(t);
+  const route = "#/context/rule/review*part*tail";
+  const text = route + " или " + route;
+  const binding = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+  const turn = withDurableMessageMetadata({
+    id: "portable-quote", status: "completed", completed: true, messages: [
+      { role: "user", itemId: "source", clientUserMessageId: "original-command", text },
+      { role: "agent", itemId: "answer", phase: "final_answer", text: "OK" },
+    ],
+  }, binding);
+  const rule = { ruleId: "review*part*tail", name: "Повтор", content: "Текст" };
+  store.saveContextSharedRule({ ...rule, expectedRevision: 0 });
+  const { page, errors } = await open(false, undefined, undefined, {
+    ...binding, start: 0, end: 1, total: 1, version: "quote", items: [turn],
+  });
+  const body = page.locator('[data-chat-log] [data-role="user"] .msg-body').first();
+  const second = body.getByRole("link", { name: "Правило: Повтор" }).nth(1);
+  await second.evaluate(node => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  await body.click({ button: "right", position: { x: 8, y: 8 } });
+  await page.locator('[data-action="annotate-selection"]').click();
+  await page.locator("[data-annotations] .annotation-quote").getByText(route, { exact: true }).waitFor();
+  const [annotation] = await page.evaluate(() => composerDraftState("stream-a").annotations);
+  assert.equal(annotation.source.start, text.lastIndexOf(route));
+  assert.equal(annotation.source.end, text.length);
+  await second.click();
+  await page.locator("[data-context-shared] textarea").waitFor();
+  store.saveContextSharedRule({ ...rule, expectedRevision: 1, name: "После смены имени" });
+  await page.locator('[data-view-button="chat"]:visible').first().click();
+  const messages = turn.messages.map(message => ({ ...message, ...binding, turnId: turn.id,
+    id: "reloaded:" + message.itemId, projectionState: "completed" }));
+  await page.evaluate(({ messages, annotation }) => {
+    window.AgentHub.setMessages("stream-a", [...messages, {
+      id: "reply", role: "user", text: "Открой цитату",
+      responseAnnotations: [{ text: annotation.quote, source: annotation.source }],
+    }]);
+  }, { messages, annotation });
+  const renamed = body.getByRole("link", { name: "Правило: После смены имени" });
+  await renamed.nth(1).waitFor();
+  await page.locator('[data-message-id="reply"] [data-response-annotation-source]').click();
+  await renamed.nth(1).locator(".msg-source-citation-highlight").waitFor();
+  assert.equal(await renamed.first().locator(".msg-source-citation-highlight").count(), 0);
+  assert.deepEqual(errors, []);
+});
+
 test("pasted rule links open the exact copied ID even when a shorter rule exists", async t => {
   const { open, store } = await contextFixture(t);
   for (const id of ["review", "review.v2", "review.v2!'()* /тест"]) {
@@ -532,7 +672,7 @@ test("pasted rule links open the exact copied ID even when a shorter rule exists
     await page.waitForFunction(value => document.querySelector("[data-context-shared] textarea").value === value, "Текст " + id);
     await view.locator("[data-context-copy-link]").click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
-    assert.equal(link, url);
+    assert.equal(link, new URL(url).hash);
     await view.locator("[data-context-library]").getByRole("button", { name: /Task Requirements/u }).click();
     await view.getByRole("heading", { name: "Task Requirements" }).waitFor();
     await input.fill("Открой " + link);
@@ -571,7 +711,7 @@ test("saved instruction links open on mobile and from another rule, and only the
   const rule = store.contextRulesCatalog().rules.find(item => item.name === "Ссылка");
   assert.equal(rule.scope, "link");
   const link = await page.evaluate(() => navigator.clipboard.readText());
-  assert.equal(link, "http://127.0.0.1/#/context/rule/" + rule.id);
+  assert.equal(link, "#/context/rule/" + rule.id);
   await view.locator("[data-context-library]").getByRole("button", { name: /Task Requirements/u }).click();
   await view.getByRole("heading", { name: "Task Requirements" }).waitFor();
   assert.equal(await editor.locator("[name=linkOnly]").isDisabled(), true);
@@ -611,7 +751,7 @@ test("saved instruction links open on mobile and from another rule, and only the
   await editor.getByRole("button", { name: "Восстановить стандартное правило" }).click();
   await page.waitForFunction(text => document.querySelector("[data-context-shared] textarea").value === text, initial);
   const mobile = await open(true);
-  await mobile.page.goto(link);
+  await mobile.page.goto(new URL(link, mobile.page.url()).href);
   await mobile.view.locator("[data-context-copy-link]").waitFor();
   await mobile.page.reload();
   await mobile.view.locator("[data-context-copy-link]").waitFor();

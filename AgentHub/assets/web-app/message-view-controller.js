@@ -540,10 +540,15 @@
     return results;
   }
 
-  function inlineMarkdownTokens(value, end = Infinity) {
+  // Code delimiters must be whole backtick runs of the same length.
+  const inlinePattern = /:codex-file-citation\{[^}\n]+\}|(?<!\x60)(\x60+)(?!\x60)[^\n]*?(?<!\x60)\1(?!\x60)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|(?:!\[[^\]\n]*|\[[^\]\n]+)\]\((?:<[^>\n]+>(?:[^\S\n]+"hub-result")?|[^)\n]+)\)/gu;
+  // A pasted route owns any stars in its ID. Code and explicit links that start earlier still win.
+  const ruleRoute = /(?<=^|[\s(<"'«“\[])#\/context\/rule\/[^\s/?#<>"\],;:»”]+(?=$|[\s<>"\],;:»”])/u;
+  const userInlinePattern = new RegExp(ruleRoute.source + "|" + inlinePattern.source, "gu");
+
+  function inlineMarkdownTokens(value, end = Infinity, userRuleLinks = false) {
     const text = String(value ?? "");
-    // Code delimiters must be whole backtick runs of the same length.
-    const pattern = /:codex-file-citation\{[^}\n]+\}|(?<!\x60)(\x60+)(?!\x60)[^\n]*?(?<!\x60)\1(?!\x60)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|(?:!\[[^\]\n]*|\[[^\]\n]+)\]\((?:<[^>\n]+>(?:[^\S\n]+"hub-result")?|[^)\n]+)\)/gu;
+    const pattern = userRuleLinks ? userInlinePattern : inlinePattern;
     if (end >= text.length) {
       return Array.from(text.matchAll(pattern), match => ({ index: match.index, token: match[0] }));
     }
@@ -552,7 +557,7 @@
     // the cutoff cannot turn the contents of an incomplete token into markup.
     const tokenAt = new RegExp(pattern.source, "uy");
     const tokens = [];
-    for (const { index } of text.slice(0, end).matchAll(/[:\x60*!\[]/gu)) {
+    for (const { index } of text.slice(0, end).matchAll(/[:\x60*!\[#]/gu)) {
       if (index < tokenAt.lastIndex) continue;
       tokenAt.lastIndex = index;
       const match = tokenAt.exec(text);
@@ -1005,7 +1010,7 @@
       return found;
     }
 
-    let ordered = false;
+    let needsProjection = false;
     function cloneSelected(node) {
       if (!selected(node)) return null;
       if (node.nodeType === 3) {
@@ -1020,16 +1025,20 @@
         if (part) clone.append(part);
       }
       if (!clone.hasChildNodes() && node.tagName !== "BR") return null;
+      if (node.dataset.ruleOriginal && clone.textContent === node.textContent) {
+        clone.textContent = node.dataset.ruleOriginal;
+        needsProjection = true;
+      }
       if (node.tagName === "LI" && listTags.has(node.parentElement?.tagName)) {
         const numbered = node.parentElement.tagName === "OL";
-        ordered ||= numbered;
+        needsProjection ||= numbered;
         if (!includesItemContent(node)) partialItems.add(clone);
         else if (numbered) clone.setAttribute("value", String(ordinal(node)));
       }
       return clone;
     }
     const clone = cloneSelected(surface);
-    if (!clone || !ordered) return null;
+    if (!clone || !needsProjection) return null;
     const blocks = new Set(["P", "DIV", "BLOCKQUOTE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6"]);
     const separator = (text) => ({ text, separator: true });
     function trimSeparators(parts) {

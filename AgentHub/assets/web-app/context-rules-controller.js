@@ -427,9 +427,7 @@
       });
     }
     copy.addEventListener("click", () => {
-      const { protocol, origin, pathname } = doc.location;
-      const base = ["http:", "https:"].includes(protocol) ? origin + pathname : "";
-      copyLink(base + "#/context/rule/" + encodeURIComponent(shared.id));
+      copyLink("#/context/rule/" + encodeURIComponent(shared.id));
     });
     function renderRuleTask({ canCreateRuleTask, ruleChangeCard }) {
       const card = canCreateRuleTask && ruleChangeCard;
