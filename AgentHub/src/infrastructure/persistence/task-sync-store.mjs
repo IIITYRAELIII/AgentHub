@@ -3012,11 +3012,12 @@ export class LocalTaskSyncStore {
     });
   }
 
-  recordCatalog(entries, nowMs = Date.now()) {
+  recordCatalog(entries, nowMs = Date.now(), { onTiming = null } = {}) {
     const captured = (Array.isArray(entries) ? entries : []).map((entry) => ({ ...entry }));
     return this.#mutations.run(() => this.#recordCatalog(captured, nowMs), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: "task-sync:catalog",
+      onTiming,
     });
   }
 

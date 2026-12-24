@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
@@ -17,7 +19,7 @@ import { WorkLogUsageRepository } from "../../src/infrastructure/persistence/wor
 import { WorkLogUsageSyncWorkerStore } from "../../src/runtime/work-log-usage-sync-worker-client.mjs";
 import { claimCustodyFixture } from "../fixtures/claim-custody-public-fixture.mjs";
 
-function fixture({ synchronize, recordCatalog, saveCatalog } = {}) {
+function fixture({ synchronize, recordCatalog } = {}) {
   const events = [];
   const warnings = [];
   const requests = [];
@@ -41,7 +43,6 @@ function fixture({ synchronize, recordCatalog, saveCatalog } = {}) {
     selectedTask: () => ({}),
     taskSyncStore: {
       async recordCatalog(catalog) { events.push(["record", catalog]); await recordCatalog?.(catalog); },
-      async save() { events.push(["save"]); await saveCatalog?.(); },
     },
     logger: { warn(message) { warnings.push(message); } },
   });
@@ -74,7 +75,7 @@ test("catalog persists and publishes while journal titles are held, then retries
   assert.equal(catalog[0].title, "Current provider title");
   assert.deepEqual(state.events[0][1], catalog);
   assert.equal(state.service.revision, 1);
-  assert.deepEqual(state.events.map(([kind]) => kind), ["record", "save"]);
+  assert.deepEqual(state.events.map(([kind]) => kind), ["record"]);
   rejectProjection(Object.assign(new Error("stale journal revision"), { code: "JOURNAL_PROJECTION_CONFLICT" }));
   await state.reconciled();
   assert.equal(state.warnings.length, 1);
@@ -95,7 +96,7 @@ test("a derived title write failure cannot reject a durable catalog and is retri
   const state = fixture({ synchronize: async () => { if (++attempts === 1) throw failure; } });
   assert.equal((await state.refresh())[0].title, "Current provider title");
   await state.reconciled();
-  assert.deepEqual(state.events.map(([kind]) => kind), ["record", "save"]);
+  assert.deepEqual(state.events.map(([kind]) => kind), ["record"]);
   assert.equal(state.warnings.length, 1);
   await state.refresh();
   await state.reconciled();
@@ -126,18 +127,79 @@ test("title projection skips intermediate catalogs but repairs a rename back to 
   assert.deepEqual(state.requests[2].titles, state.requests[0].titles);
 });
 
-for (const boundary of ["recordCatalog", "saveCatalog"]) {
-  test(`catalog ${boundary} failure propagates without scheduling a derived write`, async () => {
-    const failure = new Error("catalog persistence failed");
-    const state = fixture({
-      synchronize: async () => { throw Object.assign(new Error("conflict"), { code: "JOURNAL_PROJECTION_CONFLICT" }); },
-      [boundary]: async () => { throw failure; },
-    });
-    await assert.rejects(state.refresh(), (error) => error === failure);
-    assert.equal(state.service.revision, 0);
-    assert.equal(state.requests.length, 0);
+test("catalog keeps its published revision on a failed write and publishes a later retry", async () => {
+  const failure = new Error("catalog persistence failed");
+  let fail = false;
+  const state = fixture({ recordCatalog: () => { if (fail) throw failure; } });
+  await state.refresh();
+  await state.reconciled();
+  fail = true;
+  const renamed = [{ ...state.entries()[0], title: "Renamed" }];
+  await assert.rejects(state.refresh(renamed), error => error === failure);
+  assert.equal(state.service.revision, 1);
+  assert.equal(state.service.entries[0].title, "Current provider title");
+  assert.equal(state.requests.length, 1);
+  fail = false;
+  assert.equal((await state.refresh(renamed))[0].title, "Renamed");
+  await state.reconciled();
+  assert.equal(state.service.revision, 2);
+  assert.equal(state.requests.length, 2);
+});
+
+test("a committed catalog publishes while a later history write still holds the SQLite lane", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "catalog-own-commit-"));
+  const file = path.join(root, "store.sqlite");
+  const taskSyncStore = new LocalTaskSyncStore({
+    filePath: path.join(root, "tasks.json"), databaseFile: file, taskLimit: 2_000, writeHistoryInWorker: true,
   });
-}
+  const blocker = new DatabaseSync(file);
+  t.after(async () => {
+    blocker.close();
+    await taskSyncStore.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await taskSyncStore.load();
+  const foreign = { provider: "codex", threadId: "foreign-thread", projectRoot: root, turnId: "foreign-turn" };
+  const entry = { provider: "codex", threadId: "catalog-thread", title: "Catalog title", projectRoot: root };
+  const entries = Array.from({ length: 543 }, (_, i) => ({ ...entry, threadId: "catalog-" + i }));
+  const committed = Promise.withResolvers();
+  let foreignWrite;
+  const recordCatalog = taskSyncStore.recordCatalog.bind(taskSyncStore);
+  taskSyncStore.recordCatalog = async (...args) => {
+    const result = await recordCatalog(...args);
+    blocker.exec("BEGIN IMMEDIATE");
+    foreignWrite = taskSyncStore.recordHistory(foreign, [{ id: foreign.turnId, answer: "Unrelated answer", completed: true }]);
+    committed.resolve();
+    return result;
+  };
+  const spans = [];
+  const commandTrace = new CommandTraceService({ store: { appendBestEffort: span => spans.push(span) } });
+  const owner = createTaskCatalogFinalizationComposition({
+    taskRuns: { forTask: () => null, values: () => [] },
+    savedLastTaskMessageRecord: () => null, deferredTaskMessageAtMs: () => 0, selectedTask: () => ({}),
+    taskSyncStore, commandTrace,
+  });
+  const service = new TaskCatalogService({ commandTrace, build: context => owner.finalize(entries, context) });
+  const refresh = service.refresh({ force: true });
+  try {
+    await Promise.race([committed.promise, refresh.then(() => assert.fail("catalog was not committed"))]);
+    const published = await Promise.race([refresh, delay(650, null)]);
+    assert.equal(published?.length, 543);
+    assert.equal(taskSyncStore.catalog().length, 543);
+    assert.equal(taskSyncStore.historyTurn(foreign), null);
+    assert.equal(taskSyncStore.mutationDiagnostics().queued, 1);
+    const publication = spans.find(span => span.stage === "task-catalog-published");
+    const commit = spans.find(span => span.commandId === publication.commandId
+      && span.stage === "task-catalog-durable-save" && span.outcome === "succeeded");
+    assert.ok(commit.metadata.catalogQueueWaitMs >= 0);
+    assert.ok(commit.metadata.catalogExecutionMs > 0);
+    assert.ok(commit.metadata.catalogContentionWaitMs >= 0);
+  } finally {
+    if (blocker.isTransaction) blocker.exec("ROLLBACK");
+    await Promise.allSettled([refresh, foreignWrite]);
+  }
+  assert.equal(taskSyncStore.historyTurn(foreign)?.answer, "Unrelated answer");
+});
 
 test("catalog, managed Claim and durable terminal finish while a three-project title worker is held", {
   timeout: 60_000,
