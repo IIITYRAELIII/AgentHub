@@ -249,6 +249,7 @@ let deferredClientUserMessageIds = new Set();
 let hiddenRunQueueKeys = new Set();
 const inboxSteerPaints = new Set();
 let previousCanonicalCompletionKeys = new Set();
+let observedCancellationReceipts = new Set();
 let composerRecoveryReady = false;
 const composerRecoveryBarrier = agentHub.whenComposerRecoveryReady().then(() => {
   composerRecoveryReady = true;
@@ -1655,6 +1656,7 @@ function canonicalAcceptedEvidence(snapshot) {
 }
 
 function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
+  const currentCancellationReceipts = new Set();
   for (const receipt of snapshot?.messageReceipts ?? []) {
     const clientUserMessageId = String(receipt?.clientUserMessageId ?? "").trim();
     const provider = String(receipt?.provider ?? "").trim();
@@ -1672,6 +1674,12 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
         && (!local.streamId || local.streamId === receiptStreamId)) stableTaskId = receiptStreamId;
     }
     if (!clientUserMessageId || !stableTaskId) continue;
+    const cancellationKey = receipt.cancelled === true
+      ? JSON.stringify([provider, threadId, stableTaskId, clientUserMessageId, receipt.id ?? ""])
+      : null;
+    const cancellationObserved = cancellationKey !== null
+      && (currentCancellationReceipts.has(cancellationKey) || observedCancellationReceipts.has(cancellationKey));
+    if (cancellationObserved) currentCancellationReceipts.add(cancellationKey);
     const matchedTask = snapshot.tasks.find((task) => (
       conversationTaskId(task, snapshot.tasks) === stableTaskId
       && task.provider === provider && task.threadId === threadId
@@ -1695,13 +1703,15 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       optimisticDeferredClientUserMessageIds.delete(clientUserMessageId);
       deferredClientUserMessageIds.delete(clientUserMessageId);
     }
-    if (receipt?.cancelled === true) {
-      outgoingMessages(stableTaskId).delete(clientUserMessageId);
+    if (cancellationKey !== null) {
+      const removed = outgoingByTask.get(stableTaskId)?.delete(clientUserMessageId);
+      if (cancellationObserved && !removed) continue;
+      currentCancellationReceipts.add(cancellationKey);
       commandTrace.record("ui-snapshot", "canonical-cancellation-applied", 0, clientUserMessageId, {
         streamId, commandState: receipt.commandState, completedAt: receipt.completedAt,
       });
       window.requestAnimationFrame(() => commandTrace.record("ui-render", "canonical-cancellation-painted", 0,
-        clientUserMessageId, { streamId, retained: outgoingMessages(stableTaskId).has(clientUserMessageId) }));
+        clientUserMessageId, { streamId, retained: outgoingByTask.get(stableTaskId)?.has(clientUserMessageId) === true }));
       continue;
     }
     const patch = projection.deliveryState ? deliveryPatch(projection.deliveryState, projection) : null;
@@ -1773,6 +1783,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       ...patch,
     });
   }
+  observedCancellationReceipts = currentCancellationReceipts;
 }
 
 function applyObservedOpenCodeSteers(snapshot, onAcceptedQueue) {
