@@ -7,12 +7,14 @@ function fixture({
   auto = false,
   mcpAdmissionCoordinator = null,
   transportGeneration = null,
+  getInterfaceLanguage,
 } = {}) {
   const responses = [];
   const responseOptions = [];
   const calls = [];
   const controller = new ApprovalController({
     approvalProtocol,
+    getInterfaceLanguage,
     autoApprove: () => auto,
     respond: (id, value, options) => {
       responses.push([id, value]);
@@ -170,4 +172,31 @@ test("safe MCP auto approval is tracked until exact operation admission", async 
   assert.deepEqual(responseOptions, [{ expectedGeneration: 7 }]);
   generation = 8;
   assert.equal(admissions[0].currentTransportGeneration(), 8);
+});
+
+test("pending MCP approval follows the Hub language and keeps its exact action", async () => {
+  let language = "fr";
+  const { controller, responses, calls } = fixture({ getInterfaceLanguage: () => language });
+  await controller.requestMcp("rpc-url", {
+    mode: "url",
+    serverName: "My Server",
+    url: "https://example.test/sign-in",
+    message: "Текст провайдера",
+  });
+  const keyboard = calls[0][1].reply_markup.inline_keyboard;
+  assert.equal(keyboard[0][0].text, "🌐 Ouvrir le lien");
+  const [before] = controller.snapshot();
+  assert.match(before.text, /Serveur : My Server/u);
+  language = "de";
+  const [after] = controller.snapshot();
+  assert.equal(after.key, before.key);
+  assert.match(after.text, /Server: My Server/u);
+  assert.match(after.text, /Текст провайдера/u);
+  await controller.handleCallback({
+    id: "original-callback",
+    data: keyboard[1][0].callback_data,
+    message: { chat: { id: 9 }, message_id: 11 },
+  });
+  assert.equal(calls.find(([method]) => method === "answerCallbackQuery")[1].text, "Entscheidung: erlaubt");
+  assert.deepEqual(responses, [["rpc-url", { action: "accept" }]]);
 });

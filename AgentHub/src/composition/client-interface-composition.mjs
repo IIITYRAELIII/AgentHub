@@ -325,6 +325,7 @@ export async function createClientInterfaceComposition({
   const asyncQuestionStore = new AsyncUserQuestionStore({ dataDir: config.dataDir });
   await asyncQuestionStore.load();
   const approvalController = new ApprovalController({
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
     asyncQuestions: new AsyncUserQuestionService({ store: asyncQuestionStore }),
     approvalProtocol,
     autoApprove,

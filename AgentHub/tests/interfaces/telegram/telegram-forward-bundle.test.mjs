@@ -30,7 +30,7 @@ function forwarded(messageId, text, origin) {
   };
 }
 
-function fixture() {
+function fixture(getInterfaceLanguage) {
   const bundles = new Map();
   const cards = [];
   const bindings = [];
@@ -41,6 +41,7 @@ function fixture() {
   let saves = 0;
   const controller = new TelegramForwardBundleController({
     bundles,
+    getInterfaceLanguage,
     selectedTarget: () => TARGET,
     bindIncomingMessage: async (message, text, target) => bindings.push({ message, text, target }),
     sendCard: async (chatId, text, replyMarkup) => {
@@ -233,4 +234,28 @@ test("bundle submit waits while album images are still loading", async () => {
   assert.equal((await state.controller.submit(bundle.id)).status, "waiting");
   assert.equal(state.turns.length, 0);
   assert.match(state.cards.at(-1).text, /Дождитесь загрузки/);
+});
+
+test("Telegram bundle updates Hub labels and keeps the original title and content", async () => {
+  let language = "fr";
+  const { controller, cards, turns } = fixture(() => language);
+  const message = forwarded(1, "Исходная реплика", {
+    type: "user", sender_user: { id: 8, first_name: "Иван" },
+  });
+  await controller.handleText(message, message.text);
+  const first = cards.at(-1);
+  assert.match(first.text, /Collecte des messages pour « Задача »/u);
+  const original = first.replyMarkup.inline_keyboard[0][0];
+  assert.equal(original.text, "✅ Envoyer le lot");
+  language = "zh-Hans";
+  await controller.handleText({
+    message_id: 2, chat: { id: 9, type: "private" }, from: { id: 7 },
+  }, "Мой комментарий");
+  const next = cards.at(-1).replyMarkup.inline_keyboard[0][0];
+  assert.equal(next.text, "✅ 发送消息包");
+  assert.equal(next.callback_data, original.callback_data);
+  await controller.submit(parseForwardBundleCallback(next.callback_data).id);
+  assert.match(cards.at(-1).text, /“Задача”发送消息包，共 2 条消息/u);
+  assert.match(turns[0][0], /Исходная реплика/u);
+  assert.match(turns[0][0], /Мой комментарий/u);
 });

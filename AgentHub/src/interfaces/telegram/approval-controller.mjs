@@ -1,3 +1,5 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
+
 export class ApprovalController {
   constructor({
     approvalProtocol,
@@ -12,6 +14,7 @@ export class ApprovalController {
     mcpAdmissionCoordinator = null,
     transportGeneration = null,
     asyncQuestions = null,
+    getInterfaceLanguage = () => "ru",
   }) {
     this.approvalProtocol = approvalProtocol;
     this.autoApprove = autoApprove;
@@ -28,6 +31,18 @@ export class ApprovalController {
       : null;
     this.pending = new Map();
     this.asyncQuestions = asyncQuestions;
+    this.getInterfaceLanguage = getInterfaceLanguage;
+  }
+
+  #text(key, parameters) {
+    return interfaceLocalization.forLocale(this.getInterfaceLanguage()).text(key, parameters);
+  }
+
+  #approvalText(approval) {
+    const language = this.getInterfaceLanguage();
+    if (approval.kind === "mcp-elicitation") return this.approvalProtocol.formatMcpElicitation(approval.params, language);
+    if (approval.kind === "user-input") return this.approvalProtocol.formatToolRequestUserInput(approval.params, language);
+    return String(approval.text ?? this.#text("telegram.approval.required"));
   }
 
   async request(rpcId, kind, params, text, run = null) {
@@ -54,9 +69,9 @@ export class ApprovalController {
     const extra = {
       reply_markup: {
         inline_keyboard: [
-          [{ text: "✅ Разрешить", callback_data: approvalCallbackData(key, "once") }],
-          [{ text: "✅ На сессию", callback_data: approvalCallbackData(key, "session") }],
-          [{ text: "❌ Отклонить", callback_data: approvalCallbackData(key, "decline") }],
+          [{ text: this.#text("telegram.approval.allow"), callback_data: approvalCallbackData(key, "once") }],
+          [{ text: this.#text("telegram.approval.session"), callback_data: approvalCallbackData(key, "session") }],
+          [{ text: this.#text("telegram.approval.decline"), callback_data: approvalCallbackData(key, "decline") }],
         ],
       },
     };
@@ -75,7 +90,6 @@ export class ApprovalController {
     const {
       approvalCallbackData,
       createApprovalKey,
-      formatMcpElicitation,
       mcpElicitationAcceptResponse,
       mcpElicitationAutoResponse,
       mcpElicitationUrl,
@@ -83,7 +97,7 @@ export class ApprovalController {
     const autoResponse = mcpElicitationAutoResponse(params);
     if (this.autoApprove() && autoResponse) {
       this.#respondMcp(rpcId, params, autoResponse, run, "auto");
-      if (run) this.setProgressStage(run, "MCP-запрос подтверждён автоматически. Продолжаю…");
+      if (run) this.setProgressStage(run, this.#text("telegram.approval.mcpApproved"));
       return;
     }
     const acceptResponse = mcpElicitationAcceptResponse(params);
@@ -97,21 +111,20 @@ export class ApprovalController {
       url,
       runId: run?.id ?? null,
       chatId: run?.chatId ?? this.currentChatId(),
-      text: formatMcpElicitation(params),
     };
     this.pending.set(key, approval);
     if (run?.telegramDeliveryRequested === false) return;
     const decisions = [];
     if (url) {
-      decisions.push([{ text: "🌐 Открыть ссылку", url }]);
-      decisions.push([{ text: "✅ Продолжить", callback_data: approvalCallbackData(key, "once") }]);
+      decisions.push([{ text: this.#text("telegram.approval.openLink"), url }]);
+      decisions.push([{ text: this.#text("telegram.approval.proceed"), callback_data: approvalCallbackData(key, "once") }]);
     } else if (acceptResponse) {
-      decisions.push([{ text: "✅ Принять", callback_data: approvalCallbackData(key, "once") }]);
+      decisions.push([{ text: this.#text("telegram.approval.accept"), callback_data: approvalCallbackData(key, "once") }]);
     }
-    decisions.push([{ text: "❌ Отклонить", callback_data: approvalCallbackData(key, "decline") }]);
-    const text = formatMcpElicitation(params)
+    decisions.push([{ text: this.#text("telegram.approval.decline"), callback_data: approvalCallbackData(key, "decline") }]);
+    const text = this.#approvalText(approval)
       + (!acceptResponse && params.mode === "form"
-        ? "\n\nАвтоматически заполнить эту форму безопасно нельзя."
+        ? `\n\n${this.#text("telegram.approval.formManual")}`
         : "");
     try {
       const extra = { reply_markup: { inline_keyboard: decisions } };
@@ -127,13 +140,13 @@ export class ApprovalController {
 
   async requestUserInput(rpcId, params, run = null) {
     if (params?.asyncItem) {
-      if (!this.asyncQuestions) throw new Error("Асинхронные вопросы недоступны");
+      if (!this.asyncQuestions) throw new Error(this.#text("telegram.approval.questionsUnavailable"));
       return this.asyncQuestions.observe(params.asyncItem, {
         provider: "codex", threadId: params.threadId, turnId: params.turnId,
         streamId: run?.streamId ?? params.streamId,
       });
     }
-    const { createApprovalKey, formatToolRequestUserInput } = this.approvalProtocol;
+    const { createApprovalKey } = this.approvalProtocol;
     const key = createApprovalKey();
     const approval = {
       rpcId,
@@ -142,12 +155,11 @@ export class ApprovalController {
       questions: Array.isArray(params?.questions) ? params.questions : [],
       runId: run?.id ?? null,
       chatId: run?.chatId ?? this.currentChatId(),
-      text: formatToolRequestUserInput(params),
     };
     this.pending.set(key, approval);
     if (run?.telegramDeliveryRequested === false) return;
     try {
-      const text = `${approval.text}\n\nОтветьте в Agent Hub: этот запрос требует структурированного ввода.`;
+      const text = `${this.#approvalText(approval)}\n\n${this.#text("telegram.approval.structuredInput")}`;
       const message = run
         ? await this.sendForRun(run, text, {}, { kind: "approval" })
         : await this.send(text);
@@ -171,7 +183,7 @@ export class ApprovalController {
     if (!approval) {
       await this.telegram("answerCallbackQuery", {
         callback_query_id: callback.id,
-        text: "Запрос уже закрыт",
+        text: this.#text("telegram.approval.closed"),
       });
       return true;
     }
@@ -179,7 +191,7 @@ export class ApprovalController {
       || (approval.runId && !this.runExists(approval.runId))) {
       await this.telegram("answerCallbackQuery", {
         callback_query_id: callback.id,
-        text: "Этот запрос больше не относится к активному ходу",
+        text: this.#text("telegram.approval.stale"),
         show_alert: true,
       });
       return true;
@@ -191,7 +203,7 @@ export class ApprovalController {
     if (!response) {
       await this.telegram("answerCallbackQuery", {
         callback_query_id: callback.id,
-        text: "Для этой формы нужен явный ввод данных",
+        text: this.#text("telegram.approval.explicitInput"),
         show_alert: true,
       });
       this.pending.set(key, approval);
@@ -200,12 +212,10 @@ export class ApprovalController {
     if (approval.kind === "mcp-elicitation" && response.action === "accept") {
       this.#respondMcp(approval.rpcId, approval.params, response, approval.runId, "telegram");
     } else this.#respondOnce(approval.rpcId, response);
-    const decision = action === "once"
-      ? "разрешено"
-      : action === "session" ? "разрешено на сессию" : "отклонено";
+    const decisionKey = action === "once" ? "allowed" : action === "session" ? "allowedSession" : "declined";
     await this.telegram("answerCallbackQuery", {
       callback_query_id: callback.id,
-      text: `Решение: ${decision}`,
+      text: this.#text(`telegram.approval.${decisionKey}`),
     });
     await this.telegram("editMessageReplyMarkup", {
       chat_id: callback.message.chat.id,
@@ -220,7 +230,7 @@ export class ApprovalController {
       key,
       kind: approval.kind,
       runId: approval.runId,
-      text: String(approval.text ?? "Требуется подтверждение"),
+      text: this.#approvalText(approval),
       canAllowSession: approval.kind !== "mcp-elicitation",
       canAccept: approval.kind !== "mcp-elicitation" || Boolean(approval.acceptResponse),
       url: approval.kind === "mcp-elicitation" ? approval.url : "",
@@ -244,20 +254,20 @@ export class ApprovalController {
 
   async resolveFromDesktop(key, action, submitted = {}) {
     if (String(key).startsWith("question:")) {
-      if (!this.asyncQuestions) throw new Error("Асинхронные вопросы недоступны");
+      if (!this.asyncQuestions) throw new Error(this.#text("telegram.approval.questionsUnavailable"));
       return this.asyncQuestions.resolve(key, action, submitted);
     }
     const { codexApprovalResponse, codexToolUserInputResponse } = this.approvalProtocol;
     const approval = this.pending.get(String(key ?? ""));
-    if (!approval) throw new Error("Запрос подтверждения уже закрыт");
+    if (!approval) throw new Error(this.#text("telegram.approval.approvalClosed"));
     if (approval.runId && !this.runExists(approval.runId)) {
       this.pending.delete(key);
-      throw new Error("Запрос больше не относится к активному ходу");
+      throw new Error(this.#text("telegram.approval.turnChanged"));
     }
     const allowedActions = approval.kind === "user-input"
       ? ["submit", "decline"]
       : ["once", "session", "decline"];
-    if (!allowedActions.includes(action)) throw new Error("Неизвестное решение подтверждения");
+    if (!allowedActions.includes(action)) throw new Error(this.#text("telegram.approval.invalidDecision"));
     const response = approval.kind === "user-input"
       ? action === "decline"
         ? codexToolUserInputResponse({ ...approval.params, isBlocking: false }, {})
@@ -265,7 +275,7 @@ export class ApprovalController {
       : approval.kind === "mcp-elicitation"
       ? action === "decline" ? { action: "decline" } : approval.acceptResponse
       : codexApprovalResponse(approval.kind, action, approval.params);
-    if (!response) throw new Error("Для этой формы нужен явный ввод данных");
+    if (!response) throw new Error(this.#text("telegram.approval.explicitInput"));
     this.pending.delete(key);
     if (approval.kind === "mcp-elicitation" && response.action === "accept") {
       this.#respondMcp(approval.rpcId, approval.params, response, approval.runId, "desktop");

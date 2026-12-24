@@ -112,6 +112,7 @@ export function createTelegramControllerComposition({
   const scheduleInteractiveJob = (...args) => interactiveJobService.schedule(...args);
 
   const forwardBundleController = new TelegramForwardBundleController({
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
     bundles: forwardBundles,
     selectedTarget: selectedTurnTarget,
     bindIncomingMessage: bindIncomingTaskMessage,
