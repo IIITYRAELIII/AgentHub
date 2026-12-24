@@ -101,7 +101,11 @@
       this.button.toggleAttribute?.("data-has-unread", this.unreadCount > 0);
       if (this.button.dataset) this.button.dataset.unreadCount = String(this.unreadCount);
       const label = this.button.querySelector?.(".chat-scroll-label");
-      if (label) label.textContent = this.working ? "Ход идёт" : "Вниз";
+      if (label) {
+        const language = window.AgentHubInterfaceLanguage;
+        if (language) language.bind(label, this.working ? "chat.streamList.scrollWorking" : "chat.streamList.scrollDownShort");
+        else label.textContent = this.working ? "Ход идёт" : "Вниз";
+      }
       const counter = this.button.querySelector?.(".chat-scroll-count");
       if (counter) {
         counter.hidden = this.unreadCount <= 0;

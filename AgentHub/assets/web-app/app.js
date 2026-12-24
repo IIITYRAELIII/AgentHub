@@ -4506,9 +4506,10 @@ function renderTasksContent(activity) {
   taskEmpty.hidden = hasCatalog;
   if (filter && visibleCount === 0) {
     taskEmpty.hidden = false;
-    taskEmpty.textContent = "Ничего не найдено по запросу.";
+    window.AgentHubInterfaceLanguage.bind(taskEmpty, "chat.streamList.searchEmpty");
   } else {
     taskEmpty.hidden = true;
+    window.AgentHubInterfaceLanguage.bind(taskEmpty, null);
     taskEmpty.textContent = "";
   }
   taskCount.hidden = !hasCatalog;
@@ -4627,29 +4628,25 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
       open,
       "data-workspace-folder-details": folderKey,
     }, [
-      el("summary", {
+      window.AgentHubInterfaceLanguage.bind(el("summary", {
         class: "task-workspace-folder-summary",
-        title: "Свернуть или раскрыть папку Workspace",
         draggable: folderId && folderCatalogController.canReorder && (surface !== "mobile" || vscodeMode) ? "true" : null,
       }, [
         ...window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document),
         el("span", { class: "task-workspace-folder-name", text: folder.name }),
         el("span", { class: "task-workspace-folder-count", text: String(items.length) }),
-      ]),
+      ]), "chat.streamList.folderToggle", null, ["title"]),
       el("ul", { class: "task-workspace-folder-list", id: listId }, visible.length
         ? visible.map((item) => renderTaskWorkspaceItem(item, selectedWorkspaceId, { folderMember: true }))
-        : [el("li", {
-            class: "task-workspace-folder-empty",
-            text: "Папка пуста",
-            role: "presentation",
-          })]),
+        : [window.AgentHubInterfaceLanguage.bind(el("li", {
+            class: "task-workspace-folder-empty", role: "presentation",
+          }), "chat.streamList.emptyFolder")]),
     ]),
-    folderId && compact.length < items.length ? el("button", {
+    folderId && compact.length < items.length ? window.AgentHubInterfaceLanguage.bind(el("button", {
       class: "task-workspace-folder-members-toggle",
       type: "button", "data-folder-members-toggle": folderId,
       "aria-controls": listId, "aria-expanded": String(expanded),
-      text: expanded ? "Свернуть" : "Развернуть",
-    }) : null,
+    }), expanded ? "chat.history.collapse" : "chat.streamList.expand") : null,
   ]);
 }
 
@@ -4677,7 +4674,7 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId,
     tabindex: "0",
     "aria-pressed": String(selected),
     "aria-label": folderMember ? name : null,
-    title: "ПКМ — редактировать Workspace",
+    title: window.AgentHubInterfaceLanguage.text("chat.streamList.editWorkspace"),
   }, [
     ...streamEffectLayers(reusableWorkspaceCards.get(id)),
     el("span", { class: "task-workspace-name" }, [
@@ -4869,14 +4866,14 @@ function renderStreamStatusCard(task, title, presentation) {
           class: "task-time",
           text: presentation.time,
           title: presentation.running && task?.startedAt
-            ? `Выполняется с ${new Date(task.startedAt).toLocaleString("ru-RU")}`
+            ? window.AgentHubInterfaceLanguage.text("chat.streamList.startedAt", { date: formatServerStartedAt(task.startedAt) })
             : task?.lastActivity ? new Date(task.lastActivity).toLocaleString("ru-RU") : "",
           "data-task-started-at": presentation.running && task?.startedAt ? task.startedAt : null,
         }),
       ]),
       el("span", { class: "stream-tab-meta" }, [
         task?.activityUnknown
-          ? el("span", { class: "task-runtime", text: "Состояние уточняется" }) : null,
+          ? localizedTextNode("span", "task-runtime", "chat.status.checking") : null,
         el("span", { class: "task-agent", text: presentation.agentLabel }),
         task?.modelLabel
           ? el("span", {
@@ -4942,9 +4939,8 @@ function applyActivityRailState({ persist = false } = {}) {
   activityRail?.toggleAttribute("data-collapsed", activityStreamsCollapsed);
   activityRailToggle?.setAttribute("aria-expanded", String(!activityStreamsCollapsed));
   if (activityRailToggle) {
-    activityRailToggle.title = activityStreamsCollapsed
-      ? "Развернуть активные потоки"
-      : "Свернуть активные потоки";
+    window.AgentHubInterfaceLanguage.bind(activityRailToggle, activityStreamsCollapsed
+      ? "chat.streamList.expandActive" : "ui.collapseActiveStreams", null, ["title"]);
   }
   if (!persist) return;
   try {
@@ -4989,17 +4985,17 @@ function renderActivityRail(activity) {
   const sections = activity;
   activityRailCount.textContent = (window.AgentHubInterfaceLanguage?.text("ui.active") ?? "Активно");
   if (activityStreamHeading) {
-    activityStreamHeading.textContent = window.AgentHubActivityRailLayout.countedActivityHeading(
-      "Потоки",
-      sections.active.length,
-    );
+    const { bind, text } = window.AgentHubInterfaceLanguage;
+    bind(activityStreamHeading, () => window.AgentHubActivityRailLayout.countedActivityHeading(
+      text("chat.streamList.streams"), sections.active.length,
+    ));
   }
   activityStreamEmpty.hidden = sections.active.length > 0;
   activityRecentEmpty.hidden = sections.recent.length > 0;
   const renderEntry = (task) => {
     const presentation = streamPresentation(task);
     const streamName = String(task.streamName || task.streamDisplayName || "").trim()
-      || `Поток ${Math.max(1, Number(task.streamOrdinal) || 1)}`;
+      || window.AgentHubInterfaceLanguage.text("chat.streamList.ordinal", { number: Math.max(1, Number(task.streamOrdinal) || 1) });
     const workspaceName = String(task.workspaceName || task.title || "Workspace").trim();
     const activityTitle = `${workspaceName} — ${streamName}`;
     const isCurrentStream = selectedTask !== null && workspaceKey(task) === workspaceKey(selectedTask)
@@ -5139,6 +5135,8 @@ function syncStreamTabsOverflow() {
   } while (String(hidden).length < measuredDigits);
   const label = String(hidden);
   if (count.textContent !== label) count.textContent = label;
+  const toggle = overflow.querySelector("[data-stream-overflow-toggle]");
+  if (toggle) window.AgentHubInterfaceLanguage.bind(toggle, "chat.streamList.moreCount", { count: hidden }, ["aria-label"]);
   groups.forEach((group, index) => { group.hidden = index >= visible; });
   overflow.hidden = hidden === 0;
   menuItems.forEach((item, index) => { item.hidden = index < visible; });
@@ -5194,12 +5192,13 @@ function renderStreamTabs() {
     const agentLabel = task?.agentLabel || providerLabels[provider] || "Агент";
     const { running, answerReady, statusLabel } = window.AgentHubStreamTabs.streamStatusPresentation(task);
     const statusState = window.AgentHubStreamTabs.streamStatusState(task);
+    const { text } = window.AgentHubInterfaceLanguage;
     const time = statusState === "failed"
-      ? "сбой"
+      ? text("chat.streamList.failed")
       : task?.running && task.startedAt
         ? formatRunningDuration(task.startedAt)
         : formatRelativeTime(task?.lastActivity);
-    const title = `${statusLabel ? `${statusLabel}. ` : ""}${streamProviderModelTitle({ provider, agentLabel, modelLabel: task?.modelLabel })}. Нажмите, чтобы переключиться. Ctrl+click — добавить или убрать колонку. ${streamOrderMode === "manual" ? "Перетащите, чтобы изменить порядок." : ""} ПКМ — управление потоком.`;
+    const title = `${statusLabel ? `${statusLabel}. ` : ""}${streamProviderModelTitle({ provider, agentLabel, modelLabel: task?.modelLabel })}. ${text("chat.streamList.tabSwitch")} ${streamOrderMode === "manual" ? text("chat.streamList.tabMove") : ""} ${text("chat.streamList.tabMenu")}`;
     const pinned = pinnedIds.includes(stream.id);
     const attributes = {
       type: "button",
@@ -5297,9 +5296,9 @@ function renderStreamTabs() {
     class: "stream-tab-utility stream-tab-create",
     "data-action": "stream-create",
     "data-workspace-id": workspaceId,
-    title: "Создать поток и настроить будущий чат",
-    "aria-label": "Новый поток",
   }, [window.AgentHubStreamTabs.createPhosphorIcon(document, "plus", "stream-tab-create-mark")]);
+  window.AgentHubInterfaceLanguage.bind(createTab, "chat.streamList.newHint", null, ["title"]);
+  window.AgentHubInterfaceLanguage.bind(createTab, "chat.streamList.new", null, ["aria-label"]);
   const leftControls = el("span", { class: "stream-tabs-controls" }, [createTab]);
   const track = el("span", { class: "stream-tabs-track", "data-stream-tabs-track": "" }, groups);
   const overflowButton = el("button", {
@@ -5307,9 +5306,9 @@ function renderStreamTabs() {
     class: "stream-tabs-more",
     "data-stream-overflow-toggle": "",
     "aria-expanded": String(overflowMenuOpen),
-    title: "Остальные потоки",
+    title: window.AgentHubInterfaceLanguage.text("chat.streamList.more"),
   }, [
-    el("span", { text: "ещё " }),
+    localizedTextNode("span", "stream-tabs-more-prefix", "chat.streamList.morePrefix"),
     el("span", { "data-stream-tabs-overflow-count": "", text: "0" }),
     window.AgentHubStreamTabs.createPhosphorIcon(document, "caret-down", "stream-tabs-more-icon"),
   ]);
@@ -5379,9 +5378,9 @@ function renderAnswerQueue(list, task) {
   list.replaceChildren();
   list.scrollTop = 0;
   let count = 0;
-  const more = nextVersion ? el("button", {
-    type: "button", class: "chat-scroll-down", text: "Ещё ответы",
-  }) : null;
+  const more = nextVersion ? window.AgentHubInterfaceLanguage.bind(el("button", {
+    type: "button", class: "chat-scroll-down",
+  }), "chat.streamList.moreAnswers") : null;
   more?.addEventListener("click", () => {
     more.disabled = true;
     emit("answer:page", { id: task.id, version: nextVersion, settle: () => { more.disabled = false; } });
@@ -5423,8 +5422,6 @@ function createChatScrollDownButton(scroll, task = null) {
     type: "button",
     class: "chat-scroll-down",
     hidden: true,
-    title: "Прокрутить чат вниз",
-    "aria-label": "Прокрутить чат вниз",
   }, [
     window.AgentHubStreamTabs.createPhosphorIcon(
       document,
@@ -5434,9 +5431,10 @@ function createChatScrollDownButton(scroll, task = null) {
     el("span", { class: "chat-scroll-working", "aria-hidden": "true" }, [
       el("i"), el("i"), el("i"),
     ]),
-    el("span", { class: "chat-scroll-label", text: "Вниз" }),
+    localizedTextNode("span", "chat-scroll-label", "chat.streamList.scrollDownShort"),
     el("span", { class: "chat-scroll-count", hidden: true, text: "0" }),
   ]);
+  window.AgentHubInterfaceLanguage.bind(button, "chat.scrollBottom", null, ["title", "aria-label"]);
   bindChatScrollDown(scroll, button, task?.id);
   chatScrollControllers.get(scroll)?.setWorking(task?.running === true);
   return button;
@@ -5466,9 +5464,9 @@ function renderStreamChatPreview(task) {
   const scroll = el("div", { class: "stream-chat-preview-log chat-scroll" });
   const log = el("div", { class: "stream-chat-preview-messages chat-log" });
   if (!messages) {
-    log.append(el("p", { class: "stream-chat-preview-empty", text: "Загрузка истории…" }));
+    log.append(localizedTextNode("p", "stream-chat-preview-empty", "chat.streamList.loadingHistory"));
   } else if (!messages.length) {
-    log.append(el("p", { class: "stream-chat-preview-empty", text: "В этом потоке пока нет сообщений." }));
+    log.append(localizedTextNode("p", "stream-chat-preview-empty", "chat.streamList.emptyHistory"));
   } else {
     for (const message of MessageView.conversationSurfaceMessages(messages).slice(-20)) {
       log.append(renderMessage(message, { readOnly: true, task }));
@@ -5495,20 +5493,20 @@ function renderStreamChatPreview(task) {
       el("div", { class: "msg-reasoning", "data-live-reasoning": "", hidden: true }),
       el("div", { class: "live-turn-trace", "data-live-trace": "", hidden: true }),
       el("details", { class: "activity-feed", "data-activity-feed": "", hidden: true }, [
-        el("summary", { "data-activity-summary": "", text: "Выполненные действия" }),
+        window.AgentHubInterfaceLanguage.bind(el("summary", { "data-activity-summary": "" }), "chat.streamList.completedActions"),
         el("div", { class: "activity-list", "data-activity-list": "" }),
       ]),
       el("div", { class: "msg-body", "data-live-body": "" }),
       el("div", { "data-live-attachments": "", hidden: true }),
     ]);
-    populateLiveCard(liveNode, live, task.agentLabel || "Агент", task);
+    populateLiveCard(liveNode, live, task.agentLabel || window.AgentHubInterfaceLanguage.text("chat.streamList.agent"), task);
     log.append(liveNode);
   }
   const queue = el("div", {
     class: "queue stream-chat-preview-queue",
     hidden: true,
-    "aria-label": "Очередь сообщений",
   });
+  window.AgentHubInterfaceLanguage.bind(queue, "chat.queue", null, ["aria-label"]);
   renderQueueForTask(task.id, queue);
   if (!queue.hidden) log.append(queue);
   scroll.append(log);
@@ -5595,7 +5593,7 @@ function renderStreamChatDeckContent({ force, refreshTaskId }) {
   const hasVisible = shown.length > 0;
   streamChatColumns.hidden = !hasVisible;
   chatEmpty.hidden = hasVisible;
-  if (!hasVisible && chatEmptyText) chatEmptyText.textContent = "Выберите поток в полосе сверху.";
+  if (!hasVisible && chatEmptyText) window.AgentHubInterfaceLanguage.bind(chatEmptyText, "chat.streamList.chooseStream");
   streamChatColumns.toggleAttribute("data-multi-stream", shown.length > 1);
   streamChatColumns.style.setProperty("--stream-chat-count", String(Math.max(1, shown.length)));
   renderedStreamChatDeckKey = deckKey;
@@ -5655,7 +5653,7 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
       ? formatRunningDuration(task.startedAt)
       : formatRelativeTime(task.lastActivity),
     title: task.running && task.startedAt
-      ? `Выполняется с ${new Date(task.startedAt).toLocaleString("ru-RU")}`
+      ? window.AgentHubInterfaceLanguage.text("chat.streamList.startedAt", { date: formatServerStartedAt(task.startedAt) })
       : task.lastActivity ? new Date(task.lastActivity).toLocaleString("ru-RU") : "",
     "data-task-started-at": task.running && task.startedAt ? task.startedAt : null,
   });
@@ -5670,7 +5668,7 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
 
   const footer = el("div", { class: "task-footer" }, [
     meta,
-    task.unread ? el("span", { class: "task-unread", title: "Есть непрочитанный ответ" }) : null,
+    task.unread ? window.AgentHubInterfaceLanguage.bind(el("span", { class: "task-unread" }), "chat.streamList.unreadAnswer", null, ["title"]) : null,
   ]);
 
   const searchResult = state.searchResults.get(task.id);
@@ -7309,7 +7307,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   const hasTask = Boolean(task);
   if (!hasTask) {
     chatEmpty.hidden = false;
-    if (chatEmptyText) chatEmptyText.textContent = (window.AgentHubInterfaceLanguage?.text("chat.selectWorkspace") ?? "Выберите Workspace слева, чтобы открыть его потоки.");
+    if (chatEmptyText) window.AgentHubInterfaceLanguage.bind(chatEmptyText, "chat.selectWorkspace");
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     chatPane.hidden = true;
