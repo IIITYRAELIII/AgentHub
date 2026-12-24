@@ -4975,7 +4975,7 @@ function renderActivityRail(activity) {
   });
   const reusableActivityCards = indexRenderedCards(activityRail, ".activity-stream-item", "data-activity-task-id");
   const sections = activity;
-  activityRailCount.textContent = "Активно";
+  activityRailCount.textContent = (window.AgentHubInterfaceLanguage?.text("ui.active") ?? "Активно");
   if (activityStreamHeading) {
     activityStreamHeading.textContent = window.AgentHubActivityRailLayout.countedActivityHeading(
       "Потоки",
@@ -6223,8 +6223,8 @@ function openWorkspaceCard(workspaceId) {
   workspaceCardReturnFocus = document.activeElement;
   workspaceCardMode = "edit";
   workspaceCardId = String(workspace.id);
-  workspaceCardTitle.textContent = "Редактирование Workspace";
-  workspaceCardSubmit.textContent = "Сохранить";
+  workspaceCardTitle.textContent = (window.AgentHubInterfaceLanguage?.text("ui.workspaceEditing") ?? "Редактирование Workspace");
+  workspaceCardSubmit.textContent = (window.AgentHubInterfaceLanguage?.text("common.save") ?? "Сохранить");
   workspaceCardName.value = String(workspace.name ?? "");
   workspaceCardName.disabled = workspace.kind === "system";
   if (workspaceCardFolderField) workspaceCardFolderField.hidden = false;
@@ -6258,7 +6258,7 @@ function openNewWorkspaceCard() {
   workspaceCardReturnFocus = document.activeElement;
   workspaceCardMode = "create";
   workspaceCardId = "";
-  workspaceCardTitle.textContent = "Новый Workspace";
+  workspaceCardTitle.textContent = (window.AgentHubInterfaceLanguage?.text("workspace.new") ?? "Новый Workspace");
   workspaceCardSubmit.textContent = "Создать";
   workspaceCardName.value = "";
   workspaceCardName.disabled = false;
@@ -7297,7 +7297,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   const hasTask = Boolean(task);
   if (!hasTask) {
     chatEmpty.hidden = false;
-    if (chatEmptyText) chatEmptyText.textContent = "Выберите Workspace слева, чтобы открыть его потоки.";
+    if (chatEmptyText) chatEmptyText.textContent = (window.AgentHubInterfaceLanguage?.text("chat.selectWorkspace") ?? "Выберите Workspace слева, чтобы открыть его потоки.");
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     chatPane.hidden = true;
@@ -10063,7 +10063,7 @@ function traceArchiveNode(identity) {
     const commandId = interaction?.commandId ?? trace.newId();
     const started = interaction?.started ?? trace.now();
     previous.disabled = next.disabled = true;
-    status.textContent = "Загрузка…";
+    status.textContent = (window.AgentHubInterfaceLanguage?.text("common.loading") ?? "Загрузка…");
     try {
       const result = await requestTracePage(identity, {
         turnId: identity.turnId, offset, ...source,
@@ -14267,8 +14267,8 @@ workspaceCardForm?.addEventListener("submit", (event) => {
       if (workspaceCardDraft !== draft) return;
       workspaceCardId = workspace.id;
       workspaceCardMode = "edit";
-      workspaceCardTitle.textContent = "Редактирование Workspace";
-      workspaceCardSubmit.textContent = "Сохранить";
+      workspaceCardTitle.textContent = (window.AgentHubInterfaceLanguage?.text("ui.workspaceEditing") ?? "Редактирование Workspace");
+      workspaceCardSubmit.textContent = (window.AgentHubInterfaceLanguage?.text("common.save") ?? "Сохранить");
       // The create receipt establishes the fields already committed by that command.
       draft.initial = { ...readWorkspaceCard(), rules: "" };
     },
@@ -17436,7 +17436,7 @@ function updateOpenCodeUsageScopes() {
 }
 
 function requestOpenCodeUsage() {
-  openCodeUsageResult.textContent = "Загрузка…";
+  openCodeUsageResult.textContent = (window.AgentHubInterfaceLanguage?.text("common.loading") ?? "Загрузка…");
   emit("opencode:usage", Object.fromEntries(new FormData(openCodeUsageFilters)));
 }
 
@@ -22500,7 +22500,7 @@ async function appendVirtualTurnPage(container, { nextPage = false } = {}) {
         const more = document.createElement("button");
         more.type = "button";
         more.dataset.journalTurnShowMore = "";
-        more.textContent = "Показать ещё";
+        more.textContent = (window.AgentHubInterfaceLanguage?.text("common.showMore") ?? "Показать ещё");
         more.addEventListener("click", (event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -22672,13 +22672,13 @@ function updateJournalSyncStatus(status = null) {
       journalSyncButton.hidden = true;
       journalSyncButton.disabled = true;
       journalSyncButton.removeAttribute("aria-busy");
-      journalSyncButton.textContent = "Синхр.";
+      journalSyncButton.textContent = (window.AgentHubInterfaceLanguage?.text("journal.syncShort") ?? "Синхр.");
     }
     if (journalSyncConnectButton) {
       journalSyncConnectButton.hidden = !canConnect;
       journalSyncConnectButton.disabled = !canConnect;
       journalSyncConnectButton.removeAttribute("aria-busy");
-      journalSyncConnectButton.textContent = "Подключить Sync";
+      journalSyncConnectButton.textContent = (window.AgentHubInterfaceLanguage?.text("journal.connectSync") ?? "Подключить Sync");
       journalSyncConnectButton.title = canConnect
         ? "Ввести одноразовый код подключения Sync"
         : "Sync server не задан";
@@ -22714,7 +22714,7 @@ function updateJournalSyncStatus(status = null) {
   if (journalSyncButton) {
     journalSyncButton.hidden = false;
     journalSyncButton.disabled = false;
-    journalSyncButton.title = "Синхронизировать расход через Sync";
+    journalSyncButton.title = (window.AgentHubInterfaceLanguage?.text("journal.syncUsage") ?? "Синхронизировать расход через Sync");
   }
   if (journalSyncConnectButton) {
     journalSyncConnectButton.hidden = false;
@@ -22747,7 +22747,7 @@ async function syncJournalUsageNow() {
     showToast(`Не удалось синхронизировать расход: ${error.message}`);
   } finally {
     journalSyncButton.removeAttribute("aria-busy");
-    journalSyncButton.textContent = "Синхр.";
+    journalSyncButton.textContent = (window.AgentHubInterfaceLanguage?.text("journal.syncShort") ?? "Синхр.");
     journalSyncButton.disabled = journalSyncButton.hidden;
   }
 }
@@ -22944,7 +22944,7 @@ async function requestJournal({ force = false, announce = false } = {}) {
     if (announce) showToast("Журнал обновлён.");
     return true;
   } catch (error) {
-    updatedAt.textContent = "Ошибка";
+    updatedAt.textContent = (window.AgentHubInterfaceLanguage?.text("chat.status.failed") ?? "Ошибка");
     refreshButton.title = error.message;
     journal.setAttribute("aria-busy", "false");
     return false;

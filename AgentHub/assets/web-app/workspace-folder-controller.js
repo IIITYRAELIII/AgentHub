@@ -190,10 +190,10 @@
         modal.confirm.setAttribute("type","button");
       } else modal.content.replaceChildren();
       modal.error.hidden = true;
-      modal.cancel.textContent = "Закрыть"; modal.cancel.disabled = false;
+      modal.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть"); modal.cancel.disabled = false;
       modal.confirm.removeAttribute("aria-disabled");
       modal.confirm.className = "board-task-primary";
-      modal.confirm.textContent = "Проверить результат"; modal.confirm.disabled = false;
+      modal.confirm.textContent = (window.AgentHubInterfaceLanguage?.text("localWindow.reconcile") ?? "Проверить результат"); modal.confirm.disabled = false;
       modal.confirm.onclick = () => void check(record);
     }
     function unknown(record) {
@@ -244,7 +244,7 @@
           else if (record.input.action === "remove" && receipt.error.code === "FOLDER_ABSENT") {
             modal.mode = "absent"; modal.title.textContent = "Папка уже удалена в другом окне.";
             modal.summary.textContent = ""; modal.content.replaceChildren(); modal.confirm.hidden = true;
-            modal.cancel.textContent = "Закрыть"; modal.cancel.disabled = false;
+            modal.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть"); modal.cancel.disabled = false;
             modal.error.hidden = true; modal.cancel.focus({ preventScroll: true }); return receipt;
           } else {
             modal.cancel.disabled = false; modal.confirm.disabled = false;
@@ -419,13 +419,13 @@
             transport.applySnapshot(await read("snapshot",{}));
             if (byId(id)) throw new Error("Отсутствие папки пока не подтверждено snapshot.");
             current.title.textContent = "Папка уже удалена в другом окне."; current.summary.textContent = "";
-            current.confirm.hidden = true; current.cancel.textContent = "Закрыть";
+            current.confirm.hidden = true; current.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть");
           } else { current.error.hidden = true; readyRemoval(value); }
         } catch {
           if (modal !== current) return;
           current.summary.textContent = "";
           errorInModal("Не удалось проверить содержимое папки.");
-          current.confirm.className = "board-task-primary"; current.confirm.textContent = "Проверить снова";
+          current.confirm.className = "board-task-primary"; current.confirm.textContent = (window.AgentHubInterfaceLanguage?.text("transfer.checkAgain") ?? "Проверить снова");
           current.confirm.disabled = false; current.confirm.onclick = () => void preview();
         }
       };
@@ -466,7 +466,7 @@
       current.confirm.setAttribute("type","submit"); current.confirm.onclick = null;
       current.summary.hidden = current.helper.hidden = true;
       for (const label of current.labels) label.hidden = false;
-      current.confirm.textContent = "Сохранить"; current.cancel.textContent = "Отмена";
+      current.confirm.textContent = (window.AgentHubInterfaceLanguage?.text("common.save") ?? "Сохранить"); current.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.cancel") ?? "Отмена");
     }
     function folderRuleDraft({ rules }) {
       if (!rules.base) return rules.restored;
@@ -523,7 +523,7 @@
           current.error.hidden = false; current.error.textContent = "Папка больше не существует";
           current.name.disabled = current.comment.disabled = current.confirm.disabled = true;
           current.rules.fields.disabled = true;
-          current.cancel.textContent = "Закрыть"; current.cancel.focus({ preventScroll: true });
+          current.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть"); current.cancel.focus({ preventScroll: true });
           return;
         }
         if (!Number.isSafeInteger(latest.revision) || latest.revision < 1 || typeof latest.name !== "string") throw new Error("Invalid folder identity");

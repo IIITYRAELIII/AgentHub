@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 // Handles deferred input, forwarded bundles and speech callback routes.
 const ROUTE_KINDS = new Set(["forward-bundle", "pending-input", "speech"]);
 
@@ -20,6 +21,10 @@ export class TelegramInputCallbackService {
     this.#d = dependencies;
   }
 
+  #text(key, parameters) {
+    return interfaceLocalization.forLocale(this.#d.getInterfaceLanguage?.() ?? "ru").text(key, parameters);
+  }
+
   async handle(callback, route) {
     if (!ROUTE_KINDS.has(route?.kind)) return false;
     if (route.kind === "forward-bundle") return this.#forwardBundle(callback, route);
@@ -30,14 +35,14 @@ export class TelegramInputCallbackService {
   async #forwardBundle(callback, route) {
     const d = this.#d;
     if (!d.forwardBundleController.bundleById(route.id)) {
-      await this.#answer(callback, "Эта пачка уже обработана", true);
+      await this.#answer(callback, this.#text("telegram.input.bundleProcessed"), true);
       return true;
     }
     await this.#answer(
       callback,
       route.action === "send"
-        ? "Отправляю пачку…"
-        : route.action === "undo" ? "Убираю последнее сообщение…" : "Отменяю сбор…",
+        ? this.#text("telegram.input.bundleSending")
+        : route.action === "undo" ? this.#text("telegram.input.bundleUndo") : this.#text("telegram.input.bundleCancel"),
     );
     try {
       const result = route.action === "send"
@@ -48,7 +53,7 @@ export class TelegramInputCallbackService {
       if (result.status === "missing") return true;
     } catch (error) {
       d.logError?.(`Cannot process forward bundle ${route.id}:`, error.message);
-      await d.sendMessageTo(callback.message.chat.id, `Не удалось обработать пачку сообщений: ${error.message}`);
+      await d.sendMessageTo(callback.message.chat.id, this.#text("telegram.input.bundleFailed", { detail: error.message }));
     }
     return true;
   }
@@ -58,7 +63,7 @@ export class TelegramInputCallbackService {
     const { action, id } = route;
     const item = d.pendingInputs.get(id);
     if (!item) {
-      await this.#answer(callback, "Сохранённое сообщение уже обработано", true);
+      await this.#answer(callback, this.#text("telegram.input.savedProcessed"), true);
       return true;
     }
     const binding = {
@@ -70,10 +75,10 @@ export class TelegramInputCallbackService {
     };
     await this.#answer(
       callback,
-      action === "new" ? "Создаю новый поток…"
-        : action === "queue" ? "Ставлю сообщение в очередь…"
-          : action === "force" ? "Запускаю после явного подтверждения…"
-            : action === "show" ? "Показываю текущий ход…" : "Сообщение отменено",
+      action === "new" ? this.#text("telegram.input.creatingStream")
+        : action === "queue" ? this.#text("telegram.input.queuing")
+          : action === "force" ? this.#text("telegram.input.forceStarting")
+            : action === "show" ? this.#text("telegram.input.openingTurn") : this.#text("telegram.input.cancelledShort"),
     );
     try {
       if (action === "cancel") {
@@ -86,7 +91,7 @@ export class TelegramInputCallbackService {
         }
         d.updateDeferredDesktopReceipt(item, "cancelled");
         await d.cleanupDeferredFiles(item);
-        await d.updateDeferredMessage(item, "❌ Сохранённое сообщение отменено.");
+        await d.updateDeferredMessage(item, this.#text("telegram.input.savedCancelled"));
         d.scheduleNextForTask(item);
         return true;
       }
@@ -105,7 +110,7 @@ export class TelegramInputCallbackService {
         await d.saveState();
         await d.updateDeferredMessage(
           item,
-          `⏳ Сообщение поставлено в очередь потока «${item.taskTitle}» и будет отправлено после завершения текущего хода.`,
+          this.#text("telegram.input.queued", { task: item.taskTitle }),
         );
         d.scheduleQueuedInput(item, 500);
         return true;
@@ -135,7 +140,7 @@ export class TelegramInputCallbackService {
         d.pendingInputs.delete(id);
         d.updateDeferredDesktopReceipt(item, "started", startedRun);
         await d.saveState();
-        await d.updateDeferredMessage(item, `⚠️ Сообщение отправлено в поток «${item.taskTitle}» после явного подтверждения.`);
+        await d.updateDeferredMessage(item, this.#text("telegram.input.confirmed", { task: item.taskTitle }));
         d.scheduleNextForTask(item);
         return true;
       }
@@ -180,12 +185,12 @@ export class TelegramInputCallbackService {
       d.updateDeferredDesktopReceipt(item, "started", startedRun);
       await d.selectTaskFromBinding(newTarget, d.callbackContext(callback));
       await d.saveState();
-      await d.updateDeferredMessage(item, `🆕 Сообщение отправлено в новый поток «${newTaskTitle}».`);
+      await d.updateDeferredMessage(item, this.#text("telegram.input.newStream", { task: newTaskTitle }));
       d.scheduleNextForTask(item);
       await d.sendTaskSwitchNotification({ targetChatId: item.chatId });
     } catch (error) {
       d.logError?.(`Cannot process pending input ${id}:`, error.message);
-      await d.sendMessageTo(item.chatId, `Не удалось обработать сохранённое сообщение: ${error.message}`);
+      await d.sendMessageTo(item.chatId, this.#text("telegram.input.savedFailed", { detail: error.message }));
     }
     return true;
   }
@@ -194,7 +199,7 @@ export class TelegramInputCallbackService {
     const d = this.#d;
     const text = d.speechText(route.id);
     if (!text) {
-      await this.#answer(callback, "Текст ответа уже недоступен", true);
+      await this.#answer(callback, this.#text("telegram.input.replyUnavailable"), true);
       return true;
     }
     const speechJob = await d.backgroundJobs.enqueue("speech", {
@@ -202,14 +207,14 @@ export class TelegramInputCallbackService {
       text,
     }, callback.message.chat.id, { dedupeKey: `callback:${callback.id}:speech` });
     if (!speechJob) {
-      await this.#answer(callback, `Очередь озвучивания заполнена (${d.maxSpeechJobs})`, true);
+      await this.#answer(callback, this.#text("telegram.input.speechQueueFull", { count: d.maxSpeechJobs }), true);
       return true;
     }
     await this.#answer(
       callback,
       d.backgroundJobs.speechPending
-        ? `Озвучивание поставлено в очередь: ${d.backgroundJobs.speechPending}`
-        : "Готовлю голосовое сообщение…",
+        ? this.#text("telegram.input.speechQueued", { count: d.backgroundJobs.speechPending })
+        : this.#text("telegram.input.speechPreparing"),
     );
     return true;
   }

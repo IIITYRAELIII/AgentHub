@@ -6796,7 +6796,7 @@ function browseHostDirectory(initialPath) {
     async function readDirectory(directory, offset = 0) {
       const request = ++requested;
       select.disabled = true;
-      status.textContent = "Загрузка…";
+      status.textContent = (window.AgentHubInterfaceLanguage?.text("common.loading") ?? "Загрузка…");
       try {
         const result = await control("browse-directory", { list: true, initialPath: directory, offset });
         if (request !== requested || !dialog.open) return;
@@ -6818,7 +6818,7 @@ function browseHostDirectory(initialPath) {
     const form = document.createElement("form");
     const submit = document.createElement("button");
     submit.type = "submit";
-    submit.textContent = "Открыть";
+    submit.textContent = (window.AgentHubInterfaceLanguage?.text("common.open") ?? "Открыть");
     form.append(address, submit);
     form.addEventListener("submit", event => {
       event.preventDefault();

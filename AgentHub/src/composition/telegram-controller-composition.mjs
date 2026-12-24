@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 import { unlink } from "node:fs/promises";
 import { TelegramForwardBundleController } from "../interfaces/telegram/telegram-forward-bundle.mjs";
 import { TelegramMessageController } from "../interfaces/telegram/telegram-message-controller.mjs";
@@ -164,6 +165,7 @@ export function createTelegramControllerComposition({
 
   const telegramTaskCallbacks = new TelegramTaskCallbackService({
     telegram,
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
     resolveTaskViewBinding,
     runForTask: (binding) => taskRuns.forTask(binding),
     refreshTaskDiff,
@@ -193,6 +195,7 @@ export function createTelegramControllerComposition({
 
   const telegramInputCallbacks = new TelegramInputCallbackService({
     telegram,
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
     sendMessageTo,
     updateDeferredDesktopReceipt,
     cleanupDeferredFiles,
@@ -286,12 +289,13 @@ export function createTelegramControllerComposition({
     void requestId;
     return Promise.resolve().then(operation);
   };
+  const t = (...args) => interfaceLocalization.forLocale(config.interfaceLanguageSetting?.snapshot().language ?? "ru").text(...args);
   const taskCommand = async ({ message, argument }) => {
     const value = String(argument ?? "").trim();
     const requestId = `telegram:${message.chat.id}:${message.message_id}`;
     if (value.toLowerCase() === "off") {
       await mutateTask(() => taskBoard.setCaptureEnabled(message.chat.id, false), requestId);
-      await sendMessage("Режим задач выключен. Обычные сообщения снова отправляются в текущий диалог.");
+      await sendMessage(t("telegram.capture.off"));
       return;
     }
     if (value) {
@@ -301,11 +305,11 @@ export function createTelegramControllerComposition({
         sourceKey: `telegram:${message.chat.id}:${message.message_id}`,
         sourceDetails: { chatId: message.chat.id, messageId: message.message_id, userId: message.from?.id },
       }), requestId);
-      await sendMessage(`Задача добавлена в бэклог: ${task.rawText.slice(0, 300)}`);
+      await sendMessage(t("telegram.capture.created", { task: task.rawText.slice(0, 300) }));
       return;
     }
     await mutateTask(() => taskBoard.setCaptureEnabled(message.chat.id, true), requestId);
-    await sendMessage("Режим задач включён. Все обычные текстовые сообщения попадут в бэклог. Чтобы выйти: /task off");
+    await sendMessage(t("telegram.capture.on"));
   };
   const telegramMessageController = new TelegramMessageController({
     config,
@@ -326,7 +330,7 @@ export function createTelegramControllerComposition({
         sourceKey: `telegram:${message.chat.id}:${message.message_id}`,
         sourceDetails: { chatId: message.chat.id, messageId: message.message_id, userId: message.from?.id },
       }), `telegram:${message.chat.id}:${message.message_id}`);
-      await sendMessage(`Задача добавлена в бэклог: ${task.rawText.slice(0, 300)}`);
+      await sendMessage(t("telegram.capture.created", { task: task.rawText.slice(0, 300) }));
       return true;
     },
     handleBundleText: (message, text) => forwardBundleController.handleText(message, text),
