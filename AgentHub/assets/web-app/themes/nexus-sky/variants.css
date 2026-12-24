@@ -1,0 +1,137 @@
+/* Azure is the original Sky stylesheet, including before a preference is read. */
+html[data-theme="nexus-sky"][data-theme-variant="Pearl"] {
+  --sky-ink: #202c3c;
+  --sky-link: #254a78;
+  --sky-highlight: #426d99;
+  --sky-frame: #7288a3;
+  --sky-light: #fafbff;
+  --sky-mid: #dfe7f3;
+  --sky-end: #c9d6ec;
+  --sky-tint: #a7b9d1;
+}
+
+html[data-theme="nexus-sky"][data-theme-variant="Lagoon"] {
+  --sky-ink: #093638;
+  --sky-link: #005654;
+  --sky-highlight: #007e79;
+  --sky-frame: #097e82;
+  --sky-light: #e2fff4;
+  --sky-mid: #a2f1e8;
+  --sky-end: #87deed;
+  --sky-tint: #1bcabb;
+}
+
+html[data-theme="nexus-sky"][data-theme-variant="Iris"] {
+  --sky-ink: #241e4a;
+  --sky-link: #493296;
+  --sky-highlight: #6740bb;
+  --sky-frame: #6452b5;
+  --sky-light: #eef0ff;
+  --sky-mid: #d8d1ff;
+  --sky-end: #e4bffb;
+  --sky-tint: #9770f2;
+}
+
+html[data-theme="nexus-sky"][data-theme-variant="Dawn"] {
+  --sky-ink: #402032;
+  --sky-link: #8c2c3d;
+  --sky-highlight: #b74637;
+  --sky-frame: #ad5768;
+  --sky-light: #fff1db;
+  --sky-mid: #ffd1c9;
+  --sky-end: #ebc8f5;
+  --sky-tint: #ff977b;
+}
+
+html[data-theme="nexus-sky"][data-theme-variant="Storm"] {
+  --sky-ink: #081c36;
+  --sky-link: #083d81;
+  --sky-highlight: #15509c;
+  --sky-frame: #28496d;
+  --sky-light: #e0edf8;
+  --sky-mid: #a9c5e0;
+  --sky-end: #89a9cf;
+  --sky-tint: #4673a2;
+}
+
+html:root[data-theme="nexus-sky"][data-theme-variant]:not([data-theme-variant="Azure"])[data-view][data-surface] {
+  --bg: color-mix(in srgb, var(--sky-mid) 55%, white);
+  --surface-1: color-mix(in srgb, var(--sky-light) 60%, white);
+  --surface-2: var(--sky-light);
+  --surface-3: color-mix(in srgb, var(--sky-light) 30%, white);
+  --sunken: color-mix(in srgb, var(--sky-frame) 10%, transparent);
+  --line: color-mix(in srgb, var(--sky-frame) 38%, transparent);
+  --line-strong: var(--sky-frame);
+  --text: var(--sky-ink);
+  --text-soft: color-mix(in srgb, var(--sky-ink) 88%, var(--sky-frame));
+  --text-muted: color-mix(in srgb, var(--sky-ink) 74%, var(--sky-frame));
+  --text-faint: color-mix(in srgb, var(--sky-ink) 62%, var(--sky-frame));
+  --accent: var(--sky-link);
+  --accent-line: var(--sky-highlight);
+  --accent-soft: color-mix(in srgb, var(--sky-highlight) 14%, transparent);
+  --accent-glow: 0 0 14px color-mix(in srgb, var(--sky-highlight) 28%, transparent);
+  --selection: color-mix(in srgb, var(--sky-highlight) 25%, transparent);
+  --plate-bg: var(--surface-1);
+  --turn-shadow: 0 6px 16px var(--sunken);
+
+  --sky-edge: color-mix(in srgb, var(--sky-light) 45%, white);
+  --sky-empty: color-mix(in srgb, var(--sky-light) 90%, transparent);
+  --sky-facet: linear-gradient(115deg, var(--sky-light),
+    color-mix(in srgb, var(--sky-mid) 60%, white) 47%, var(--sky-mid) 47.4%,
+    color-mix(in srgb, var(--sky-end) 60%, white));
+  --sky-shadow: inset 0 1px 0 white, inset 0 -2px 0 var(--accent-soft), 0 3px 9px var(--sunken);
+  --sky-panel-shadow: 0 5px 12px color-mix(in srgb, var(--sky-ink) 26%, transparent);
+  --dialog-header-fill: linear-gradient(125deg, var(--sky-light), var(--sky-mid) 54%, var(--sky-end));
+  --sky-chat-header: linear-gradient(110deg, var(--sky-mid), var(--sky-end));
+  --dialog-tab-active-background: linear-gradient(120deg, white, var(--sky-light));
+  --dialog-tab-active-shadow: inset 0 0 0 1px var(--sky-highlight);
+  --dialog-bubble-user: linear-gradient(105deg, var(--sky-mid), var(--sky-end));
+  --shell-header-shadow: 0 3px 14px var(--sunken);
+  --shell-tab-active-color: var(--sky-link);
+  --shell-stream-tabs-background: var(--sky-empty);
+  --shell-stream-tab-active-background: var(--sky-mid);
+  --shell-stream-card-background: var(--surface-1);
+
+  /* Tint the painted layers only. The Field animation uses the original URL as a luminance mask. */
+  --sky-overlay: linear-gradient(125deg, var(--sky-tint), var(--sky-end));
+  --sky-haze: linear-gradient(#ffffff30, #ffffff17);
+  --sky-scene: var(--sky-haze), var(--sky-overlay), var(--nexus-panel-image);
+  --shell-header-background: var(--sky-haze) center / cover fixed, var(--sky-overlay) center / cover fixed,
+    var(--nexus-panel-image) center / cover fixed no-repeat;
+  --nexus-ambient: linear-gradient(125deg, var(--sky-highlight), var(--sky-frame) 65%, var(--sky-link));
+  body::after, .app-header, .task-board-matrix-head, .task-rail::before, .activity-rail::before, .chat::before {
+    background-blend-mode: normal, color, normal;
+  }
+  .nexus-edge-glint {
+    background: radial-gradient(circle, white, var(--sky-edge) 18%, var(--sky-tint) 40%, transparent 70%);
+  }
+
+  .queue-item:has(.queue-action) { background: var(--bg); }
+  .queue-actions .queue-action, .activity-read-button { background: var(--surface-1); }
+  .queue-action:hover:not(:disabled) { background: var(--sky-mid); }
+  .activity-stream-item:is([data-running], [data-current]) {
+    --shell-stream-tab-background: var(--sky-light);
+    --shell-stream-tab-active-background: var(--dialog-tab-active-background);
+  }
+  .activity-run-frame { stroke: var(--sky-highlight); }
+  .activity-stream-item[data-running] { --stream-run-color: var(--sky-highlight); }
+  .composer-send {
+    color: white;
+    background: linear-gradient(140deg, var(--sky-highlight), var(--sky-link));
+    border-color: var(--sky-edge);
+    box-shadow: var(--accent-glow);
+  }
+  .composer-send:is(:hover, :focus-visible):not(:disabled) {
+    background: var(--sky-link);
+    border-color: white;
+    box-shadow: var(--accent-glow);
+  }
+  &:not([data-surface="desktop"]) {
+    --dialog-canvas: color-mix(in srgb, var(--bg) 54%, transparent);
+    --dialog-tab-background: var(--sky-empty);
+    .task-rail, .activity-rail { background: color-mix(in srgb, var(--sky-light) 48%, transparent); }
+    .task-workspace-item[data-selected] { background: var(--dialog-tab-active-background); }
+    .msg-user-bubble, .composer { border-color: var(--line-strong); }
+    .composer { background: var(--sky-facet); }
+  }
+}

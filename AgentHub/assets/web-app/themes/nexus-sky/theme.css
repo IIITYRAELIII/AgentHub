@@ -54,7 +54,7 @@ html[data-background="nexus-sky-field"] { --nexus-panel-image: var(--nexus-sky-f
 
 html:root[data-theme="nexus-sky"] body::after {
   background-color: var(--bg) !important;
-  background-image: var(--nexus-panel-image) !important;
+  background-image: var(--sky-scene, var(--nexus-panel-image)) !important;
 }
 
 html[data-theme="nexus-sky"] {
@@ -123,9 +123,9 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
 
   .chat-pane :is(.msg-body, .msg-reasoning, .turn-trace-reasoning) a:not(.inline-image-link) {
     border-radius: 3px;
-    color: #065193;
+    color: var(--sky-link, #065193);
     font-weight: 600;
-    text-decoration: underline 1.5px #1574ba;
+    text-decoration: underline 1.5px var(--sky-highlight, #1574ba);
     text-underline-offset: 0.18em;
     box-decoration-break: clone;
 
@@ -137,13 +137,13 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     }
 
     &:hover:not(:focus-visible) {
-      outline: 1px solid #1574ba;
+      outline: 1px solid var(--sky-highlight, #1574ba);
       outline-offset: 2px;
     }
   }
 
   .task-board-view {
-    --sky-gutter: #176bc2;
+    --sky-gutter: var(--sky-frame, #176bc2);
     column-gap: 0.6rem;
   }
   /* Frame the board without covering the animated scene behind the cards. */
@@ -165,7 +165,7 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     border-bottom: 0;
   }
   .task-board-column-head {
-    background: linear-gradient(90deg, #dbf9ffed 12%, #a2defff5 59%, #b1cefff0) fixed;
+    background: linear-gradient(90deg, var(--sky-light, #dbf9ffed) 12%, var(--sky-mid, #a2defff5) 59%, var(--sky-end, #b1cefff0)) fixed;
   }
   .task-board-sidebar-head, .task-board-lane-heading, .journal-shell-head, .journal-ledger-head,
   .context-rules-sections, .statistics-pager {
@@ -208,7 +208,7 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     border-radius: var(--radius-md);
     color: var(--text);
   }
-  .task-board-lane-create, .task-board-empty { background: #cff3ffe8; color: var(--text); }
+  .task-board-lane-create, .task-board-empty { background: var(--sky-empty, #cff3ffe8); color: var(--text); }
   .journal-shell-head, .context-rules-sections, .statistics-pager {
     padding: 0.55rem 0.75rem;
     border-radius: var(--radius-md);
@@ -231,7 +231,7 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
   .task-board-scope[aria-current="page"], .statistics-pager-tab[aria-selected="true"],
   .context-rules-sections button[aria-pressed="true"], .journal-grouping-tabs button[aria-pressed="true"] {
     background: var(--dialog-tab-active-background);
-    border-color: #0587ba;
+    border-color: var(--sky-highlight, #0587ba);
     box-shadow: var(--dialog-tab-active-shadow);
   }
 }
@@ -243,7 +243,7 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
 
     .task-rail, .activity-rail, .chat { background: transparent; }
     .task-rail-head, .activity-rail-head, .stream-tabs { border-bottom-color: var(--sky-edge) !important; }
-    .stream-chat-header { background: linear-gradient(110deg, #b7efffe6, #88d5fff2 50%, #a7d1ffed); }
+    .stream-chat-header { background: var(--sky-chat-header, linear-gradient(110deg, #b7efffe6, #88d5fff2 50%, #a7d1ffed)); }
     .activity-section-head, .workspace-task-section > header {
       background: #fff;
       border-radius: 7px;
@@ -252,7 +252,7 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     }
     .activity-section-head { margin: 4px 6px; }
     .activity-stream-empty, .workspace-task-empty {
-      background: #cff3ffe8;
+      background: var(--sky-empty, #cff3ffe8);
       border-radius: var(--radius-sm);
       margin-inline: 6px;
     }
@@ -261,8 +261,8 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     .task-workspace-name, .activity-rail header, .activity-section-head, .activity-stream-empty, .workspace-task-empty {
       text-shadow: none;
     }
-    .stream-chat-identity, .stream-chat-meta, .msg-body, .stream-tab-title, .board-task-title { color: #102f4c; }
-    .msg-user .msg-head, .msg-user .msg-meta { color: #092a45; text-shadow: 0 0 3px #fff; }
+    .stream-chat-identity, .stream-chat-meta, .msg-body, .stream-tab-title, .board-task-title { color: var(--sky-ink, #102f4c); }
+    .msg-user .msg-head, .msg-user .msg-meta { color: var(--sky-ink, #092a45); text-shadow: 0 0 3px #fff; }
     :is(.chat-log, .live-turn-layout) .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live, .msg-user-bubble {
       border-color: var(--sky-edge);
       box-shadow: var(--sky-shadow);
@@ -287,13 +287,13 @@ html:root[data-theme="nexus-sky"][data-view][data-surface] {
     }
     .task-workspace-item[data-selected] {
       background: var(--dialog-tab-active-background);
-      border-color: #0587ba;
+      border-color: var(--sky-highlight, #0587ba);
       box-shadow: var(--dialog-tab-active-shadow);
     }
 
     .task-rail::before, .activity-rail::before, .chat::before {
       background-color: var(--bg);
-      background-image: var(--nexus-panel-image);
+      background-image: var(--sky-scene, var(--nexus-panel-image));
       background-size: cover;
       background-attachment: fixed;
     }
