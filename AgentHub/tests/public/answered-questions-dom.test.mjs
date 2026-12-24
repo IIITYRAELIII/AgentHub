@@ -82,6 +82,7 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   await page.reload();
   if (mobile) await chat.click();
   const archive = page.locator(".answered-card");
+  await page.locator(".turn-input > summary").click();
   await archive.waitFor();
   assert.deepEqual(await archive.locator(".approval-choice").allTextContents(),
     ["Курьером", "Почтой", "Ответ: Курьером", "Курьером", "✓Курьером"]);
@@ -161,20 +162,36 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const dialog = chat.locator('[data-answer-kind="Диалог"]').filter({ hasText: "Сроки" });
 
   const question = chat.locator('[data-answer-kind="Вопрос"]');
-  const verify = async (retained = false) => {
+  const verify = async (retained = false, switched = false) => {
     const commentOnly = chat.locator((retained ? "[data-chat-log] " : ".live-turn-layout ") + '[data-answer-kind="Диалог"]')
       .filter({ hasText: "Только замечания" });
     await dialog.waitFor();
     await question.waitFor();
-    if (retained) {
-      const timeline = chat.locator('details:has([data-item-id="steer"])');
-      await timeline.locator(":scope > summary").click();
-    }
     await commentOnly.waitFor();
+    assert.equal(await dialog.evaluate(node => Boolean(node.closest(".msg-agent"))), false);
+    if (retained) {
+      assert.equal(await commentOnly.evaluate(node => Boolean(node.closest(".msg-agent > .turn-inputs"))), true);
+      assert.equal(await chat.locator('details[data-turn-history] [data-item-id="steer"]').count(), 0);
+    }
+    for (const [article, preview] of [[commentOnly, "Надо доработать"], [question, "Позже"],
+      [dialog, "Сегодня · После обеда"]]) {
+      const summary = article.locator(".turn-input > summary");
+      assert.equal(await summary.locator(".turn-input-preview").textContent(), preview);
+      if (await article.locator(".turn-input").evaluate(node => node.open)) {
+        assert.ok(switched);
+        await summary.click();
+      }
+      assert.ok(await summary.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      assert.equal(await article.locator(".answered-card").isVisible(), false);
+      if (mobile) await summary.tap(); else await summary.click();
+    }
     assert.equal(await commentOnly.locator(".answered-selected").count(), 0);
     assert.equal(await commentOnly.locator(".answered-skip").textContent(), "Без ответа");
     assert.match(await commentOnly.innerText(), /Надо доработать/);
     assert.equal(await chat.locator(".answered-card:visible").count(), 3);
+    await commentOnly.locator(".turn-input > summary").click();
+    assert.equal(await chat.locator(".answered-card:visible").count(), 2);
+    await commentOnly.locator(".turn-input > summary").click();
     assert.equal(await dialog.locator(".msg-author").textContent(), "Диалог");
     assert.equal(await question.locator(".answered-selected").textContent(), "✓Позже");
     assert.equal(await dialog.locator(".approval-text strong").textContent(), "Обсуждение");
@@ -207,7 +224,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await switchTo("stream-b");
   await dialog.waitFor({ state: "detached" });
   await switchTo("stream-a");
-  await verify();
+  await verify(false, true);
   turns.push(answer);
   await page.addInitScript(({ next, stored }) => {
     localStorage.setItem("fixture:snapshot", JSON.stringify(next));

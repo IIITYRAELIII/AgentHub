@@ -791,7 +791,9 @@ eviction. It does not rewrite raw stored input or supply missing identity.
 For a canonical answer, the matching frozen form and answers may replace
 the text presentation in place with a single read-only question or dialog.
 The lookup requires the exact client message ID and claimed destination.
-The card preserves options, selection, free text, comments and navigation.
+The submitted form starts folded to a one-line panel with its type and
+the user's answers in question order, or a comment preview for a comments-only
+reply. Opening it reveals options, selection, free text, comments and navigation.
 New asynchronous forms freeze the selected option index or explicit free
 entry for each answer. A typed label stays free text through retry and
 reload. Resolve by label only for records without this metadata, until
@@ -817,9 +819,15 @@ the conversation above a single themed turn card on desktop and mobile. The
 card is visible as soon as the stage is visible. During the turn, user
 follow-ups, visible reasoning and commentary, and intermediate answers appear
 once in the card's visible timeline. A known current action appears as one
-line at the bottom of the card. At terminal delivery the full timeline,
-including tool steps, is collapsed under "Выполненные действия" and can be reopened
-in retained history. If the reader has an active selection in an exact stage
+line at the bottom of the card. With a final answer, the action timeline
+including tool steps and Inter-Stream entries folds under "Выполненные действия".
+The user's own follow-ups delivered into that turn, including submitted
+forms, appear once in delivery order as independently expandable one-line
+panels between the actions and final body. A message that starts a turn
+stays above it, including an answer to a form from another turn. Interrupted
+transcripts without a final answer retain their timeline. See
+[turn input panels](../decisions/ADR-HUB-805-turn-input-panels.md).
+If the reader has an active selection in an exact stage
 that survives in the retained turn, its disclosure stays open for that handoff.
 The final body stays below the timeline and remains
 visible when it is closed. Exact provider item identities and observed

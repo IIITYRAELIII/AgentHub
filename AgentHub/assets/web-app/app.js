@@ -8209,6 +8209,7 @@ function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   if (!target) return false;
   const exchange = target.closest("details[data-turn-history]");
   if (exchange) exchange.open = true;
+  openTurnInput(target);
   chatLog.querySelectorAll("[data-search-match], [data-pin-highlight]").forEach((node) => {
     node.removeAttribute("data-search-match");
     node.removeAttribute("data-pin-highlight");
@@ -10379,6 +10380,41 @@ function syncAnswerEnd(article, message) {
   else if (!isFinal) end?.remove();
 }
 
+function turnInputPreview(message) {
+  return message.responseAnnotationRequest?.trim()
+    || message.responseAnnotations?.find(item => item.annotation)?.annotation
+    || message.responseAnnotations?.[0]?.text
+    || message.text?.trim() || message.attachments?.[0]?.name || "Вложение";
+}
+
+function compactTurnInput(article, label, preview) {
+  let panel = article.querySelector(":scope > .turn-input");
+  if (!panel) {
+    const head = article.querySelector(":scope > .msg-head");
+    const summary = el("summary", { class: "msg-head" }, [
+      window.AgentHubStreamTabs.createPhosphorIcon(document, "caret-right", "turn-input-arrow"),
+      ...head.childNodes,
+    ]);
+    head.remove();
+    summary.querySelector(".msg-author").after(el("span", { class: "turn-input-preview" }));
+    panel = el("details", { class: "turn-input" }, [summary, ...article.childNodes]);
+    article.append(panel);
+    panel.addEventListener("toggle", () => {
+      if (panel.open) openTurnInput(article);
+    });
+  }
+  panel.querySelector(".msg-author").textContent = label;
+  panel.querySelector(".turn-input-preview").textContent = preview.replace(/\s+/gu, " ").trim();
+}
+
+function openTurnInput(article) {
+  const panel = article.querySelector(":scope > .turn-input");
+  if (!panel) return;
+  panel.open = true;
+  const body = panel.querySelector(".msg-body[data-deferred-message-body]");
+  if (body) syncDeferredUserMessageBody(body, true);
+}
+
 function showQuestionAnswer(article, actions, message, task) {
   const { provider, threadId, clientUserMessageId } = message;
   if (!provider || !threadId || !/^question-answer:[a-f0-9]{64}$/.test(clientUserMessageId)) return;
@@ -10392,20 +10428,23 @@ function showQuestionAnswer(article, actions, message, task) {
       if (edit) edit.disabled = false;
       return;
     }
-    const bubble = article.querySelector(":scope > .msg-user-bubble");
+    const bubble = article.querySelector(".msg-user-bubble");
     if (!bubble) return;
     const card = window.AgentHubApprovalForm.answeredCard(el, answer,
       (target, source) => renderMarkdown(target, source, currentFileLinkContext(task)));
     article.dataset.answerKind = answer.dialog ? "Диалог" : "Вопрос";
-    article.querySelector(":scope > .msg-head .msg-author").textContent = article.dataset.answerKind;
     edit?.remove();
     const attachments = bubble.querySelector(":scope > .attachment-strip");
     bubble.replaceWith(card);
     if (attachments) card.after(attachments);
+    const replies = answer.questions.flatMap(question => answer.answers[question.id] ?? []).filter(Boolean);
+    compactTurnInput(article, article.dataset.answerKind,
+      replies.join(" · ") || answer.answers.comments?.[0]?.comment || "Без ответа");
   } });
 }
 
-function renderMessage(message, { readOnly = false, task = currentTask(), transcriptEntry = false, retainedTranscript = null } = {}) {
+function renderMessage(message, { readOnly = false, task = currentTask(), transcriptEntry = false, retainedTranscript = null,
+  followUp = false } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
   const interstream = role === "user" && message.kind === "interstream";
@@ -10474,7 +10513,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   const body = el("div", {
     class: inlineCommentary ? "turn-trace-reasoning" : "msg-body",
     ...(inlineCommentary ? { "data-message-body": "" } : {}),
-    ...(role === "user" ? { "data-user-message-disclosure": "" } : {}),
+    ...(role === "user" && !followUp ? { "data-user-message-disclosure": "" } : {}),
   });
   const renderBody = (target) => renderMessageBody(target, message, task, { role });
   const deferredPreview = MessageView.deferredUserMessagePreview(message);
@@ -10514,13 +10553,30 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   }
   if (!transcriptEntry) {
     const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
-    const trace = message.turnHistory
-      ? savedTurnHistoryNode(message.turnHistory, traceIdentity, { readOnly, task, transcript: retainedTranscript })
+    // Keep the live and interrupted timelines intact. Only the completed
+    // reply separates the user's follow-ups from the action disclosure.
+    let history = message.turnHistory;
+    const inputs = [];
+    if (history && !retainedTranscript && !message.traceOnly) {
+      const items = [];
+      for (const item of history.items) {
+        if (item.user && item.user.kind !== "interstream") inputs.push(item.user);
+        else items.push(item);
+      }
+      history = { ...history, items };
+    }
+    const trace = history
+      ? savedTurnHistoryNode(history, traceIdentity, { readOnly, task, transcript: retainedTranscript })
       : turnTraceNode(traceIdentity);
     if (trace) article.append(trace);
     else {
       const activity = activityFeedNode(message.activities, { count: message.activityCount, identity: traceIdentity });
       if (activity) article.append(activity);
+    }
+    if (inputs.length) {
+      article.append(el("div", { class: "turn-inputs turn-history-items" }, inputs.map(user =>
+        turnHistoryUserNode(user, renderMessage({ ...user, messageKey: MessageView.messageKey(user) },
+          { readOnly, task, followUp: true })))));
     }
   }
   const attachmentStrip = Array.isArray(message.attachments) && message.attachments.length > 0
@@ -10541,6 +10597,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
     if (attachmentStrip) article.append(attachmentStrip);
   }
   const actions = readOnly || message.traceOnly || retainedTranscript ? null : renderMessageActions(message, role, task);
+  if (followUp) compactTurnInput(article, "Ты", turnInputPreview(message));
   if (role === "user") showQuestionAnswer(article, actions, message, task);
   if (subagent) {
     if (actions) article.append(actions);
@@ -10972,6 +11029,7 @@ function revealResponseCitationSource(article, surface) {
 
 function materializeDeferredCitationSource(article, surfaceKind) {
   if (!article || surfaceKind !== "message-body") return;
+  openTurnInput(article);
   const body = [...article.querySelectorAll(".msg-body[data-deferred-message-body]")]
     .find(node => node.closest("[data-role]") === article);
   if (!body || !deferredUserMessageBodyRenderers.has(body)) return;
