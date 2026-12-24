@@ -1,11 +1,24 @@
 "use strict";
 (() => {
   const translate = (key, fallback, parameters) => window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
+  const pendingTitle = action => {
+    if (action === "remove") return translate("workspace.folder.removeResult", "Результат удаления пока не подтверждён");
+    if (action === "move") return translate("workspace.folder.moveResult", "Результат перемещения пока не подтверждён");
+    if (action === "update") return translate("workspace.folder.saveResult", "Результат сохранения пока не подтверждён");
+    return translate("workspace.folder.resultNotice", "Результат операции пока не подтверждён");
+  };
   const MIME = "application/x-agent-hub-workspace";
   const FOLDER_ORDER_MIME = "application/x-agent-hub-folder-order";
   const plural = n => n % 10 === 1 && n % 100 !== 11 ? "воркспейс" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "воркспейса" : "воркспейсов";
   const singular = n => n % 10 === 1 && n % 100 !== 11;
   const movement = n => `${n} ${plural(n)} ${singular(n) ? "будет перемещён" : "будут перемещены"} в «Без папки».`;
+  function deletedFolderText(folder, count) {
+    const title = translate("workspace.folder.deleted", `Папка «${folder}» удалена.`, { folder });
+    if (!count) return title;
+    const fallback = `${count} ${plural(count)} ${singular(count) ? "перемещён" : "перемещены"} в «Без папки».`;
+    return title + " " + translate("workspace.folder.deletedMembers", fallback, { count });
+  }
+
   function create({ rail, getWorkspaces, isMobile, toast, focusResult, storageKey, onOrderChanged }) {
     let model = null, transport = null, modal = null, drag = null;
     let orderDrag = null, orderTarget = null, pendingOrder = null;
@@ -89,7 +102,7 @@
         item.toggleAttribute("data-folder-move-busy",busy);
         item.toggleAttribute("data-folder-move-unknown",Boolean(unresolved));
         item.setAttribute("aria-busy",String(Boolean(operation && ["pending","checking"].includes(operation.state))));
-        if (unresolved) item.setAttribute("aria-description","Результат предыдущего перемещения пока не подтверждён.");
+        if (unresolved) item.setAttribute("aria-description",translate("workspace.folder.moveUnconfirmed", "Результат предыдущего перемещения пока не подтверждён."));
         else item.removeAttribute("aria-description");
       }
       for (const item of rail.querySelectorAll('[data-workspace-folder-kind="folder"]')) {
@@ -101,7 +114,7 @@
         item.setAttribute("aria-busy",String(Boolean(pending || busy)));
         for (const control of item.querySelectorAll(":scope > [data-folder-menu], :scope > div > [data-mobile-folder-rename]")) {
           control.disabled = Boolean(busy || !model);
-          if (busy) control.setAttribute("aria-description","Результат предыдущей операции пока не подтверждён.");
+          if (busy) control.setAttribute("aria-description",translate("workspace.folder.previousUnconfirmed", "Результат предыдущей операции пока не подтверждён."));
           else control.removeAttribute("aria-description");
         }
       }
@@ -124,14 +137,18 @@
         }
         const unknown = record.state === "unknown" || record.state === "checking";
         if (!unknown) continue;
-        const title = unknown ? `Результат ${record.input.action === "remove" ? "удаления" : record.input.action === "move" ? "перемещения" : "операции"} пока не подтверждён` : record.input.action === "remove" ? translate("workspace.folder.deleting", "Удаляем папку…") : translate("workspace.folder.saving", "Сохраняем каталог…");
+        const title = unknown ? pendingTitle(record.input.action === "update" ? null : record.input.action) : record.input.action === "remove" ? translate("workspace.folder.deleting", "Удаляем папку…") : translate("workspace.folder.saving", "Сохраняем каталог…");
         const region = node("section", "", { role: "region", "aria-label": title, "data-folder-notice-id": record.input.requestId });
         region.append(node("strong",title));
         if (unknown) {
           region.append(node("p",record.input.action === "move"
-            ? `Workspace „${record.meta.workspaceName}“ может уже находиться ${record.meta.targetName ? `в папке „${record.meta.targetName}“` : "в разделе „Без папки“"}. Показано текущее состояние каталога.`
-            : record.input.action === "remove" ? "Папка могла быть удалена. Повторная команда не отправлена."
-            : "Папка могла быть изменена. Повторная команда не отправлена."));
+            ? translate(
+              record.meta.targetName ? "workspace.folder.maybeInFolder" : "workspace.folder.maybeUnfiled",
+              `Workspace „${record.meta.workspaceName}“ может уже находиться ${record.meta.targetName ? `в папке „${record.meta.targetName}“` : "в разделе „Без папки“"}. Показано текущее состояние каталога.`,
+              { workspace: record.meta.workspaceName, folder: record.meta.targetName },
+            )
+            : record.input.action === "remove" ? translate("workspace.folder.maybeDeleted", "Папка могла быть удалена. Повторная команда не отправлена.")
+            : translate("workspace.folder.maybeChanged", "Папка могла быть изменена. Повторная команда не отправлена.")));
           if (record.readError) region.append(node("p",record.readError,{ role: "alert", "aria-atomic": "true", class: "folder-catalog-alert" }));
           const button = node("button",record.state === "checking" ? translate("workspace.folder.checkPending", "Проверяем…") : translate("localWindow.reconcile", "Проверить результат"),{ type: "button", class: "board-task-primary" });
           button.setAttribute("aria-disabled",String(record.state === "checking"));
@@ -179,10 +196,13 @@
       if (!modal || modal.record !== record) return;
       modal.busy = false; modal.mode = "unknown";
       modal.dialog.setAttribute("aria-busy","false");
-      const operationName = record.input.action === "remove" ? "удаления" : record.input.action === "update" ? "сохранения" : "перемещения";
-      modal.title.textContent = `Результат ${operationName} пока не подтверждён`;
-      modal.summary.textContent = record.input.action === "remove" ? "Папка могла быть удалена. Повторная команда не отправлена." : record.input.action === "update" ? "Папка могла быть изменена. Повторная команда не отправлена." : "Workspace мог быть перемещён. Повторная команда не отправлена.";
-      modal.helper.textContent = `Проверка результата безопасна и не повторяет ${record.input.action === "remove" ? "удаление" : record.input.action === "update" ? "сохранение" : "перемещение"}.`;
+      modal.title.textContent = pendingTitle(record.input.action);
+      modal.summary.textContent = record.input.action === "remove" ? translate("workspace.folder.maybeDeleted", "Папка могла быть удалена. Повторная команда не отправлена.") : record.input.action === "update" ? translate("workspace.folder.maybeChanged", "Папка могла быть изменена. Повторная команда не отправлена.") : translate("workspace.folder.maybeMoved", "Workspace мог быть перемещён. Повторная команда не отправлена.");
+      modal.helper.textContent = record.input.action === "remove"
+        ? translate("workspace.folder.checkRemove", "Проверка результата безопасна и не повторяет удаление.")
+        : record.input.action === "update"
+          ? translate("workspace.folder.checkSave", "Проверка результата безопасна и не повторяет сохранение.")
+          : translate("workspace.folder.checkMove", "Проверка результата безопасна и не повторяет перемещение.");
       if (modal.editor) {
         for (const label of modal.labels) label.hidden = true;
         modal.rules.fields.hidden = true;
@@ -201,7 +221,7 @@
       record.state = "unknown";
       const announceEntry = !record.unknownAnnounced; record.unknownAnnounced = true;
       persistAfterAdmission(); unknownModal(record); updateNotices();
-      if (announceEntry) announce("Результат операции пока не подтверждён.");
+      if (announceEntry) announce(pendingTitle(null) + ".");
     }
     async function settle(record, receipt) {
       if (receipt?.requestId !== record.input.requestId || !["succeeded","rejected"].includes(receipt.status)) {
@@ -221,10 +241,14 @@
         if (modal?.record === record) { modal.busy = false; closeModal({ terminal: true }); }
         if (!["import","reorder"].includes(record.input.action)) {
           const text = record.input.action === "remove"
-            ? `Папка «${record.meta.folderName}» удалена.${receipt.result.members.length ? ` ${receipt.result.members.length} ${plural(receipt.result.members.length)} ${singular(receipt.result.members.length) ? "перемещён" : "перемещены"} в «Без папки».` : ""}`
-            : record.input.action === "move" ? `Workspace „${record.meta.workspaceName}“ перемещён ${record.meta.targetName ? `в папку „${record.meta.targetName}“` : "в «Без папки»"}.`
-            : record.input.action === "update" ? `Папка «${receipt.result.folder.name}» сохранена.`
-            : record.input.action === "rename" ? `Папка переименована в «${receipt.result.folder.name}».` : `Папка «${receipt.result.folder.name}» создана.`;
+            ? deletedFolderText(record.meta.folderName, receipt.result.members.length)
+            : record.input.action === "move" ? translate(
+              record.meta.targetName ? "workspace.folder.movedToFolder" : "workspace.folder.movedUnfiled",
+              `Workspace „${record.meta.workspaceName}“ перемещён ${record.meta.targetName ? `в папку „${record.meta.targetName}“` : "в «Без папки»"}.`,
+              { workspace: record.meta.workspaceName, folder: record.meta.targetName },
+            )
+            : record.input.action === "update" ? translate("workspace.folder.saved", `Папка «${receipt.result.folder.name}» сохранена.`, { folder: receipt.result.folder.name })
+            : record.input.action === "rename" ? translate("workspace.folder.renamed", `Папка переименована в «${receipt.result.folder.name}».`, { folder: receipt.result.folder.name }) : translate("workspace.folder.created", `Папка «${receipt.result.folder.name}» создана.`, { folder: receipt.result.folder.name });
           toast(text);
         }
         if ((record.input.action !== "update" || !modal) && (record.meta.keyboard || record.readbackActivated)) focusAfter({ kind: "success", record, receipt });
@@ -233,8 +257,8 @@
         const message = !["remove","move"].includes(record.input.action)
           ? receipt.error.message
           : receipt.error.code === "FOLDER_STALE" || receipt.error.code === "FOLDER_ABSENT"
-          ? record.input.action === "remove" ? "Состав папки изменился. Проверьте обновлённый список и подтвердите удаление ещё раз." : "Папка изменилась или удалена. Workspace не перемещён."
-          : record.input.action === "remove" ? "Не удалось удалить папку. Изменения не применены." : "Не удалось переместить Workspace. Изменения отменены.";
+          ? record.input.action === "remove" ? translate("workspace.folder.changedMembers", "Состав папки изменился. Проверьте обновлённый список и подтвердите удаление ещё раз.") : translate("workspace.folder.moveTargetChanged", "Папка изменилась или удалена. Workspace не перемещён.")
+          : record.input.action === "remove" ? translate("workspace.folder.deletionFailed", "Не удалось удалить папку. Изменения не применены.") : translate("workspace.folder.moveFailed", "Не удалось переместить Workspace. Изменения отменены.");
         if (modal?.record === record && record.input.action === "move") {
           modal.busy = false; closeModal({ terminal: true });
           errorNotice(message); focusResult({ kind: "failure",record,receipt }); return receipt;
@@ -290,7 +314,7 @@
       const record = { input, meta, state: "pending" };
       operations.set(input.requestId,record);
       try { persist(); } catch (error) {
-        operations.delete(input.requestId); errorInModal("Не удалось сохранить исходный запрос. Команда не отправлена."); return null;
+        operations.delete(input.requestId); errorInModal(translate("workspace.folder.requestNotSaved", "Не удалось сохранить исходный запрос. Команда не отправлена.")); return null;
       }
       if (action === "reorder") {
         trace.measure("ui-render", "folder-order-project", () => showPendingOrder(record), input.requestId);
@@ -311,14 +335,18 @@
       }
       updateNotices();
       announce(action === "remove" ? translate("workspace.folder.deleting", "Удаляем папку…") : action === "move"
-        ? `Перемещаем Workspace „${meta.workspaceName}“ ${meta.targetName ? `в папку „${meta.targetName}“` : "в «Без папки»"}…` : translate("workspace.folder.saving", "Сохраняем каталог…"));
+        ? translate(
+          meta.targetName ? "workspace.folder.movingToFolder" : "workspace.folder.movingUnfiled",
+          `Перемещаем Workspace „${meta.workspaceName}“ ${meta.targetName ? `в папку „${meta.targetName}“` : "в «Без папки»"}…`,
+          { workspace: meta.workspaceName, folder: meta.targetName },
+        ) : translate("workspace.folder.saving", "Сохраняем каталог…"));
       try {
         const alias = action === "move" ? "move-workspace-to-folder" : action === "rename" ? "rename-workspace-folder" : "mutate-workspace-folder";
         const params = alias === "mutate-workspace-folder" ? input : { requestId: input.requestId, ...payload };
         const response = await read(alias, action === "reorder" ? { ...params, clientTraceId: input.requestId } : params);
         if (action === "reorder") return await settleOrder(record, response.workspaceFolderOperation, response);
         try { transport.applySnapshot(response); }
-        catch { errorNotice("Получен результат операции. Не удалось обновить каталог."); }
+        catch { errorNotice(translate("workspace.folder.cannotRefresh", "Получен результат операции. Не удалось обновить каталог.")); }
         return await settle(record,response.workspaceFolderOperation);
       } catch {
         unknown(record);
@@ -342,12 +370,12 @@
         record.argumentsHash = receipt.argumentsHash; persistAfterAdmission();
         if (receipt.status === "unknown") {
           unknown(record);
-          if (!record.stillAnnounced) { record.stillAnnounced = true; announce("Результат всё ещё не подтверждён."); persistAfterAdmission(); }
+          if (!record.stillAnnounced) { record.stillAnnounced = true; announce(translate("workspace.folder.resultPending", "Результат всё ещё не подтверждён.")); persistAfterAdmission(); }
         } else if (isOrder) {
           await settleOrder(record, receipt);
         } else {
           try { const snapshot = await read("snapshot",{}); transport.applySnapshot(snapshot); }
-          catch { errorNotice("Результат подтверждён. Не удалось обновить каталог."); }
+          catch { errorNotice(translate("workspace.folder.confirmedCannotRefresh", "Результат подтверждён. Не удалось обновить каталог.")); }
           await settle(record,receipt);
         }
       } catch {
@@ -537,13 +565,13 @@
         if (modal !== current) return;
         current.error.hidden = false;
         current.error.textContent = rulesStale ? translate("workspace.folder.rulesChanged", "Правила папки изменились. Проверьте черновик и сохраните изменения ещё раз.")
-          : stale ? "Папка изменилась в другом окне. Ваши значения сохранены. Проверьте их и нажмите „Сохранить изменения“ ещё раз." : rejection?.message || "Проверьте значения и сохраните изменения.";
-        current.summary.hidden = !stale; current.summary.textContent = `Сейчас: „${latest.name}“`;
-        current.helper.hidden = !commentChanged; current.helper.textContent = commentChanged ? "Комментарий в каталоге также изменён." : "";
+          : stale ? translate("workspace.folder.closedFolderChanged", "Папка изменилась в другом окне. Ваши значения сохранены. Проверьте их и нажмите „Сохранить изменения“ ещё раз.") : rejection?.message || translate("workspace.folder.reviewValues", "Проверьте значения и сохраните изменения.");
+        current.summary.hidden = !stale; current.summary.textContent = translate("workspace.folder.currentName", `Сейчас: „${latest.name}“`, { name: latest.name });
+        current.helper.hidden = !commentChanged; current.helper.textContent = commentChanged ? translate("workspace.folder.commentChanged", "Комментарий в каталоге также изменён.") : "";
         current.confirm.textContent = stale || rulesStale ? translate("common.saveChanges", "Сохранить изменения") : translate("common.save", "Сохранить"); current.confirm.disabled = false;
       } catch {
         if (modal !== current) return;
-        current.error.hidden = false; current.error.textContent = "Не удалось обновить сведения о папке. Ваши значения сохранены.";
+        current.error.hidden = false; current.error.textContent = translate("workspace.folder.folderRefreshFailed", "Не удалось обновить сведения о папке. Ваши значения сохранены.");
         current.retry = node("button",translate("transfer.checkAgain", "Проверить снова"),{ type: "button", class: "board-task-quiet" });
         current.retry.onclick = () => void refreshEditor(current,rejection); current.content.append(current.retry);
       } finally { current.refreshing = false; }
