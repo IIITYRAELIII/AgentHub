@@ -7014,12 +7014,7 @@ function renderChatHistoryOnSwitch(task, restoredScroll) {
 
 function messageCountLabel(count) {
   const value = Math.max(0, Number(count) || 0);
-  const mod100 = value % 100;
-  const mod10 = value % 10;
-  const noun = mod100 >= 11 && mod100 <= 14
-    ? "сообщений"
-    : mod10 === 1 ? "сообщение" : mod10 >= 2 && mod10 <= 4 ? "сообщения" : "сообщений";
-  return `${value.toLocaleString("ru-RU")} ${noun}`;
+  return window.AgentHubInterfaceLanguage.text("chat.messages.count", { count: value });
 }
 
 function providerResponseForTask(task, now = Date.now()) {
@@ -7394,6 +7389,7 @@ function contextMaintenancePreparing(task) {
 
 function renderContextUsage(task) {
   if (!contextUsageButton) return;
+  const t = window.AgentHubInterfaceLanguage.text;
   const context = task?.context;
   const known = context?.percent != null && Number.isFinite(Number(context.percent));
   const available = Number(context?.modelContextWindow) > 0 || known;
@@ -7406,45 +7402,45 @@ function renderContextUsage(task) {
   const preparing = contextMaintenancePreparing(task);
   const starting = ["automatic-post-turn", "automatic-post-turn-rotation"].includes(task?.maintenance?.reason)
     && task?.maintenance?.phase === "starting";
-  contextLabel.textContent = preparing ? "подготовка…" : starting ? "запуск…" : context.compacting
-    ? "свёртка…"
-    : context.usagePending ? "обновление…" : known
-      ? `${context.estimated ? "≈" : ""}${Math.round(percent)}% контекста` : "нет оценки";
-  contextUsageButton.setAttribute("aria-label", `Использование контекста: ${contextLabel.textContent.replace(" контекста", "")}`);
+  const approximation = context.estimated ? "≈" : "";
+  const rounded = Math.round(percent);
+  const label = preparing ? t("chat.context.preparing") : starting ? t("chat.context.starting")
+    : context.compacting ? t("chat.context.compactingShort") : context.usagePending ? t("chat.context.updating")
+      : known ? t("chat.context.percent", { approximation, percent: rounded }) : t("chat.context.noEstimate");
+  contextLabel.textContent = label;
+  contextUsageButton.setAttribute("aria-label", t("chat.context.aria", { summary: label }));
   contextRing.style.setProperty("--context-percent", `${percent}%`);
-  contextUsageButton.title = preparing ? "Подготовка обслуживания контекста. Проверяется завершение предыдущего хода…"
-    : starting ? "Запуск обслуживания контекста…" : context.compacting
-    ? cleaningImages
-      ? "Свёртка создана. Удаляются дубликаты изображений…"
-      : "Контекст сворачивается…"
-    : context.usagePending
-      ? "Контекст свёрнут. Ожидается обновлённый объём…"
-    : known ? used !== null && total
-      ? `Контекст: ${context.estimated ? "≈" : ""}${used.toLocaleString("ru-RU")} из ${total.toLocaleString("ru-RU")}. Нажмите для подробностей.`
-      : `Контекст: ${context.estimated ? "≈" : ""}${Math.round(percent)}%. Нажмите для подробностей.`
-      : "Оценка контекста после свёртки недоступна.";
+  contextUsageButton.title = preparing ? t("chat.context.preparingHint")
+    : starting ? t("chat.context.startingHint") : context.compacting
+    ? t(cleaningImages ? "chat.context.cleaningImages" : "chat.context.compacting")
+    : context.usagePending ? t("chat.context.afterCompactPending") : known
+      ? used !== null && total ? t("chat.context.countHint", { approximation, used, total })
+        : t("chat.context.percentHint", { approximation, percent: rounded })
+      : t("chat.context.estimateUnavailable");
   contextUsageButton.disabled = false;
   contextUsageButton.toggleAttribute("data-compacting", Boolean(context.compacting));
   if (contextUsageModal?.open) renderContextUsageDetails(task);
 }
 
 function contextTokens(value, estimated = false) {
-  if (value == null) return "учтено в остатке";
-  return `${estimated ? "≈" : ""}${Math.max(0, Number(value) || 0).toLocaleString("ru-RU")}`;
+  const { text, formatNumber } = window.AgentHubInterfaceLanguage;
+  if (value == null) return text("chat.context.inRemainder");
+  return (estimated ? "≈" : "") + formatNumber(Math.max(0, Number(value) || 0));
 }
 
 function renderContextUsageDetails(task) {
+  const t = window.AgentHubInterfaceLanguage.text;
   const context = task?.context;
   if (!context) return;
   const known = context.percent != null && Number.isFinite(Number(context.percent));
   const used = known && context.usedTokens != null ? Math.max(0, Number(context.usedTokens) || 0) : null;
   const total = Math.max(0, Number(context.modelContextWindow) || 0);
   const percent = known ? Math.max(0, Math.min(100, Number(context.percent))) : 0;
+  const approximation = context.estimated ? "≈" : "";
   contextUsageSummary.textContent = known
-    ? used !== null && total
-      ? `${context.estimated ? "≈" : ""}${used.toLocaleString("ru-RU")} из ${total.toLocaleString("ru-RU")} токенов`
-      : `${context.estimated ? "≈" : ""}${Math.round(percent)}% контекста`
-    : "Оценка после свёртки недоступна";
+    ? used !== null && total ? t("chat.context.tokenCount", { approximation, used, total })
+      : t("chat.context.percent", { approximation, percent: Math.round(percent) })
+    : t("chat.context.postCompactUnavailable");
   contextUsageSummaryPercent.textContent = known ? `${context.estimated ? "≈" : ""}${Math.round(percent)}%` : "—";
   contextUsageTotalFill.style.width = `${percent}%`;
   contextUsageCategories.replaceChildren();
@@ -7458,7 +7454,7 @@ function renderContextUsageDetails(task) {
     const value = document.createElement("span");
     const count = Math.max(0, Number(category.count) || 0);
     value.textContent = category.tokens == null && count
-      ? `${count.toLocaleString("ru-RU")} шт. · ${contextTokens(null)}`
+      ? t("chat.context.items", { count, remainder: contextTokens(null) })
       : contextTokens(category.tokens, category.estimated === true);
     head.append(label, value);
     row.append(head);
@@ -7482,7 +7478,7 @@ function renderContextUsageDetails(task) {
   contextUsageNote.textContent = context.breakdown?.note ?? "";
   contextUsageCompact.hidden = !["codex", "claude"].includes(String(task.provider ?? ""));
   contextUsageCompact.disabled = Boolean(task.running || task.maintenance || context.compacting || context.usagePending);
-  contextUsageCompact.textContent = context.compacting ? "Контекст сворачивается…" : "Свернуть контекст";
+  contextUsageCompact.textContent = t(context.compacting ? "chat.context.compacting" : "ui.collapseContext");
 }
 
 let contextMobileDismissCleanup = null;
@@ -16658,14 +16654,7 @@ const AgentHub = {
     exchangeRatesInitialized = true;
     usdRubRate = nextRate;
     usdRubEffectiveDate = nextEffectiveDate;
-    if (exchangeRateHint) {
-      const date = usdRubEffectiveDate
-        ? new Date(`${usdRubEffectiveDate}T00:00:00`).toLocaleDateString("ru-RU")
-        : "";
-      exchangeRateHint.textContent = usdRubRate
-        ? `курс ЦБ РФ ${spacedNumber(usdRubRate, 4)} за $1${date ? ` на ${date}` : ""}.`
-        : "курс пока недоступен.";
-    }
+    renderExchangeRateHint();
     refreshUsageUnits();
     renderUsageHistory();
     if (journalHtml) void renderJournal();
@@ -18321,6 +18310,17 @@ function selectedUsagePayload(payload) {
       points: (payload.reconstruction.points ?? []).map(selectedPoint),
     } : undefined,
   };
+}
+
+function renderExchangeRateHint() {
+  if (!exchangeRateHint || !exchangeRatesInitialized) return;
+  const { text, formatNumber, formatDate } = window.AgentHubInterfaceLanguage;
+  const date = usdRubEffectiveDate
+    ? text("statistics.rateOnDate", { date: formatDate(new Date(usdRubEffectiveDate + "T00:00:00"), { dateStyle: "short" }) })
+    : "";
+  exchangeRateHint.textContent = usdRubRate
+    ? text("statistics.exchangeRateValue", { rate: formatNumber(usdRubRate, { maximumFractionDigits: 4 }), date })
+    : text("statistics.exchangeRateUnavailable");
 }
 
 function refreshUsageUnits(scope = document) {
@@ -23244,6 +23244,9 @@ window.addEventListener("agenthub:interface-language-confirmed", () => {
   renderConnectionBanner();
   syncComposerInputMode();
   renderStreamTabs();
+  renderStreamChatHeader(currentTask());
+  renderContextUsage(currentTask());
+  renderExchangeRateHint();
 });
 AgentHub.setConnection(telegramMode ? "online" : "connecting");
 

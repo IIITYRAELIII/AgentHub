@@ -390,7 +390,7 @@ export function createExecutionBootstrapPhase({
     return registration;
   };
   if (config.components.telegram) {
-    config.interfaceLanguageSetting?.subscribe(() => {
+    config.interfaceLanguageSetting?.subscribe?.(() => {
       if (!agentHubRuntimeHealth.snapshot().ready) return;
       void registerTelegramCommands({ force: false }).catch(error => {
         console.warn("Cannot refresh Telegram command labels:", error.message);

@@ -37,19 +37,13 @@ export class TelegramCommandService {
   }
 
   async handle(message, text) {
-    const translator = interfaceLocalization.forLocale(this.#d.getInterfaceLanguage?.() ?? "ru");
-    const t = translator.text;
     const d = this.#d;
+    const t = (...args) => interfaceLocalization.forLocale(d.getInterfaceLanguage?.() ?? "ru").text(...args);
     if (text === "/menu" || text === "/keyboard") {
       await d.sendMessage(t("telegram.message.menu"), { reply_markup: d.menu });
     } else if (text === "/start" || text === "/help") {
       await d.sendMessage(
-        t("telegram.message.start", { agent: d.providerTitle() }) + "\n\n"
-          + (translator.language === "ru"
-            ? "/menu — показать панель кнопок\n/agent — переключить Claude Code/Codex\n/model — сменить модель\n/reasoning — мощь дум Codex/Claude\n/mode — режим Plan/Work Codex/Claude\n/projects — сменить активный проект\n/new — новый поток\n/streams — список потоков и создание нового\n/resume — выбрать поток\n/rename — закрепить название текущего потока\n/archive — архивировать текущий поток\n/status — статус, текущий поток и лимиты\n/approvals — режим подтверждений\n/restart — перезапустить бота\n/diff — последний diff\n/cancel — остановить поток"
-            : COMMANDS.filter(command => ["menu", "agent", "model", "reasoning", "mode", "projects", "new",
-              "streams", "resume", "rename", "archive", "status", "approvals", "restart", "diff", "cancel"].includes(command))
-              .map(command => `/${command} — ${t(`telegram.command.${command}`)}`).join("\n")),
+        t("telegram.message.start", { agent: d.providerTitle() }) + "\n\n" + t("telegram.message.help"),
         { reply_markup: d.menu },
       );
     } else if (text === "/agent" || text === "/engine") {

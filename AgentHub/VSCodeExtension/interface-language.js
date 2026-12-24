@@ -37,6 +37,7 @@ module.exports = (function createInterfaceLocalization(dictionaries) {
     const english = dictionaries.en;
     const plurals = new Intl.PluralRules(language);
     const number = new Intl.NumberFormat(language);
+    const dates = new Map();
     const translator = Object.freeze({
       language,
       text(key, parameters = {}) {
@@ -53,7 +54,11 @@ module.exports = (function createInterfaceLocalization(dictionaries) {
         return options ? new Intl.NumberFormat(language, options).format(value) : number.format(value);
       },
       formatDate(value, options) {
-        return new Intl.DateTimeFormat(language, options).format(value);
+        const date = new Date(value);
+        if (!Number.isFinite(date.getTime())) return "—";
+        const key = JSON.stringify(options ?? {});
+        if (!dates.has(key)) dates.set(key, new Intl.DateTimeFormat(language, options));
+        return dates.get(key).format(date);
       },
     });
     translators.set(language, translator);

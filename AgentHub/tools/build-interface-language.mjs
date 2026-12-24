@@ -25,6 +25,17 @@ for (const language of interfaceLocalization.languages) {
   }
 }
 
+for (const [file, attribute, prefix] of [
+  ["assets/web-app/index.html", /\bdata-i18n(?:-(?:aria-label|title|placeholder|initial))?="([^"]+)"/gu, ""],
+  ["assets/local-window/panel.html", /\bdata-panel-i18n="([^"]+)"/gu, "localWindow."],
+]) {
+  const html = await readFile(new URL("../" + file, import.meta.url), "utf8");
+  for (const [, label] of html.matchAll(attribute)) {
+    const key = prefix + label;
+    if (!Object.hasOwn(interfaceDictionaries.en, key)) throw new Error(file + ": unknown language key " + key);
+  }
+}
+
 const checking = process.argv.includes("--check");
 const output = async (relative, text) => {
   const target = new URL("../" + relative, import.meta.url);

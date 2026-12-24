@@ -396,11 +396,11 @@
               aria-hidden="true"></span>
             <span class="stream-chat-branch" data-stream-header-branch hidden></span>
             <span class="stream-chat-meta-separator" aria-hidden="true"></span>
-            <span data-stream-header-message-count>0 сообщений</span>
+            <span data-stream-header-message-count data-i18n-initial="chat.messages.count">0 сообщений</span>
             <span class="connection-quality provider-connection-quality"
               data-provider-connection-quality data-quality="offline" data-link-state="offline" data-bars="0"
-              title="Связь с моделью: нет связи"
-              aria-label="Связь с моделью: нет связи" aria-haspopup="dialog" aria-expanded="false" tabindex="0">
+              data-i18n-title="chat.modelConnectionOffline" title="Связь с моделью: нет связи"
+              data-i18n-aria-label="chat.modelConnectionOffline" aria-label="Связь с моделью: нет связи" aria-haspopup="dialog" aria-expanded="false" tabindex="0">
               <span class="provider-connection-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
               <span class="provider-connection-label" data-provider-connection-label data-i18n="ui.offline">нет связи</span>
               <button type="button" class="provider-connection-retry"
@@ -563,7 +563,7 @@
                     data-directory-empty-label="Наследуется от Workspace"
                     data-directory-empty-status="Пустое значение использует рабочую директорию Workspace."
                     data-i18n-placeholder="ui.inheritWorkspace" placeholder="Наследуется от Workspace" autocomplete="off" spellcheck="false">
-                  <span class="switch-note" data-dialog-working-directory-note>
+                  <span class="switch-note" data-dialog-working-directory-note data-i18n="ui.streamDirectoryHint">
                     Новая директория начнёт использоваться после следующего запуска агента. Текущая работа продолжится в прежней директории.
                   </span>
                 </div>
@@ -589,7 +589,7 @@
                   data-i18n-placeholder="ui.extraStreamInstructions" placeholder="Дополнительные инструкции для этого потока"
                   spellcheck="false"></textarea>
                 <span class="agent-rules-meta">
-                  <span>Добавляются после правил Workspace.</span>
+                  <span data-i18n="ui.rulesAfterWorkspace">Добавляются после правил Workspace.</span>
                   <output data-dialog-stream-rules-count>0 / 32 КиБ</output>
                 </span>
               </label>
@@ -742,7 +742,7 @@
         </form>
 
         <div class="annotation-context-menu" data-annotation-context-menu hidden role="menu"
-          aria-label="Цитирование выделенного текста">
+          data-i18n-aria-label="ui.quoteSelectedText" aria-label="Цитирование выделенного текста">
           <button type="button" role="menuitem" data-action="copy-selection" data-i18n="common.copy">
             Копировать
           </button>
@@ -829,7 +829,7 @@
             <div class="workspace-task-list" id="stream-task-list" data-stream-task-list></div>
           </section>
           <div class="workspace-task-resizer" data-workspace-task-resizer role="separator" tabindex="0" hidden
-            aria-label="Изменить высоту списков задач" aria-orientation="horizontal"
+            data-i18n-aria-label="ui.resizeTaskLists" aria-label="Изменить высоту списков задач" aria-orientation="horizontal"
             aria-controls="stream-task-list workspace-task-list" aria-valuemin="0" aria-valuemax="100"
             aria-valuenow="50"></div>
           <section class="workspace-task-section is-workspace" data-workspace-task-section>
@@ -851,7 +851,7 @@
           </section>
         </section>
         <div class="activity-column-resizer" data-activity-column-resizer role="separator"
-          aria-label="Изменить ширину колонок задач и потоков" aria-orientation="vertical"
+          data-i18n-aria-label="ui.resizeTaskStreamColumns" aria-label="Изменить ширину колонок задач и потоков" aria-orientation="vertical"
           aria-valuemin="25" aria-valuemax="75" aria-valuenow="50" tabindex="0" hidden></div>
       </div>
     </aside>
@@ -873,7 +873,7 @@
         <label class="task-board-grouping-setting setting-switch" data-task-board-grouping-setting>
           <input type="checkbox" role="switch" data-task-board-grouping-toggle data-i18n-aria-label="ui.groupByWorkspace" aria-label="Группировать по воркспейсам" checked>
           <span class="switch-track" aria-hidden="true"></span>
-          <span>По Workspace</span>
+          <span data-i18n="ui.byWorkspace">По Workspace</span>
         </label>
         <div class="task-board-filter-controls" data-task-board-filter-controls>
           <button
@@ -899,7 +899,7 @@
       <header class="task-rail-head task-board-sidebar-head">
         <h2 class="task-rail-title">Workspaces <span class="task-count" data-task-board-workspace-count></span></h2>
       </header>
-      <nav class="task-board-scope-strip" data-task-board-scopes aria-label="Воркспейсы Dashboard"></nav>
+      <nav class="task-board-scope-strip" data-task-board-scopes data-i18n-aria-label="ui.dashboardWorkspaces" aria-label="Воркспейсы Dashboard"></nav>
     </aside>
     <div class="task-board-columns" data-task-board-columns aria-live="polite"></div>
   </main>
@@ -910,14 +910,14 @@
     <div class="task-board-setting">
       <strong data-i18n="ui.openTask">Открывать задачу</strong>
       <div class="task-board-status-language-options" role="group" data-i18n-aria-label="ui.openTask" aria-label="Открывать задачу">
-        <button type="button" data-task-open-mode="modal" aria-pressed="false">В окне</button>
-        <button type="button" data-task-open-mode="side" aria-pressed="false">Справа</button>
-        <button type="button" data-task-open-mode="both" aria-pressed="true">Справа + окно</button>
+        <button type="button" data-task-open-mode="modal" aria-pressed="false" data-i18n="ui.taskOpenModal">В окне</button>
+        <button type="button" data-task-open-mode="side" aria-pressed="false" data-i18n="ui.taskOpenSide">Справа</button>
+        <button type="button" data-task-open-mode="both" aria-pressed="true" data-i18n="ui.taskOpenBoth">Справа + окно</button>
       </div>
-      <p>«Справа + окно»: клик — справа, двойной клик — в окне. На узком экране всегда открывается окно.</p>
+      <p data-i18n="ui.taskOpenBothHint">«Справа + окно»: клик — справа, двойной клик — в окне. На узком экране всегда открывается окно.</p>
     </div>
     <div class="task-board-status-language" role="group" data-i18n-aria-label="ui.statusLanguage" aria-label="Язык статусов задач">
-      <span>Язык статусов</span>
+      <span data-i18n="ui.statusLanguageLabel">Язык статусов</span>
       <div class="task-board-status-language-options">
         <button type="button" data-task-status-language="en" aria-pressed="true">en</button>
         <button type="button" data-task-status-language="interface" aria-pressed="false">ru</button>
@@ -1059,7 +1059,7 @@
           </button>
           <input type="file" data-task-card-attachment-input multiple hidden>
         </div>
-        <p class="task-card-attachment-hint" data-task-card-attachment-hint>Выбери файлы или вставь их через Ctrl+V</p>
+        <p class="task-card-attachment-hint" data-task-card-attachment-hint data-i18n="ui.chooseOrPasteFiles">Выбери файлы или вставь их через Ctrl+V</p>
         <div data-task-card-attachments hidden></div>
       </section>
       <div class="board-task-original" data-task-card-original>
@@ -1067,7 +1067,7 @@
           aria-expanded="false" aria-controls="task-card-original-text" data-i18n="ui.showSource">Показать исходный текст</button>
         <p id="task-card-original-text" data-task-card-original-text hidden></p>
       </div>
-      <section class="task-card-release-details" aria-label="Исполнение и изменения">
+      <section class="task-card-release-details" data-i18n-aria-label="ui.executionChanges" aria-label="Исполнение и изменения">
         <div class="task-card-detail-row">
           <button type="button" class="board-task-quiet" data-task-card-diff-open>Git Diff</button>
           <div class="task-card-diff" data-task-card-diff hidden></div>
@@ -1078,10 +1078,10 @@
         </div>
       </section>
       <footer class="task-lifecycle-actions" data-task-card-actions role="group" aria-labelledby="task-lifecycle-title">
-        <h3 id="task-lifecycle-title">Действия с карточкой</h3>
+        <h3 id="task-lifecycle-title" data-i18n="ui.taskActions">Действия с карточкой</h3>
         <div class="task-card-action-grid">
           <button type="button" class="task-card-action-button" data-task-card-operations-toggle
-            aria-expanded="false" aria-controls="task-card-operations" title="Показать состояния операций по задаче" data-i18n="ui.taskOperations">Операции задачи</button>
+            aria-expanded="false" aria-controls="task-card-operations" data-i18n-title="ui.showOperations" title="Показать состояния операций по задаче" data-i18n="ui.taskOperations">Операции задачи</button>
           <div class="task-card-action-buttons" data-task-card-action-buttons></div>
         </div>
         <ul class="task-card-operations" id="task-card-operations" data-task-card-operations hidden></ul>
@@ -1125,7 +1125,7 @@
 
   <dialog class="message-pins-clear-modal" data-message-pins-clear-modal aria-labelledby="message-pins-clear-title">
     <section>
-      <h2 id="message-pins-clear-title">Открепить все сообщения?</h2>
+      <h2 id="message-pins-clear-title" data-i18n="ui.confirmUnpin">Открепить все сообщения?</h2>
       <p data-message-pins-clear-copy></p>
     </section>
     <footer>
@@ -1140,7 +1140,7 @@
       <form method="dialog" id="voice-language-form">
         <select data-voice-language-choice data-i18n-aria-label="settings.voiceInputLanguage" aria-label="Язык голосового ввода"></select>
       </form>
-      <p data-voice-language-hint>Вы можете изменить язык в настройках</p>
+      <p data-voice-language-hint data-i18n="ui.languageSettingsHint">Вы можете изменить язык в настройках</p>
       <p data-voice-language-copy hidden></p>
     </section>
     <footer>
@@ -1170,12 +1170,12 @@
     </section>
     <form class="task-start-new" data-task-start-new>
       <h3 data-i18n="ui.newStream">Новый Stream</h3>
-      <input type="text" maxlength="80" data-task-start-new-name aria-label="Название нового Stream" required>
-      <select data-task-start-provider aria-label="Агент нового Stream">
+      <input type="text" maxlength="80" data-task-start-new-name data-i18n-aria-label="ui.newStreamName" aria-label="Название нового Stream" required>
+      <select data-task-start-provider data-i18n-aria-label="ui.newStreamAgent" aria-label="Агент нового Stream">
         <option value="codex">Codex</option>
         <option value="claude">Claude</option>
       </select>
-      <button type="submit" data-task-start-submit>Создать Stream и начать</button>
+      <button type="submit" data-task-start-submit data-i18n="ui.createAndStart">Создать Stream и начать</button>
     </form>
   </dialog>
 
@@ -1184,7 +1184,7 @@
       <header>
         <div>
           <p class="eyebrow">Workspace</p>
-          <h2 data-workspace-card-title>Редактирование Workspace</h2>
+          <h2 data-workspace-card-title data-i18n="ui.workspaceEditing">Редактирование Workspace</h2>
         </div>
         <button type="button" class="icon-button" data-workspace-card-close data-i18n-aria-label="common.close" aria-label="Закрыть">
           <svg data-phosphor-icon="x" viewBox="0 0 256 256" aria-hidden="true">
@@ -1201,31 +1201,31 @@
           <input type="text" maxlength="120" data-workspace-card-name required>
         </label>
         <label data-workspace-card-folder-field>
-          <span>Папка</span>
+          <span data-i18n="ui.folder">Папка</span>
           <select data-workspace-card-folder>
             <option value="">Без папки — общий список</option>
           </select>
         </label>
         <label>
-          <span>Комментарий</span>
+          <span data-i18n="ui.comment">Комментарий</span>
           <textarea rows="4" maxlength="1000" data-workspace-card-comment></textarea>
         </label>
         <div class="directory-field-setting">
-          <span>Рабочая директория</span>
+          <span data-i18n="ui.workingDirectory">Рабочая директория</span>
           <input type="text" maxlength="1000" data-workspace-card-working-directory data-directory-field
             data-directory-empty-label="Каталог не выбран"
             data-directory-empty-status="Укажите каталог вручную или выберите через Проводник."
-            placeholder="Например, D:\projects\Utilities\AgentHub" autocomplete="off" spellcheck="false">
+            data-i18n-placeholder="ui.directoryExample" placeholder="Например, D:\projects\Utilities\AgentHub" autocomplete="off" spellcheck="false">
         </div>
         <label>
-          <span>Префикс воркспейса</span>
+          <span data-i18n="ui.workspacePrefix">Префикс воркспейса</span>
           <input type="text" maxlength="40" data-workspace-card-task-prefix
-            placeholder="Например, HUB" autocomplete="off" spellcheck="false">
+            data-i18n-placeholder="ui.prefixExample" placeholder="Например, HUB" autocomplete="off" spellcheck="false">
         </label>
         <div class="quick-messages-editor prompt-template-editor-card workspace-card-quick-messages">
           <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
             data-prompt-templates-open="workspace" data-workspace-card-quick-messages-entry aria-haspopup="dialog">
-            <span class="setting-name">Prompt-шаблоны Workspace</span>
+            <span class="setting-name" data-i18n="ui.workspaceTemplates">Prompt-шаблоны Workspace</span>
             <span class="setting-value" data-workspace-card-quick-messages-count>0 шаблонов</span>
           </button>
         </div>
@@ -1234,10 +1234,10 @@
           <label class="agent-rules-field">
             <span data-i18n="ui.ownRules">Собственные правила</span>
             <textarea rows="8" maxlength="32768" data-workspace-card-rules
-              placeholder="Developer-инструкции для всех Streams и Threads этого Workspace"
+              data-i18n-placeholder="ui.workspaceDeveloperInstructions" placeholder="Developer-инструкции для всех Streams и Threads этого Workspace"
               spellcheck="false"></textarea>
             <span class="agent-rules-meta">
-              <span>Наследуются всеми Streams Workspace.</span>
+              <span data-i18n="ui.workspaceInstructionsInherited">Наследуются всеми Streams Workspace.</span>
               <output data-workspace-card-rules-count>0 / 32 КиБ</output>
             </span>
           </label>
@@ -1264,7 +1264,7 @@
         <section class="settings-section workspace-card-actions-section">
           <h3 class="settings-section-title" data-i18n="common.actions">Действия</h3>
           <div class="settings-card workspace-card-actions">
-            <button type="button" class="workspace-card-archive" data-workspace-card-archive>
+            <button type="button" class="workspace-card-archive" data-workspace-card-archive data-i18n="common.archiveAction">
               Архивировать
             </button>
           </div>
@@ -1280,10 +1280,10 @@
 
   <dialog class="settings-close-confirm" data-settings-close-confirm aria-labelledby="settings-close-title">
     <form method="dialog">
-      <h2 id="settings-close-title">Сохранить изменения?</h2>
+      <h2 id="settings-close-title" data-i18n="ui.confirmSave">Сохранить изменения?</h2>
       <footer class="settings-card-footer">
-        <button class="board-task-primary" value="save">Да</button>
-        <button class="board-task-quiet" value="discard">Нет</button>
+        <button class="board-task-primary" value="save" data-i18n="common.yes">Да</button>
+        <button class="board-task-quiet" value="discard" data-i18n="common.no">Нет</button>
         <button class="board-task-quiet" value="cancel" autofocus data-i18n="common.cancel">Отмена</button>
       </footer>
     </form>
@@ -1292,8 +1292,8 @@
   <dialog class="workspace-archive-modal" data-workspace-archive-modal aria-labelledby="workspace-archive-title">
     <header>
       <div>
-        <p class="eyebrow">Безопасное удаление</p>
-        <h2 id="workspace-archive-title">Архив Workspace</h2>
+        <p class="eyebrow" data-i18n="ui.safeDelete">Безопасное удаление</p>
+        <h2 id="workspace-archive-title" data-i18n="ui.workspaceArchive">Архив Workspace</h2>
       </div>
       <button type="button" class="icon-button" data-workspace-archive-close data-i18n-aria-label="common.close" aria-label="Закрыть">
         <svg data-phosphor-icon="x" viewBox="0 0 256 256" aria-hidden="true">
@@ -1304,16 +1304,16 @@
         </svg>
       </button>
     </header>
-    <p class="workspace-archive-note">Workspace хранятся бессрочно, пока вы явно не восстановите или окончательно не удалите их.</p>
+    <p class="workspace-archive-note" data-i18n="ui.workspaceArchiveRetention">Workspace хранятся бессрочно, пока вы явно не восстановите или окончательно не удалите их.</p>
     <div class="workspace-archive-list" data-workspace-archive-list></div>
-    <p class="workspace-archive-empty" data-workspace-archive-empty>Архив пуст.</p>
+    <p class="workspace-archive-empty" data-workspace-archive-empty data-i18n="ui.archiveEmpty">Архив пуст.</p>
   </dialog>
 
   <dialog class="prompt-templates-modal" data-prompt-templates-modal aria-labelledby="prompt-templates-title">
     <header>
       <div>
         <p class="eyebrow" data-i18n="ui.promptTemplates">Prompt-шаблоны</p>
-        <h2 id="prompt-templates-title">Управление шаблонами</h2>
+        <h2 id="prompt-templates-title" data-i18n="ui.manageTemplates">Управление шаблонами</h2>
       </div>
         <button type="button" class="icon-button" data-prompt-templates-close data-i18n-aria-label="common.close" aria-label="Закрыть">
           <svg data-phosphor-icon="x" viewBox="0 0 256 256" aria-hidden="true">
@@ -1329,7 +1329,7 @@
         <label class="setting-row setting-field prompt-template-action-row">
           <span class="prompt-template-action-copy">
             <span class="setting-name" data-i18n="ui.promptClick">Нажатие на prompt-шаблон</span>
-            <span class="switch-note" data-quick-message-action-mode-note>Ctrl + нажатие — отправить.</span>
+            <span class="switch-note" data-quick-message-action-mode-note data-i18n="ui.ctrlClickSend">Ctrl + нажатие — отправить.</span>
           </span>
           <select data-quick-message-action-mode data-i18n-aria-label="ui.promptClick" aria-label="Нажатие на prompt-шаблон">
             <option value="insert">Вставлять в поле</option>
@@ -1337,12 +1337,12 @@
           </select>
         </label>
       </div>
-      <div class="prompt-templates-scopes" role="group" aria-label="Область действия"
+      <div class="prompt-templates-scopes" role="group" data-i18n-aria-label="ui.scope" aria-label="Область действия"
         data-prompt-templates-scopes></div>
       <p class="prompt-templates-note" data-prompt-templates-note></p>
       <div class="prompt-templates-conflict" data-prompt-templates-conflict hidden role="status">
         <p data-prompt-templates-conflict-text></p>
-        <button type="button" class="chip-button" data-prompt-templates-reload>Взять сохранённые</button>
+        <button type="button" class="chip-button" data-prompt-templates-reload data-i18n="ui.useSaved">Взять сохранённые</button>
       </div>
       <div class="quick-messages-editor prompt-template-editor-card prompt-templates-card">
         <div class="quick-messages-editor-controls" data-prompt-templates-editor>
@@ -1363,7 +1363,7 @@
       <header class="journal-shell-head">
         <div class="journal-shell-title">
           <span>Agent Hub</span>
-          <h1 id="journal-view-title">Журнал</h1>
+          <h1 id="journal-view-title" data-i18n="navigation.journal">Журнал</h1>
         </div>
         <div class="journal-shell-totals" aria-live="polite">
           <span><strong data-journal-workspace-count>—</strong> потоков</span>
@@ -1372,26 +1372,26 @@
           <i aria-hidden="true">/</i>
           <span><strong data-journal-total-duration>—</strong> работы</span>
         </div>
-        <div class="journal-sync-status" data-journal-sync-status hidden title="Синхронизация расхода не настроена">
+        <div class="journal-sync-status" data-journal-sync-status hidden data-i18n-title="journal.noSync" title="Синхронизация расхода не настроена">
           Sync —
         </div>
         <button class="journal-sync-button" type="button" data-journal-sync hidden
-          title="Синхронизировать расход через Sync">
+          data-i18n-title="journal.syncUsage" title="Синхронизировать расход через Sync" data-i18n="journal.syncShort">
           Синхр.
         </button>
         <button class="journal-sync-button" type="button" data-journal-sync-connect hidden
-          title="Подключить или выдать код Sync">
+          data-i18n-title="journal.connectOrCode" title="Подключить или выдать код Sync" data-i18n="journal.connectSync">
           Подключить Sync
         </button>
-        <div class="journal-grouping-tabs" role="group" aria-label="Режим журнала">
+        <div class="journal-grouping-tabs" role="group" data-i18n-aria-label="journal.mode" aria-label="Режим журнала">
           <button type="button" data-journal-grouping="stream" aria-pressed="false" data-i18n="telegram.keyboard.streams">Потоки</button>
-          <button type="button" data-journal-grouping="workspace" aria-pressed="true">Воркспейсы</button>
-          <button type="button" data-journal-grouping="date" aria-pressed="false">День</button>
-          <button type="button" data-journal-grouping="week" aria-pressed="false">Неделя</button>
-          <button type="button" data-journal-grouping="month" aria-pressed="false">Месяц</button>
+          <button type="button" data-journal-grouping="workspace" aria-pressed="true" data-i18n="journal.group.workspaces">Воркспейсы</button>
+          <button type="button" data-journal-grouping="date" aria-pressed="false" data-i18n="journal.group.day">День</button>
+          <button type="button" data-journal-grouping="week" aria-pressed="false" data-i18n="journal.group.week">Неделя</button>
+          <button type="button" data-journal-grouping="month" aria-pressed="false" data-i18n="journal.group.month">Месяц</button>
         </div>
-        <button class="journal-collapse-all" type="button" data-collapse-all>Свернуть всё</button>
-        <button class="refresh journal-collapse-all" type="button" data-refresh title="Обновить журнал">
+        <button class="journal-collapse-all" type="button" data-collapse-all data-i18n="journal.collapseAll">Свернуть всё</button>
+        <button class="refresh journal-collapse-all" type="button" data-refresh data-i18n-title="journal.refresh" title="Обновить журнал">
           <svg class="refresh-icon" data-phosphor-icon="arrow-clockwise" viewBox="0 0 256 256"
             aria-hidden="true">
             <polyline points="184 104 232 104 232 56" fill="none" stroke="currentColor"
@@ -1404,40 +1404,40 @@
         </button>
       </header>
       <details class="page-settings journal-page-settings">
-        <summary>Настройки журнала</summary>
+        <summary data-i18n="journal.settings">Настройки журнала</summary>
         <div class="page-settings-grid">
           <div class="setting-stack">
             <span class="setting-name" data-i18n="ui.usageUnit">Единица расхода</span>
-            <div class="setting-options compact-options" role="group" aria-label="Единица расхода в журнале">
+            <div class="setting-options compact-options" role="group" data-i18n-aria-label="journal.usageUnit" aria-label="Единица расхода в журнале">
               <button type="button" class="option-chip" data-usage-unit="pte">ПТЭ</button>
               <button type="button" class="option-chip" data-usage-unit="cr">cr</button>
-              <button type="button" class="option-chip" data-usage-unit="qu" title="Расчётный расход подписочной квоты. 10 kQU ≈ недельный лимит тарифа ×1; ×5 — 50 kQU, ×20 — 200 kQU. GPT-5.6 Sol и GPT-6 Astra: предварительная эмпирическая калибровка. Остальные модели: приблизительная оценка по опоре GPT-6 Sol; Spark — 0 QU.">QU</button>
+              <button type="button" class="option-chip" data-usage-unit="qu" data-i18n-title="statistics.quotaEstimate" title="Расчётный расход подписочной квоты. 10 kQU ≈ недельный лимит тарифа ×1; ×5 — 50 kQU, ×20 — 200 kQU. GPT-5.6 Sol и GPT-6 Astra: предварительная эмпирическая калибровка. Остальные модели: приблизительная оценка по опоре GPT-6 Sol; Spark — 0 QU.">QU</button>
               <button type="button" class="option-chip" data-usage-unit="$">$</button>
               <button type="button" class="option-chip" data-usage-unit="rub">₽</button>
             </div>
             <details class="setting-note">
-              <summary>Как считается расход</summary>
+              <summary data-i18n="journal.usageMethod">Как считается расход</summary>
               <div class="setting-note-body">
-                <p>
+                <p data-i18n="journal.modelPriceTime">
                   Для каждого хода тариф выбирается по модели и времени его завершения.
                   Старая история не пересчитывается по новым ценам.
                 </p>
                 <ul class="setting-note-list">
-                  <li>до 08.09.2026: Sol — $5 / $0,50 / $30, Terra — $2,50 / $0,25 / $15, Luna — $1 / $0,10 / $6;</li>
-                  <li>с 08.09.2026: GPT-6 Astra — $10 / $1 / $50, Sol — $4 / $0,40 / $20, Terra — $2 / $0,20 / $12, Luna — $0,20 / $0,02 / $1,20;</li>
-                  <li>GPT-6 Sol — $2 / $0,20 / $10, GPT-6 Luna — $0,10 / $0,01 / $0,50 по официальным API-ставкам Standard для короткого контекста; длинный контекст может стоить дороже;</li>
-                  <li>цены указаны за 1 млн входных / кэшированных входных / выходных токенов; reasoning входит в выход;</li>
-                  <li>
+                  <li data-i18n="journal.pricingBefore">до 08.09.2026: Sol — $5 / $0,50 / $30, Terra — $2,50 / $0,25 / $15, Luna — $1 / $0,10 / $6;</li>
+                  <li data-i18n="journal.pricingAfter">с 08.09.2026: GPT-6 Astra — $10 / $1 / $50, Sol — $4 / $0,40 / $20, Terra — $2 / $0,20 / $12, Luna — $0,20 / $0,02 / $1,20;</li>
+                  <li data-i18n="journal.gpt6Standard">GPT-6 Sol — $2 / $0,20 / $10, GPT-6 Luna — $0,10 / $0,01 / $0,50 по официальным API-ставкам Standard для короткого контекста; длинный контекст может стоить дороже;</li>
+                  <li data-i18n="journal.pricingInputOutput">цены указаны за 1 млн входных / кэшированных входных / выходных токенов; reasoning входит в выход;</li>
+                  <li data-i18n="journal.fastRate">
                     режим Fast дополнительно увеличивает расход в 2,5 раза для GPT-5.5 и всех
                     GPT-5.6 и в 2 раза для GPT-5.4 и GPT-6 Sol/Luna; на GPT-5.4-mini не влияет;
                   </li>
-                  <li>Codex Spark в общем расходе не учитывается — у него отдельный лимит.</li>
+                  <li data-i18n="journal.sparkOwnLimit">Codex Spark в общем расходе не учитывается — у него отдельный лимит.</li>
                 </ul>
                 <p><b>ПТЭ</b> — приведённые токен-эквиваленты, cr × 16000.</p>
                 <p><b>cr</b> — общая единица расчётного расхода: 25 cr = $1.</p>
                 <p><b>$</b> — эквивалентная цена токенов по ключу API, cr / 25.</p>
-                <p><b>₽</b> — <span data-exchange-rate-hint>доллары по официальному курсу ЦБ РФ.</span></p>
-                <p class="setting-note-aside">
+                <p><b>₽</b> — <span data-exchange-rate-hint data-i18n-initial="journal.exchangeRate">доллары по официальному курсу ЦБ РФ.</span></p>
+                <p class="setting-note-aside" data-i18n="journal.claudePrice">
                   У задач Claude базой служит цена API Anthropic за те же токены; в cr она
                   переводится тем же курсом 25 cr = $1.
                 </p>
@@ -1446,20 +1446,20 @@
           </div>
           <label class="setting-switch">
             <input type="checkbox" data-claude-group-toggle>
-            <span class="switch-text">Группировать задачи Claude в Work</span>
+            <span class="switch-text" data-i18n="journal.groupClaudeWork">Группировать задачи Claude в Work</span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
           <label class="setting-switch">
             <input type="checkbox" data-journal-stream-group-toggle checked>
             <span class="switch-text">Группировать ходы по потокам
-              <span class="switch-note">Во всех режимах, кроме «Потоки».</span>
+              <span class="switch-note" data-i18n="journal.exceptStreams">Во всех режимах, кроме «Потоки».</span>
             </span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
           <label class="setting-switch">
             <input type="checkbox" data-toggle="includeClaudeUsage">
             <span class="switch-text">Учитывать расход Claude
-              <span class="switch-note">В итогах журнала и на графике расхода. На расход по аккаунтам не влияет.</span>
+              <span class="switch-note" data-i18n="journal.groupClaudeHint">В итогах журнала и на графике расхода. На расход по аккаунтам не влияет.</span>
             </span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
@@ -1468,10 +1468,10 @@
       <div class="journal-ledger">
         <div class="journal-ledger-head" aria-hidden="true">
           <span data-journal-primary-column>Workspace</span>
-          <span>Ходов</span>
+          <span data-i18n="journal.turns">Ходов</span>
           <span data-i18n="ui.usage">Расход</span>
-          <span>Длительность</span>
-          <span>Пробелы</span>
+          <span data-i18n="statistics.duration">Длительность</span>
+          <span data-i18n="journal.metricGaps">Пробелы</span>
         </div>
         <section class="journal" data-journal aria-live="polite" aria-busy="true"></section>
       </div>
@@ -1485,24 +1485,24 @@
            рельс: полотно получает всю оставшуюся ширину, и страница целиком
            помещается в экран. -->
       <div class="statistics-main">
-        <nav class="statistics-pager" role="tablist" aria-label="Разделы статистики"
+        <nav class="statistics-pager" role="tablist" data-i18n-aria-label="statistics.sections" aria-label="Разделы статистики"
           data-statistics-pager>
           <button type="button" class="statistics-pager-tab" role="tab"
             data-statistics-page-button="usage" aria-selected="true"
-            aria-controls="statistics-page-usage" id="statistics-tab-usage">Учётный расход</button>
+            aria-controls="statistics-page-usage" id="statistics-tab-usage" data-i18n="statistics.recordedUsage">Учётный расход</button>
           <button type="button" class="statistics-pager-tab" role="tab"
             data-statistics-page-button="limits" aria-selected="false"
             aria-controls="statistics-page-limits" id="statistics-tab-limits" data-i18n="ui.apiLimits">Лимиты API</button>
           <button type="button" class="statistics-pager-tab" role="tab"
             data-statistics-page-button="comparison" aria-selected="false"
-            aria-controls="statistics-page-comparison" id="statistics-tab-comparison">Корреляция</button>
+            aria-controls="statistics-page-comparison" id="statistics-tab-comparison" data-i18n="statistics.correlation">Корреляция</button>
         </nav>
 
         <div class="statistics-pages" data-statistics-pages>
           <section class="statistics-page is-active" data-statistics-page="usage" role="tabpanel"
             id="statistics-page-usage" aria-labelledby="statistics-tab-usage">
             <label class="statistics-account-control" data-usage-source-field hidden>
-              <span>Источник учётного расхода</span>
+              <span data-i18n="statistics.recordedSource">Источник учётного расхода</span>
               <select data-usage-source>
                 <option value="journal">Журнал Codex и Claude</option>
                 <option value="opencode">OpenCode → OpenAI</option>
@@ -1511,8 +1511,8 @@
             <section class="statistics-card chart-card" aria-labelledby="usage-chart-title" data-usage-journal-source>
               <header class="statistics-card-head chart-head">
                 <div>
-                  <h2 id="usage-chart-title" data-usage-title>Учётный расход</h2>
-                  <p data-usage-subtitle>По завершённым ходам этого и синхронизированных устройств.</p>
+                  <h2 id="usage-chart-title" data-usage-title data-i18n="statistics.recordedUsage">Учётный расход</h2>
+                  <p data-usage-subtitle data-i18n="statistics.syncedTurnSource">По завершённым ходам этого и синхронизированных устройств.</p>
                 </div>
                 <strong class="statistics-total" data-usage-total></strong>
               </header>
@@ -1524,18 +1524,18 @@
                 data-usage-modes>
                 <button type="button" class="limits-range" data-usage-mode="total" aria-pressed="true" data-i18n="ui.usage">Расход</button>
                 <button type="button" class="limits-range" data-usage-mode="rate" aria-pressed="false" data-i18n="ui.speed">Скорость</button>
-                <button type="button" class="limits-range" data-usage-mode="intensity" aria-pressed="false">Поглощение</button>
+                <button type="button" class="limits-range" data-usage-mode="intensity" aria-pressed="false" data-i18n="statistics.absorption">Поглощение</button>
               </div>
             </div>
             <div class="chart-rail-group">
               <span class="chart-rail-label" data-i18n="ui.period">Период</span>
-              <div class="limits-ranges" role="group" aria-label="Период расхода"
+              <div class="limits-ranges" role="group" data-i18n-aria-label="statistics.usageRange" aria-label="Период расхода"
                 data-usage-ranges>
-                <button type="button" class="limits-range" data-range="6h" aria-pressed="false">6&nbsp;ч</button>
-                <button type="button" class="limits-range" data-range="24h" aria-pressed="false">24&nbsp;ч</button>
-                <button type="button" class="limits-range" data-range="7d" aria-pressed="false">7&nbsp;д</button>
-                <button type="button" class="limits-range" data-range="15d" aria-pressed="false">15&nbsp;д</button>
-                <button type="button" class="limits-range" data-range="30d" aria-pressed="false">30&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="6h" aria-pressed="false" data-i18n="time.range6h">6&nbsp;ч</button>
+                <button type="button" class="limits-range" data-range="24h" aria-pressed="false" data-i18n="time.range24h">24&nbsp;ч</button>
+                <button type="button" class="limits-range" data-range="7d" aria-pressed="false" data-i18n="time.range7d">7&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="15d" aria-pressed="false" data-i18n="time.range15d">15&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="30d" aria-pressed="false" data-i18n="time.range30d">30&nbsp;д</button>
                 <button type="button" class="limits-range" data-range="all" aria-pressed="false" data-i18n="common.all">Все</button>
               </div>
             </div>
@@ -1544,20 +1544,20 @@
               <div class="limits-body">
                 <div class="limits-state limits-loading" data-usage-loading hidden aria-live="polite">
                   <span class="limits-spinner" aria-hidden="true"></span>
-                  <span>Загрузка учётного расхода…</span>
+                  <span data-i18n="statistics.loadingUsage">Загрузка учётного расхода…</span>
                 </div>
                 <div class="limits-state limits-error" data-usage-error hidden role="alert">
-                  <p data-usage-error-text>Не удалось загрузить учётный расход.</p>
+                  <p data-usage-error-text data-i18n="statistics.usageFailed">Не удалось загрузить учётный расход.</p>
                   <button type="button" class="chip-button" data-usage-retry data-i18n="common.retry">Повторить</button>
                 </div>
                 <div class="limits-state limits-empty" data-usage-empty hidden>
-                  <p>За выбранный период нет тарифицированных ходов.</p>
+                  <p data-i18n="statistics.usageEmpty">За выбранный период нет тарифицированных ходов.</p>
                 </div>
                 <div class="limits-chart-wrap" data-usage-chart-wrap hidden>
                   <div class="usage-burn-summary" data-usage-burn-summary hidden
                     aria-live="polite"></div>
                   <figure class="limits-chart usage-chart" data-usage-chart role="img"
-                    aria-label="График учётного расхода"></figure>
+                    data-i18n-aria-label="statistics.usageChart" aria-label="График учётного расхода"></figure>
                   <div class="limits-tooltip" data-usage-tooltip hidden role="status"
                     aria-live="polite"></div>
                   <p class="statistics-note" data-usage-note></p>
@@ -1587,7 +1587,7 @@
                 <label data-opencode-usage-date hidden>До включительно (UTC)<input type="date" name="throughDay"></label>
                 <label>Workspace <select name="workspaceId"><option value="">Все</option></select></label>
                 <label>Поток <select name="streamId"><option value="">Все</option></select></label>
-                <button class="chip-button" type="submit">Показать</button>
+                <button class="chip-button" type="submit" data-i18n="common.show">Показать</button>
               </form>
               <div data-opencode-usage-result aria-live="polite"></div>
             </section>
@@ -1607,12 +1607,12 @@
             <div class="chart-rail-group">
               <span class="chart-rail-label" data-i18n="ui.account">Аккаунт</span>
               <label class="statistics-account-control chart-rail-account-control">
-                <select data-statistics-account-select aria-label="Аккаунт графика лимитов"></select>
+                <select data-statistics-account-select data-i18n-aria-label="statistics.limitsAccount" aria-label="Аккаунт графика лимитов"></select>
               </label>
             </div>
             <div class="chart-rail-group">
               <span class="chart-rail-label" data-i18n="ui.mode">Режим</span>
-              <div class="limits-ranges" role="group" aria-label="Режим графика лимитов"
+              <div class="limits-ranges" role="group" data-i18n-aria-label="statistics.limitsMode" aria-label="Режим графика лимитов"
                 data-limits-modes>
                 <button type="button" class="limits-range" data-limits-mode="usage" aria-pressed="true" data-i18n="ui.usage">Расход</button>
                 <button type="button" class="limits-range" data-limits-mode="speed" aria-pressed="false" data-i18n="ui.speed">Скорость</button>
@@ -1620,13 +1620,13 @@
             </div>
             <div class="chart-rail-group">
               <span class="chart-rail-label" data-i18n="ui.period">Период</span>
-              <div class="limits-ranges" role="group" aria-label="Период истории"
+              <div class="limits-ranges" role="group" data-i18n-aria-label="statistics.historyRange" aria-label="Период истории"
                 data-limits-ranges>
-                <button type="button" class="limits-range" data-range="6h" aria-pressed="false">6&nbsp;ч</button>
-                <button type="button" class="limits-range" data-range="24h" aria-pressed="false">24&nbsp;ч</button>
-                <button type="button" class="limits-range" data-range="7d" aria-pressed="false">7&nbsp;д</button>
-                <button type="button" class="limits-range" data-range="15d" aria-pressed="false">15&nbsp;д</button>
-                <button type="button" class="limits-range" data-range="30d" aria-pressed="false">30&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="6h" aria-pressed="false" data-i18n="time.range6h">6&nbsp;ч</button>
+                <button type="button" class="limits-range" data-range="24h" aria-pressed="false" data-i18n="time.range24h">24&nbsp;ч</button>
+                <button type="button" class="limits-range" data-range="7d" aria-pressed="false" data-i18n="time.range7d">7&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="15d" aria-pressed="false" data-i18n="time.range15d">15&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="30d" aria-pressed="false" data-i18n="time.range30d">30&nbsp;д</button>
                 <button type="button" class="limits-range" data-range="all" aria-pressed="false" data-i18n="common.all">Все</button>
               </div>
             </div>
@@ -1635,24 +1635,24 @@
               <div class="limits-body" data-limits-body>
                 <div class="limits-state limits-loading" data-limits-loading hidden aria-live="polite">
                   <span class="limits-spinner" aria-hidden="true"></span>
-                  <span>Загрузка истории лимитов…</span>
+                  <span data-i18n="statistics.loadingLimitsHistory">Загрузка истории лимитов…</span>
                 </div>
                 <div class="limits-state limits-error" data-limits-error hidden role="alert">
-                  <p data-limits-error-text>Не удалось загрузить историю лимитов.</p>
+                  <p data-limits-error-text data-i18n="statistics.limitsHistoryFailed">Не удалось загрузить историю лимитов.</p>
                   <button type="button" class="chip-button" data-limits-retry data-i18n="common.retry">Повторить</button>
                 </div>
                 <div class="limits-state limits-empty" data-limits-empty hidden>
-                  <p>За выбранный период нет данных о лимитах.</p>
+                  <p data-i18n="statistics.limitsHistoryEmpty">За выбранный период нет данных о лимитах.</p>
                 </div>
                 <div class="limits-chart-wrap" data-limits-chart-wrap hidden>
                   <div class="limits-speed-summary" data-limits-speed-summary hidden
                     aria-live="polite"></div>
                   <figure class="limits-chart" data-limits-chart role="img"
-                    aria-label="График расхода лимитов"></figure>
+                    data-i18n-aria-label="statistics.limitsUsageChart" aria-label="График расхода лимитов"></figure>
                   <div class="limits-tooltip" data-limits-tooltip hidden role="status"
                     aria-live="polite"></div>
                   <ul class="limits-legend" data-limits-legend></ul>
-                  <p class="statistics-note limits-speed-note" data-limits-speed-note hidden>
+                  <p class="statistics-note limits-speed-note" data-limits-speed-note hidden data-i18n="statistics.chartPaceHelp">
                     Основная линия показывает текущий темп, длинный пунктир — средний за 24 часа,
                     мелкий пунктир — допустимый темп по остатку и времени до сброса. Он не меняет
                     масштаб: значения выше шкалы прижимаются к верхней границе. Горизонтальная линия
@@ -1671,8 +1671,8 @@
             <section class="statistics-card chart-card" aria-labelledby="comparison-chart-title">
               <header class="statistics-card-head chart-head comparison-card-head">
                 <div>
-                  <h2 id="comparison-chart-title">Корреляция расхода</h2>
-                  <p data-comparison-subtitle>Учётный расход и изменение лимитов API.</p>
+                  <h2 id="comparison-chart-title" data-i18n="statistics.usageCorrelation">Корреляция расхода</h2>
+                  <p data-comparison-subtitle data-i18n="statistics.usageCorrelationHelp">Учётный расход и изменение лимитов API.</p>
                 </div>
                 <div class="comparison-summary" data-comparison-summary hidden aria-live="polite"></div>
               </header>
@@ -1681,26 +1681,26 @@
             <div class="chart-rail-group">
               <span class="chart-rail-label" data-i18n="ui.account">Аккаунт</span>
               <label class="statistics-account-control chart-rail-account-control">
-                <select data-statistics-account-select aria-label="Аккаунт графика корреляции"></select>
+                <select data-statistics-account-select data-i18n-aria-label="statistics.correlationAccount" aria-label="Аккаунт графика корреляции"></select>
               </label>
             </div>
             <div class="chart-rail-group">
-              <span class="chart-rail-label">Вид</span>
-              <div class="limits-ranges" role="group" aria-label="Вид диаграммы сопоставления расхода"
+              <span class="chart-rail-label" data-i18n="statistics.view">Вид</span>
+              <div class="limits-ranges" role="group" data-i18n-aria-label="statistics.comparisonMode" aria-label="Вид диаграммы сопоставления расхода"
                 data-comparison-view-modes>
-                <button type="button" class="limits-range" data-comparison-view-mode="combined" aria-pressed="true">Общая</button>
-                <button type="button" class="limits-range" data-comparison-view-mode="split" aria-pressed="false">Раздельно</button>
+                <button type="button" class="limits-range" data-comparison-view-mode="combined" aria-pressed="true" data-i18n="statistics.combined">Общая</button>
+                <button type="button" class="limits-range" data-comparison-view-mode="split" aria-pressed="false" data-i18n="statistics.separate">Раздельно</button>
               </div>
             </div>
             <div class="chart-rail-group">
               <span class="chart-rail-label" data-i18n="ui.period">Период</span>
-              <div class="limits-ranges" role="group" aria-label="Период сопоставления"
+              <div class="limits-ranges" role="group" data-i18n-aria-label="statistics.comparisonRange" aria-label="Период сопоставления"
                 data-comparison-ranges>
-                <button type="button" class="limits-range" data-range="6h" aria-pressed="false">6&nbsp;ч</button>
-                <button type="button" class="limits-range" data-range="24h" aria-pressed="false">24&nbsp;ч</button>
-                <button type="button" class="limits-range" data-range="7d" aria-pressed="false">7&nbsp;д</button>
-                <button type="button" class="limits-range" data-range="15d" aria-pressed="false">15&nbsp;д</button>
-                <button type="button" class="limits-range" data-range="30d" aria-pressed="false">30&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="6h" aria-pressed="false" data-i18n="time.range6h">6&nbsp;ч</button>
+                <button type="button" class="limits-range" data-range="24h" aria-pressed="false" data-i18n="time.range24h">24&nbsp;ч</button>
+                <button type="button" class="limits-range" data-range="7d" aria-pressed="false" data-i18n="time.range7d">7&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="15d" aria-pressed="false" data-i18n="time.range15d">15&nbsp;д</button>
+                <button type="button" class="limits-range" data-range="30d" aria-pressed="false" data-i18n="time.range30d">30&nbsp;д</button>
                 <button type="button" class="limits-range" data-range="all" aria-pressed="false" data-i18n="common.all">Все</button>
               </div>
             </div>
@@ -1709,45 +1709,45 @@
               <div class="limits-body">
                 <div class="limits-state limits-loading" data-comparison-loading hidden aria-live="polite">
                   <span class="limits-spinner" aria-hidden="true"></span>
-                  <span>Сопоставляем учётный расход и лимиты…</span>
+                  <span data-i18n="statistics.comparingUsage">Сопоставляем учётный расход и лимиты…</span>
                 </div>
                 <div class="limits-state limits-error" data-comparison-error hidden role="alert">
-                  <p data-comparison-error-text>Не удалось сопоставить расход.</p>
+                  <p data-comparison-error-text data-i18n="statistics.comparisonFailed">Не удалось сопоставить расход.</p>
                   <button type="button" class="chip-button" data-comparison-retry data-i18n="common.retry">Повторить</button>
                 </div>
                 <div class="limits-state limits-empty" data-comparison-empty hidden>
-                  <p>За выбранный период недостаточно совпадающих данных.</p>
+                  <p data-i18n="statistics.comparisonEmpty">За выбранный период недостаточно совпадающих данных.</p>
                 </div>
                 <div class="limits-chart-wrap" data-comparison-chart-wrap hidden>
                   <div data-comparison-combined-view>
                     <figure class="limits-chart comparison-chart" data-comparison-chart role="img"
-                      aria-label="Общий график корреляции учётного расхода и лимитов API"></figure>
+                      data-i18n-aria-label="statistics.correlationCharts" aria-label="Общий график корреляции учётного расхода и лимитов API"></figure>
                   </div>
                   <div class="comparison-split-view" data-comparison-split-view hidden>
                     <section class="comparison-split-section" aria-labelledby="comparison-time-title">
-                      <h3 id="comparison-time-title">Расход по времени</h3>
+                      <h3 id="comparison-time-title" data-i18n="statistics.usageOverTime">Расход по времени</h3>
                       <figure class="limits-chart comparison-compact-chart" data-comparison-local-chart role="img"
-                        aria-label="Учётный расход по времени в исходных единицах"></figure>
+                        data-i18n-aria-label="statistics.usageTimeNativeUnits" aria-label="Учётный расход по времени в исходных единицах"></figure>
                       <figure class="limits-chart comparison-compact-chart" data-comparison-api-chart role="img"
-                        aria-label="Расход выбранного лимита по времени в процентных пунктах"></figure>
+                        data-i18n-aria-label="statistics.limitTimePoints" aria-label="Расход выбранного лимита по времени в процентных пунктах"></figure>
                     </section>
                     <div class="comparison-analysis-grid">
                       <section class="comparison-split-section" aria-labelledby="comparison-scatter-title">
-                        <h3 id="comparison-scatter-title">Связь расходов</h3>
+                        <h3 id="comparison-scatter-title" data-i18n="statistics.usageRelationship">Связь расходов</h3>
                         <figure class="limits-chart comparison-analysis-chart" data-comparison-scatter-chart role="img"
-                          aria-label="Точечная диаграмма связи учётного расхода и расхода лимита"></figure>
+                          data-i18n-aria-label="statistics.scatterUsage" aria-label="Точечная диаграмма связи учётного расхода и расхода лимита"></figure>
                       </section>
                       <section class="comparison-split-section" aria-labelledby="comparison-difference-title">
-                        <h3 id="comparison-difference-title">Разность: аккаунт − учётный</h3>
+                        <h3 id="comparison-difference-title" data-i18n="statistics.usageDifference">Разность: аккаунт − учётный</h3>
                         <figure class="limits-chart comparison-analysis-chart" data-comparison-difference-chart role="img"
-                          aria-label="Разность нормированных расходов аккаунта и учётного расхода по времени"></figure>
+                          data-i18n-aria-label="statistics.differenceOverTime" aria-label="Разность нормированных расходов аккаунта и учётного расхода по времени"></figure>
                       </section>
                     </div>
                   </div>
                   <div class="limits-tooltip" data-comparison-tooltip hidden role="status"
                     aria-live="polite"></div>
                   <ul class="limits-legend comparison-legend" data-comparison-legend></ul>
-                  <p class="statistics-note comparison-note" data-comparison-note>
+                  <p class="statistics-note comparison-note" data-comparison-note data-i18n="statistics.accountCorrelationHelp">
                     При выборе аккаунта учётный расход включает его ходы на этом и всех синхронизированных устройствах.
                     Пункт «Все» снимает отбор аккаунта.
                     Линии расхода приведены к собственному пику. r — корреляция Пирсона,
@@ -1770,7 +1770,7 @@
       <aside class="statistics-aside">
         <section class="current-limits-card" aria-labelledby="current-limits-title">
           <header class="current-limits-head">
-            <h2 id="current-limits-title">Текущие лимиты</h2>
+            <h2 id="current-limits-title" data-i18n="server.currentLimits">Текущие лимиты</h2>
           </header>
           <div class="current-limits-row" data-current-limits="statistics">
             <span class="current-limits-empty" data-i18n="common.loading">Загрузка…</span>
@@ -1785,30 +1785,30 @@
           <div class="statistics-preferences-grid">
             <div class="setting-stack">
               <span class="setting-name" data-i18n="ui.usageUnit">Единица расхода</span>
-              <div class="setting-options compact-options" role="group" aria-label="Единица расхода в статистике">
+              <div class="setting-options compact-options" role="group" data-i18n-aria-label="statistics.usageUnit" aria-label="Единица расхода в статистике">
                 <button type="button" class="option-chip" data-usage-unit="pte">ПТЭ</button>
                 <button type="button" class="option-chip" data-usage-unit="cr">cr</button>
-                <button type="button" class="option-chip" data-usage-unit="qu" title="Расчётный расход подписочной квоты. 10 kQU ≈ недельный лимит тарифа ×1; ×5 — 50 kQU, ×20 — 200 kQU. GPT-5.6 Sol и GPT-6 Astra: предварительная эмпирическая калибровка. Остальные модели: приблизительная оценка по опоре GPT-6 Sol; Spark — 0 QU.">QU</button>
+                <button type="button" class="option-chip" data-usage-unit="qu" data-i18n-title="statistics.quotaEstimate" title="Расчётный расход подписочной квоты. 10 kQU ≈ недельный лимит тарифа ×1; ×5 — 50 kQU, ×20 — 200 kQU. GPT-5.6 Sol и GPT-6 Astra: предварительная эмпирическая калибровка. Остальные модели: приблизительная оценка по опоре GPT-6 Sol; Spark — 0 QU.">QU</button>
                 <button type="button" class="option-chip" data-usage-unit="$">$</button>
                 <button type="button" class="option-chip" data-usage-unit="rub">₽</button>
               </div>
             </div>
             <div class="setting-stack">
-              <span class="setting-name">Расход по времени хода</span>
+              <span class="setting-name" data-i18n="statistics.turnUsageTime">Расход по времени хода</span>
               <div class="setting-options turn-time-options" role="group"
-                aria-label="Временная привязка расхода">
-                <button type="button" class="option-chip" data-turn-time-mode="start">Начало</button>
-                <button type="button" class="option-chip" data-turn-time-mode="middle">Середина</button>
-                <button type="button" class="option-chip" data-turn-time-mode="end">Окончание</button>
+                data-i18n-aria-label="statistics.timeAnchor" aria-label="Временная привязка расхода">
+                <button type="button" class="option-chip" data-turn-time-mode="start" data-i18n="statistics.start">Начало</button>
+                <button type="button" class="option-chip" data-turn-time-mode="middle" data-i18n="statistics.middle">Середина</button>
+                <button type="button" class="option-chip" data-turn-time-mode="end" data-i18n="statistics.end">Окончание</button>
               </div>
-              <span class="switch-note">
+              <span class="switch-note" data-i18n="statistics.anchorHelp">
                 Определяет, в какую точку графика попадёт расход завершённого хода.
               </span>
             </div>
             <label class="setting-switch">
               <input type="checkbox" data-toggle="includeClaudeUsage">
               <span class="switch-text">Учитывать расход Claude
-                <span class="switch-note">В статистике и итогах журнала. На расход по аккаунтам не влияет.</span>
+                <span class="switch-note" data-i18n="statistics.usageUnitHelp">В статистике и итогах журнала. На расход по аккаунтам не влияет.</span>
               </span>
               <span class="switch-track" aria-hidden="true"></span>
             </label>
@@ -1818,8 +1818,8 @@
           aria-labelledby="statistics-sync-title" hidden>
           <header class="statistics-card-head">
             <div>
-              <h2 id="statistics-sync-title">Sync расхода</h2>
-              <p>Подключение, ручная синхронизация и код для другого устройства.</p>
+              <h2 id="statistics-sync-title" data-i18n="server.usageSync">Sync расхода</h2>
+              <p data-i18n="server.usageSyncHelp">Подключение, ручная синхронизация и код для другого устройства.</p>
             </div>
           </header>
           <div class="statistics-sync-controls" data-statistics-sync-host></div>
@@ -1839,8 +1839,8 @@
             <header class="server-card-head">
               <div>
                 <p class="server-kicker">Agent Hub Server</p>
-                <h2 id="server-health-title" data-server-state>Подключение…</h2>
-                <p data-server-state-note>Получаем состояние локального процесса.</p>
+                <h2 id="server-health-title" data-server-state data-i18n="server.connecting">Подключение…</h2>
+                <p data-server-state-note data-i18n="server.readLocalProcess">Получаем состояние локального процесса.</p>
               </div>
               <span class="server-state-dot" data-server-state-dot aria-hidden="true"></span>
             </header>
@@ -1851,7 +1851,7 @@
               <iframe data-i18n-title="localWindow.title" title="Управление Agent Hub" sandbox="allow-scripts allow-same-origin" hidden></iframe>
             </details>
             <details class="server-local-window" data-repository-git-locks hidden>
-              <summary>Блокировки Git</summary>
+              <summary data-i18n="server.gitLocks">Блокировки Git</summary>
               <button type="button" class="chip-button ghost" data-git-lock-refresh data-i18n="common.refresh">Обновить</button>
               <p data-git-lock-status role="status"></p>
               <div class="server-component-grid" data-git-lock-list></div>
@@ -1861,7 +1861,7 @@
           <section class="server-card" aria-labelledby="server-config-title">
             <header class="server-card-head compact">
               <div>
-                <h2 id="server-config-title">Конфигурация</h2>
+                <h2 id="server-config-title" data-i18n="server.configuration">Конфигурация</h2>
               </div>
             </header>
             <div class="server-config-grid" data-server-config>
@@ -1881,9 +1881,9 @@
                   <path d="M40,160l28.28,28.28A88,88,0,0,0,192,189" fill="none" stroke="currentColor"
                     stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></path>
                 </svg>
-                <span>Перезапустить</span>
+                <span data-i18n="server.restart">Перезапустить</span>
               </button>
-              <span class="server-config-actions-note">Настройки применяются кнопкой «Сохранить».</span>
+              <span class="server-config-actions-note" data-i18n="server.configurationSaveHint">Настройки применяются кнопкой «Сохранить».</span>
             </div>
           </section>
 
@@ -1893,7 +1893,7 @@
           <section class="server-card" aria-labelledby="server-accounts-title">
             <header class="server-card-head compact">
               <div>
-                <h2 id="server-accounts-title">Аккаунты</h2>
+                <h2 id="server-accounts-title" data-i18n="server.accounts">Аккаунты</h2>
               </div>
             </header>
             <div class="server-component-grid server-accounts-grid">
@@ -1903,14 +1903,14 @@
               <details class="server-component server-account" data-opencode-account data-provider-account="opencode" hidden>
                 <summary class="server-account-summary">
                   <span class="server-component-name">OpenCode<span data-opencode-cli-version> - —</span></span>
-                  <span class="server-component-status" data-opencode-saved-summary>Ключи пока не добавлены</span>
+                  <span class="server-component-status" data-opencode-saved-summary data-i18n="server.noKeys">Ключи пока не добавлены</span>
                 </summary>
                 <div class="server-account-body">
-                  <button type="button" class="chip-button" data-opencode-install hidden>Установить</button>
+                  <button type="button" class="chip-button" data-opencode-install hidden data-i18n="common.install">Установить</button>
                   <small data-opencode-install-status role="status" hidden></small>
                   <div data-opencode-cli-updates></div>
                   <button type="button" class="chip-button" data-opencode-providers-toggle
-                    aria-haspopup="dialog" aria-controls="opencode-providers">API-провайдеры</button>
+                    aria-haspopup="dialog" aria-controls="opencode-providers" data-i18n="server.apiProviders">API-провайдеры</button>
                   <small data-opencode-summary-status></small>
                 </div>
               </details>
@@ -1921,7 +1921,7 @@
           <section class="server-card" aria-labelledby="server-components-title">
             <header class="server-card-head compact">
               <div>
-                <h2 id="server-components-title">Компоненты</h2>
+                <h2 id="server-components-title" data-i18n="server.components">Компоненты</h2>
               </div>
             </header>
             <div class="server-component-grid" data-server-components>
@@ -1932,17 +1932,17 @@
           <details class="server-card trusted-devices-panel" aria-labelledby="server-devices-title">
             <summary class="trusted-devices-summary">
               <span>
-                <strong id="server-devices-title">Доверенные устройства</strong>
-                <small>Android-клиенты и браузеры с собственным ключом устройства.</small>
+                <strong id="server-devices-title" data-i18n="server.trustedDevices">Доверенные устройства</strong>
+                <small data-i18n="server.trustedDevicesHint">Android-клиенты и браузеры с собственным ключом устройства.</small>
               </span>
             </summary>
             <div class="trusted-devices-card">
-              <button type="button" class="chip-button trusted-device-add" data-device-create>
+              <button type="button" class="chip-button trusted-device-add" data-device-create data-i18n="server.addDevice">
                 Добавить устройство
               </button>
               <div data-trusted-device-pairing hidden></div>
               <div class="trusted-device-list" data-trusted-device-list>
-                <span class="setting-empty">Откройте страницу, чтобы загрузить устройства.</span>
+                <span class="setting-empty" data-i18n="server.loadDevicesHint">Откройте страницу, чтобы загрузить устройства.</span>
               </div>
             </div>
           </details>
@@ -1954,9 +1954,9 @@
 
 
   <main class="context-rules-view" data-context-rules-view aria-labelledby="context-rules-title">
-    <h1 id="context-rules-title">Управление контекстом</h1>
-    <div class="context-rules-sections" role="group" aria-label="Страницы контекста">
-      <button type="button" class="chip-button" data-context-section="edit" aria-pressed="true">Редактирование</button>
+    <h1 id="context-rules-title" data-i18n="context.manage">Управление контекстом</h1>
+    <div class="context-rules-sections" role="group" data-i18n-aria-label="context.pages" aria-label="Страницы контекста">
+      <button type="button" class="chip-button" data-context-section="edit" aria-pressed="true" data-i18n="context.editing">Редактирование</button>
       <button type="button" class="chip-button ghost" data-context-section="preview" aria-pressed="false" data-i18n="ui.preview">Предпросмотр</button>
     </div>
     <p class="root-agents-status" data-context-status role="status"></p>
@@ -1966,10 +1966,10 @@
         <details class="server-card root-agents-editor" data-agent-hub-guide>
           <summary class="root-agents-summary">Hub Agent Guide</summary>
           <div class="root-agents-body">
-            <p class="root-agents-note">Крайне рекомендуемые правила. Нужны для осознания агента внутри Agent Hub и корректного использования встроенных инструментов и возможностей. Но, вы можете отключить их на своё усмотрение.</p>
+            <p class="root-agents-note" data-i18n="context.recommendedRules">Крайне рекомендуемые правила. Нужны для осознания агента внутри Agent Hub и корректного использования встроенных инструментов и возможностей. Но, вы можете отключить их на своё усмотрение.</p>
             <div class="context-guide-sections" data-agent-hub-guide-sections></div>
             <div class="root-agents-actions">
-              <span class="root-agents-status" data-agent-hub-guide-status role="status">Раскройте блок для загрузки.</span>
+              <span class="root-agents-status" data-agent-hub-guide-status role="status" data-i18n="context.expandToLoad">Раскройте блок для загрузки.</span>
             </div>
           </div>
         </details>
@@ -1977,8 +1977,8 @@
         <details class="server-card root-agents-editor" data-global-pre-turn-editor>
           <summary class="root-agents-summary">Global user instructions</summary>
           <div class="root-agents-body">
-            <p class="root-agents-note">Глобальные инструкции Agent Hub, применяемые перед каждым новым ходом.</p>
-            <p class="root-agents-note"><strong>Порядок developer-слоёв Agent Hub:</strong> Guide &lt; Global &lt; Папка &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</p>
+            <p class="root-agents-note" data-i18n="context.globalInstructions">Глобальные инструкции Agent Hub, применяемые перед каждым новым ходом.</p>
+            <p class="root-agents-note"><strong data-i18n="context.developerOrder">Порядок developer-слоёв Agent Hub:</strong> Guide &lt; Global &lt; Папка &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</p>
             <textarea class="root-agents-input" data-global-pre-turn-input spellcheck="false"
               aria-label="Global user instructions" disabled></textarea>
             <div class="root-agents-actions">
@@ -1992,9 +1992,9 @@
         <details class="server-card root-agents-editor" data-root-agents-editor>
           <summary class="root-agents-summary">AGENTS.md</summary>
           <div class="root-agents-body">
-            <p class="root-agents-note">Корневые инструкции рабочего пространства для агентов.</p>
+            <p class="root-agents-note" data-i18n="context.workspaceRootInstructions">Корневые инструкции рабочего пространства для агентов.</p>
             <textarea class="root-agents-input" data-root-agents-input spellcheck="false"
-              aria-label="Содержимое корневого AGENTS.md" disabled></textarea>
+              data-i18n-aria-label="context.agentsRootContents" aria-label="Содержимое корневого AGENTS.md" disabled></textarea>
             <div class="root-agents-actions">
               <button type="button" class="chip-button" data-root-agents-save disabled data-i18n="common.save">Сохранить</button>
               <button type="button" class="chip-button ghost" data-root-agents-discard disabled data-i18n="common.cancelAction">Отменить</button>
@@ -2009,7 +2009,7 @@
         <div class="context-rules-columns" data-context-editor-content hidden>
           <section class="server-card context-rules-sidebar" data-i18n-aria-label="ui.structure" aria-label="Папки, воркспейсы и потоки">
             <label>Найти объект
-              <input type="search" data-context-search placeholder="Папка, воркспейс или поток">
+              <input type="search" data-context-search data-i18n-placeholder="context.ruleScope" placeholder="Папка, воркспейс или поток">
             </label>
             <div class="context-rules-tree" data-context-targets></div>
           </section>
@@ -2035,13 +2035,13 @@
       <details class="server-card context-rules-disclosure" data-context-library-section>
         <summary data-i18n="ui.rules">Правила</summary>
         <div class="context-rules-columns" data-context-editor-content hidden>
-          <section class="server-card context-rules-sidebar" aria-label="Список правил">
-            <button type="button" class="chip-button" data-context-new-rule>Создать правило</button>
+          <section class="server-card context-rules-sidebar" data-i18n-aria-label="context.ruleList" aria-label="Список правил">
+            <button type="button" class="chip-button" data-context-new-rule data-i18n="context.createRule">Создать правило</button>
             <div class="context-rules-tree" data-context-library></div>
           </section>
           <section class="server-card" data-context-shared-card aria-labelledby="context-shared-title" hidden>
             <div class="context-rules-heading">
-              <h2 id="context-shared-title" data-context-shared-title>Правило</h2>
+              <h2 id="context-shared-title" data-context-shared-title data-i18n="context.rule">Правило</h2>
               <button type="button" class="chip-button" popovertarget="context-rule-help"
                 data-context-shared-help-button hidden>?</button>
             </div>
@@ -2055,18 +2055,18 @@
                 <div class="context-shared-actions">
                   <button type="submit" class="chip-button" data-i18n="common.save">Сохранить</button>
                   <button type="button" class="chip-button ghost" data-context-discard data-i18n="ui.reread">Перечитать</button>
-                  <button type="button" class="chip-button ghost" data-context-restore hidden>Восстановить стандартное правило</button>
+                  <button type="button" class="chip-button ghost" data-context-restore hidden data-i18n="context.resetRule">Восстановить стандартное правило</button>
                 </div>
               </div>
               <div class="context-policy-switches">
                 <label class="setting-switch">
                   <input type="checkbox" role="switch" name="workspaceOnly">
-                  <span class="switch-text">Только для Workspace/папки</span>
+                  <span class="switch-text" data-i18n="context.workspaceRuleScope">Только для Workspace/папки</span>
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
                 <label class="setting-switch">
                   <input type="checkbox" role="switch" name="streamOnly">
-                  <span class="switch-text">Только для потока</span>
+                  <span class="switch-text" data-i18n="context.streamRuleScope">Только для потока</span>
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
               </div>
@@ -2082,7 +2082,7 @@
     <section class="server-card context-rules-preview" data-context-panel="preview" hidden data-i18n-aria-label="ui.preview" aria-label="Предпросмотр">
       <div class="context-rules-inline">
         <label>Воркспейс
-          <select data-context-preview-workspace aria-label="Воркспейс" disabled></select>
+          <select data-context-preview-workspace data-i18n-aria-label="context.workspace" aria-label="Воркспейс" disabled></select>
         </label>
         <label>Поток
           <select data-context-preview-stream data-i18n-aria-label="ui.stream" aria-label="Поток" disabled></select>
@@ -2094,10 +2094,10 @@
     </section>
     <dialog class="context-rule-confirm server-card" data-context-scope-confirm aria-labelledby="context-rule-confirm-title">
       <form method="dialog">
-        <h2 id="context-rule-confirm-title">Правило подключено к другим объектам</h2>
-        <p>Смена области отключит правило в этих карточках:</p>
+        <h2 id="context-rule-confirm-title" data-i18n="context.ruleLinked">Правило подключено к другим объектам</h2>
+        <p data-i18n="context.ruleUnlinkOnScopeChange">Смена области отключит правило в этих карточках:</p>
         <ul data-context-scope-conflicts></ul>
-        <button type="submit" value="detach" class="chip-button">Отключить правило</button>
+        <button type="submit" value="detach" class="chip-button" data-i18n="context.disconnectRule">Отключить правило</button>
         <button type="submit" value="cancel" class="chip-button ghost" autofocus data-i18n="common.cancel">Отмена</button>
       </form>
     </dialog>
@@ -2106,45 +2106,45 @@
   <dialog id="opencode-providers" class="opencode-providers-modal" data-opencode-providers
     aria-labelledby="opencode-providers-title">
     <header>
-      <h2 id="opencode-providers-title">API-провайдеры OpenCode</h2>
+      <h2 id="opencode-providers-title" data-i18n="server.openCodeApiProviders">API-провайдеры OpenCode</h2>
       <button type="button" class="chip-button ghost" data-opencode-providers-close data-i18n="common.close">Закрыть</button>
     </header>
     <div class="opencode-providers-body">
       <section aria-labelledby="opencode-saved-title">
-        <h3 id="opencode-saved-title">Сохранённые провайдеры</h3>
+        <h3 id="opencode-saved-title" data-i18n="server.savedProviders">Сохранённые провайдеры</h3>
         <div data-opencode-saved-list></div>
       </section>
       <label class="opencode-provider-field">
-        <span>Поиск по названию или ID</span>
+        <span data-i18n="server.findProvider">Поиск по названию или ID</span>
         <input type="search" data-opencode-provider-search autocomplete="off" spellcheck="false">
       </label>
       <div data-opencode-provider-results hidden></div>
       <form class="opencode-provider-key" data-opencode-provider-editor hidden>
         <strong data-opencode-provider-name></strong>
         <label class="opencode-provider-field" data-opencode-key-field hidden>
-          <span data-opencode-key-label>API-ключ</span>
+          <span data-opencode-key-label data-i18n="server.apiKey">API-ключ</span>
           <input type="password" data-opencode-key autocomplete="off" spellcheck="false" maxlength="1024" required>
         </label>
         <div class="server-account-actions">
           <button type="submit" class="chip-button" data-opencode-key-save></button>
-          <button type="button" class="chip-button ghost" data-opencode-key-remove>Удалить ключ</button>
+          <button type="button" class="chip-button ghost" data-opencode-key-remove data-i18n="server.deleteKey">Удалить ключ</button>
         </div>
       </form>
       <form class="opencode-provider-key" data-opencode-budget-editor hidden>
         <label class="opencode-provider-field">
-          <span>Месячный ориентир в USD, заданный в Hub</span>
+          <span data-i18n="server.monthlyTarget">Месячный ориентир в USD, заданный в Hub</span>
           <input type="text" inputmode="decimal" maxlength="12" data-opencode-budget autocomplete="off"
             aria-describedby="opencode-budget-scope">
         </label>
         <label class="opencode-provider-field">
-          <span>День сброса, 00:00 UTC</span>
+          <span data-i18n="server.resetDay">День сброса, 00:00 UTC</span>
           <input type="number" min="1" max="31" step="1" required data-opencode-budget-reset-day>
         </label>
-        <small>Если в месяце этого дня нет, сброс произойдёт в его последний день.</small>
-        <small id="opencode-budget-scope">Пустое поле сбрасывает ориентир. Hub не ограничивает запросы.</small>
-        <small data-opencode-month-spend>Оценка расхода за месяц недоступна.</small>
+        <small data-i18n="server.resetDayHint">Если в месяце этого дня нет, сброс произойдёт в его последний день.</small>
+        <small id="opencode-budget-scope" data-i18n="server.monthlyTargetHint">Пустое поле сбрасывает ориентир. Hub не ограничивает запросы.</small>
+        <small data-opencode-month-spend data-i18n="server.monthlyEstimateUnavailable">Оценка расхода за месяц недоступна.</small>
         <div class="server-account-actions">
-          <button type="submit" class="chip-button" data-opencode-budget-save>Сохранить ориентир</button>
+          <button type="submit" class="chip-button" data-opencode-budget-save data-i18n="server.saveMonthlyTarget">Сохранить ориентир</button>
         </div>
       </form>
       <small data-opencode-credentials-status role="status"></small>
@@ -2152,7 +2152,7 @@
   </dialog>
 
   <!-- Мобильная нижняя навигация: задачи · чат · журнал без горизонтальной прокрутки. -->
-  <nav class="mobile-nav" data-mobile-nav aria-label="Навигация">
+  <nav class="mobile-nav" data-mobile-nav data-i18n-aria-label="navigation.label" aria-label="Навигация">
     <button type="button" class="mobile-tab" data-mobile-button="tasks" aria-pressed="true">
       <svg data-phosphor-icon="list-checks" viewBox="0 0 256 256" aria-hidden="true">
         <line x1="128" y1="128" x2="216" y2="128" fill="none" stroke="currentColor"
@@ -2497,16 +2497,16 @@
               <input type="text" data-bug-report-title maxlength="200" required>
             </label>
             <label class="bug-report-field">
-              <span class="setting-name">Что произошло</span>
+              <span class="setting-name" data-i18n="feedback.whatHappened">Что произошло</span>
               <textarea data-bug-report-text rows="5" maxlength="20000"
-                placeholder="Опишите проблему и как её повторить"></textarea>
+                data-i18n-placeholder="feedback.problemPlaceholder" placeholder="Опишите проблему и как её повторить"></textarea>
             </label>
-            <div class="attachments" data-bug-report-attachments hidden aria-label="Вложения отчёта"></div>
+            <div class="attachments" data-bug-report-attachments hidden data-i18n-aria-label="feedback.attachments" aria-label="Вложения отчёта"></div>
             <input type="file" multiple data-bug-report-file-input hidden>
-            <p class="bug-report-hint" data-bug-report-attachment-hint hidden>При отправке файлы загрузятся на storage.to. Любой, у кого есть ссылка, сможет скачать их в течение 7 суток.</p>
+            <p class="bug-report-hint" data-bug-report-attachment-hint hidden data-i18n="feedback.publicAttachmentHint">При отправке файлы загрузятся на storage.to. Любой, у кого есть ссылка, сможет скачать их в течение 7 суток.</p>
             <div class="bug-report-actions">
               <button type="button" class="chip-button ghost" data-bug-report-attach data-i18n="ui.attachFile">Прикрепить файл</button>
-              <button type="submit" class="chip-button primary" data-bug-report-submit disabled>Опубликовать на GitHub</button>
+              <button type="submit" class="chip-button primary" data-bug-report-submit disabled data-i18n="feedback.publishGitHub">Опубликовать на GitHub</button>
             </div>
           </form>
           <p class="bug-report-status" data-bug-report-status role="status" aria-live="polite" tabindex="-1" hidden></p>
@@ -2525,56 +2525,56 @@
     </header>
     <form>
       <section class="composer-shortcuts-fields">
-        <p class="switch-note" id="composer-shortcuts-intro">Настройте действия клавиш Enter в поле ввода. Изменения сохраняются только в этом браузере или WebView.</p>
+        <p class="switch-note" id="composer-shortcuts-intro" data-i18n="shortcuts.enterInstructions">Настройте действия клавиш Enter в поле ввода. Изменения сохраняются только в этом браузере или WebView.</p>
         <div class="settings-card">
           <label class="setting-row setting-field composer-shortcut-row" for="composer-shortcut-enter">
-            <span><kbd>Enter</kbd><small class="composer-shortcuts-mobile-helper switch-note">В мобильном режиме: перенос строки</small></span>
-            <select id="composer-shortcut-enter" data-composer-shortcut="enter" aria-label="Действие для Enter">
+            <span><kbd>Enter</kbd><small class="composer-shortcuts-mobile-helper switch-note" data-i18n="shortcuts.mobileLineBreak">В мобильном режиме: перенос строки</small></span>
+            <select id="composer-shortcut-enter" data-composer-shortcut="enter" data-i18n-aria-label="shortcuts.enterAction" aria-label="Действие для Enter">
               <option value="queue">Отправить в очередь</option><option value="steer">Отправить в текущий ход</option><option value="newline">Вставить перенос строки</option>
             </select>
           </label>
           <label class="setting-row setting-field composer-shortcut-row" for="composer-shortcut-ctrl">
             <span><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
-            <select id="composer-shortcut-ctrl" data-composer-shortcut="ctrlEnter" aria-label="Действие для Control + Enter">
+            <select id="composer-shortcut-ctrl" data-composer-shortcut="ctrlEnter" data-i18n-aria-label="shortcuts.controlEnterAction" aria-label="Действие для Control + Enter">
               <option value="queue">Отправить в очередь</option><option value="steer">Отправить в текущий ход</option><option value="newline" selected>Вставить перенос строки</option>
             </select>
           </label>
           <label class="setting-row setting-field composer-shortcut-row" for="composer-shortcut-shift">
             <span><kbd>Shift</kbd> + <kbd>Enter</kbd></span>
-            <select id="composer-shortcut-shift" data-composer-shortcut="shiftEnter" aria-label="Действие для Shift + Enter">
+            <select id="composer-shortcut-shift" data-composer-shortcut="shiftEnter" data-i18n-aria-label="shortcuts.shiftEnterAction" aria-label="Действие для Shift + Enter">
               <option value="queue">Отправить в очередь</option><option value="steer">Отправить в текущий ход</option><option value="newline" selected>Вставить перенос строки</option>
             </select>
           </label>
         </div>
         <div class="switch-note" id="composer-shortcuts-helper">
-          <p>«В очередь» отправляет сообщение отдельным запросом.</p>
-          <p>«В текущий ход» использует существующее действие продолжения активного хода.</p>
-          <p>«Перенос строки» добавляет новую строку, не отправляя сообщение.</p>
-          <p>Другие сочетания клавиш сохраняют текущее поведение и здесь не настраиваются.</p>
+          <p data-i18n="shortcuts.queueHint">«В очередь» отправляет сообщение отдельным запросом.</p>
+          <p data-i18n="shortcuts.steerHint">«В текущий ход» использует существующее действие продолжения активного хода.</p>
+          <p data-i18n="shortcuts.lineBreakHint">«Перенос строки» добавляет новую строку, не отправляя сообщение.</p>
+          <p data-i18n="shortcuts.otherHints">Другие сочетания клавиш сохраняют текущее поведение и здесь не настраиваются.</p>
         </div>
-        <p class="switch-note composer-shortcuts-mobile-note">В мобильной версии Enter всегда вставляет перенос строки. Ctrl+Enter и Shift+Enter работают с аппаратной клавиатурой; отправить сообщение можно кнопкой.</p>
-        <p class="composer-shortcuts-feedback composer-shortcuts-warning" data-composer-shortcuts-warning role="status" aria-live="polite" hidden>Перенос строки не назначен ни одному сочетанию.</p>
-        <p class="composer-shortcuts-feedback composer-shortcuts-error" data-composer-shortcuts-error role="alert" hidden>Не удалось сохранить сочетания. Попробуйте ещё раз.</p>
+        <p class="switch-note composer-shortcuts-mobile-note" data-i18n="shortcuts.mobileHint">В мобильной версии Enter всегда вставляет перенос строки. Ctrl+Enter и Shift+Enter работают с аппаратной клавиатурой; отправить сообщение можно кнопкой.</p>
+        <p class="composer-shortcuts-feedback composer-shortcuts-warning" data-composer-shortcuts-warning role="status" aria-live="polite" hidden data-i18n="shortcuts.noLineBreak">Перенос строки не назначен ни одному сочетанию.</p>
+        <p class="composer-shortcuts-feedback composer-shortcuts-error" data-composer-shortcuts-error role="alert" hidden data-i18n="shortcuts.saveFailed">Не удалось сохранить сочетания. Попробуйте ещё раз.</p>
       </section>
       <footer>
-        <button type="button" class="chip-button" data-composer-shortcuts-restore>Восстановить стандартные</button>
+        <button type="button" class="chip-button" data-composer-shortcuts-restore data-i18n="shortcuts.restoreDefaults">Восстановить стандартные</button>
         <button type="button" class="chip-button" data-composer-shortcuts-cancel data-i18n="common.cancel">Отмена</button>
         <button type="submit" class="board-task-primary" data-i18n="common.save">Сохранить</button>
       </footer>
     </form>
   </dialog>
   <dialog class="composer-shortcuts-discard" data-composer-shortcuts-discard aria-labelledby="composer-shortcuts-discard-title" aria-describedby="composer-shortcuts-discard-description">
-    <h2 id="composer-shortcuts-discard-title">Закрыть без сохранения?</h2>
-    <p id="composer-shortcuts-discard-description">Изменения сочетаний будут потеряны.</p>
-    <footer><button type="button" class="chip-button" data-composer-shortcuts-keep>Продолжить настройку</button>
-      <button type="button" class="chip-button danger" data-composer-shortcuts-discard-confirm>Закрыть без сохранения</button></footer>
+    <h2 id="composer-shortcuts-discard-title" data-i18n="shortcuts.closeQuestion">Закрыть без сохранения?</h2>
+    <p id="composer-shortcuts-discard-description" data-i18n="shortcuts.discardHint">Изменения сочетаний будут потеряны.</p>
+    <footer><button type="button" class="chip-button" data-composer-shortcuts-keep data-i18n="shortcuts.keepEditing">Продолжить настройку</button>
+      <button type="button" class="chip-button danger" data-composer-shortcuts-discard-confirm data-i18n="shortcuts.discard">Закрыть без сохранения</button></footer>
   </dialog>
 
   <!-- Диалог переименования/новой задачи без window.prompt (CSP-safe). -->
   <div class="dialog-scrim" data-dialog-scrim hidden></div>
-  <div class="text-dialog" data-text-dialog hidden role="dialog" aria-modal="true" aria-label="Ввод">
+  <div class="text-dialog" data-text-dialog hidden role="dialog" aria-modal="true" data-i18n-aria-label="ui.input" aria-label="Ввод">
     <form data-text-dialog-form>
-      <label class="text-dialog-label" data-text-dialog-title>Название задачи</label>
+      <label class="text-dialog-label" data-text-dialog-title data-i18n="ui.taskName">Название задачи</label>
       <input type="text" data-text-dialog-input autocomplete="off">
       <textarea data-text-dialog-textarea rows="8" hidden></textarea>
       <div class="text-dialog-actions">
@@ -2584,7 +2584,7 @@
     </form>
   </div>
 
-  <dialog class="attachment-viewer" data-attachment-viewer hidden aria-label="Просмотр изображения">
+  <dialog class="attachment-viewer" data-attachment-viewer hidden data-i18n-aria-label="ui.imageView" aria-label="Просмотр изображения">
     <button type="button" class="attachment-viewer-close" data-attachment-viewer-close
       data-i18n-aria-label="ui.backToChat" aria-label="Вернуться в чат" data-i18n-title="ui.backToChat" title="Вернуться в чат">
       <svg data-phosphor-icon="caret-left" viewBox="0 0 256 256" aria-hidden="true">
@@ -2616,22 +2616,22 @@
       <span data-attachment-viewer-counter></span>
       <button type="button" class="attachment-viewer-file-action attachment-viewer-wrap" data-attachment-viewer-wrap
         data-i18n-aria-label="ui.wordWrap" aria-label="Переносить по словам" aria-pressed="false" data-i18n-title="ui.wordWrap" title="Переносить по словам" hidden>≡↵</button>
-      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-original hidden>Открыть файл</button>
-      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-save hidden>Скачать</button>
+      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-original hidden data-i18n="ui.openFile">Открыть файл</button>
+      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-save hidden data-i18n="transfer.download">Скачать</button>
     </div>
   </dialog>
 
   <div class="resource-context-menu" data-resource-context-menu hidden role="menu"
-    aria-label="Действия с ресурсом">
-    <button type="button" role="menuitem" data-resource-action="save">Скачать файл</button>
+    data-i18n-aria-label="ui.resourceActions" aria-label="Действия с ресурсом">
+    <button type="button" role="menuitem" data-resource-action="save" data-i18n="ui.downloadFile">Скачать файл</button>
     <button type="button" role="menuitem" data-resource-action="open" data-i18n="common.open">Открыть</button>
-    <button type="button" role="menuitem" data-resource-action="open-editor">Открыть в VS Code</button>
-    <button type="button" role="menuitem" data-resource-action="reveal">Показать в Проводнике</button>
+    <button type="button" role="menuitem" data-resource-action="open-editor" data-i18n="ui.openInVSCode">Открыть в VS Code</button>
+    <button type="button" role="menuitem" data-resource-action="reveal" data-i18n="ui.showInExplorer">Показать в Проводнике</button>
     <button type="button" role="menuitem" data-resource-action="copy" data-i18n="common.copy">Копировать</button>
-    <button type="button" role="menuitem" data-resource-action="copy-path">Копировать путь</button>
-    <button type="button" role="menuitem" data-resource-action="copy-object">Скопировать файл</button>
+    <button type="button" role="menuitem" data-resource-action="copy-path" data-i18n="ui.copyPath">Копировать путь</button>
+    <button type="button" role="menuitem" data-resource-action="copy-object" data-i18n="ui.copyFile">Скопировать файл</button>
     <span class="resource-context-menu-divider" data-resource-action-divider="external-share" hidden aria-hidden="true"></span>
-    <button type="button" role="menuitem" data-resource-action="external-share">Создать внешнюю ссылку…</button>
+    <button type="button" role="menuitem" data-resource-action="external-share" data-i18n="ui.createExternalLink">Создать внешнюю ссылку…</button>
   </div>
 
   <div class="toast" data-toast hidden role="status" aria-live="polite"></div>

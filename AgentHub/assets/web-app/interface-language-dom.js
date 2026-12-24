@@ -37,12 +37,16 @@
     return option;
   }));
   paint();
+  for (const element of document.querySelectorAll("[data-i18n-initial]")) {
+    element.textContent = translator.text(element.dataset.i18nInitial, { count: 0 });
+  }
   select.selectedIndex = -1;
   select.disabled = true;
 
   window.AgentHubInterfaceLanguage = Object.freeze({
     text: (key, parameters) => translator.text(key, parameters),
     formatDate: (value, options) => translator.formatDate(value, options),
+    formatNumber: (value, options) => translator.formatNumber(value, options),
     language: () => translator.language,
     confirmedLanguage: () => confirmed?.language ?? null,
     accept(setting) {
