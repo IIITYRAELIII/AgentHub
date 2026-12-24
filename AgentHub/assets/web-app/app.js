@@ -17705,7 +17705,7 @@ function buildLimitsChart(payload) {
         y: H - 20,
         class: "limits-axis-label limits-axis-x",
         "text-anchor": "middle",
-      }, [new Date(t).toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" })]));
+      }, [window.AgentHubInterfaceLanguage.formatDate(t, { day: "2-digit", month: "2-digit" })]));
       svg.append(svgEl("text", {
         x,
         y: H - 7,
@@ -17861,7 +17861,7 @@ function buildLimitsSpeedChart(payload) {
       y: y + 3,
       class: "limits-axis-label limits-axis-y",
       "text-anchor": "end",
-    }, [new Intl.NumberFormat("ru-RU", { maximumFractionDigits: value < 10 ? 1 : 0 }).format(value)]));
+    }, [window.AgentHubInterfaceLanguage.formatNumber(value, { maximumFractionDigits: value < 10 ? 1 : 0 })]));
   }
   svg.append(svgEl("text", {
     x: padL,
@@ -17905,7 +17905,7 @@ function buildLimitsSpeedChart(payload) {
         y: H - 20,
         class: "limits-axis-label limits-axis-x",
         "text-anchor": "middle",
-      }, [new Date(time).toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" })]));
+      }, [window.AgentHubInterfaceLanguage.formatDate(time, { day: "2-digit", month: "2-digit" })]));
       svg.append(svgEl("text", {
         x,
         y: H - 7,
@@ -18323,6 +18323,10 @@ function parseCreditsText(text) {
 
 function spacedNumber(value, fractionDigits) {
   const fixed = Math.max(0, Number(value) || 0).toFixed(fractionDigits);
+  const language = window.AgentHubInterfaceLanguage;
+  if (language.language() !== "ru") return language.formatNumber(Number(fixed), {
+    minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits,
+  });
   const [integer, fraction] = fixed.split(".");
   const grouped = integer.replace(/\B(?=(\d{3})+(?!\d))/gu, " ");
   return fractionDigits ? `${grouped}.${fraction}` : grouped;
@@ -18335,14 +18339,15 @@ function formatScaledUsage(value, suffix) {
     [1e6, `M${suffix}`],
     [1e3, `k${suffix}`],
   ];
+  const language = window.AgentHubInterfaceLanguage;
   const scale = scales.find(([divisor]) => amount >= divisor);
   if (scale) {
-    return `${(amount / scale[0]).toLocaleString("ru-RU", {
+    return `${language.formatNumber(amount / scale[0], {
       minimumFractionDigits: 1,
       maximumFractionDigits: 1,
     })} ${scale[1]}`;
   }
-  return `${amount.toLocaleString("ru-RU", {
+  return `${language.formatNumber(amount, {
     minimumFractionDigits: Number.isInteger(amount) ? 0 : 1,
     maximumFractionDigits: 1,
   })} ${suffix}`;
@@ -18491,16 +18496,17 @@ function formatUsagePointDate(point, daily = false) {
   const date = new Date(point?.at);
   if (Number.isNaN(date.getTime())) return "";
   return daily
-    ? date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" })
+    ? window.AgentHubInterfaceLanguage.formatDate(date, { day: "2-digit", month: "2-digit", year: "numeric" })
     : formatLimitsDateTime(date);
 }
 
-/* Две буквы дня недели под датой: по числу месяца трудно понять, будни это
-   или выходные, а на расходе разница видна сразу. */
+/* Под датой остаётся короткое название дня недели. */
 function weekdayLabel(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleDateString("ru-RU", { weekday: "short" }).slice(0, 2).toLowerCase();
+  const language = window.AgentHubInterfaceLanguage;
+  const label = language.formatDate(date, { weekday: "short" });
+  return language.language() === "ru" ? label.slice(0, 2).toLowerCase() : label;
 }
 
 /* Скорость — тот же расход, приведённый к часу: столбики разных периодов
@@ -18902,7 +18908,7 @@ function buildUsageChart(payload) {
         y: H - 22,
         class: "limits-axis-label limits-axis-x usage-axis-day",
         "text-anchor": "middle",
-      }, [new Date(point.at).toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" })]));
+      }, [window.AgentHubInterfaceLanguage.formatDate(point.at, { day: "2-digit", month: "2-digit" })]));
       svg.append(svgEl("text", {
         x: center,
         y: H - 8,
@@ -18961,7 +18967,7 @@ function buildUsageChart(payload) {
         y: H - 10,
         class: "limits-axis-label limits-axis-x",
         "text-anchor": "middle",
-      }, [new Date(tick).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })]));
+      }, [window.AgentHubInterfaceLanguage.formatDate(tick, { hour: "2-digit", minute: "2-digit" })]));
     }
     for (const point of points) {
       if (valueOf(point) <= 0) continue;
