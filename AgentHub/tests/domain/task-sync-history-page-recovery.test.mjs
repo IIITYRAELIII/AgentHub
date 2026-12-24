@@ -1572,3 +1572,72 @@ test("addressed page repairs only the exact Thread and turn and reports remainin
   assert.equal(settled.recoveryDeferred, undefined);
   assert.deepEqual(messageIds(settled), { [task.threadId]: ["addressed-user"], [other.threadId]: ["unrelated-user"] });
 });
+
+test("opening an older addressed turn waits for its own proven input repair", { timeout: 10_000 }, async t => {
+  const { DesktopTaskService } = await import("../../src/interfaces/desktop/desktop-task-service.mjs");
+  const addressed = legacyTurn("addressed", "01");
+  const recent = legacyTurn("recent", "02");
+  const canonical = { itemId: "exact-input", role: "user", text: "Canonical question", clientUserMessageId: "exact-input" };
+  const entry = { ...task, streamId: "stream", projectRoot: "D:/repo" };
+  const { store } = await fixture(t, [[entry, [addressed, recent]]], [
+    { turnId: addressed.id, users: [canonical] },
+    { turnId: recent.id, users: [{ ...canonical, itemId: "recent-input", clientUserMessageId: "recent-input" }] },
+  ]);
+  const projection = createDesktopHistoryProjection({ taskSyncStore: store });
+  const taskHistory = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => entry.provider, threadId: () => entry.threadId, chatId: () => 1 },
+    catalog: { entries: () => [entry], threadsForStream: () => [entry] },
+    historyReader: {
+      readPage: projection.readHistoryPage, readTurn: projection.readExactHistoryTurn,
+      read: binding => ({ history: store.history(binding) }),
+    },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+    responseBudget: { fit: payload => payload },
+  });
+  const service = new DesktopTaskService({
+    catalog: () => [entry], currentThread: () => entry, threadsForStream: () => [entry], taskHistory,
+    readTurn: async () => ({ ...entry, turnId: addressed.id, taskThreadId: entry.threadId, completedAt: addressed.startedAt }),
+    dispatchCommand: async () => ({ snapshotDeferred: true }), commandTaskTarget: value => value,
+    samePath: (left, right) => left === right,
+  });
+
+  const writerEntered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const recoveryQueued = Promise.withResolvers();
+  const enqueue = AsyncSqliteMutationQueue.prototype.run;
+  t.mock.method(AsyncSqliteMutationQueue.prototype, "run", function (operation, options) {
+    if (options?.requestId === "task-sync:page-terminal-recovery") recoveryQueued.resolve(true);
+    if (!options?.requestId?.startsWith("task-sync:history:") || !options.requestId.endsWith("\0review-writer")) {
+      return enqueue.call(this, operation, options);
+    }
+    return enqueue.call(this, async () => {
+      writerEntered.resolve();
+      await release.promise;
+      return operation();
+    }, options);
+  });
+  const writer = store.recordHistory({ ...task, streamId: "review-writer", threadId: "review-writer" }, [legacyTurn("writer")]);
+  let opening;
+  try {
+    await writerEntered.promise;
+    opening = service.openTurn({
+      streamId: entry.streamId, provider: entry.provider, taskThreadId: entry.threadId,
+      turnThreadId: entry.threadId, turnId: addressed.id, preferFastFocus: true,
+    });
+    assert.equal(await Promise.race([recoveryQueued.promise, opening.then(() => false)]), true,
+      "the first response must await the exact repair");
+    release.resolve();
+    const opened = await opening;
+    assert.equal(opened.history.focusedItem.id, addressed.id);
+    assert.deepEqual(opened.history.focusedItem.messages.filter(message => message.role === "user")
+      .map(({ itemId, clientUserMessageId, text }) => ({ itemId, clientUserMessageId, text })),
+    [{ itemId: canonical.itemId, clientUserMessageId: canonical.clientUserMessageId, text: canonical.text }]);
+    assert.deepEqual(opened.history.items.map(turn => turn.id), [recent.id]);
+    assert.equal(opened.history.recoveryDeferred, true);
+    assert.ok(opened.history.items[0].messages.every(message => message.clientUserMessageId !== "recent-input"));
+  } finally {
+    release.resolve();
+    await Promise.allSettled([writer, opening]);
+  }
+});

@@ -1544,7 +1544,9 @@ export function createDesktopTaskHistoryFactory({
     if (focusSource && typeof historyReader.readTurn === "function"
       && (focusIndex < 0 || (recoverInputAttachments && rawPage[focusIndex]?.userMessageAuthority === "terminal-ledger"))) {
       const turn = await measure("history-local-read", () => historyReader.readTurn({
-        provider, threadId: selectedThreadId, turnId: focusTurnId, requireUnique: true,
+        provider, threadId: selectedThreadId, turnId: focusTurnId, requireUnique: true, timing,
+        ...(focusIndex < 0 && context?.addressedRecoveryFocus?.threadId === selectedThreadId
+          ? { recoverTerminalIdentity: true } : {}),
         ...(recoverInputAttachments ? { recoverInputAttachments: true } : {}),
       }));
       if (turn?.id === focusTurnId && (!completedOnly || completedHistoryTurn(turn))) {
