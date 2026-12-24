@@ -2744,11 +2744,14 @@ function readMarkerHttpAttempt(params) {
   };
 }
 
+function matchesHttpResource(resource, surface, requestId) {
+  return resource?.serverTiming?.some(metric => metric.name === `hub-${surface}` && metric.description === requestId);
+}
+
 function recordHttpResource(response, traceId, requestId, surface, observed, metadata = {}, outcome) {
   try {
     if (surface !== "history" && new URL(response.url).origin !== window.location.origin) return;
-    const matchesRequest = resource => resource?.serverTiming?.some(
-      metric => metric.name === `hub-${surface}` && metric.description === requestId);
+    const matchesRequest = resource => matchesHttpResource(resource, surface, requestId);
     const entry = matchesRequest(observed) ? observed
       : performance.getEntriesByName?.(response.url, "resource")?.findLast(matchesRequest);
     if (entry?.requestStart > 0 && entry.responseEnd >= entry.responseStart && entry.responseStart >= entry.requestStart) {
@@ -2778,7 +2781,8 @@ async function readTracedHttpJson(response, traceId, requestId, surface, { recor
 }
 
 async function readMeasuredHttpResponse(response, traceId, requestId, surface, { recordResource = true } = {}) {
-  const metadata = surface === "board-move" ? { httpRequestId: requestId, statusCode: response.status } : undefined;
+  const metadata = surface === "board-move" || surface === "control"
+    ? { httpRequestId: requestId, statusCode: response.status } : undefined;
   const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId, undefined, metadata);
   try {
     const text = await measure(`http-${surface}-body`, () => response.text());
@@ -2829,8 +2833,9 @@ async function traceBoardMoveUnauthorized(response, traceId, requestId, deadline
 
 function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, trigger, exactTracePage = false }) {
   // Keep the observation addressable even when the shared resource timing buffer is full.
-  const pathname = `/api/control?${query}=${encodeURIComponent(wireRequestId)}`;
-  const takeResource = commandTrace.watchResource?.(new URL(pathname, location.href).href);
+  const pathname = query ? `/api/control?${query}=${encodeURIComponent(wireRequestId)}` : "/api/control";
+  const takeResource = commandTrace.watchResource?.(new URL(pathname, location.href).href,
+    entry => matchesHttpResource(entry, surface, wireRequestId));
   const started = performance.now();
   let fetchCount = 0;
   let fetchInvokedAtMs;
@@ -2861,7 +2866,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
   const boardMove = action === "board-task-move";
-  const interactiveTrigger = boardMove ? action
+  const addressedTurn = action === "open-turn" || action === "workspace-message-open";
+  const interactiveTrigger = boardMove || addressedTurn ? action
     : action === "select-task" ? "stream-selection"
     : action === "cancel-run" ? "stop-run"
     : ["move-stream", "rename-stream", "rename-workspace"].includes(action) ? action
@@ -2908,7 +2914,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
       ? addressedHttpAttempt(historyTraceId, wireRequestId,
         { surface: "history", query: "historyTrace", trigger: "exact-quote", exactTracePage: true })
       : interactiveTraceId ? addressedHttpAttempt(interactiveTraceId, wireRequestId,
-        { surface: "control", query: "controlTrace", trigger: interactiveTrigger }) : null;
+        { surface: "control", query: addressedTurn ? null : "controlTrace", trigger: interactiveTrigger }) : null;
     const transportTrace = attempt ?? addressedAttempt ?? params.clientTraceId;
     let outcome = "failed";
     let response;
@@ -2937,6 +2943,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
         const options = { recordResource: !addressedAttempt };
         if (historyTraceId) return readMeasuredHttpResponse(response, historyTraceId, wireRequestId, "history", options);
         if (boardMove && controlTraceId) return readMeasuredHttpResponse(response, controlTraceId, wireRequestId, "board-move", options);
+        if (addressedTurn && controlTraceId) return readMeasuredHttpResponse(response, controlTraceId, wireRequestId, "control", options);
         if (controlTraceId) return readTracedHttpJson(response, controlTraceId, wireRequestId, "control", options);
         return response.json();
       };
@@ -5515,16 +5522,22 @@ function mergeHistoryLoadRequest(previous, next) {
   };
 }
 
-function watchHistoryRecovery(id, { identity, traceId, knownFinal }) {
+function addressedHistoryIsCurrent(navigation) {
+  return navigation?.hash === location.hash && currentNavigation(navigation);
+}
+
+function watchHistoryRecovery(id, { identity, traceId, knownFinal, addressedNavigation }) {
   const existing = historyRecoveryWaits.get(id);
-  if (existing && !existing.controller.signal.aborted && sameIdentity(existing.identity, identity)) {
+  if (existing && !existing.controller.signal.aborted && sameIdentity(existing.identity, identity)
+    && existing.addressedNavigation === addressedNavigation) {
     return existing.operation;
   }
   existing?.controller.abort();
   const controller = new AbortController();
   const { signal } = controller;
-  const wait = { identity, controller };
-  const current = () => !signal.aborted && selectedTaskId === id && !directChatRoute()
+  const wait = { identity, controller, addressedNavigation };
+  const current = () => !signal.aborted && selectedTaskId === id
+    && (!directChatRoute() || addressedHistoryIsCurrent(addressedNavigation))
     && sameIdentity(taskIdentity(id), identity) && historyPageByTask.get(id)?.recoveryDeferred === true;
   wait.operation = (async () => {
     try {
@@ -5539,7 +5552,7 @@ function watchHistoryRecovery(id, { identity, traceId, knownFinal }) {
         if (settled.value.recoveryPending !== false) return;
         if (historyRecoveryWaits.get(id) === wait) historyRecoveryWaits.delete(id);
         return await enqueueTaskHistoryLoad(id, identity, {
-          traceId, knownFinal, recoveryReadback: true, preserveScroll: true, onlyWhenSelected: true,
+          traceId, knownFinal, recoveryReadback: true, preserveScroll: true, onlyWhenSelected: true, addressedNavigation,
         });
       }
     } finally {
@@ -5623,8 +5636,7 @@ function enqueueTaskHistoryLoad(id, identity, {
         const pending = state.pending;
         state.pending = null;
         const addressAllowsHistory = () => id !== selectedTaskId || !directChatRoute()
-          || (pending.addressedNavigation?.hash === location.hash
-            && currentNavigation(pending.addressedNavigation));
+          || addressedHistoryIsCurrent(pending.addressedNavigation);
         // Dispatch order cannot override a later explicit navigation/page
         // intent. Notifications during an older-page read also leave it owned
         // by that user request rather than cancelling it with a latest read.
@@ -5702,7 +5714,7 @@ function enqueueTaskHistoryLoad(id, identity, {
           if (controller?.signal.aborted || !currentHistoryRequest(request)
             || !sameIdentity(taskIdentity(id), history)
             || (pending.onlyWhenSelected && selectedTaskId !== id)
-            || (id === selectedTaskId && directChatRoute())) continue;
+            || !addressAllowsHistory()) continue;
         }
         let preparedHistory = null;
         const pageBeforeProof = historyPageByTask.get(id);
@@ -9439,10 +9451,13 @@ function finishAddressedNavigation(opened, params, started, exactNavigation = nu
     }
     contextStarted = true;
     void refresh();
-    void enqueueTaskHistoryLoad(id, history, { onlyWhenSelected: true, addressedNavigation: navigation });
+    void enqueueTaskHistoryLoad(id, history, {
+      onlyWhenSelected: true, addressedNavigation: navigation, traceId: params.clientTraceId,
+    });
   };
   const scheduled = commandTrace.afterPaint("ui-render", "addressed-turn-paint", started, params.clientTraceId, {
     trigger: params.itemId ? "message" : "turn",
+    provider: params.provider, threadId: params.taskThreadId, turnId: params.turnId,
   }, () => {
     const node = document.activeElement;
     const rect = node?.getBoundingClientRect();

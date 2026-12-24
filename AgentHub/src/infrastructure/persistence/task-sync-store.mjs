@@ -737,6 +737,11 @@ function rolloutUserOccurrence(message) {
   return /^codex-rollout:[0-9a-f]{64}$/u.test(occurrence ?? "") ? occurrence : "";
 }
 
+function needsTerminalHistoryIdentityRecovery(turn) {
+  return turn.completed === true && turn.active !== true
+    && (turn.userMessageRecoveryVersion ?? 0) < TERMINAL_USER_RECOVERY_VERSION;
+}
+
 function canRecoverRetainedRolloutUsers({ provider, turn }) {
   if (provider !== "codex" || turn?.completed !== true || turn.active === true
     || turn.userMessageAuthority !== "terminal-ledger") return false;
@@ -2135,7 +2140,7 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #recoverTerminalCommandIdentities(references = null, timing = null) {
+  #recoverTerminalCommandIdentities(references = null, timing = null, { inspectOnly = false } = {}) {
     if (!existsSync(this.#terminalDatabaseFile) || !existsSync(this.#messageCommandDatabaseFile)) {
       return 0;
     }
@@ -2253,6 +2258,7 @@ export class LocalTaskSyncStore {
             turn, terminalPayload, ledger, { provider, threadId, turnId }, candidate,
           );
           if (nextTurn === turn) continue;
+          if (inspectOnly) return 1;
           const task = { provider, threadId };
           const key = `${provider}\0${threadId}`;
           let update = pageRepairs.get(key);
@@ -3642,7 +3648,19 @@ export class LocalTaskSyncStore {
   }
 
   async repairRetainedHistoryTurn(identity, turn) {
-    const repaired = await this.#repairRetainedRolloutUsers({ ...identity, turn }, identity.timing);
+    const { timing } = identity;
+    if (identity.recoverTerminalIdentity && needsTerminalHistoryIdentityRecovery(turn)) {
+      // Inspect the exact stored proof without waiting for the writer. If it
+      // can change this turn, revalidate and commit through the usual queue.
+      const inspect = () => this.#recoverTerminalCommandIdentities([identity], null, { inspectOnly: true });
+      const recoverable = timing ? timing.sync("history-terminal-identity-proof", inspect) : inspect();
+      if (recoverable) {
+        await this.#repairHistoryIdentities([identity], timing);
+        turn = this.historyTurn(identity);
+        if (!turn) return null;
+      }
+    }
+    const repaired = await this.#repairRetainedRolloutUsers({ ...identity, turn }, timing);
     return repaired ? this.historyTurn(identity) : turn;
   }
 
@@ -3692,29 +3710,36 @@ export class LocalTaskSyncStore {
   }
 
   async readHistoryPage(references, {
-    deferRecovery = false, reportRecovery = false, interactiveRecovery = false, ...options
+    deferRecovery = false, reportRecovery = false, interactiveRecovery = false, recoveryFocus = null, ...options
   } = {}) {
     const { timing } = options;
     const read = () => this.historyPage(references, options);
     const readPage = () => timing ? timing.sync("history-sqlite-page", read) : read();
-    const needsIdentityRecovery = ({ turn }) => turn.completed === true && turn.active !== true
-      && (turn.userMessageRecoveryVersion ?? 0) < TERMINAL_USER_RECOVERY_VERSION;
+    const needsIdentityRecovery = ({ turn }) => needsTerminalHistoryIdentityRecovery(turn);
     if (deferRecovery) {
       const page = readPage();
       return !reportRecovery || page.items.some(item => needsIdentityRecovery(item) || this.#needsRetainedRolloutProof(item))
         ? { ...page, recoveryDeferred: true } : page;
     }
+    const matchesFocus = ({ provider, threadId, turn }) => !recoveryFocus || (
+      provider === recoveryFocus.provider && threadId === recoveryFocus.threadId && turn.id === recoveryFocus.turnId
+    );
+    const preserveDeferredRecovery = page => recoveryFocus && page.items.some(item =>
+      !matchesFocus(item) && (needsIdentityRecovery(item) || this.#needsRetainedRolloutProof(item)))
+      ? { ...page, recoveryDeferred: true } : page;
     const database = this.#database;
     const readChanges = database?.prepare(
       "SELECT total_changes() AS local_changes, data_version AS external_version FROM pragma_data_version",
     );
     const before = readChanges?.get();
     const page = readPage();
-    const rolloutCandidates = page.items.filter(item => this.#needsRetainedRolloutProof(item))
+    // A direct link requires recovery of its own turn only. The surrounding
+    // page still reports outstanding work to the ordinary history reader.
+    const rolloutCandidates = page.items.filter(item => matchesFocus(item) && this.#needsRetainedRolloutProof(item))
       .slice(0, RETAINED_ROLLOUT_LOOKUPS_PER_PAGE);
-    const candidates = page.items.filter(needsIdentityRecovery)
+    const candidates = page.items.filter(item => matchesFocus(item) && needsIdentityRecovery(item))
       .map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
-    if (!candidates.length && !rolloutCandidates.length) return page;
+    if (!candidates.length && !rolloutCandidates.length) return preserveDeferredRecovery(page);
     if (candidates.length) await this.#repairHistoryIdentities(candidates, timing, { interactiveRecovery });
     for (const item of rolloutCandidates) {
       await this.#repairRetainedRolloutUsers(item, timing, interactiveRecovery);
@@ -3723,9 +3748,11 @@ export class LocalTaskSyncStore {
     // data_version covers commits by other connections while recovery waits.
     if (this.#database === database) {
       const after = readChanges.get();
-      if (after.local_changes === before.local_changes && after.external_version === before.external_version) return page;
+      if (after.local_changes === before.local_changes && after.external_version === before.external_version) {
+        return preserveDeferredRecovery(page);
+      }
     }
-    return timing ? timing.sync("history-sqlite-reread", read) : read();
+    return preserveDeferredRecovery(timing ? timing.sync("history-sqlite-reread", read) : read());
   }
 
   historyPage(references, options) {

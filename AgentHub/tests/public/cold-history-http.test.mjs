@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { chromium } from "playwright";
 import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
@@ -13,12 +14,14 @@ import { createCodexObservabilityComposition } from "../../src/composition/codex
 import { createTaskViewComposition } from "../../src/composition/task-view-composition.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
+import { AsyncSqliteMutationQueue } from "../../src/infrastructure/persistence/async-sqlite-mutation-queue.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
-import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
@@ -919,3 +922,150 @@ async function verifyColdHistory(newerRequests = "none") {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("a direct turn link paints before an unrelated busy history writer", { timeout: 30_000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-addressed-turn-"));
+  const store = new LocalTaskSyncStore({ filePath: path.join(root, "history.json") });
+  const state = snapshot();
+  const [selected, target] = state.tasks.map(task => ({ ...task, projectRoot: root }));
+  const addressed = turn("addressed-ready", "Exact retained answer.", 1);
+  const latest = turn("unrelated-legacy", "Unrelated answer.", 2);
+  const route = ["#/chat", target.provider, target.threadId, "turn", target.threadId, addressed.id].join("/");
+  const linkSource = turn("source", "[Open the retained turn](" + route + ")");
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const traces = [];
+  let writer, browser, server, releaseTimer;
+  let releasedAt;
+  const unblock = () => {
+    releasedAt ??= Date.now();
+    release.resolve();
+  };
+  try {
+    await store.load();
+    await store.recordHistory(selected, [linkSource]);
+    await store.recordHistory(target, [addressed, latest]);
+    const projection = createDesktopHistoryProjection({ taskSyncStore: store });
+    const readHistory = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => selected.provider, threadId: () => selected.threadId, chatId: () => 1 },
+      catalog: { entries: () => [selected, target] },
+      historyReader: {
+        readPage: projection.readHistoryPage,
+        readTurn: projection.readExactHistoryTurn,
+        read: binding => ({ history: store.history(binding) }),
+      },
+      runs: { forTask: () => null },
+      historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+      responseBudget: { fit: fitTaskHistoryPayload },
+    });
+    const service = new DesktopTaskService({
+      catalog: () => [selected, target],
+      refreshCatalog: async () => [selected, target],
+      currentThread: streamId => [selected, target].find(task => task.streamId === streamId),
+      taskHistory: readHistory,
+      readTurn: async () => null,
+      dispatchCommand: async () => ({ snapshotDeferred: true }),
+      commandTaskTarget: value => value,
+      samePath: (left, right) => left === right,
+    });
+    const router = createDesktopControlRouter({
+      mutationActions: [],
+      handlers: {
+        snapshot: () => state,
+        "runtime-health": () => ({ ok: true, ready: true }),
+        "task-history": readHistory,
+        "open-task": async (params, context) => ({ history: await readHistory(params, context), snapshot: state }),
+        "open-turn": (params, context) => {
+          releaseTimer ??= setTimeout(unblock, 3_000);
+          return service.openTurn(params, context);
+        },
+      },
+    });
+    const secret = "h".repeat(43);
+    server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
+      journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl,
+      recordCommandTrace: span => traces.push(span) });
+    const { url } = await server.start();
+    const executablePath = process.env.AGENT_HUB_TEST_CHROMIUM_EXECUTABLE;
+    browser = await chromium.launch({ ...(executablePath ? { executablePath } : { channel: "chromium" }), headless: true });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    assert.equal((await context.request.post(url + "api/local-session", {
+      headers: { Authorization: "local " + secret }, data: {},
+    })).status(), 200);
+    const page = await context.newPage();
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    await page.goto(url, { waitUntil: "load" });
+    const link = page.getByRole("link", { name: "Open the retained turn" });
+    await link.waitFor({ timeout: 6_000 });
+    assert.equal(await link.getAttribute("href"), route);
+    assert.notEqual(await link.getAttribute("data-agent-hub-turn-link"), null);
+
+    const enqueue = AsyncSqliteMutationQueue.prototype.run;
+    t.mock.method(AsyncSqliteMutationQueue.prototype, "run", function (operation, options) {
+      if (!options?.requestId?.startsWith("task-sync:history:")) return enqueue.call(this, operation, options);
+      return enqueue.call(this, async () => {
+        entered.resolve();
+        await release.promise;
+        return operation();
+      }, options);
+    });
+    writer = store.recordHistory({ ...target, streamId: "writer", threadId: "writer" }, [turn("background")]);
+    await entered.promise;
+
+    const [response] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === "/api/control"
+        && response.request().method() === "POST"
+        && response.request().postDataJSON()?.action === "open-turn", { timeout: 9_000 }),
+      link.evaluate(node => { location.hash = node.hash; }),
+    ]);
+    const { clientTraceId } = response.request().postDataJSON().params;
+    const payload = await response.json();
+    assert.equal(payload.ok, true, payload.error);
+    assert.equal(payload.result.history.focusedItem.id, addressed.id);
+    await page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="addressed-ready"]').first()
+      .waitFor({ timeout: 6_000 });
+    const paint = () => traces.find(span => span.commandId === clientTraceId
+      && span.metadata?.action === "addressed-turn-paint" && span.outcome === "succeeded");
+    for (let attempt = 0; attempt < 20 && !paint(); attempt++) {
+      await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        await window.AgentHubCommandTrace.flush();
+      });
+    }
+    const painted = paint();
+    assert.ok(painted, "navigation must confirm paint with the exact message in the viewport");
+    const phases = traces.filter(span => span.commandId === clientTraceId && span.outcome === "succeeded");
+    const elapsed = (stage, action) => phases.find(span => span.stage === stage
+      && (!action || span.metadata?.action === action))?.monotonicDurationMs;
+    const resource = phases.find(span => span.metadata?.action === "http-control-resource"
+      && span.metadata.trigger === "open-turn");
+    const repair = phases.find(span => span.stage === "history-terminal-identity-repair-sqlite")?.metadata;
+    const responseWrite = phases.find(span => span.stage === "http-response-write" && span.metadata?.action === "open-turn");
+    t.diagnostic(JSON.stringify({
+      clientTraceId, holdMs: 3000, paintMs: painted.monotonicDurationMs,
+      bindingMs: elapsed("open-turn-binding"), journalMs: elapsed("open-turn-journal"),
+      queueMs: repair?.queueWaitMs, workMs: repair?.executionMs,
+      serverMs: elapsed("http-control", "open-turn"), writeMs: responseWrite?.monotonicDurationMs,
+      responseToPaintMs: painted.observedAtMs - responseWrite?.observedAtMs,
+      headersMs: resource?.metadata.browserRequestToHeadersMs, bodyMs: resource?.metadata.browserBodyTransferMs,
+      parseMs: elapsed("ui-control", "http-control-json-parse"), ackMs: elapsed("client-ack"),
+    }));
+    assert.ok(releasedAt === undefined || painted.observedAtMs < releasedAt,
+      "the focused turn must paint while the unrelated writer is held");
+    assert.equal(payload.result.history.recoveryDeferred, true);
+    assert.equal(painted.metadata.turnId, addressed.id);
+    assert.equal(painted.metadata.threadId, target.threadId);
+    assert.ok(elapsed("ui-control", "http-control-json-parse") >= 0);
+    assert.equal(resource?.metadata.fetchCount, 1);
+    assert.ok(resource.metadata.browserRequestToHeadersMs >= 0);
+    assert.ok(resource.metadata.browserBodyTransferMs >= 0);
+  } finally {
+    clearTimeout(releaseTimer);
+    unblock();
+    await writer;
+    await browser?.close();
+    await server?.close();
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

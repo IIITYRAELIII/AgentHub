@@ -34,7 +34,7 @@
   let activeId = "";
   let retryDelayMs = 1_000;
   const pendingPaints = new Set();
-  const watchedResources = new Map();
+  const watchedResources = new Set();
   let resourceObserver = null;
   let documentContext;
   let renderSampleTimer = null;
@@ -72,6 +72,7 @@
       && (metadata.action.startsWith("board-move-") || metadata.action.startsWith("http-board-move-")));
   };
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
+    || (event?.stage === "ui-render" && event.metadata?.action === "addressed-turn-paint" && event.outcome !== "started")
     || (["ui-control", "ui-render"].includes(event?.stage) && event.metadata?.action?.startsWith?.("voice-dictation-"))
     || (event?.stage === "ui-interaction" && event.metadata?.action === "workspace-open")
     || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
@@ -394,17 +395,20 @@
 
   function rememberResourceEntries(entries) {
     for (const entry of entries) {
-      const watched = watchedResources.get(entry.name);
-      if (watched && entry.initiatorType === "fetch") watched.entry = entry;
+      if (entry.initiatorType !== "fetch") continue;
+      for (const watched of watchedResources) {
+        if (entry.name === watched.name && watched.matches(entry)) watched.entry = entry;
+      }
     }
   }
 
-  function watchResource(name) {
+  function watchResource(name, matches = () => true) {
+    const latest = () => global.performance.getEntriesByName?.(name, "resource")?.findLast(matches);
     if (watchedResources.size >= BATCH_SIZE || !global.PerformanceObserver?.supportedEntryTypes?.includes("resource")) {
-      return () => global.performance.getEntriesByName?.(name, "resource")?.at(-1);
+      return latest;
     }
-    const watched = { entry: null };
-    watchedResources.set(name, watched);
+    const watched = { name, matches, entry: null };
+    watchedResources.add(watched);
     if (!resourceObserver) {
       try {
         resourceObserver = new global.PerformanceObserver(list => rememberResourceEntries(list.getEntries()));
@@ -413,12 +417,12 @@
     }
     return () => {
       if (resourceObserver) rememberResourceEntries(resourceObserver.takeRecords());
-      watchedResources.delete(name);
+      watchedResources.delete(watched);
       if (watchedResources.size === 0 && resourceObserver) {
         resourceObserver.disconnect();
         resourceObserver = null;
       }
-      return watched.entry ?? global.performance.getEntriesByName?.(name, "resource")?.at(-1);
+      return watched.entry ?? latest();
     };
   }
 

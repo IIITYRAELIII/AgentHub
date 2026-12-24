@@ -218,8 +218,10 @@ export class WorkLogUsageStore {
     catch { /* Diagnostics are independent of repository results. */ }
   }
 
-  async #repositoryBarrier(commandId, action, independent = false) {
-    const span = this.#startJournalSpan(commandId, "journal-repository-barrier", { action });
+  async #repositoryBarrier(commandId, action, independent = false, wireRequestId = null) {
+    const span = this.#startJournalSpan(commandId, "journal-repository-barrier", {
+      action, ...(wireRequestId ? { wireRequestId } : {}),
+    });
     const timing = span ? {} : null;
     let outcome = "failed";
     try {
@@ -436,6 +438,21 @@ export class WorkLogUsageStore {
       async () => structuredClone(await this.#repository.getRecord({ provider, threadId, turnId })),
       { load: false, pointRead: true, timing },
     );
+  }
+
+  async readNavigationTurn(identity, { traceCommandId, wireRequestId } = {}) {
+    // Reuse the repository's cold preparation barrier. After preparation
+    // the exact SQLite statement reads a committed record independently.
+    await this.#repositoryBarrier(traceCommandId, "open-turn", true, wireRequestId);
+    const span = this.#startJournalSpan(traceCommandId, "open-turn-journal-record", wireRequestId ? { wireRequestId } : {});
+    let outcome = "failed";
+    try {
+      const record = await this.#repository.getRecord(identity);
+      outcome = "succeeded";
+      return record;
+    } finally {
+      this.#finishJournalSpan(span, { outcome });
+    }
   }
 
   hasPendingProjection() {

@@ -117,7 +117,7 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
       if (action === "http-history-resource"
         || (action === "http-control-resource"
           && ["stream-selection", "stop-run", "deferred-input", "move-stream", "send-message",
-            "board-task-move"].includes(event.metadata?.trigger))) {
+            "board-task-move", "open-turn", "workspace-message-open"].includes(event.metadata?.trigger))) {
         if (key === "fetchCount" && Number.isInteger(value) && value >= 0 && value <= 2) metadata[key] = value;
         if (["fetchInvokedAtMs", "browserRequestStartedAtMs"].includes(key) && Number.isSafeInteger(value)
           && value >= now - 86_400_000 && value <= at) metadata[key] = value;

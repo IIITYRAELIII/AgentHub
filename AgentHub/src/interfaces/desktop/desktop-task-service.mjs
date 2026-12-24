@@ -340,7 +340,10 @@ export class DesktopTaskService {
       history = await read();
     }
     this.#applyFocusedAttachmentMetadata(envelope, history);
-    const result = { ...envelope, history };
+    const result = {
+      ...envelope, history,
+      ...(context?.addressedRecoveryFocus && history.recoveryDeferred ? { historyContextDeferred: true } : {}),
+    };
     if (Buffer.byteLength(JSON.stringify(result), "utf8") > responseBudget(params)) {
       throw new Error("Ответ открытия истории превышает общий лимит транспорта");
     }
@@ -413,7 +416,10 @@ export class DesktopTaskService {
       throw new Error("Ход не найден в журнале");
     }
     const record = queuedAnswer ? { ...queuedAnswer, body: queuedAnswer.text, completedAt: queuedAnswer.updatedAt }
-      : await measure("open-turn-journal", () => this.readTurn(identity));
+      : await measure("open-turn-journal", () => this.readTurn(identity, {
+        traceCommandId: params.clientTraceId ?? context?.commandId,
+        wireRequestId: context?.traceWireId,
+      }));
     if (!record && !indexedMessage && (queued || taskThread !== turnThread)) throw new Error("Ход не найден в журнале");
     const recordedTaskThread = String(record?.taskThreadId ?? record?.threadId ?? "").trim();
     if (record && (recordedTaskThread !== taskThread
@@ -439,6 +445,7 @@ export class DesktopTaskService {
       }
     }
     const fastFocus = historyOnly || (!queued && params.preferFastFocus === true);
+    const historyContext = queued ? context : { ...context, addressedRecoveryFocus: identity };
     const select = (historyOnly = false) => measure("open-turn-selection", () => this.dispatchCommand(
       "task.select",
       {
@@ -465,7 +472,7 @@ export class DesktopTaskService {
       const response = await measure("open-turn-history-response", () => this.#openHistoryOnlyResponse({
         streamId: entry.streamId, provider: targetProvider, threadId: taskThread,
         focusTurnId: turnId, coldHistory: true, limit: 1, maxAnswerChars: params.maxAnswerChars,
-      }, params, { historyContextDeferred: true }, { ...context, addressedFirstPaint: true }));
+      }, params, { historyContextDeferred: true }, { ...historyContext, addressedFirstPaint: true }));
       const turn = response.history?.focusedItem;
       if (turn?.id !== turnId || turn.provider !== targetProvider || turn.threadId !== turnThread
         || (entry.streamId && response.history.streamId !== entry.streamId)) {
@@ -529,7 +536,7 @@ export class DesktopTaskService {
     };
     const extra = { focusedTurn, ...(indexedMessage ? { focusedMessage: indexedMessage } : {}) };
     const readFirstPage = () => measure("open-turn-history-response", () => this.#openHistoryOnlyResponse(
-      historyParams, params, { ...extra, historyContextDeferred: true }, { ...context, addressedFirstPaint: true },
+      historyParams, params, { ...extra, historyContextDeferred: true }, { ...historyContext, addressedFirstPaint: true },
     ));
     if (historyOnly) return readFirstPage();
     if (fastFocus) {
@@ -544,6 +551,6 @@ export class DesktopTaskService {
     const selection = await select();
     return measure("open-turn-history-response", () => queued
       ? this.#openHistoryOnlyResponse(historyParams, params, extra, context)
-      : this.#openHistoryResponse(selection, historyParams, params, extra, context));
+      : this.#openHistoryResponse(selection, historyParams, params, extra, historyContext));
   }
 }
