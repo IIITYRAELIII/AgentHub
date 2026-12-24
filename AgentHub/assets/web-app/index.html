@@ -560,8 +560,8 @@
                 <div class="setting-stack dialog-working-directory directory-field-setting">
                   <span class="setting-name" data-i18n="ui.streamDirectory">Рабочая директория потока</span>
                   <input type="text" data-dialog-working-directory data-directory-field
-                    data-directory-empty-label="Наследуется от Workspace"
-                    data-directory-empty-status="Пустое значение использует рабочую директорию Workspace."
+                    data-directory-empty-label-key="ui.inheritWorkspace" data-directory-empty-label="Наследуется от Workspace"
+                    data-directory-empty-status-key="directory.workspaceFallback" data-directory-empty-status="Пустое значение использует рабочую директорию Workspace."
                     data-i18n-placeholder="ui.inheritWorkspace" placeholder="Наследуется от Workspace" autocomplete="off" spellcheck="false">
                   <span class="switch-note" data-dialog-working-directory-note data-i18n="ui.streamDirectoryHint">
                     Новая директория начнёт использоваться после следующего запуска агента. Текущая работа продолжится в прежней директории.
@@ -1213,8 +1213,8 @@
         <div class="directory-field-setting">
           <span data-i18n="ui.workingDirectory">Рабочая директория</span>
           <input type="text" maxlength="1000" data-workspace-card-working-directory data-directory-field
-            data-directory-empty-label="Каталог не выбран"
-            data-directory-empty-status="Укажите каталог вручную или выберите через Проводник."
+            data-directory-empty-label-key="directory.empty" data-directory-empty-label="Каталог не выбран"
+            data-directory-empty-status-key="directory.chooseExplorer" data-directory-empty-status="Укажите каталог вручную или выберите через Проводник."
             data-i18n-placeholder="ui.directoryExample" placeholder="Например, D:\projects\Utilities\AgentHub" autocomplete="off" spellcheck="false">
         </div>
         <label>

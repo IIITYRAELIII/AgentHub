@@ -216,6 +216,10 @@ test("owner dialog performs no publication before explicit create and renders a 
     assert.equal(await linkInput.evaluate(input => input === document.activeElement
       && input.selectionStart === 0 && input.selectionEnd === input.value.length), true);
     assert.equal((await page.evaluate(() => window.__calls)).filter(([action]) => action === "status").length, 4);
+    await page.locator(".file-transfer-owner-close").click();
+    await page.evaluate(() => window.AgentHubFileTransferOwner.open({ path: "D:/work/file.bin", trigger: document.querySelector("#open") }));
+    assert.match(await page.locator(".file-transfer-owner-file").textContent(), /700\s*MB/u);
+    assert.deepEqual((await page.evaluate(() => window.__calls)).slice(6).map(([action]) => action), ["status"]);
     await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 43 }));
     await assertOwnerState(page, "Ссылка готова");
     await capture(page, "owner-mobile-ready-390-dark");

@@ -1,6 +1,9 @@
 (() => {
   "use strict";
 
+  const t = (key, fallback, parameters) =>
+    window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
+
   function normalizedLatency(value) {
     if (value == null || value === "") return null;
     const latency = Number(value);
@@ -25,21 +28,23 @@
   function connectionQuality({ status = "connecting", latencyMs = null } = {}) {
     const connection = String(status ?? "connecting");
     const latency = normalizedLatency(latencyMs);
-    if (connection === "offline") return { quality: "offline", bars: 0, label: "Нет связи", latencyMs: null };
+    if (connection === "offline") return { quality: "offline", bars: 0, label: t("mobile.offline", "Нет связи"), latencyMs: null };
     if (["connecting", "restarting"].includes(connection)) {
-      return { quality: "connecting", bars: 0, label: "Подключение", latencyMs: null };
+      return { quality: "connecting", bars: 0, label: t("connection.quality.connecting", "Подключение"), latencyMs: null };
     }
-    if (latency == null) return { quality: "unknown", bars: 0, label: "Ожидание замера", latencyMs: null };
-    if (latency <= 120) return { quality: "excellent", bars: 4, label: "Отличная", latencyMs: latency };
-    if (latency <= 300) return { quality: "good", bars: 3, label: "Хорошая", latencyMs: latency };
-    if (latency <= 800) return { quality: "weak", bars: 2, label: "Слабая", latencyMs: latency };
-    return { quality: "poor", bars: 1, label: "Плохая", latencyMs: latency };
+    if (latency == null) return { quality: "unknown", bars: 0, label: t("connection.quality.waitingForSample", "Ожидание замера"), latencyMs: null };
+    if (latency <= 120) return { quality: "excellent", bars: 4, label: t("connection.quality.excellent", "Отличная"), latencyMs: latency };
+    if (latency <= 300) return { quality: "good", bars: 3, label: t("connection.quality.good", "Хорошая"), latencyMs: latency };
+    if (latency <= 800) return { quality: "weak", bars: 2, label: t("connection.quality.weak", "Слабая"), latencyMs: latency };
+    return { quality: "poor", bars: 1, label: t("connection.quality.poor", "Плохая"), latencyMs: latency };
   }
 
   function connectionQualityPresentation(details = {}) {
     const result = connectionQuality(details);
-    const suffix = result.latencyMs == null ? "" : ` · ${result.latencyMs} мс`;
-    return { ...result, title: `Связь: ${result.label.toLowerCase()}${suffix}` };
+    const label = result.label.toLocaleLowerCase(window.AgentHubInterfaceLanguage?.language());
+    const suffix = result.latencyMs == null ? "" : " · " + t("connection.quality.milliseconds",
+      `${result.latencyMs} мс`, { count: result.latencyMs });
+    return { ...result, title: t("connection.quality.title", `Связь: ${label}${suffix}`, { label, suffix }) };
   }
 
   function timestampMs(value) {
@@ -113,9 +118,9 @@
 
   function modelResponseQuality(measurement = {}) {
     const { waiting = false, failed = false } = measurement;
-    if (failed) return { quality: "poor", bars: 1, label: "Ошибка", latencyMs: measurement.latencyMs, waiting, failed };
+    if (failed) return { quality: "poor", bars: 1, label: t("chat.status.failed", "Ошибка"), latencyMs: measurement.latencyMs, waiting, failed };
     if (measurement.phase === "waiting-user") {
-      return { quality: "good", bars: 3, label: "Ожидает тебя", latencyMs: measurement.eventSilenceMs, waiting, failed };
+      return { quality: "good", bars: 3, label: t("connection.quality.waitingForUser", "Ожидает тебя"), latencyMs: measurement.eventSilenceMs, waiting, failed };
     }
     const compactionMs = normalizedLatency(measurement.compaction?.elapsedMs);
     const latency = compactionMs ?? normalizedLatency(
@@ -125,16 +130,16 @@
           ? measurement.eventSilenceMs
           : measurement.maxEventGapMs ?? measurement.firstEventMs ?? measurement.latencyMs,
     );
-    if (latency == null) return { quality: "unknown", bars: 0, label: "Нет замера", latencyMs: null, waiting, failed };
+    if (latency == null) return { quality: "unknown", bars: 0, label: t("connection.quality.noMeasurement", "Нет замера"), latencyMs: null, waiting, failed };
     const thresholds = compactionMs != null
       ? [60_000, 120_000, 300_000]
       : waiting
         ? [3_000, 8_000, 20_000]
         : [15_000, 45_000, 120_000];
-    if (latency <= thresholds[0]) return { quality: "excellent", bars: 4, label: "Отличная", latencyMs: latency, waiting, failed };
-    if (latency <= thresholds[1]) return { quality: "good", bars: 3, label: "Хорошая", latencyMs: latency, waiting, failed };
-    if (latency <= thresholds[2]) return { quality: "weak", bars: 2, label: "Задержка", latencyMs: latency, waiting, failed };
-    return { quality: "poor", bars: 1, label: "Зависание", latencyMs: latency, waiting, failed };
+    if (latency <= thresholds[0]) return { quality: "excellent", bars: 4, label: t("connection.quality.excellent", "Отличная"), latencyMs: latency, waiting, failed };
+    if (latency <= thresholds[1]) return { quality: "good", bars: 3, label: t("connection.quality.good", "Хорошая"), latencyMs: latency, waiting, failed };
+    if (latency <= thresholds[2]) return { quality: "weak", bars: 2, label: t("connection.quality.delay", "Задержка"), latencyMs: latency, waiting, failed };
+    return { quality: "poor", bars: 1, label: t("connection.quality.stall", "Зависание"), latencyMs: latency, waiting, failed };
   }
 
   function exactCompletedTurnSample(providerStart, measurement) {
@@ -176,7 +181,7 @@
     if (failed || connection === "offline") {
       return {
         bars: 0,
-        label: "Нет связи",
+        label: t("mobile.offline", "Нет связи"),
         latencyMs: latency,
         quality: "offline",
         retry: true,
@@ -186,7 +191,7 @@
     if (latency == null) {
       return {
         bars: 0,
-        label: "Нет замера",
+        label: t("connection.quality.noMeasurement", "Нет замера"),
         latencyMs: null,
         quality: "unknown",
         retry: false,
@@ -196,7 +201,7 @@
     if (latency > 1_000) {
       return {
         bars: 2,
-        label: "Плохая связь",
+        label: t("connection.quality.poorLink", "Плохая связь"),
         latencyMs: latency,
         quality: "weak",
         retry: false,
@@ -205,7 +210,7 @@
     }
     return {
       bars: 3,
-      label: "Связь нормальная",
+      label: t("connection.quality.normalLink", "Связь нормальная"),
       latencyMs: latency,
       quality: "good",
       retry: false,

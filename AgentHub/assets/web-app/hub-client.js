@@ -3,6 +3,8 @@
 (() => {
 
 const agentHub = window.AgentHub;
+const clientCopy = (key, fallback, parameters) =>
+  window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
 const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
 const commandTrace = window.AgentHubCommandTrace;
 const repositoryGitLocks = document.querySelector("[data-repository-git-locks]");
@@ -91,7 +93,7 @@ async function saveAndroidWorkspaceFile(ticket, name) {
   }
   const downloadPath = String(ticket.downloadPath ?? "");
   if (!/^\/api\/workspace-file\/transfer\/[A-Za-z0-9_-]+$/u.test(downloadPath)) {
-    throw new Error("Некорректный билет скачивания файла");
+    throw new Error(clientCopy("files.client.invalidDownload", "Некорректный билет скачивания файла"));
   }
   const response = await hubFetch(downloadPath, {
     cache: "no-store",
@@ -100,7 +102,7 @@ async function saveAndroidWorkspaceFile(ticket, name) {
   }, false);
   if (!response.ok) throw new Error(`Не удалось скачать файл: HTTP ${response.status}`);
   const blob = await response.blob();
-  if (blob.size !== ticket.bytes) throw new Error("Получен неполный файл");
+  if (blob.size !== ticket.bytes) throw new Error(clientCopy("files.client.incompleteFile", "Получен неполный файл"));
   await saveBlob(blob, name);
 }
 
@@ -6082,7 +6084,7 @@ function sendReplyCheckedCommand(request, operation, params, { retry = false, on
     commit: () => { onSubmit(); return control("send-message", params); },
   }).then(result => {
     if (result !== false) return result;
-    const error = new Error("Источник ответа недоступен. Отмените ответ или выберите сообщение заново.");
+    const error = new Error(clientCopy("chat.inputs.replyUnavailable", "Источник ответа недоступен. Отмените ответ или выберите сообщение заново."));
     // A frozen retry already has an uncertain command outcome. A failed new
     // proof must never rewrite that original outcome as a definite rejection.
     if (!retry) error.agentHubMessagePreparationCancelled = true;
@@ -7900,7 +7902,7 @@ async function attachmentBlob(attachment, clientTraceId, { signal, previewLimit 
   const url = webviewPreview
     ? `/api/attachment-preview?${new URLSearchParams({ id, maxBytes: previewLimit })}`
     : localPreview || attachmentAccessUrl(access);
-  if (!url || /id=$/u.test(url)) throw new Error("Файл вложения недоступен");
+  if (!url || /id=$/u.test(url)) throw new Error(clientCopy("files.client.attachmentUnavailable", "Файл вложения недоступен"));
   await localSessionReady;
   const response = await hubFetch(url, {
     headers: webviewPreview ? {} : previewLimit ? previewHeaders(url, clientTraceId) : authorizationHeaders(),
@@ -7928,9 +7930,9 @@ async function attachmentThumbnailUrl(attachment) {
   const direct = window.AgentHubResourceInteractions.attachmentPreviewSource(attachment, Boolean(vscode));
   if (direct) return direct;
   const id = String(attachment?.id ?? "").trim();
-  if (!id) throw new Error("Миниатюра вложения недоступна");
+  if (!id) throw new Error(clientCopy("files.client.thumbnailUnavailable", "Миниатюра вложения недоступна"));
   if (unavailableAttachmentThumbnailIds.has(id)) {
-    const error = new Error("Миниатюра вложения недоступна");
+    const error = new Error(clientCopy("files.client.thumbnailUnavailable", "Миниатюра вложения недоступна"));
     error.attachmentUnavailable = true;
     throw error;
   }
@@ -7941,12 +7943,12 @@ async function attachmentThumbnailUrl(attachment) {
     if (vscode && (typeof transport?.ready === "function" ? !transport.ready() : !await transport?.available?.())) {
       transport?.warmup?.();
       const access = await bridgeCall("resolve-attachment", { id });
-      if (!access?.url) throw new Error("Ресурс превью не получен");
+      if (!access?.url) throw new Error(clientCopy("files.client.previewMissing", "Ресурс превью не получен"));
       return access.url;
     }
     const access = await control("open-attachment", { id, preview: true });
     const url = attachmentAccessUrl(access);
-    if (!url || /id=$/u.test(url)) throw new Error("Миниатюра вложения недоступна");
+    if (!url || /id=$/u.test(url)) throw new Error(clientCopy("files.client.thumbnailUnavailable", "Миниатюра вложения недоступна"));
     await localSessionReady;
     const response = await hubFetch(url, {
       headers: authorizationHeaders(),
@@ -7960,7 +7962,7 @@ async function attachmentThumbnailUrl(attachment) {
     }
     const blob = await response.blob();
     if (!String(blob.type).toLowerCase().startsWith("image/")) {
-      throw new Error("Сервер вернул некорректную миниатюру");
+      throw new Error(clientCopy("files.client.badThumbnail", "Сервер вернул некорректную миниатюру"));
     }
     const objectUrl = URL.createObjectURL(blob);
     cacheAttachmentThumbnail(id, objectUrl);
@@ -8212,7 +8214,7 @@ function blobDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Не удалось прочитать файл вложения"));
+    reader.onerror = () => reject(new Error(clientCopy("files.client.attachmentReadFailed", "Не удалось прочитать файл вложения")));
     reader.readAsDataURL(blob);
   });
 }
@@ -8317,7 +8319,7 @@ async function loadAttachmentImage(attachment, index, generation) {
     const authenticatedFetch = Boolean(telegramInitData || localPreview || attachment?.workspaceImagePreview)
       && (!resourceUrl || sameOriginResource(resourceUrl));
     if (!resourceUrl && !String(access?.id ?? "").trim()) {
-      throw new Error("Файл изображения недоступен");
+      throw new Error(clientCopy("files.client.imageUnavailable", "Файл изображения недоступен"));
     }
     await localSessionReady;
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
@@ -8345,7 +8347,7 @@ async function loadAttachmentImage(attachment, index, generation) {
       () => response.blob(), clientTraceId);
     if (!ownsAttachmentViewerResource(viewerResource)) return false;
     if (!String(blob.type).toLowerCase().startsWith("image/")) {
-      throw new Error("Сервер вернул не изображение");
+      throw new Error(clientCopy("files.client.notImage", "Сервер вернул не изображение"));
     }
     window.clearTimeout(viewerResource.timer);
     viewerResource.timer = null;
@@ -8411,10 +8413,10 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
       return;
     }
     agentHub.failAttachmentViewer({
-      generation, index, message: "Для предпросмотра файла нужно локальное подключение к Hub",
+      generation, index, message: clientCopy("files.client.previewRequiresLocal", "Для предпросмотра файла нужно локальное подключение к Hub"),
     });
   } catch {
-    agentHub.failAttachmentViewer({ generation, index, message: "Файл изображения недоступен" });
+    agentHub.failAttachmentViewer({ generation, index, message: clientCopy("files.client.imageUnavailable", "Файл изображения недоступен") });
   }
 })());
 
@@ -8439,7 +8441,7 @@ async function loadAttachmentDocument({ attachment, localPath, location, format,
       await localSessionReady;
       if (vscode && !await window.__agentHubDirectTransport?.available()) {
         if (!format) return useOriginalAction();
-        throw new Error("Для предпросмотра файла нужно локальное подключение к Hub");
+        throw new Error(clientCopy("files.client.previewRequiresLocal", "Для предпросмотра файла нужно локальное подключение к Hub"));
       }
       if (!ownsAttachmentViewerResource(attempt)) return;
       const response = await hubFetch(`/api/workspace-file?path=${encodeURIComponent(localPath)}&preview=document`, {
@@ -8447,7 +8449,7 @@ async function loadAttachmentDocument({ attachment, localPath, location, format,
       }, true, traceId);
       if (!response.ok) {
         if (!format && [404, 413, 415].includes(response.status)) return useOriginalAction();
-        throw new Error(`Файл недоступен для предпросмотра: HTTP ${response.status}`);
+        throw new Error(clientCopy("files.client.previewHttp", `Файл недоступен для предпросмотра: HTTP ${response.status}`, { status: String(response.status) }));
       }
       result = { blob: await commandTrace.measure("ui-control", "attachment-viewer-body",
         () => preview.boundedBlob(response, limit), traceId) };
@@ -8593,7 +8595,7 @@ async function saveLinkResource(resource) {
       // decides whether the WebView's HttpOnly session can access them.
       const androidSaveAvailable = typeof window.AgentHubAndroid?.saveDataUrl === "function";
       if (!androidSaveAvailable && !remoteWorkspaceFileBridgeAvailable()) {
-        throw new Error("Чтобы скачать файл с компьютера Agent Hub, сначала сопряги это устройство");
+        throw new Error(clientCopy("files.client.pairForDownload", "Чтобы скачать файл с компьютера Agent Hub, сначала сопряги это устройство"));
       }
       const ticket = await requestWorkspaceFileTransfer(resource.localPath);
       const name = ticket.name || resourceFileName(resource);
@@ -8602,7 +8604,7 @@ async function saveLinkResource(resource) {
         return;
       }
       startBrowserDownload(ticket.downloadPath, name);
-      agentHub.toast("Скачивание файла началось");
+      agentHub.toast(clientCopy("files.client.downloadStarted", "Скачивание файла началось"));
       return;
     }
     await localSessionReady;
@@ -8612,7 +8614,7 @@ async function saveLinkResource(resource) {
     );
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      throw new Error(String(payload.error ?? `Не удалось сохранить файл: HTTP ${response.status}`));
+      throw new Error(String(payload.error ?? clientCopy("files.client.saveHttp", `Не удалось сохранить файл: HTTP ${response.status}`, { status: String(response.status) })));
     }
     await saveBlob(await response.blob(), resourceFileName(resource));
     return;
@@ -8623,7 +8625,7 @@ async function saveLinkResource(resource) {
     headers: sameOrigin ? authorizationHeaders() : {},
     cache: "no-store",
   });
-  if (!response.ok) throw new Error(`Не удалось сохранить ссылку: HTTP ${response.status}`);
+  if (!response.ok) throw new Error(clientCopy("files.client.saveLinkHttp", `Не удалось сохранить ссылку: HTTP ${response.status}`, { status: String(response.status) }));
   await saveBlob(await response.blob(), resourceFileName(resource));
 }
 
@@ -8636,7 +8638,7 @@ async function revealWorkspaceFileOnServer(target) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || payload.ok === false) {
-    const error = new Error(String(payload.error ?? `Не удалось показать файл: HTTP ${response.status}`));
+    const error = new Error(String(payload.error ?? clientCopy("files.client.openHttp", `Не удалось показать файл: HTTP ${response.status}`, { status: String(response.status) })));
     error.code = String(payload.code ?? "");
     error.status = response.status;
     throw error;
@@ -8653,7 +8655,7 @@ agentHub.on("resource:open", ({ resource }) => runAction(async () => {
 
 agentHub.on("resource:open-editor", ({ resource }) => runAction(async () => {
   const target = String(resource?.localPath ?? "").trim();
-  if (!target) throw new Error("Локальный путь не указан");
+  if (!target) throw new Error(clientCopy("vscode.pathMissing", "Локальный путь не указан"));
   if (vscode) await bridgeCall("open-link", { href: target });
   else window.open(window.AgentHubResourceInteractions.vscodeFileHref(target), "_blank", "noopener,noreferrer");
 }));
@@ -8675,28 +8677,28 @@ agentHub.on("resource:copy", ({ resource }) => runAction(async () => {
   if (resource?.kind === "attachment") await copyAttachmentResource(resource.attachment);
   else if (vscode) await bridgeCall("copy-link", { href: resource.localPath || resource.href });
   else await navigator.clipboard.writeText(resourceReference(resource));
-  agentHub.toast("Скопировано в буфер обмена");
+  agentHub.toast(clientCopy("files.client.copied", "Скопировано в буфер обмена"));
 }));
 
 agentHub.on("resource:copy-path", ({ resource }) => runAction(async () => {
   await navigator.clipboard.writeText(String(resource?.localPath ?? ""));
-  agentHub.toast("Путь скопирован в буфер обмена");
+  agentHub.toast(clientCopy("files.client.pathCopied", "Путь скопирован в буфер обмена"));
 }));
 
 agentHub.on("clipboard:write", ({ text, successMessage }) => runAction(async () => {
   const value = String(text ?? "");
   if (vscode) await bridgeCall("copy-text", { text: value });
   else await navigator.clipboard.writeText(value);
-  agentHub.toast(String(successMessage ?? "").trim() || "Скопировано в буфер обмена");
+  agentHub.toast(String(successMessage ?? "").trim() || clientCopy("files.client.copied", "Скопировано в буфер обмена"));
 }));
 
 agentHub.on("resource:copy-object", ({ resource }) => runAction(async () => {
   const localPath = String(resource?.localPath ?? "").trim();
-  if (!localPath) throw new Error("Локальный путь не указан");
+  if (!localPath) throw new Error(clientCopy("vscode.pathMissing", "Локальный путь не указан"));
   if (vscode) await bridgeCall("copy-link-object", { href: localPath });
   else if (!await hasLocalWorkspaceFileAccess()) {
     if (!remoteWorkspaceFileBridgeAvailable()) {
-      throw new Error("Для удалённого браузера сопряги устройство и установи Windows File Bridge");
+      throw new Error(clientCopy("files.client.bridgeRequired", "Для удалённого браузера сопряги устройство и установи Windows File Bridge"));
     }
     await launchWorkspaceFileBridge("copy", localPath);
     return;
@@ -8709,10 +8711,10 @@ agentHub.on("resource:copy-object", ({ resource }) => runAction(async () => {
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok || payload.ok === false) {
-      throw new Error(String(payload.error ?? `Не удалось скопировать файл: HTTP ${response.status}`));
+      throw new Error(String(payload.error ?? clientCopy("files.client.copyHttp", `Не удалось скопировать файл: HTTP ${response.status}`, { status: String(response.status) })));
     }
   }
-  agentHub.toast("Файл скопирован в буфер обмена");
+  agentHub.toast(clientCopy("files.client.fileCopied", "Файл скопирован в буфер обмена"));
 }));
 
 window.AgentHubFileTransferOwner?.configure(async (action, body) => {
@@ -9036,13 +9038,23 @@ window.AgentHubProviderCliUpdates = (provider) => {
     panel.hidden = !state.supported;
     const { phase, version, previousVersion, activeVersion: installed } = state;
     activeVersion.textContent = ` - ${installed || "—"}`;
-    primary.textContent = ({
-      available: `Установить ${version ?? ""}`.trimEnd(), current: "Обновления нет", checking: "Проверяем…",
+    const primaryLabels = {
+      available: `Установить ${version ?? ""}`, current: "Обновления нет", checking: "Проверяем…",
       installing: "Устанавливаем…", waiting: "Ждём завершения ходов…",
-    })[phase] ?? "Проверить обновления...";
+    };
+    const primaryKey = Object.hasOwn(primaryLabels, phase) ? phase : "check";
+    const primaryLabel = () => clientCopy("provider.update." + primaryKey,
+      primaryLabels[primaryKey] ?? "Проверить обновления...", { version }).trimEnd();
+    const language = window.AgentHubInterfaceLanguage;
+    if (language?.bind) language.bind(primary, primaryLabel);
+    else primary.textContent = primaryLabel();
     primary.disabled = submitting || busyPhases.has(phase) || phase === "current";
     previous.disabled = submitting || busyPhases.has(phase) || !previousVersion;
-    previous.textContent = previousVersion ? `Откатиться к ${previousVersion}` : "Откатиться";
+    const previousLabel = () => previousVersion
+      ? clientCopy("provider.update.rollbackVersion", `Откатиться к ${previousVersion}`, { version: previousVersion })
+      : clientCopy("provider.update.rollback", "Откатиться");
+    if (language?.bind) language.bind(previous, previousLabel);
+    else previous.textContent = previousLabel();
     notice.textContent = state.error ?? "";
     notice.hidden = !notice.textContent;
     clearTimeout(timer);

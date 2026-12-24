@@ -1,6 +1,9 @@
 (() => {
   "use strict";
 
+  const t = (key, fallback, parameters) =>
+    window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
+
   function timestampMs(value) {
     if (value == null || value === "") return null;
     const numeric = Number(value);
@@ -12,9 +15,14 @@
 
   function duration(value) {
     const milliseconds = Math.max(0, Number(value) || 0);
-    if (milliseconds < 1_000) return `${Math.round(milliseconds)} мс`;
+    if (milliseconds < 1_000) return t("connection.quality.milliseconds", `${Math.round(milliseconds)} мс`,
+      { count: Math.round(milliseconds) });
     const seconds = milliseconds / 1_000;
-    if (seconds < 60) return `${seconds.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} с`;
+    if (seconds < 60) {
+      const language = window.AgentHubInterfaceLanguage;
+      if (!language) return `${seconds.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} с`;
+      return language.text("chat.elapsedSeconds", { seconds: language.formatNumber(seconds, { maximumFractionDigits: 1 }) });
+    }
     const minutes = Math.floor(seconds / 60);
     return `${minutes}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
   }
@@ -22,20 +30,20 @@
   function milestoneLabel(item) {
     const type = String(item?.type ?? "");
     const phase = String(item?.phase ?? "");
-    if (type === "first-content") return "Первый текст получен Hub";
-    if (type === "first-visible") return "Первый текст ответа получен Hub";
-    if (type === "compaction-started") return "Началась свёртка контекста";
-    if (type === "compaction-completed") return "Свёртка контекста завершена";
-    if (type === "completed") return "Ход завершён";
+    if (type === "first-content") return t("chat.providerTimeline.firstContent", "Первый текст получен Hub");
+    if (type === "first-visible") return t("chat.providerTimeline.firstVisible", "Первый текст ответа получен Hub");
+    if (type === "compaction-started") return t("chat.providerTimeline.compactionStarted", "Началась свёртка контекста");
+    if (type === "compaction-completed") return t("chat.providerTimeline.compactionCompleted", "Свёртка контекста завершена");
+    if (type === "completed") return t("chat.delivery.completed", "Ход завершён");
     return ({
-      starting: "Модель начала ход",
-      reasoning: "Размышление",
-      answering: "Формирование ответа",
-      tool: "Работа инструмента",
-      compaction: "Свёртка контекста",
-      "waiting-user": "Ожидание пользователя",
-      completed: "Ход завершён",
-    })[phase] ?? String((item?.method ?? phase) || "Событие провайдера");
+      starting: t("chat.providerTimeline.starting", "Модель начала ход"),
+      reasoning: t("chat.providerTimeline.reasoning", "Размышление"),
+      answering: t("chat.providerTimeline.answering", "Формирование ответа"),
+      tool: t("chat.providerTimeline.tool", "Работа инструмента"),
+      compaction: t("chat.providerTimeline.compaction", "Свёртка контекста"),
+      "waiting-user": t("chat.providerTimeline.waitingForUser", "Ожидание пользователя"),
+      completed: t("chat.delivery.completed", "Ход завершён"),
+    })[phase] ?? String((item?.method ?? phase) || t("chat.providerTimeline.providerEvent", "Событие провайдера"));
   }
 
   function derivedTimeline(providerStart, measurement) {
@@ -50,16 +58,16 @@
     })).filter((row) => row.atMs != null);
     if (!rows.length && baseline != null) {
       rows.push({ atMs: acceptedAt ?? baseline,
-        label: acceptedAt != null ? "Ход принят" : turnStartedAt != null ? "Ход начался" : "Запрос отправлен",
+        label: acceptedAt != null ? t("chat.providerTimeline.accepted", "Ход принят") : turnStartedAt != null ? t("chat.providerTimeline.started", "Ход начался") : t("chat.providerTimeline.sent", "Запрос отправлен"),
         detail: "" });
       if (measurement?.firstEventMs != null) {
-        rows.push({ atMs: baseline + measurement.firstEventMs, label: "Первое событие провайдера", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstEventMs, label: t("chat.providerTimeline.firstEvent", "Первое событие провайдера"), detail: "" });
       }
       if (measurement?.firstContentMs != null) {
-        rows.push({ atMs: baseline + measurement.firstContentMs, label: "Первый текст получен Hub", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstContentMs, label: t("chat.providerTimeline.firstContent", "Первый текст получен Hub"), detail: "" });
       }
       if (measurement?.firstVisibleMs != null) {
-        rows.push({ atMs: baseline + measurement.firstVisibleMs, label: "Первый текст ответа получен Hub", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstVisibleMs, label: t("chat.providerTimeline.firstVisible", "Первый текст ответа получен Hub"), detail: "" });
       }
     }
     return rows.sort((left, right) => left.atMs - right.atMs)
@@ -112,7 +120,7 @@
     function renderDialog({ clock = false } = {}) {
       if (!current || !dialog.open) return;
       const [heading, ...lines] = current.title.split("\n");
-      const label = heading || "История хода";
+      const label = heading || t("chat.providerTimeline.history", "История хода");
       if (summary.textContent !== label) summary.textContent = label;
       if (metrics.children.length === lines.length) {
         lines.forEach((line, index) => {

@@ -460,7 +460,7 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
     loadingPanel = loading;
     const signal = AbortSignal.any([loading.signal, AbortSignal.timeout(12000)]);
     status.hidden = false;
-    status.textContent = "Открываем панель управления…";
+    status.textContent = window.AgentHubInterfaceLanguage.text("ui.actions.controlOpening");
     try {
       await protectedLocalSessionReady;
       const response = await fetch("/api/local-window/embed", {
@@ -491,7 +491,7 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
         frame.removeAttribute("src");
         const standalone = document.createElement("a");
         standalone.href = panelOrigin + "/open";
-        standalone.textContent = "Открыть панель отдельно";
+        standalone.textContent = window.AgentHubInterfaceLanguage.text("ui.actions.controlStandalone");
         status.replaceChildren("Не удалось встроить панель. Сверните секцию и откройте её снова. ", standalone);
       }
     } finally {
@@ -2763,20 +2763,20 @@ function renderMessagePinsList() {
       el("div", { class: "message-pin-row-copy" }, [
         el("span", { class: "message-pin-row-meta", text: pinMetaLabel(pin) }),
         el("p", { text: pin.preview }),
-        pin.available ? null : el("span", { class: "message-pin-unavailable", text: "Исходное сообщение недоступно" }),
+        pin.available ? null : el("span", { class: "message-pin-unavailable", text: window.AgentHubInterfaceLanguage.text("ui.actions.pinUnavailable") }),
       ]),
       el("div", { class: "message-pin-row-actions" }, [
         el("button", {
           type: "button",
           class: "chip-button",
-          text: "Перейти",
+          text: window.AgentHubInterfaceLanguage.text("ui.actions.goTo"),
           disabled: !pin.available,
           "data-message-pin-jump": pin.id,
         }),
         el("button", {
           type: "button",
           class: "chip-button ghost",
-          text: "Открепить",
+          text: window.AgentHubInterfaceLanguage.text("ui.actions.unpin"),
           disabled: pending,
           "data-message-pin-remove": pin.id,
         }),
@@ -2997,7 +2997,7 @@ function populateWorkspaceFolderSelect(selectedName = "") {
   const normalizedSelected = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(selectedName);
   const names = workspaceFolderCatalogNames();
   workspaceCardFolder.replaceChildren(
-    el("option", { value: "", text: "Без папки — общий список" }),
+    el("option", { value: "", text: window.AgentHubInterfaceLanguage.text("ui.actions.unfiled") }),
     ...names.map((name) => { const folder = folderCatalogController?.folder(name); return el("option", {
       value: name, text: name, "data-folder-id": folder?.id ?? "", "data-folder-revision": String(folder?.revision ?? ""),
     }); }),
@@ -3033,13 +3033,13 @@ function renderWorkspaceArchive() {
         type: "button",
         class: "board-task-quiet workspace-archive-restore",
         "data-workspace-archive-restore": workspace.id,
-        text: "Восстановить",
+        text: window.AgentHubInterfaceLanguage.text("ui.actions.restore"),
       }),
       el("button", {
         type: "button",
         class: "workspace-archive-delete",
         "data-workspace-archive-delete": workspace.id,
-        text: "Удалить окончательно",
+        text: window.AgentHubInterfaceLanguage.text("ui.actions.deleteForever"),
       }),
     ]),
   ])));
@@ -4021,7 +4021,7 @@ function toggleOpenStream(workspaceId, streamId, streams, { additive = false, se
   const selected = open.filter((id) => available.has(id));
   const selection = window.AgentHubStreamTabs.applyOpenStreamSelection(selected, streamId, { additive });
   if (selection.limitReached) {
-    showToast("Одновременно можно открыть не больше четырёх потоков.");
+    showToast(window.AgentHubInterfaceLanguage.text("ui.actions.openLimit"));
     return;
   }
   const next = selection.ids;
@@ -6031,7 +6031,7 @@ function attachTaskReferenceToComposer(targetTaskId, reference) {
   const alreadyAttached = (draft.taskReferences ?? [])
     .some((item) => String(item?.taskId ?? "") === reference.taskId);
   if (!alreadyAttached && (draft.taskReferences ?? []).length >= 8) {
-    showToast("К одному сообщению можно приложить не больше восьми Task");
+    showToast(window.AgentHubInterfaceLanguage.text("ui.actions.taskLimit"));
     return false;
   }
   const nextReferences = TaskReferences.merge(draft.taskReferences, reference);
@@ -6284,7 +6284,7 @@ function openNewWorkspaceCard() {
   workspaceCardMode = "create";
   workspaceCardId = "";
   workspaceCardTitle.textContent = (window.AgentHubInterfaceLanguage?.text("workspace.new") ?? "Новый Workspace");
-  workspaceCardSubmit.textContent = "Создать";
+  workspaceCardSubmit.textContent = window.AgentHubInterfaceLanguage.text("ui.actions.create");
   workspaceCardName.value = "";
   workspaceCardName.disabled = false;
   if (workspaceCardFolderField) workspaceCardFolderField.hidden = false;
@@ -6341,11 +6341,11 @@ function renderWorkspaceContextMenu(menu, workspace) {
       role: "menuitem",
       class: "stream-context-action",
       "data-workspace-menu-action": "edit",
-      text: "Редактировать…",
+      text: window.AgentHubInterfaceLanguage.text("ui.actions.edit"),
     }),
     el("span", { class: "resource-context-menu-divider", role: "separator" }),
     el("button", { type: "button", role: "menuitem", class: "stream-context-action",
-      "data-workspace-menu-action": "move", text: "Переместить в папку…",
+      "data-workspace-menu-action": "move", text: window.AgentHubInterfaceLanguage.text("ui.actions.moveFolder"),
       disabled: !folderCatalogController?.ready || workspace.kind === "system" || folderCatalogController?.blocked({ workspaceId: workspace.id }) }),
   );
 }
@@ -6381,10 +6381,10 @@ function ensureWorkspaceFolderContextMenu() {
     role: "menuitem",
     class: "stream-context-action",
     "data-workspace-folder-menu-action": "edit",
-    text: "Редактировать папку…",
+    text: window.AgentHubInterfaceLanguage.text("ui.actions.editFolder"),
   }), el("span", { class: "resource-context-menu-divider", role: "separator" }),
   el("button", { type: "button", role: "menuitem", class: "stream-context-action folder-catalog-danger",
-    "data-workspace-folder-menu-action": "remove", text: "Удалить папку…" })]);
+    "data-workspace-folder-menu-action": "remove", text: window.AgentHubInterfaceLanguage.text("ui.actions.deleteFolder") })]);
   document.body.append(workspaceFolderContextMenu);
   attachWorkspaceMenuKeyboard(workspaceFolderContextMenu,closeWorkspaceFolderContextMenu);
   workspaceFolderContextMenu.addEventListener("click", async (event) => {
@@ -6513,11 +6513,11 @@ function openStreamContextMenu(event, tab) {
   menu.replaceChildren(
     el("button", {
       type: "button", role: "menuitem", class: "stream-context-action",
-      "data-stream-menu-action": "edit-stream", text: "Редактировать…",
+      "data-stream-menu-action": "edit-stream", text: window.AgentHubInterfaceLanguage.text("ui.actions.edit"),
     }),
     el("button", {
       type: "button", role: "menuitem", class: "stream-context-action",
-      "data-stream-menu-action": "replace-thread", text: "Ротация",
+      "data-stream-menu-action": "replace-thread", text: window.AgentHubInterfaceLanguage.text("ui.actions.rotate"),
       disabled: tab.hasAttribute("data-running") || !["codex", "claude"].includes(provider),
       title: tab.hasAttribute("data-running")
         ? "Сначала завершите текущий ход"
@@ -7075,36 +7075,36 @@ function cachedProviderStartForTask(task, measurement = null) {
   return state.providerResponseSamples.get(key)?.providerStart ?? null;
 }
 
+function providerTimingCopy(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("chat.providerTiming." + key, parameters);
+}
+
+function modelLinkCopy(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("connection.quality." + key, parameters);
+}
+
 function formatModelResponseLatency(latencyMs) {
+  const language = window.AgentHubInterfaceLanguage;
   const milliseconds = Math.max(0, Number(latencyMs) || 0);
-  if (milliseconds < 1_000) return `${Math.round(milliseconds)} мс`;
+  if (milliseconds < 1_000) return modelLinkCopy("milliseconds", { count: Math.round(milliseconds) });
   const seconds = milliseconds / 1_000;
   if (seconds < 60) {
-    return `${seconds.toLocaleString("ru-RU", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} с`;
+    return language.text("chat.elapsedSeconds", {
+      seconds: language.formatNumber(seconds, { minimumFractionDigits: 1, maximumFractionDigits: 1 }),
+    });
   }
   const minutes = Math.floor(seconds / 60);
   return `${minutes}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 }
 
 function providerPhaseLabel(phase) {
-  return ({
-    starting: "запуск",
-    working: "работа",
-    reasoning: "размышление",
-    answering: "ответ",
-    tool: "инструмент",
-    compaction: "свёртка",
-    "waiting-user": "ожидание пользователя",
-    completed: "завершён",
-  })[String(phase ?? "")] ?? "работа";
+  const phases = ["starting", "working", "reasoning", "answering", "tool", "compaction", "waiting-user", "completed"];
+  return providerTimingCopy(phases.includes(phase) ? phase : "working");
 }
 
 function compactionStageLabel(stage) {
-  return ({
-    compacting: "провайдер",
-    "cleaning-images": "очистка изображений",
-    "measuring-context": "замер контекста",
-  })[String(stage ?? "")] ?? String(stage ?? "свёртка");
+  return ["compacting", "cleaning-images", "measuring-context"].includes(stage)
+    ? providerTimingCopy(stage) : String(stage ?? providerTimingCopy("compaction"));
 }
 
 function providerStallSummary(task, now) {
@@ -7124,70 +7124,69 @@ function providerStallSummary(task, now) {
 }
 
 function providerResponseTitle(task, measurement, presentation, providerLabel, now) {
-  const sampleLabel = measurement.sampleKind === "previous"
-    ? `предыдущий ход · ${presentation.label.toLowerCase()}`
-    : presentation.label.toLowerCase();
-  const lines = [`${providerLabel} ↔ модель: ${sampleLabel}`];
-  lines.push(`Фаза: ${providerPhaseLabel(measurement.phase)}`);
+  const label = presentation.label.toLocaleLowerCase(window.AgentHubInterfaceLanguage.language());
+  const sampleLabel = measurement.sampleKind === "previous" ? modelLinkCopy("previousTurn") + " · " + label : label;
+  const lines = [modelLinkCopy("toModel", { provider: providerLabel, label: sampleLabel })];
+  lines.push(providerTimingCopy("phase", { label: providerPhaseLabel(measurement.phase) }));
   if (measurement.requestAcceptedMs != null) {
-    lines.push(`Принятие хода: ${formatModelResponseLatency(measurement.requestAcceptedMs)}`);
+    lines.push(providerTimingCopy("requestAccepted", { duration: formatModelResponseLatency(measurement.requestAcceptedMs) }));
   }
   if (measurement.firstEventMs != null) {
-    lines.push(`До первого события: ${formatModelResponseLatency(measurement.firstEventMs)}`);
+    lines.push(providerTimingCopy("firstEvent", { duration: formatModelResponseLatency(measurement.firstEventMs) }));
   } else if (measurement.active) {
-    lines.push(`Первого события ещё нет: ${formatModelResponseLatency(measurement.latencyMs)}`);
+    lines.push(providerTimingCopy("noFirstEvent", { duration: formatModelResponseLatency(measurement.latencyMs) }));
   }
   if (measurement.firstContentMs != null) {
-    lines.push(`До первого текста: ${formatModelResponseLatency(measurement.firstContentMs)}`);
+    lines.push(providerTimingCopy("firstContent", { duration: formatModelResponseLatency(measurement.firstContentMs) }));
   }
   if (measurement.active && measurement.eventSilenceMs != null) {
-    lines.push(`Тишина событий: ${formatModelResponseLatency(measurement.eventSilenceMs)}`);
+    lines.push(providerTimingCopy("silence", { duration: formatModelResponseLatency(measurement.eventSilenceMs) }));
   }
   if (measurement.active && measurement.contentSilenceMs != null) {
-    lines.push(`Без нового текста: ${formatModelResponseLatency(measurement.contentSilenceMs)}`);
+    lines.push(providerTimingCopy("textSilence", { duration: formatModelResponseLatency(measurement.contentSilenceMs) }));
   }
   if (measurement.maxEventGapMs != null) {
-    lines.push(`Максимальная пауза: ${formatModelResponseLatency(measurement.maxEventGapMs)}`);
+    lines.push(providerTimingCopy("maxGap", { duration: formatModelResponseLatency(measurement.maxEventGapMs) }));
   }
   if (measurement.compaction?.active) {
-    lines.push(`Свёртка: ${formatModelResponseLatency(measurement.compaction.elapsedMs)} · ${compactionStageLabel(measurement.compaction.stage)}`);
+    lines.push(providerTimingCopy("compactionDetail", {
+      duration: formatModelResponseLatency(measurement.compaction.elapsedMs), stage: compactionStageLabel(measurement.compaction.stage),
+    }));
   }
   if (state.connection === "online" && state.connectionLatencyMs != null) {
-    lines.push(`Локальный Hub: ${formatModelResponseLatency(state.connectionLatencyMs)}`);
+    lines.push(providerTimingCopy("localHub", { duration: formatModelResponseLatency(state.connectionLatencyMs) }));
   }
   const correlation = providerStallSummary(task, now);
   if (correlation.stalled > 0) {
-    lines.push(`Зависание: ${correlation.stalled} из ${correlation.active} активных потоков`);
-    if (correlation.stalled === 1) lines.push("Сигнал: проверить или ротировать этот поток");
+    lines.push(providerTimingCopy("stalledCount", correlation));
+    if (correlation.stalled === 1) lines.push(providerTimingCopy("checkStream"));
     else if (
       state.connection === "online"
       && state.connectionLatencyMs != null
       && Number(state.connectionLatencyMs) <= 800
     ) {
-      lines.push("Сигнал: проверить VPN, интернет или провайдера");
+      lines.push(providerTimingCopy("checkProvider"));
     } else {
-      lines.push("Сигнал: проверить локальный Hub");
+      lines.push(providerTimingCopy("checkHub"));
     }
   }
   return lines.join("\n");
 }
 
 function providerConnectionTitle(providerLabel, presentation, measurement) {
+  const language = window.AgentHubInterfaceLanguage;
+  const status = presentation.label.toLocaleLowerCase(language.language());
+  const title = label => modelLinkCopy("toModel", { provider: providerLabel, label });
   if (presentation.state === "offline") {
-    if (measurement?.failed && presentation.latencyMs != null) {
-      return `${providerLabel} ↔ модель: нет связи, ошибка через ${formatModelResponseLatency(presentation.latencyMs)}`;
-    }
-    return `${providerLabel} ↔ модель: нет связи`;
+    return title(measurement?.failed && presentation.latencyMs != null
+      ? modelLinkCopy("errorAfter", { duration: formatModelResponseLatency(presentation.latencyMs) })
+      : status);
   }
-  if (presentation.latencyMs == null) {
-    return `${providerLabel} ↔ модель: ${presentation.label.toLowerCase()}`;
-  }
+  if (presentation.latencyMs == null) return title(status);
   const timing = formatModelResponseLatency(presentation.latencyMs);
-  if (measurement?.sampleKind === "previous") {
-    return `${providerLabel} ↔ модель: предыдущий ход · ${timing}`;
-  }
-  if (measurement?.waiting) return `${providerLabel} ↔ модель: ожидание первого ответа · ${timing}`;
-  return `${providerLabel} ↔ модель: ${presentation.label.toLowerCase()} · ${timing}`;
+  const label = measurement?.sampleKind === "previous" ? modelLinkCopy("previousTurn")
+    : measurement?.waiting ? modelLinkCopy("firstReply") : status;
+  return title(`${label} · ${timing}`);
 }
 
 let streamHeaderTask = null;
@@ -7206,7 +7205,7 @@ function updateProviderTurnDetails(task, measurement, now, options) {
     providerTurnTelemetry.update(null);
     return;
   }
-  const providerLabel = task.agentLabel || providerLabels[task.provider] || "Агент";
+  const providerLabel = task.agentLabel || providerLabels[task.provider] || window.AgentHubInterfaceLanguage.text("chat.streamList.agent");
   const presentation = window.AgentHubConnectionQuality.modelResponseQuality(measurement);
   providerTurnTelemetry.update({
     task,
@@ -7219,17 +7218,17 @@ function updateProviderTurnDetails(task, measurement, now, options) {
 
 function renderStreamHeaderConnection(task, now, { clock = false } = {}) {
   if (!streamHeaderProviderConnection) return false;
-  const providerLabel = task.agentLabel || providerLabels[task.provider] || "Агент";
+  const providerLabel = task.agentLabel || providerLabels[task.provider] || window.AgentHubInterfaceLanguage.text("chat.streamList.agent");
   const measurement = providerResponseForTask(task, now);
   const presentation = window.AgentHubConnectionQuality.modelLinkState({
     measurement,
     status: state.connection || "offline",
   });
-  const label = presentation.latencyMs == null
-    ? presentation.label.toLowerCase()
-    : presentation.state === "offline"
-      ? "нет связи"
-      : `${measurement?.sampleKind === "previous" ? "пред. " : ""}${formatModelResponseLatency(presentation.latencyMs)}`;
+  const label = presentation.latencyMs == null || presentation.state === "offline"
+    ? presentation.label.toLocaleLowerCase(window.AgentHubInterfaceLanguage.language())
+    : measurement?.sampleKind === "previous"
+      ? modelLinkCopy("previousDuration", { duration: formatModelResponseLatency(presentation.latencyMs) })
+      : formatModelResponseLatency(presentation.latencyMs);
   const title = providerConnectionTitle(providerLabel, presentation, measurement);
   const indicator = streamHeaderProviderConnection;
   if (indicator.hidden) indicator.hidden = false;
@@ -8243,7 +8242,7 @@ function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   target.scrollIntoView({ block: identity.turnTarget ? "start" : "center", behavior });
   target.focus({ preventScroll: true });
   scrollController?.completeExactNavigation(navigationGeneration);
-  if (messagePinStatus && !identity.workspaceSearch && !identity.turnTarget) messagePinStatus.textContent = "Закреплённое сообщение показано";
+  if (messagePinStatus && !identity.workspaceSearch && !identity.turnTarget) messagePinStatus.textContent = window.AgentHubInterfaceLanguage.text("ui.actions.pinShown");
   window.setTimeout(() => target.removeAttribute(highlight), 4_000);
   return true;
 }
@@ -8834,7 +8833,7 @@ function renderTaskDiff(taskId, diff) {
   details.open = diff?.open !== false;
   details.append(
     el("summary", {}, [
-      el("span", { class: "task-diff-title", text: "Изменения задачи" }),
+      el("span", { class: "task-diff-title", text: window.AgentHubInterfaceLanguage.text("ui.actions.taskDiff") }),
       el("span", { class: "task-diff-summary", text: taskDiffSummary(text) }),
     ]),
     el("div", { class: "task-diff-page", tabIndex: 0 }, [
@@ -9751,9 +9750,9 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
       const page = await read;
       if (!current()) return;
       status.replaceWith(...(page.entries.length ? page.entries.map(activityItemNode)
-        : [el("div", { role: "status", text: "Действий нет" })]));
+        : [el("div", { role: "status", text: window.AgentHubInterfaceLanguage.text("ui.actions.noActions") })]));
       if (page.nextOffset != null) {
-        const more = el("button", { type: "button", text: "Ещё действия" });
+        const more = el("button", { type: "button", text: window.AgentHubInterfaceLanguage.text("ui.actions.moreActions") });
         more.addEventListener("click", () => { more.remove(); void load(page.nextOffset, page.generation); }, { once: true });
         content.append(more);
       }
@@ -9761,7 +9760,7 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
       if (!current()) return;
       const failure = el("div", { role: "status", text: error.message || "Не удалось загрузить действия" });
       status.replaceWith(failure);
-      const retry = el("button", { type: "button", text: "Повторить" });
+      const retry = el("button", { type: "button", text: window.AgentHubInterfaceLanguage.text("common.retry") });
       retry.addEventListener("click", () => { failure.remove(); retry.remove(); void load(offset, generation); }, { once: true });
       content.append(retry);
     } finally {
@@ -10080,11 +10079,11 @@ function requestTracePage(identity, tracePage, commandId) {
 
 function traceArchiveNode(identity) {
   const content = el("div", { class: "turn-trace-archive-content" });
-  const previous = el("button", { type: "button", text: "Назад", disabled: true });
-  const next = el("button", { type: "button", text: "Далее", disabled: true });
+  const previous = el("button", { type: "button", text: window.AgentHubInterfaceLanguage.text("ui.actions.back"), disabled: true });
+  const next = el("button", { type: "button", text: window.AgentHubInterfaceLanguage.text("common.next"), disabled: true });
   const status = el("span", { role: "status" });
   const details = el("details", { class: "turn-trace-archive" }, [
-    el("summary", { text: "Все этапы" }), content, previous, next, status,
+    el("summary", { text: window.AgentHubInterfaceLanguage.text("ui.actions.allStages") }), content, previous, next, status,
   ]);
   let page = null;
   let source = null;
@@ -10152,7 +10151,7 @@ function traceOmissionNode(groups, identity = null) {
   if (!earlierGroups && !earlierActivities) return null;
   return identity?.provider === "codex" && identity.threadId && identity.turnId
     ? traceArchiveNode(identity)
-    : el("div", { class: "turn-trace-omission", text: "Показаны последние этапы" });
+    : el("div", { class: "turn-trace-omission", text: window.AgentHubInterfaceLanguage.text("ui.actions.recentStages") });
 }
 
 function turnTraceGroupsNode(values, { openGroupIds = new Set(), identity = null, actionFeeds } = {}) {
@@ -12011,7 +12010,7 @@ composerVoice?.addEventListener("click", async () => {
     const text = result?.text?.trim();
     if (!text) {
       trace?.record("ui-control", "voice-dictation-empty-result", 0, id, {}, Date.now(), "failed");
-      showToast("Речь не распознана. Попробуй ещё раз.");
+      showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.voiceEmpty"));
       return;
     }
     if (!composerTaskOperationCurrent(task, { allowDraftEdits: true })) {
@@ -12030,7 +12029,7 @@ composerVoice?.addEventListener("click", async () => {
         null, () => state.selectedId === task.taskId);
     } else {
       trace?.record("ui-render", "voice-dictation-draft-saved", performance.now() - renderStarted, id);
-      showToast("Текст добавлен в исходный черновик.");
+      showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.voiceDraft"));
     }
   } catch (error) {
     if (!signal.aborted) showToast(error.message || "Не удалось выполнить диктовку.");
@@ -12153,7 +12152,7 @@ function sendComposerRequest(options = {}) {
   }).then(confirmed => {
     if (!confirmed) {
       if (state.selectedId === owner.taskId) {
-        showToast("Источник ответа недоступен. Отмените ответ или выберите сообщение заново.");
+        showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.replyUnavailable"));
         replyController.render(document, document.querySelector("[data-composer-reply]"), composerInput);
       }
       return false;
@@ -12178,7 +12177,7 @@ function commitComposerRequest({
   // An ordinary submit includes the draft. Quick-send owns its own text.
   if (clearComposer && currentAnnotationPreview()) return;
   if (currentAttachmentPreviews().length) {
-    showToast("Вложения ещё готовятся. Дождись подготовки или удали их перед отправкой.");
+    showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.attachmentBusy"));
     return;
   }
   const submittedAtMs = Date.now();
@@ -12189,7 +12188,7 @@ function commitComposerRequest({
   const payloadTaskReferences = requestTaskReferences.slice();
   const payloadAnnotations = requestAnnotations.slice();
   if (!MessageReply.ready(payloadAnnotations, MessageReply.scope(task))) {
-    showToast("Источник ответа недоступен. Отмените ответ или выберите сообщение заново."); return;
+    showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.replyUnavailable")); return;
   }
   if (!MessageReply.hasSendContent({ text, attachments: payloadAttachments,
     taskReferences: payloadTaskReferences, annotations: payloadAnnotations })) return;
@@ -12398,7 +12397,7 @@ function renderAttachments() {
           : el("span", { class: "attachment-file-card", text: item.name }),
         !item.preparing && item.failed ? el("button", {
           type: "button", class: "attachment-preparing-label", "data-attachment-preparation-retry": item.uploadId,
-          text: "Сбой · Повторить", "aria-label": `Повторить подготовку ${item.name}`,
+          text: window.AgentHubInterfaceLanguage.text("chat.inputs.attachmentRetry"), "aria-label": window.AgentHubInterfaceLanguage.text("chat.inputs.retryNamed", { name: item.name }),
         }) : el("span", { class: "attachment-preparing-label", role: "status",
           text: item.preparing ? "Подготовка…" : "Файл подготовлен" }),
         el("button", {
@@ -12510,12 +12509,12 @@ function observeAttachmentThumbnail(node, item, generatedFinal) {
           node.classList.remove("attachment-open");
           node.classList.add("attachment-missing");
           node.disabled = true;
-          node.title = "Файл недоступен";
+          node.title = window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable");
           node.setAttribute("aria-label", `${item.name || "Файл"} недоступен`);
         }
         node.replaceChildren(el("span", {
           class: missing ? "attachment-missing-label" : "attachment-load-label",
-          text: missing ? "Файл недоступен" : "Открыть",
+          text: missing ? window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable") : "Открыть",
         }));
       },
     });
@@ -12577,7 +12576,7 @@ function renderQueueAttachmentThumbnail(node, attachment, source, queue, attachm
             paint();
           }
         } else {
-          node.replaceChildren(el("span", { class: "attachment-load-label", text: "Превью недоступно" }));
+          node.replaceChildren(el("span", { class: "attachment-load-label", text: window.AgentHubInterfaceLanguage.text("chat.inputs.previewUnavailable") }));
         }
         return true;
       },
@@ -12639,7 +12638,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
     const thumb = el(readOnly ? "button" : "div", {
       class: `attachment${image ? " attachment-image" : " attachment-file"}${!missing && (readOnly || image) ? " attachment-open" : ""}${missing ? " attachment-missing" : ""}${queueThumbnail || (readOnly && image && !source && item.id) ? " attachment-loading" : ""}`,
       title: readOnly
-        ? (missing ? "Файл недоступен" : image ? "Открыть изображение"
+        ? (missing ? window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable") : image ? "Открыть изображение"
           : `${previewable ? "Открыть" : "Скачать"} ${item.name || "файл"}`)
         : item.name || "",
       ...(readOnly ? {
@@ -12650,7 +12649,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
           : `${previewable ? "Открыть" : "Скачать"} ${item.name || "вложение"}`,
       } : {}),
     }, missing
-      ? [el("span", { class: "attachment-missing-label", text: "Файл недоступен" })]
+      ? [el("span", { class: "attachment-missing-label", text: window.AgentHubInterfaceLanguage.text("chat.inputs.fileUnavailable") })]
       : image && source && !queueThumbnail
         ? [attachmentThumbnail(item, source, generatedFinal)]
         : image
@@ -12691,7 +12690,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
     }
     if (readOnly && image && !missing && source && source === item.thumbnailUrl) {
       thumb.firstElementChild?.addEventListener("error", () => {
-        thumb.replaceChildren(el("span", { class: "attachment-load-label", text: "Открыть" }));
+        thumb.replaceChildren(el("span", { class: "attachment-load-label", text: window.AgentHubInterfaceLanguage.text("common.open") }));
       }, { once: true });
     }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item, generatedFinal);
@@ -12793,7 +12792,7 @@ async function readAttachmentFiles(files) {
   }
   if (accepted.length === 0) {
     if (room === 0 || selected.length > room) showToast(`Можно приложить не больше ${limit} файлов.`);
-    else if (unsafe) showToast("Имя или тип файла небезопасны для отправки.");
+    else if (unsafe) showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.attachmentRejected"));
     else if (oversized) showToast(`Общий лимит вложений: ${Math.floor(policy.maxTotalBytes / 1024 / 1024)} МБ.`);
     return;
   }
@@ -12852,8 +12851,8 @@ async function readAttachmentFiles(files) {
       });
       if (!canonical) {
         window.AgentHubComposerFiles.settle(loaded);
-        for (const item of preview.items) { item.result = null; item.failed = new Error("Вложение не прошло проверку целостности."); }
-        showToast("Вложение не прошло проверку целостности.");
+        for (const item of preview.items) { item.result = null; item.failed = new Error(window.AgentHubInterfaceLanguage.text("chat.inputs.attachmentCorrupt")); }
+        showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.attachmentCorrupt"));
         return;
       }
       // Independent pastes append to the current composition. Never replay the
@@ -12879,7 +12878,7 @@ async function readAttachmentFiles(files) {
       disposeAttachmentPreview(preview);
       pruneComposerFiles();
       if (selected.length > room) showToast(`Можно приложить не больше ${limit} файлов.`);
-      else if (unsafe) showToast("Часть файлов отклонена: небезопасное имя или тип.");
+      else if (unsafe) showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.someAttachmentsRejected"));
       else if (oversized) showToast(`Общий лимит вложений: ${Math.floor(policy.maxTotalBytes / 1024 / 1024)} МБ.`);
     } finally {
       preview.busy = false;
@@ -13014,7 +13013,7 @@ function appendAnnotation(annotation, index) {
   const card = el("div", { class: "annotation" }, [
     el("div", { class: "annotation-content" }, [
       el("span", { class: "annotation-quote", tabindex: "0", text: annotation.quote }),
-      pending ? el("small", { role: "status", text: "Проверяем источник цитаты…" }) : el("textarea", {
+      pending ? el("small", { role: "status", text: window.AgentHubInterfaceLanguage.text("chat.inputs.checkingQuote") }) : el("textarea", {
         class: "annotation-comment",
         "data-annotation-comment-index": index,
         rows: 1,
@@ -13529,7 +13528,7 @@ function showAnnotationFailure(taskId, operation, message) {
 async function addAnnotation(selection) {
   const quote = normalizedAnnotationQuote(selection?.quote);
   if (!quote) {
-    showToast("Выделите фрагмент сообщения или рассуждения.");
+    showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.selectQuote"));
     return false;
   }
   const operation = captureComposerTaskOperation();
@@ -13567,7 +13566,7 @@ async function addAnnotation(selection) {
       outcome: preview.getClientRects().length && !preview.closest("[hidden]") ? "succeeded" : "cancelled",
     }), () => isPending() && isSelectedOperation() && preview.isConnected);
   } else {
-    const pendingMessage = "Проверяем источник цитаты…";
+    const pendingMessage = window.AgentHubInterfaceLanguage.text("chat.inputs.checkingQuote");
     operation.dismiss = showToast(pendingMessage, null, { persistent: true });
     trace.afterPaint("ui-render", "annotation-pending", started, commandId, {}, () => ({
       outcome: !toast.hidden && toast.textContent === pendingMessage ? "succeeded" : "cancelled",
@@ -13603,7 +13602,7 @@ async function addAnnotation(selection) {
   clearPendingAnnotation(taskId);
   const current = composerDraftSnapshot(taskId);
   if (current.annotations.some((annotation) => duplicateResponseAnnotation(annotation, next))) {
-    showToast("Этот фрагмент уже добавлен.");
+    showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.quoteAdded"));
     trace.record("ui-interaction", "annotation-draft", trace.now() - started, commandId,
       { decision: "already-added" }, Date.now(), "cancelled");
     return false;
@@ -14375,7 +14374,7 @@ workspaceArchiveList?.addEventListener("click", (event) => {
       return;
     }
     if (confirmationName !== workspace.name) {
-      showToast("Название не совпало — Workspace не удалён");
+      showToast(window.AgentHubInterfaceLanguage.text("ui.actions.nameMismatch"));
       openWorkspaceArchive();
       return;
     }
@@ -16571,7 +16570,7 @@ const AgentHub = {
         setActiveMessagePinId(backup.streamId);
       }
       if (result.undoToken && result.removedPin) {
-        showToast("Сообщение откреплено", {
+        showToast(window.AgentHubInterfaceLanguage.text("ui.actions.unpinned"), {
           label: "Отменить",
           onClick: () => requestMessagePinChange({
             pin: result.removedPin,
@@ -16869,7 +16868,7 @@ const AgentHub = {
     const stream = streams.find((candidate) => candidate.id === normalizedStreamId);
     const target = representativeStreamTask(stream);
     if (!target) {
-      showToast("Поток недоступен");
+      showToast(window.AgentHubInterfaceLanguage.text("ui.actions.streamUnavailable"));
       return false;
     }
     state.openStreamsByWorkspace.set(normalizedWorkspaceId, [normalizedStreamId]);
@@ -19409,8 +19408,20 @@ function comparisonPath(values, buckets, xOf, yOf) {
   return path;
 }
 
+function compareCopy(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("statistics.compare." + key, parameters);
+}
+
+function comparisonPoints(value) {
+  return compareCopy("points", { value });
+}
+
+function comparisonPriceUnit() {
+  return compareCopy("pointsPerUnit", { unit: usageUnit === "qu" ? "kQU" : "kcr" });
+}
+
 function formatComparisonNumber(value, digits = 2, signed = false) {
-  return Number(value).toLocaleString("ru-RU", {
+  return window.AgentHubInterfaceLanguage.formatNumber(Number(value), {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
     signDisplay: signed ? "always" : "auto",
@@ -19418,23 +19429,23 @@ function formatComparisonNumber(value, digits = 2, signed = false) {
 }
 
 function correlationStrength(value) {
-  if (!Number.isFinite(value)) return "недостаточно данных";
+  if (!Number.isFinite(value)) return compareCopy("insufficient");
   const strength = Math.abs(value);
-  const label = strength >= 0.75 ? "сильная" : strength >= 0.5 ? "заметная" : strength >= 0.25 ? "слабая" : "почти отсутствует";
-  return value < 0 ? `${label}, обратная` : label;
+  const label = compareCopy(strength >= 0.75 ? "strong" : strength >= 0.5 ? "noticeable" : strength >= 0.25 ? "weak" : "negligible");
+  return value < 0 ? compareCopy("inverse", { strength: label }) : label;
 }
 
 function comparisonTooltipText(info) {
   if (info.detail) return `${info.name}. ${formatLimitsDateTime(info.at)}: ${info.detail}`;
   if (info.kind === "cost") {
-    return `${info.name}. ${formatLimitsDateTime(info.at)}: ${formatComparisonNumber(info.raw, 2)} п.п./${usageUnit === "qu" ? "kQU" : "kcr"}`;
+    return `${info.name}. ${formatLimitsDateTime(info.at)}: ${formatComparisonNumber(info.raw, 2)} ${comparisonPriceUnit()}`;
   }
-  const value = `${Math.round(info.value)}% пика`;
+  const value = compareCopy("peakPercent", { number: Math.round(info.value) });
   const raw = info.kind === "local"
     ? formatUsageValue(info.raw)
     : info.kind === "deviation"
-      ? `${formatComparisonNumber(info.raw, 1)} п.п.`
-      : `+${formatComparisonNumber(info.raw, 1)} п.п.`;
+      ? comparisonPoints(formatComparisonNumber(info.raw, 1))
+      : comparisonPoints("+" + formatComparisonNumber(info.raw, 1));
   return `${info.name}. ${formatLimitsDateTime(info.at)}: ${value}, ${raw}`;
 }
 
@@ -19555,7 +19566,7 @@ function buildUsageComparisonChart(model) {
     y: padT - 3,
     class: "limits-axis-label limits-axis-y comparison-cost-axis",
     "text-anchor": "end",
-  }, [`п.п./${usageUnit === "qu" ? "kQU" : "kcr"}`]));
+  }, [comparisonPriceUnit()]));
   const dayMs = 24 * 60 * 60_000;
   if (span > dayMs * 1.5) {
     const first = new Date(model.extent.from);
@@ -19615,7 +19626,7 @@ function buildUsageComparisonChart(model) {
   appendComparisonMarkers(svg, model.local.values, model.buckets.map((bucket) => bucket.credits), model, {
     W, H, xOf, yOf,
   }, {
-    name: "Учётный расход",
+    name: window.AgentHubInterfaceLanguage.text("statistics.recordedUsage"),
     kind: "local",
     color: "var(--comparison-local)",
   });
@@ -19625,7 +19636,7 @@ function buildUsageComparisonChart(model) {
     appendComparisonMarkers(svg, model.price.values, model.price.values, model, {
       W, H, xOf, yOf: yOfPrice,
     }, {
-      name: "Цена лимита",
+      name: compareCopy("cost"),
       kind: "cost",
       color: "var(--comparison-cost)",
     });
@@ -19636,28 +19647,25 @@ function buildUsageComparisonChart(model) {
       y: padT + plotH / 2,
       class: "limits-empty-plot",
       "text-anchor": "middle",
-    }, ["Нет изменений выбранного лимита API"]));
+    }, [compareCopy("noLimitChanges")]));
   }
   const correlation = Number.isFinite(model.correlation)
     ? formatComparisonNumber(model.correlation, 2, true)
-    : "не рассчитана";
+    : compareCopy("correlationNotCalculated");
   comparisonChart.setAttribute(
     "aria-label",
-    `Сопоставление учётного и API-расхода. Корреляция ${correlation}; среднее отклонение ${
-      Number.isFinite(model.deviation) ? `${formatComparisonNumber(model.deviation, 1, true)} процентного пункта` : "не рассчитано"
-    }; средняя цена ${
-      Number.isFinite(model.price.overall?.value)
-        ? `${formatComparisonNumber(model.price.overall.value, 2)} процентного пункта на ${usageUnit === "qu" ? "kQU" : "kcr"}`
-        : "не рассчитана"
-    }; расчётный недельный лимит ${
-      Number.isFinite(model.price.weeklyCredits)
-        ? formatUsageValue(model.price.weeklyCredits)
-        : "не рассчитан"
-    }; изменение цены ${
-      Number.isFinite(model.price.changePercent)
-        ? `${formatComparisonNumber(model.price.changePercent, 0, true)} процента`
-        : "не рассчитано"
-    }.`,
+    compareCopy("combinedDescription", {
+      correlation,
+      deviation: Number.isFinite(model.deviation)
+        ? compareCopy("pointsSpoken", { value: formatComparisonNumber(model.deviation, 1, true) }) : compareCopy("notCalculated"),
+      price: Number.isFinite(model.price.overall?.value) ? compareCopy("pointsPerUnitSpoken", {
+        value: formatComparisonNumber(model.price.overall.value, 2), unit: usageUnit === "qu" ? "kQU" : "kcr",
+      }) : compareCopy("correlationNotCalculated"),
+      weekly: Number.isFinite(model.price.weeklyCredits)
+        ? formatUsageValue(model.price.weeklyCredits) : compareCopy("limitNotCalculated"),
+      change: Number.isFinite(model.price.changePercent)
+        ? compareCopy("percentageSpoken", { value: formatComparisonNumber(model.price.changePercent, 0, true) }) : compareCopy("notCalculated"),
+    }),
   );
   comparisonChart.replaceChildren(svg);
 }
@@ -19782,7 +19790,7 @@ function buildComparisonTimeChart(target, model, options) {
     stroke: options.color,
   }));
   appendRawComparisonMarkers(svg, options.values, model, chart, options);
-  target.setAttribute("aria-label", `${options.axisTitle}. Пик ${options.formatTick(axisMax)}.`);
+  target.setAttribute("aria-label", compareCopy("axisDescription", { name: options.axisTitle, value: options.formatTick(axisMax) }));
   target.replaceChildren(svg);
 }
 
@@ -19836,10 +19844,10 @@ function buildComparisonScatterChart(model) {
   }
   svg.append(svgEl("text", {
     x: padL + plotW / 2, y: H - 7, class: "comparison-axis-title", "text-anchor": "middle",
-  }, ["Расход лимита, п.п."]));
+  }, [compareCopy("limitAxis")]));
   svg.append(svgEl("text", {
     x: padL, y: 13, class: "comparison-panel-label",
-  }, [`Учётный расход, ${comparisonUsageUnitLabel()}`]));
+  }, [compareCopy("usageAxis", { unit: comparisonUsageUnitLabel() })]));
   svg.append(svgEl("text", {
     x: W - padR, y: 13, class: "comparison-correlation-label", "text-anchor": "end",
   }, [`r ${Number.isFinite(model.correlation) ? formatComparisonNumber(model.correlation, 2, true) : "—"}`]));
@@ -19861,8 +19869,8 @@ function buildComparisonScatterChart(model) {
     });
     const info = {
       ...point,
-      name: "Связь расходов",
-      detail: `лимит +${formatComparisonNumber(point.x, 1)} п.п.; учётный ${formatUsageValue(point.y)}`,
+      name: window.AgentHubInterfaceLanguage.text("statistics.usageRelationship"),
+      detail: compareCopy("scatterPoint", { limit: comparisonPoints("+" + formatComparisonNumber(point.x, 1)), usage: formatUsageValue(point.y) }),
     };
     circle.addEventListener("pointerenter", () => showComparisonTooltip(info, xOf(point.x) / W, yOf(point.y) / H, svg));
     circle.addEventListener("pointerleave", hideComparisonTooltip);
@@ -19870,12 +19878,11 @@ function buildComparisonScatterChart(model) {
   }
   if (!pairs.length) svg.append(svgEl("text", {
     x: padL + plotW / 2, y: padT + plotH / 2, class: "limits-empty-plot", "text-anchor": "middle",
-  }, ["Нет совпадающих точек"]));
+  }, [compareCopy("noMatches")]));
   comparisonScatterChart.setAttribute(
     "aria-label",
-    `Связь расходов по ${pairs.length} совпадающим интервалам. Корреляция ${
-      Number.isFinite(model.correlation) ? formatComparisonNumber(model.correlation, 2, true) : "не рассчитана"
-    }.`,
+    compareCopy("scatterDescription", { count: pairs.length, correlation: Number.isFinite(model.correlation)
+      ? formatComparisonNumber(model.correlation, 2, true) : compareCopy("correlationNotCalculated") }),
   );
   comparisonScatterChart.replaceChildren(svg);
 }
@@ -19902,7 +19909,7 @@ function buildComparisonDifferenceChart(model) {
     preserveAspectRatio: "none",
     "aria-hidden": "true",
   });
-  svg.append(svgEl("text", { x: padL, y: 13, class: "comparison-panel-label" }, ["Разность, п.п. от пика"]));
+  svg.append(svgEl("text", { x: padL, y: 13, class: "comparison-panel-label" }, [compareCopy("differenceAxis")]));
   for (const value of [-maximum, 0, maximum]) {
     const y = yOf(value);
     svg.append(svgEl("line", {
@@ -19929,9 +19936,9 @@ function buildComparisonDifferenceChart(model) {
     });
     const at = new Date(model.buckets[index].time).toISOString();
     const info = {
-      name: "Разность аккаунт − учётный",
+      name: compareCopy("difference"),
       at,
-      detail: `${formatComparisonNumber(value, 1, true)} п.п.; ${value >= 0 ? "аккаунт выше" : "учётный расход выше"}`,
+      detail: `${comparisonPoints(formatComparisonNumber(value, 1, true))}; ${compareCopy(value >= 0 ? "accountHigher" : "recordedHigher")}`,
     };
     rect.addEventListener("pointerenter", () => showComparisonTooltip(info, x / W, valueY / H, svg));
     rect.addEventListener("pointerleave", hideComparisonTooltip);
@@ -19940,7 +19947,7 @@ function buildComparisonDifferenceChart(model) {
   const largest = Math.max(0, ...values.filter(Number.isFinite).map(Math.abs));
   comparisonDifferenceChart.setAttribute(
     "aria-label",
-    `Разность нормированных расходов аккаунта и учётного расхода. Максимальное расхождение ${formatComparisonNumber(largest, 1)} процентного пункта.`,
+    compareCopy("differenceDescription", { value: compareCopy("pointsSpoken", { value: formatComparisonNumber(largest, 1) }) }),
   );
   comparisonDifferenceChart.replaceChildren(svg);
 }
@@ -19949,10 +19956,10 @@ function buildUsageComparisonSplitCharts(model) {
   const series = model.selectedSeries;
   buildComparisonTimeChart(comparisonLocalChart, model, {
     values: model.local.rawValues,
-    axisTitle: `Учётный расход, ${comparisonUsageUnitLabel()}`,
+    axisTitle: compareCopy("usageAxis", { unit: comparisonUsageUnitLabel() }),
     color: "var(--comparison-local)",
     lineClass: "comparison-local-line",
-    name: "Учётный расход",
+    name: window.AgentHubInterfaceLanguage.text("statistics.recordedUsage"),
     kind: "local-raw",
     formatTick: (value) => formatUsageValue(value),
     format: (value) => formatUsageValue(value),
@@ -19960,13 +19967,13 @@ function buildUsageComparisonSplitCharts(model) {
   });
   buildComparisonTimeChart(comparisonApiChart, model, {
     values: series?.rawValues ?? model.buckets.map(() => null),
-    axisTitle: "Расход выбранного лимита, п.п.",
+    axisTitle: compareCopy("selectedLimitAxis"),
     color: series?.color || "var(--accent)",
     lineClass: "comparison-api-line",
-    name: series ? comparisonSeriesName(series) : "Выбранный лимит",
+    name: series ? comparisonSeriesName(series) : compareCopy("selectedLimit"),
     kind: "api-raw",
     formatTick: (value) => formatComparisonNumber(value, value < 10 ? 1 : 0),
-    format: (value) => `+${formatComparisonNumber(value, 1)} п.п.`,
+    format: (value) => comparisonPoints("+" + formatComparisonNumber(value, 1)),
     showDates: true,
   });
   buildComparisonScatterChart(model);
@@ -19988,13 +19995,13 @@ function comparisonLegendItem(name, color, value, attrs = {}) {
 function comparisonSeriesName(series) {
   return series?.window
     ? `${series.name} · ${series.window}`
-    : String(series?.name || series?.id || "Лимит");
+    : String(series?.name || series?.id || compareCopy("limit"));
 }
 
 function comparisonSeriesPicker(model) {
   const selected = model.selectedSeries;
   const select = el("select", {
-    "aria-label": "Лимит для сопоставления",
+    "aria-label": compareCopy("limitPicker"),
     "data-comparison-series-select": "",
   });
   select.append(...model.allSeries.map((series) => el("option", {
@@ -20006,8 +20013,8 @@ function comparisonSeriesPicker(model) {
   const swatch = el("span", { class: "limits-legend-swatch", "aria-hidden": "true" });
   swatch.style.setProperty("--series-color", selected?.color || "var(--accent)");
   const metrics = selected && Number.isFinite(selected.correlation)
-    ? `r ${formatComparisonNumber(selected.correlation, 2, true)} · Δ ${formatComparisonNumber(selected.deviation, 1, true)} п.п.`
-    : selected ? "нет изменений" : "нет данных";
+    ? `r ${formatComparisonNumber(selected.correlation, 2, true)} · Δ ${comparisonPoints(formatComparisonNumber(selected.deviation, 1, true))}`
+    : compareCopy(selected ? "unchanged" : "noData");
   const item = el("li", { class: "limits-legend-item comparison-series-picker" }, [
     swatch,
     select,
@@ -20018,8 +20025,8 @@ function comparisonSeriesPicker(model) {
 }
 
 function comparisonPriceText(price) {
-  if (!Number.isFinite(price?.overall?.value)) return "недостаточно данных";
-  const average = `${formatComparisonNumber(price.overall.value, 2)} п.п./${usageUnit === "qu" ? "kQU" : "kcr"} в среднем`;
+  if (!Number.isFinite(price?.overall?.value)) return compareCopy("insufficient");
+  const average = compareCopy("priceAverage", { value: `${formatComparisonNumber(price.overall.value, 2)} ${comparisonPriceUnit()}` });
   if (!Number.isFinite(price?.early?.value) || !Number.isFinite(price?.late?.value)) return average;
   const change = Number.isFinite(price.changePercent)
     ? ` · ${formatComparisonNumber(price.changePercent, 0, true)}%`
@@ -20031,15 +20038,15 @@ function renderComparisonLegend(model) {
   if (!comparisonLegend) return;
   const entries = [
     comparisonSeriesPicker(model),
-    comparisonLegendItem("Учётный расход", "var(--comparison-local)", `пик ${formatUsageValue(model.local.peak)}`),
+    comparisonLegendItem(window.AgentHubInterfaceLanguage.text("statistics.recordedUsage"), "var(--comparison-local)", compareCopy("peak", { value: formatUsageValue(model.local.peak) })),
   ];
   entries.push(comparisonLegendItem(
-    "Отклонение",
+    compareCopy("deviation"),
     "var(--comparison-deviation)",
-    Number.isFinite(model.deviation) ? `${formatComparisonNumber(model.deviation, 1, true)} п.п.` : "—",
+    Number.isFinite(model.deviation) ? comparisonPoints(formatComparisonNumber(model.deviation, 1, true)) : "—",
   ));
   entries.push(comparisonLegendItem(
-    "Цена лимита",
+    compareCopy("cost"),
     "var(--comparison-cost)",
     comparisonPriceText(model.price),
   ));
@@ -20051,38 +20058,38 @@ function renderComparisonSummary(model) {
   const correlation = Number.isFinite(model?.correlation)
     ? formatComparisonNumber(model.correlation, 2, true)
     : "—";
-  const deviation = Number.isFinite(model?.deviation) ? `${formatComparisonNumber(model.deviation, 1, true)} п.п.` : "—";
+  const deviation = Number.isFinite(model?.deviation) ? comparisonPoints(formatComparisonNumber(model.deviation, 1, true)) : "—";
   const averagePrice = Number.isFinite(model?.price?.overall?.value)
-    ? `${formatComparisonNumber(model.price.overall.value, 2)} п.п./${usageUnit === "qu" ? "kQU" : "kcr"}`
+    ? `${formatComparisonNumber(model.price.overall.value, 2)} ${comparisonPriceUnit()}`
     : "—";
   const weeklyLimit = Number.isFinite(model?.price?.weeklyCredits)
-    ? `≈ ${formatUsageValue(model.price.weeklyCredits)}/нед.`
+    ? compareCopy("weeklyLimit", { value: formatUsageValue(model.price.weeklyCredits) })
     : "—";
   const priceClass = model?.price?.changePercent > 0
     ? " is-costlier"
     : model?.price?.changePercent < 0 ? " is-cheaper" : "";
   comparisonSummary.hidden = false;
   comparisonSummary.replaceChildren(
-    el("span", { class: "comparison-metric", title: `Корреляция: ${correlationStrength(model?.correlation)}` }, [
+    el("span", { class: "comparison-metric", title: compareCopy("correlationDescription", { strength: correlationStrength(model?.correlation) }) }, [
       el("span", { text: "r" }),
       el("strong", { text: correlation }),
     ]),
-    el("span", { class: "comparison-metric", title: "Среднее знаковое отклонение: расход аккаунта минус локальный" }, [
+    el("span", { class: "comparison-metric", title: compareCopy("deviationDescription") }, [
       el("span", { text: "Δ" }),
       el("strong", { text: deviation }),
     ]),
     el("span", {
       class: `comparison-metric${priceClass}`,
-      title: `Средняя цена лимита и первая → вторая половина: ${comparisonPriceText(model?.price)}`,
+      title: compareCopy("priceDescription", { price: comparisonPriceText(model?.price) }),
     }, [
-      el("span", { text: "Цена" }),
+      el("span", { text: compareCopy("price") }),
       el("strong", { text: averagePrice }),
     ]),
     el("span", {
       class: "comparison-metric",
-      title: "Расчётный недельный лимит: 100 п.п. делятся на среднюю цену лимита",
+      title: compareCopy("weeklyDescription"),
     }, [
-      el("span", { text: "Лимит" }),
+      el("span", { text: compareCopy("limit") }),
       el("strong", { text: weeklyLimit }),
     ]),
   );
@@ -20102,7 +20109,7 @@ function renderUsageComparisonContent() {
   hideComparisonTooltip();
   if (comparisonSummary) comparisonSummary.hidden = status !== "ready";
   if (status === "error") {
-    comparisonErrorText.textContent = comparisonState.error || "Не удалось сопоставить расход.";
+    comparisonErrorText.textContent = comparisonState.error || window.AgentHubInterfaceLanguage.text("statistics.comparisonFailed");
   }
   const payload = comparisonState.payload;
   const extent = payload && !payload.error ? comparisonHistoryExtent(payload) : null;
@@ -20124,14 +20131,14 @@ function renderUsageComparisonContent() {
   if (split) buildUsageComparisonSplitCharts(model);
   else buildUsageComparisonChart(model);
   if (comparisonNote) {
-    const baseNote = split
-      ? "Временные графики используют исходные единицы и общую ось дат. Точки показывают совпадающие интервалы. Разность считается как нормированный расход аккаунта минус учётный: выше нуля — больше расход лимита, ниже нуля — больше учётный расход. Изменение лимита между соседними замерами равномерно распределяется по их интервалу. Цена — взвешенная средняя по токенному расходу без фиксированных оценок ImageGen; расчётный недельный лимит равен 100 п.п., делённым на эту цену."
-      : "При выборе аккаунта учётный расход включает его ходы на этом и всех синхронизированных устройствах. Пункт «Все» снимает отбор аккаунта. Изменение лимита между соседними замерами равномерно распределяется по их интервалу; неизменное значение считается нулевым расходом. Линии расхода приведены к собственному пику. r — корреляция Пирсона, Δ — среднее знаковое отклонение «аккаунт − учётный»: минусы и плюсы взаимно компенсируются. Цена — взвешенная средняя: весь расход лимита делится на весь токенный расход; фиксированные оценки ImageGen не учитываются. Расчётный недельный лимит равен 100 п.п., делённым на эту цену. Изменение цены сравнивает первую и вторую половины периода.";
+    const baseNote = compareCopy(split ? "splitNote" : "combinedNote");
     const recovery = model.selectedSeries?.recovery;
     const recoveryNote = recovery?.estimatedLimitPoints > 0
-      ? ` Разрыв${recovery.recoveredIntervals === 1 ? "" : "ы"} со сбросом восстановлен${recovery.recoveredIntervals === 1 ? "" : "ы"} по токенному учётному расходу и цене соседних полных интервалов: ${formatComparisonNumber(recovery.estimatedLimitPoints, 1)} п.п.`
-      : " Разрывы со сбросом без учётного расхода остаются неизвестными.";
-    comparisonNote.textContent = baseNote + recoveryNote;
+      ? compareCopy("reconstructed", {
+        count: recovery.recoveredIntervals,
+        value: comparisonPoints(formatComparisonNumber(recovery.estimatedLimitPoints, 1)),
+      }) : compareCopy("unknownGaps");
+    comparisonNote.textContent = baseNote + " " + recoveryNote;
   }
   renderComparisonLegend(model);
   renderComparisonSummary(model);
@@ -20818,7 +20825,7 @@ function replaceCollapsedTurnList(list, entries) {
       }),
       el("span", {
         "data-work-log-previous-turns-open": "",
-        text: "Свернуть",
+        text: window.AgentHubInterfaceLanguage.text("chat.history.collapse"),
       }),
     );
     const previousList = document.createElement("div");
@@ -22471,7 +22478,7 @@ function mountJournalScopePages(list, scopes, mode, renderScope) {
   if (visible >= scopes.length) return;
 
   const more = el("button", {
-    type: "button", "data-journal-scope-show-more": "", text: "Показать ещё",
+    type: "button", "data-journal-scope-show-more": "", text: window.AgentHubInterfaceLanguage.text("common.showMore"),
   });
   more.addEventListener("click", () => {
     const next = Math.min(visible + pageSize, scopes.length);
@@ -23345,6 +23352,7 @@ function renderConnectionBanner() {
 
 window.addEventListener("agenthub:interface-language-confirmed", () => {
   renderConnectionBanner();
+  renderConnectionQuality();
   syncComposerInputMode();
   renderStreamTabs();
   renderStreamChatHeader(currentTask());
@@ -23357,6 +23365,7 @@ window.addEventListener("agenthub:interface-language-confirmed", () => {
     const page = activeStatisticsPage();
     if (page === "limits") renderLimits();
     if (page === "usage" && usageSource?.value !== "opencode") renderUsageHistory();
+    if (page === "comparison") renderUsageComparison();
   }
 });
 AgentHub.setConnection(telegramMode ? "online" : "connecting");

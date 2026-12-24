@@ -768,6 +768,10 @@ test("date week month and Workspace modes keep complete percentage metrics with 
           await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "fr", language: "fr", revision: 42 }));
           assert.match(await selected.locator("[data-journal-day-picker-turns]").innerText(), /4 tours\s*\(80%\)/iu);
           assert.notEqual(await firstScope.getAttribute("open"), null);
+          await page.locator('[data-view-button="chat"]').click();
+          await page.locator('[data-view-button="journal"]').click();
+          await selected.locator("[data-journal-day-picker-duration]").waitFor();
+          assert.match(await selected.locator("[data-journal-day-picker-duration]").innerText(), /2 min\s*\(67%\)/iu);
         }
         await page.close();
       }
