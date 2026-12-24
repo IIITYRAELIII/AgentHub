@@ -9641,6 +9641,9 @@ const activityCopyKeys = new Map([
   ["Вызовы инструментов", "chat.activity.toolCalls"],
   ["Ожидаем обновления от Codex…", "chat.activity.codexWaiting"],
   ["Codex принял ход. Ожидаем обновления…", "chat.activity.codexAccepted"],
+  ["Анализирую поток…", "chat.activity.codexAnalyzing"],
+  ["Этап анализа завершён; ход продолжается.", "chat.activity.codexAnalysisComplete"],
+  ["Codex прислал обновление.", "chat.activity.codexUpdated"],
 ]);
 
 function localizedActivityCopy(value) {
@@ -11307,7 +11310,9 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     ? liveStage.detail || [activeActivity?.label, String(activeActivity?.detail ?? "").split(/\r?\n/u, 1)[0]]
       .filter(Boolean).join(" · ")
     : standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
-  stageDetail.textContent = localizedActivityCopy(currentAction);
+  const stageDetailKey = activityCopyKeys.get(currentAction);
+  window.AgentHubInterfaceLanguage.bind(stageDetail, stageDetailKey);
+  if (!stageDetailKey) stageDetail.textContent = currentAction;
   stageDetail.hidden = !currentAction;
   const reasoning = node.querySelector("[data-live-reasoning]");
   const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
@@ -22000,8 +22005,9 @@ function summarizedLazyDays(source) {
 
 function updateJournalStreamCount() {
   if (!journalWorkspaceCount) return;
-  journalWorkspaceCount.textContent = JournalView.streamCount(state.workspaces)
-    .toLocaleString("ru-RU");
+  const language = window.AgentHubInterfaceLanguage;
+  const count = JournalView.streamCount(state.workspaces);
+  language.bind(journalWorkspaceCount, () => language.formatNumber(count));
 }
 
 function updateJournalSummary(source) {
@@ -22238,6 +22244,37 @@ function virtualStreamUsage(stream, workspace) {
   return usage;
 }
 
+const journalBreakdownLabelKeys = new Map([
+  ["Вход:", "journal.breakdown.input"],
+  ["Кэш:", "journal.breakdown.cache"],
+  ["Запись кэша:", "journal.breakdown.cacheWrite"],
+  ["Выход:", "journal.breakdown.output"],
+  ["Думы:", "journal.breakdown.reasoning"],
+]);
+
+function localizeJournalUsageDetails(scope) {
+  const language = window.AgentHubInterfaceLanguage;
+  for (const part of scope.querySelectorAll("[data-task-usage-part], [data-day-usage-part]")) {
+    const leading = part.firstChild;
+    if (leading?.nodeType !== Node.TEXT_NODE) continue;
+    const label = leading.data.match(/^\s*([^:]+:)/u)?.[1];
+    const key = journalBreakdownLabelKeys.get(label);
+    if (!key) continue;
+    leading.deleteData(0, leading.data.indexOf(label) + label.length);
+    part.prepend(language.bind(el("span"), key));
+  }
+  for (const summary of scope.querySelectorAll("[data-work-log-duration-seconds]")) {
+    const duration = summary.querySelector("[data-work-log-duration]");
+    const seconds = Number(summary.dataset.workLogDurationSeconds);
+    if (!duration || !Number.isFinite(seconds) || seconds <= 0) continue;
+    const total = Math.max(1, Math.round(seconds / 60));
+    const hours = Math.floor(total / 60);
+    const minutes = total % 60;
+    language.bind(duration, () => [hours ? language.text("time.hours", { hours }) : "",
+      language.text("time.minutes", { minutes })].filter(Boolean).join(" "));
+  }
+}
+
 function virtualWorkspaceBreakdown(workspace) {
   const source = String(workspace.workspaceUsageHtml ?? "").trim();
   if (!source) return null;
@@ -22246,6 +22283,7 @@ function virtualWorkspaceBreakdown(workspace) {
   const usage = template.content.querySelector("details[data-work-log-workspace-usage-details]");
   if (!usage) return null;
   usage.open = true;
+  localizeJournalUsageDetails(usage);
   const breakdown = document.createElement("div");
   breakdown.dataset.journalDayBreakdown = "";
   breakdown.append(usage);
@@ -22408,7 +22446,18 @@ function virtualScopeSection(scope, index) {
   const label = scope.mode === "stream"
     ? `${scope.workspaces[0]?.name ?? "Workspace"} — ${scope.label}`
     : scope.label;
-  details.append(journalLedgerSummary(scope, { label, showStreams: false }));
+  const summary = journalLedgerSummary(scope, { label, showStreams: false });
+  if (scope.mode === "date") {
+    const date = parseJournalDate(scope.sourceDate);
+    const title = summary.querySelector("[data-journal-ledger-title-text]");
+    if (date && title) {
+      const language = window.AgentHubInterfaceLanguage;
+      language.bind(title, () => language.formatDate(date, {
+        day: "2-digit", month: "2-digit", year: "numeric", timeZone: "UTC",
+      }));
+    }
+  }
+  details.append(summary);
   const expanded = document.createElement("div");
   expanded.dataset.journalLedgerExpanded = "";
   if (scope.mode === "stream") {
@@ -22651,6 +22700,7 @@ function appendVirtualTurnEntries(table, turns, saved) {
         }
       }
     }
+    localizeJournalUsageDetails(copy);
     table.append(copy);
     for (const details of copy.querySelectorAll("details[data-lazy-turn-id][open]")) void loadLazyTurn(details);
   }
@@ -22728,6 +22778,7 @@ async function appendVirtualTurnPage(container, { nextPage = false } = {}) {
 
 function applyJournalGrouping() {
   decorateDayHeadings(journal);
+  localizeJournalUsageDetails(journal);
   upgradeLegacyWorkspaceGroups(journal);
   decorateLegacyStreamTurns(journal);
   updateJournalSummary(journal);

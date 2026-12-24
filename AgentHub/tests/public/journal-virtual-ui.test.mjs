@@ -810,3 +810,36 @@ test("bounded journal pages request the next cursor only on demand and preserve 
     assert.equal(await scope.locator("[data-journal-turn-show-more]").count(), 0);
   } finally { await browser.close(); }
 });
+
+test("Journal summaries and usage breakdown follow the confirmed interface language", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch(process.platform === "win32"
+    ? { channel: "msedge", headless: true } : { headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const breakdown = '<details data-work-log-workspace-usage-details><summary>'
+      + '<span data-work-log-duration-seconds="90"><span data-work-log-duration-percent>(100%)</span> '
+      + '<span data-work-log-duration>2 мин</span></span></summary>'
+      + '<span data-task-usage-part>Вход: <span data-kilo-usage data-usage-credits="6">6 cr</span></span>'
+      + '<span data-task-usage-part>Запись кэша: <span data-kilo-usage data-usage-credits="3">3 cr</span></span></details>';
+    await openProductionJournal(page, { grouping: "date",
+      summaryBuckets: [bucket({ workspaceUsageHtml: breakdown })] });
+    const day = page.locator('[data-journal-virtual-mode="date"]').first();
+    await day.evaluate(node => { node.open = true; });
+    const parts = day.locator("[data-journal-day-breakdown]");
+    await parts.waitFor();
+    assert.equal(await parts.locator("[data-work-log-duration]").textContent(), "2 мин");
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    assert.deepEqual(await page.locator(".journal-shell-totals [data-i18n]").allTextContents(), ["streams", "usage", "of work"]);
+    assert.match(await day.locator("[data-journal-ledger-title-text]").textContent(), /09\/07\/2026/u);
+    assert.equal(await parts.locator("[data-work-log-duration]").textContent(), "2 min");
+    assert.equal(await parts.locator("[data-work-log-duration-percent]").textContent(), "(100%)");
+    assert.deepEqual(await parts.locator("[data-task-usage-part]").allTextContents(), ["Input: 6 cr", "Cache write: 3 cr"]);
+    assert.equal(await page.locator('label:has([data-task-board-status-filter]) > span').textContent(), "Status");
+    assert.equal(await page.locator('[data-usage-source] option[value="journal"]').textContent(), "Codex and Claude journal");
+    assert.deepEqual(await page.locator('[data-i18n="journal.includeClaudeUsage"]').allTextContents(),
+      ["Include Claude usage", "Include Claude usage"]);
+  } finally {
+    await browser.close();
+  }
+});

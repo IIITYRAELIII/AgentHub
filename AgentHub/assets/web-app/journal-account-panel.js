@@ -102,6 +102,8 @@
     "[data-work-log-account-column=turns]": "journal.metricTurns",
     "[data-work-log-account-column=credits]": "journal.metricCredits",
     "[data-work-log-account-empty]": "journal.accounts.empty",
+    "[data-account-label-unknown]": "journal.accounts.unknownAccount",
+    "[data-account-total-label]": "journal.turnList.total",
   });
 
   function bindAccountPanelLabels(panel) {
@@ -129,6 +131,16 @@
         const count = Number(element.getAttribute(attribute));
         if (Number.isSafeInteger(count) && count >= 0) language.bind(element, key, { count });
       }
+    }
+    for (const element of panel.querySelectorAll("[data-account-idle-count]")) {
+      const original = element.dataset.accountIdleCopy ?? element.textContent;
+      element.dataset.accountIdleCopy = original;
+      const idle = Number(element.dataset.accountIdleCount);
+      const unpriced = Number(element.dataset.accountUnpricedCount);
+      language.bind(element, () => language.language() === "ru" ? original : [
+        idle > 0 ? language.text("journal.accounts.idle", { count: language.formatNumber(idle) }) : "",
+        unpriced > 0 ? language.text("journal.accounts.unpriced", { count: language.formatNumber(unpriced) }) : "",
+      ].filter(Boolean).join(" · "));
     }
     for (const element of panel.querySelectorAll("[data-account-quality-copy]")) {
       let parts;

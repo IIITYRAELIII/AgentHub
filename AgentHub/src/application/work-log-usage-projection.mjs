@@ -1308,7 +1308,7 @@ function formatAccountUsageRow(account, totalCredits, groupId) {
     + "<span data-work-log-account-name>"
     + '<span data-work-log-account-caret aria-hidden="true"></span>'
     + "<span data-work-log-account-identity>"
-    + `<span data-work-log-account-label>${escapeHtmlText(account.label)}</span>`
+    + `<span data-work-log-account-label${account.accountKey ? "" : " data-account-label-unknown"}>${escapeHtmlText(account.label)}</span>`
     + formatAccountQualitySpan(account, "data-work-log-account-quality")
     + (devices.length
       ? `<span data-account-device-count="${devices.length}" data-work-log-account-device-count>${escapeHtmlText(pluralizeDevices(devices.length))}</span>`
@@ -1416,9 +1416,7 @@ function formatAccountUsagePeriodHeadline(range) {
     + "</div>";
 }
 
-function formatAccountUsageFootNote(range, accountCount) {
-  const billable = range.accounts.filter((account) => !account.noCost);
-  const idleCount = Math.max(0, accountCount - billable.length);
+function formatAccountUsageFootNote(range, idleCount) {
   return [
     idleCount ? `Ещё ${pluralizeAccounts(idleCount)} без расхода ${accountRangeIdleSuffix(range)}` : "",
     range.noCostTurns ? `${pluralizeTurns(range.noCostTurns)} без стоимости` : "",
@@ -1428,6 +1426,7 @@ function formatAccountUsageFootNote(range, accountCount) {
 function formatAccountUsagePeriodBody(range, active, accountCount) {
   // Ходы без стоимости не занимают отдельную строку с нулём: их место в подвале.
   const billable = range.accounts.filter((account) => !account.noCost);
+  const idleCount = Math.max(0, accountCount - billable.length);
   const rows = billable.length
     ? billable.map((account) => formatAccountUsageGroup(account, range.totalCredits, range.id)).join("")
     : '<div data-work-log-account-empty>За период нет записанного расхода.</div>';
@@ -1444,11 +1443,12 @@ function formatAccountUsagePeriodBody(range, active, accountCount) {
     + "</div>"
     + `<div data-work-log-account-rows>${rows}</div>`
     + "<div data-work-log-account-foot>"
-    + `<span data-work-log-account-idle>${escapeHtmlText(formatAccountUsageFootNote(range, accountCount))}</span>`
-    + "<span data-work-log-account-total>итого "
+    + `<span data-work-log-account-idle data-account-idle-count="${idleCount}" `
+    + `data-account-unpriced-count="${range.noCostTurns}">${escapeHtmlText(formatAccountUsageFootNote(range, idleCount))}</span>`
+    + '<span data-work-log-account-total><span data-account-total-label>итого</span> '
     + highlightUsageUnits(formatCredits(range.totalCredits), range.totalCredits,
       range.totalQuotaUnits, range.uncalibratedCount > 0)
-    + ` · ${range.totalTurns} ход.</span>`
+    + ` · <span data-account-compact-turns="${range.totalTurns}">${range.totalTurns} ход.</span></span>`
     + "</div>"
     + "</div>";
 }
