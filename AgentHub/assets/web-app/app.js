@@ -10744,6 +10744,23 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
       },
       renderFull: renderBody,
     });
+  } else if (maintenance && message.maintenanceType === "compaction" && message.maintenanceStatus === "completed") {
+    const { beforePercent, afterPercent, measurementKind } = message;
+    const beforeKnown = Number.isFinite(beforePercent);
+    const afterKnown = Number.isFinite(afterPercent);
+    const estimated = measurementKind === "estimated";
+    const after = estimated ? "≈" + afterPercent : afterPercent;
+    const variant = afterKnown
+      ? (beforeKnown ? (estimated ? "estimated" : "measured") : "afterOnly")
+      : (beforeKnown ? "beforeOnly" : "noEstimate");
+    body.append(localizedTextNode("p", "", "chat.context.completedCompaction." + variant,
+      { before: beforePercent, after }));
+    if (estimated && afterKnown) {
+      window.AgentHubInterfaceLanguage.bind(article, () => {
+        const estimate = beforeKnown ? beforePercent + "% → " + after + "%" : after + "%";
+        return estimate + " · " + window.AgentHubInterfaceLanguage.text("chat.context.completedCompaction.estimateHint");
+      }, undefined, ["title"]);
+    }
   } else if (retainedTranscript) body.textContent = message.text;
   else renderBody(body);
 

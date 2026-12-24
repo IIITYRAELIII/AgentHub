@@ -59,6 +59,14 @@ test("shipped client renders provider estimate and a terminal unknown without en
     await page.waitForFunction(() => document.querySelector("[data-context-label]")?.textContent === "нет оценки");
     assert.equal(await page.locator("[data-context-label]").textContent(), "нет оценки");
     assert.ok(!(await page.locator("[data-context-usage]").getAttribute("title")).includes("Ожидается"));
+    const marker = page.locator('.msg-maintenance[data-message-id="maintenance:compaction:compaction-2"]');
+    assert.match(await marker.textContent(), /85%.*оценка после недоступна/u);
+    missing.version = "estimate-2-english";
+    missing.settings.interfaceLanguage = { value: "en", language: "en", revision: 1 };
+    await applyFixtureSnapshot(page, missing);
+    await page.waitForFunction(() => document.documentElement.lang === "en");
+    assert.equal((await marker.textContent()).trim(), "Compaction completed; before: 85%, estimate after compaction unavailable");
+    assert.equal(await marker.count(), 1);
     assert.deepEqual(errors, []);
   } finally {
     await page.close();
