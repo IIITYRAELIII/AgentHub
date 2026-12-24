@@ -68,6 +68,7 @@ export function createRunObservationComposition({
     taskRuns,
     runCoordinator,
     findProject,
+    captureJournalProjectRoot: directory => managedRunLifecycle.captureJournalProjectRoot?.(directory),
     invalidateTaskCatalog,
     syncTaskRun,
     modelLabel: codexModelLabel,

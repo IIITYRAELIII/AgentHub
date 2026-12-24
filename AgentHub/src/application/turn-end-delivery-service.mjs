@@ -1,7 +1,7 @@
 import { turnEndKey } from "./turn-end-notifications.mjs";
 import { conciseTurnTitle } from "./turn-title.mjs";
 import { normalizeServiceTier } from "../domain/token-usage.mjs";
-import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
+import { journalAccountingCoversTerminal, sameProjectRoot } from "./work-log-usage-projection.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { normalizedCodexResponseAnnotationReferences } from "../domain/codex-response-annotation.mjs";
@@ -60,6 +60,7 @@ function preservesReportedUsage(record, completion) {
 function projectionRecordMatches(status, completion, body) {
   const record = status?.record;
   if (status?.current !== true || !projectionIdentityMatches(record, completion)) return false;
+  if (completion.journalProjectRoot && !sameProjectRoot(record.projectRoot, completion.journalProjectRoot)) return false;
   // The journal retains independently reported usage over an unreported input.
   // A retained journal time can cover sparse input only when no exact terminal time was recovered.
   return journalAccountingCoversTerminal(record, completion)

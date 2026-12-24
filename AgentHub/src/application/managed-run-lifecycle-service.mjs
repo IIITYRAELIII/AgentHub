@@ -95,6 +95,20 @@ export class ManagedRunLifecycleService {
     this.#d = dependencies;
   }
 
+  async captureJournalProjectRoot(projectRoot, trace = null) {
+    const d = this.#d;
+    if (!d.findJournalProject) return null;
+    try {
+      const resolve = () => d.findJournalProject(projectRoot);
+      const project = trace
+        ? await tracedAdmissionStep(d.commandTrace, { ...trace, stage: "admission-journal-project" }, resolve)
+        : await resolve();
+      return project?.path ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   async begin(input, target = null) {
     return this.#begin(input, target, { authorize: true });
   }
@@ -128,6 +142,7 @@ export class ManagedRunLifecycleService {
       threadId: targetThreadId,
       taskTitle,
     })) : null;
+    const journalProjectRoot = project?.path ?? await this.captureJournalProjectRoot(projectRoot, { commandId, transport });
     if (provider === "claude" && targetThreadId) {
       d.clearClaudeCancellation?.({ provider, threadId: targetThreadId });
     }
@@ -149,6 +164,7 @@ export class ManagedRunLifecycleService {
       provider,
       chatId: target?.chatId ?? current.chatId,
       projectRoot,
+      ...(journalProjectRoot ? { journalProjectRoot } : {}),
       projectName: project?.name ?? path.basename(projectRoot),
       sessionCwd: target?.sessionCwd ?? null,
       ...(provider === "opencode" && target?.openCodeTaskStart ? { openCodeTaskStart: target.openCodeTaskStart } : {}),

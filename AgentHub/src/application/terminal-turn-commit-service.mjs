@@ -219,6 +219,10 @@ export class TerminalTurnCommitService {
     }
     const finalAnswer = String(completion.finalAnswer ?? "").trim();
     const durableCompletion = structuredClone(completion);
+    if (run?.journalProjectRoot && run.provider === completion.provider
+      && run.threadId === completion.threadId && run.turnId === completion.turnId) {
+      durableCompletion.journalProjectRoot = run.journalProjectRoot;
+    }
     if (run?.providerStart) {
       // Accounting retains its original admission timestamp. Command delivery
       // keeps the separately observed provider acceptance, including unknown time.

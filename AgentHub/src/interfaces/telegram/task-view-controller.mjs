@@ -914,7 +914,7 @@ export class TaskViewController {
       return;
     }
     if (view.snapshot?.active) {
-      const run = d.createObservedRun(
+      const run = await d.createObservedRun(
         binding,
         targetChatId,
         view.snapshot,
