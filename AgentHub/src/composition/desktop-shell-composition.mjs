@@ -114,6 +114,7 @@ export function createDesktopShellComposition({
     taskGitWorkspaces,
     taskVoiceTranscriber,
     attachmentDirectory,
+    codexContextMaintenance,
     usageSyncAuto,
     usageSyncRemoteConfigStore,
   } = runtime;
@@ -265,6 +266,9 @@ export function createDesktopShellComposition({
       latestContextUsage: latestThreadContextUsage,
       isCompacting: (contextThreadId) => contextCompactions.isRunning(contextThreadId),
       compactionFor: (contextThreadId) => contextCompactions.get(contextThreadId),
+      recoverCompactionEstimate: (threadId, turnId) => (
+        codexContextMaintenance?.recoverCompactionEstimate(threadId, turnId)
+      ),
       maintenanceFor: (target) => streamMaintenance.entry(target),
       desktopSnapshotRevision: createDesktopSnapshotRevision({
         pendingInputs,

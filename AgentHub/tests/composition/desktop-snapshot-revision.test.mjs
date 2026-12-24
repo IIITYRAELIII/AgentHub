@@ -11,6 +11,7 @@ import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskBoardService } from "../../src/application/task-board-service.mjs";
+import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
 
 function dependencies(overrides = {}) {
   return {
@@ -92,6 +93,19 @@ test("transient work still disables the desktop snapshot revision", async () => 
     recentRestartFailure: () => { throw new Error("not read while transient work is in flight"); },
   }));
   assert.equal(await revision(), null);
+});
+
+test("a recovered compaction estimate invalidates an already cached desktop snapshot", async () => {
+  const tracker = new ContextCompactionTracker();
+  const complete = tracker.complete("thread", { turnId: "turn" });
+  const revision = createDesktopSnapshotRevision(dependencies({ contextCompactions: tracker }));
+  const before = await revision();
+  tracker.annotate("thread", complete.id, {
+    afterPercent: 21.34, measurementStatus: "completed", measurementKind: "estimated",
+  });
+  const after = await revision();
+  assert.notEqual(after, before);
+  assert.equal(await revision(), after);
 });
 
 test("a completed model catalog refresh invalidates the Desktop notModified revision", async () => {

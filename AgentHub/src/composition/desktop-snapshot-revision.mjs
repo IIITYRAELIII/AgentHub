@@ -39,6 +39,7 @@ export function createDesktopSnapshotRevision({
       && taskCatalogService.entries.some((entry) => streamMaintenance.entry(entry))) return null;
     return JSON.stringify({
       catalog: taskCatalogService.snapshotRevision,
+      compactions: contextCompactions.revision,
       runs: taskRuns.revision,
       questions: approvalController.asyncQuestions?.revision,
       selection: selectionStore.revision,
