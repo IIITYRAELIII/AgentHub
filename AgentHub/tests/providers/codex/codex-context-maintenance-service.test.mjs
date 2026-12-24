@@ -224,83 +224,96 @@ test("rollout fallback annotates only the exact completed compaction estimate", 
   assert.equal(reads.length, 2, "duplicate recovery must not reread the rollout");
 });
 
-test("Codex recovers an early estimate without waiting for the turn to become idle", async () => {
-  const threadId = "thread-svin";
-  const turnId = "turn-svin";
-  const startedAt = "2026-12-24T15:22:14.227Z";
-  const nativeBoundary = "2026-12-24T15:23:11.585Z";
-  const tokenTime = "2026-12-24T15:23:11.599Z";
-  const hubCompletion = "2026-12-24T15:23:11.705Z";
-  const rollout = [
-    { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
-    { timestamp: nativeBoundary, type: "compacted", payload: {} },
-    { timestamp: tokenTime, type: "event_msg", payload: { type: "token_count", info: {
-      model_context_window: 475000,
-      last_token_usage: { total_tokens: 101365, input_tokens: 0, cached_input_tokens: 0,
-        output_tokens: 0, reasoning_output_tokens: 0 },
-    } } },
-  ].map(entry => JSON.stringify(entry)).join("\n");
-  const compactions = new ContextCompactionTracker({
-    clock: () => Date.parse(startedAt), idFactory: () => "compaction-svin",
-  });
-  compactions.begin(threadId, { turnId, beforePercent: 95.806947 });
-  const operationId = compactions.get(threadId).id;
-  assert.equal(compactions.observeContext({ threadId, turnId, updatedAt: tokenTime, provisional: true,
-    usedTokens: 101365, modelContextWindow: 475000 }), null);
-  const reading = Promise.withResolvers();
-  const { service } = harness({
-    compactions,
-    knownRolloutPath: async () => "codex-rollout.jsonl",
-    readCompactionEstimate: async (_, options) => {
-      const estimate = codexCompactionEstimateFromJsonl(rollout, options);
-      reading.resolve(estimate);
-      return estimate;
-    },
-    readTurnIdle: async () => assert.fail("Recovery must not check turn inactivity"),
-  });
+for (const { scenario, observedStart, ambiguous } of [
+  { scenario: "with an observed start", observedStart: true, ambiguous: false },
+  { scenario: "with only completion", observedStart: false, ambiguous: false },
+  { scenario: "with only completion and two boundaries", observedStart: false, ambiguous: true },
+]) {
+  test(`Codex handles early estimates without waiting for idle ${scenario}`, async () => {
+    const threadId = "thread-svin";
+    const turnId = "turn-svin";
+    const startedAt = "2026-12-24T15:22:14.227Z";
+    const nativeBoundary = "2026-12-24T15:23:11.585Z";
+    const tokenTime = "2026-12-24T15:23:11.599Z";
+    const hubCompletion = "2026-12-24T15:23:11.705Z";
+    const rollout = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+      ...(ambiguous ? [{ timestamp: "2026-12-24T15:23:10.000Z", type: "compacted", payload: {} }] : []),
+      { timestamp: nativeBoundary, type: "compacted", payload: {} },
+      { timestamp: tokenTime, type: "event_msg", payload: { type: "token_count", info: {
+        model_context_window: 475000,
+        last_token_usage: { total_tokens: 101365, input_tokens: 0, cached_input_tokens: 0,
+          output_tokens: 0, reasoning_output_tokens: 0 },
+      } } },
+    ].map(entry => JSON.stringify(entry)).join("\n");
+    const compactions = new ContextCompactionTracker({
+      clock: () => Date.parse(observedStart ? startedAt : hubCompletion), idFactory: () => "compaction-svin",
+    });
+    if (observedStart) {
+      compactions.begin(threadId, { turnId, beforePercent: 95.806947 });
+      assert.equal(compactions.observeContext({ threadId, turnId, updatedAt: tokenTime, provisional: true,
+        usedTokens: 101365, modelContextWindow: 475000 }), null);
+    }
+    const reading = Promise.withResolvers();
+    const { service } = harness({
+      compactions,
+      knownRolloutPath: async () => "codex-rollout.jsonl",
+      readCompactionEstimate: async (_, options) => {
+        const estimate = codexCompactionEstimateFromJsonl(rollout, options);
+        reading.resolve(estimate);
+        return estimate;
+      },
+      readTurnIdle: async () => assert.fail("Recovery must not check turn inactivity"),
+    });
 
-  service.beginCompactionCleanup(threadId, { turnId, compactedAt: hubCompletion });
-  assert.equal(compactions.get(threadId).afterPercent, undefined, "completion stays synchronous");
-  const oldSnapshot = compactions.snapshot();
-  assert.deepEqual(await reading.promise, { usedTokens: 101365, modelContextWindow: 475000 });
-  const recovered = await service.restoreCompactionEstimate(threadId, operationId);
-  assert.equal(recovered.afterPercent, 101365 / 475000 * 100);
+    service.beginCompactionCleanup(threadId, { turnId, compactedAt: hubCompletion });
+    const { id: operationId, status } = compactions.get(threadId);
+    assert.equal(status, "completed");
+    assert.equal(compactions.get(threadId).afterPercent, undefined, "completion stays synchronous");
+    const oldSnapshot = compactions.snapshot();
+    const expected = ambiguous ? null : { usedTokens: 101365, modelContextWindow: 475000 };
+    assert.deepEqual(await reading.promise, expected);
+    const recovered = await service.restoreCompactionEstimate(threadId, operationId);
+    const expectedPercent = ambiguous ? undefined : 101365 / 475000 * 100;
+    assert.equal(recovered?.afterPercent, expectedPercent);
+    assert.equal(compactions.get(threadId).afterPercent, expectedPercent);
 
-  const reloaded = new ContextCompactionTracker();
-  reloaded.restore(oldSnapshot);
-  const coldRead = Promise.withResolvers();
-  const releaseRead = Promise.withResolvers();
-  const { service: coldService } = harness({
-    compactions: reloaded,
-    knownRolloutPath: async () => "codex-rollout.jsonl",
-    readCompactionEstimate: async (_, options) => {
-      coldRead.resolve();
-      await releaseRead.promise;
-      return codexCompactionEstimateFromJsonl(rollout, options);
-    },
+    const reloaded = new ContextCompactionTracker();
+    reloaded.restore(oldSnapshot);
+    const coldRead = Promise.withResolvers();
+    const releaseRead = Promise.withResolvers();
+    const { service: coldService } = harness({
+      compactions: reloaded,
+      knownRolloutPath: async () => "codex-rollout.jsonl",
+      readCompactionEstimate: async (_, options) => {
+        coldRead.resolve();
+        await releaseRead.promise;
+        return codexCompactionEstimateFromJsonl(rollout, options);
+      },
+    });
+    const binding = { provider: "codex", threadId, streamId: "svin" };
+    const readHistory = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => "codex", threadId: () => threadId, chatId: () => null },
+      catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+      recoverCompactionEstimate: (thread, turn) => coldService.recoverCompactionEstimate(thread, turn),
+      historyReader: { read: () => ({ history: [] }), readPage: async () => null },
+      runs: { forTask: () => null },
+      historyMerger: { mergeActive() {}, mergeCompleted() {} },
+      responseBudget: { fit: payload => payload },
+    });
+    const page = await readHistory({ ...binding, coldHistory: true });
+    assert.equal(page.threadId, threadId);
+    assert.equal(reloaded.get(threadId).afterPercent, undefined);
+    await coldRead.promise;
+    releaseRead.resolve();
+    const restored = await coldService.restoreCompactionEstimate(threadId, operationId);
+    assert.equal(restored?.afterPercent, expectedPercent);
+    assert.equal(reloaded.get(threadId).measurementKind, ambiguous ? undefined : "estimated");
+    const reopened = new ContextCompactionTracker();
+    reopened.restore(reloaded.snapshot());
+    assert.equal(reopened.get(threadId).afterPercent, expectedPercent);
   });
-  const binding = { provider: "codex", threadId, streamId: "svin" };
-  const readHistory = createDesktopTaskHistoryFactory({
-    selection: { activeProvider: () => "codex", threadId: () => threadId, chatId: () => null },
-    catalog: { entries: () => [binding], threadsForStream: () => [binding] },
-    recoverCompactionEstimate: (thread, turn) => coldService.recoverCompactionEstimate(thread, turn),
-    historyReader: { read: () => ({ history: [] }), readPage: async () => null },
-    runs: { forTask: () => null },
-    historyMerger: { mergeActive() {}, mergeCompleted() {} },
-    responseBudget: { fit: payload => payload },
-  });
-  const page = await readHistory({ ...binding, coldHistory: true });
-  assert.equal(page.threadId, threadId);
-  assert.equal(reloaded.get(threadId).afterPercent, undefined);
-  await coldRead.promise;
-  releaseRead.resolve();
-  const restored = await coldService.restoreCompactionEstimate(threadId, operationId);
-  assert.equal(restored.afterPercent, recovered.afterPercent);
-  assert.equal(restored.measurementKind, "estimated");
-  const reopened = new ContextCompactionTracker();
-  reopened.restore(reloaded.snapshot());
-  assert.equal(reopened.get(threadId).afterPercent, recovered.afterPercent);
-});
+}
 
 test("turn settlement waits for stable managed and rollout inactivity", async () => {
   let now = 0;

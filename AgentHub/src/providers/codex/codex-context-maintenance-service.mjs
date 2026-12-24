@@ -380,13 +380,15 @@ export class CodexContextMaintenanceService {
       allowColdDiscovery: true,
     })).catch(() => "");
     if (!rolloutPath) return null;
+    // A completion can create the record. Its receipt time does not bound the native compaction.
     const estimate = await this.readCompactionEstimate(rolloutPath, {
-      turnId: record.turnId, notBefore: record.startedAt,
+      turnId: record.turnId, notBefore: record.startObserved === false ? undefined : record.startedAt,
     }).catch(() => null);
     if (!estimate) return null;
     const current = this.compactions.get(threadId);
     if (current?.id !== record.id || current.turnId !== record.turnId
-      || current.startedAt !== record.startedAt || current.status !== "completed") return null;
+      || current.startedAt !== record.startedAt || current.startObserved !== record.startObserved
+      || current.status !== "completed") return null;
     if (current.measurementKind === "estimated" && current.measurementStatus === "completed") return current;
     return this.compactions.annotate(threadId, record.id, {
       afterPercent: (estimate.usedTokens / estimate.modelContextWindow) * 100,

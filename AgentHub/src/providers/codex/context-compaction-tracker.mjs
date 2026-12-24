@@ -51,6 +51,7 @@ function persistedCompaction(record) {
     captureRawItem: record.captureRawItem === true,
     ...(record.dedicatedProviderTurn === true ? { dedicatedProviderTurn: true } : {}),
     startedAt: normalizedThreadId(record.startedAt) || null,
+    ...(record.startObserved === false ? { startObserved: false } : {}),
     compactedAt: normalizedThreadId(record.compactedAt) || null,
     completedAt: normalizedThreadId(record.completedAt) || null,
   };
@@ -347,6 +348,7 @@ export class ContextCompactionTracker {
     turnId = null,
     itemId = null,
     startedAt = null,
+    startObserved = true,
     captureRawItem = false,
     dedicatedProviderTurn = false,
     beforePercent = null,
@@ -387,6 +389,7 @@ export class ContextCompactionTracker {
           ? { beforePercent: initialBeforePercent }
           : {}),
         startedAt: normalizedTimestamp(startedAt, now),
+        ...(startObserved ? {} : { startObserved: false }),
         completedAt: null,
       };
     record.operationId = normalizedThreadId(record.operationId ?? record.id) || this.idFactory();
@@ -455,6 +458,7 @@ export class ContextCompactionTracker {
     const now = new Date(this.clock()).toISOString();
     const existing = this.entries.get(key) ?? this.begin(key, {
       origin: "automatic",
+      startObserved: false,
       turnId,
       itemId,
     });
@@ -500,6 +504,7 @@ export class ContextCompactionTracker {
         streamId: normalizedThreadId(this.streamIdForThread(key)) || null,
         origin: "automatic",
         startedAt: now,
+        startObserved: false,
       }),
       status: "completed",
       stage: "completed",
