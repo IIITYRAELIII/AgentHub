@@ -130,24 +130,23 @@ test("Accept receipt discovery restricts the ordered workflow read before inspec
   } finally { database.close(); }
 });
 
-test("TaskBoardStore snapshot revision advances with the durable journal revision", async (t) => {
+test("TaskBoardStore snapshot revision ignores unbound journal updates", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "task-journal-snapshot-revision-"));
   const databaseFile = path.join(directory, "journal.sqlite");
   const journal = new JournalDatabase(databaseFile);
   const store = new TaskBoardStore({ databaseFile });
   t.after(async () => { store.close(); await journal.close(); await rm(directory, { recursive: true, force: true }); });
+  await journal.payload();
   const before = store.snapshotRevision;
-  const beforeJournalRevision = Number(before.split(":", 1)[0]);
+  const journalRevision = store.revision;
   await journal.upsertRecords([{
     provider: "codex", threadId: "snapshot-thread", taskThreadId: "snapshot-thread",
     turnId: "snapshot-turn", projectRoot: directory, title: "Journal changed",
     body: "not projected into the revision", completedAt: "2026-09-17T00:00:00Z",
     status: "completed", provisional: false,
   }]);
-  const after = store.snapshotRevision;
-  assert.notEqual(after, before);
-  assert.equal(Number(after.split(":", 1)[0]), beforeJournalRevision + 1);
-  assert.equal(Number(after.split(":", 1)[0]), store.revision);
+  assert.equal(store.snapshotRevision, before);
+  assert.equal(store.revision, journalRevision + 1);
 });
 
 test("Task history projects exact terminal journal turns without file evidence or backfill", async (t) => {

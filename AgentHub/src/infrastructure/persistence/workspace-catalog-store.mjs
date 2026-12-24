@@ -1,5 +1,5 @@
 import { assertNoPendingTaskInterruption } from "./task-operation-interruption-fence.mjs";
-import { configureWorkspaceFolders, WorkspaceFolderCatalog, workspaceFolderName } from "./workspace-folder-catalog.mjs";
+import { configureWorkspaceFolders, WORKSPACE_FOLDER_ORDER_KEY, WorkspaceFolderCatalog, workspaceFolderName } from "./workspace-folder-catalog.mjs";
 import { configureWorkspaceContextRules, DEVELOPER_RULES_MAX_BYTES, developerRuleContent, folderContextPolicyEnabled,
   requireRuleRevision, WorkspaceContextRules } from "./workspace-context-rules.mjs";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,6 +7,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { openCodeRecoveryDirectory } from "../../domain/task-project-root.mjs";
 import { DatabaseSync } from "node:sqlite";
+import { configureDesktopSnapshotRevision, desktopSnapshotRevisions } from "./desktop-snapshot-source-revision.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { archivedArtifactCapsule, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../../domain/task-cleanup-confirmation.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
@@ -87,6 +88,20 @@ function configure(database) {
   try {
     database.exec("BEGIN IMMEDIATE");
     configureSchema(database);
+    const policyIds = CONTEXT_POLICY_RULES.map(({ id }) => "'" + id + "'").join(", ");
+    configureDesktopSnapshotRevision(database, "workspace", [
+      { table: "hub_workspaces" },
+      { table: "hub_streams" },
+      { table: "hub_threads" },
+      { table: "hub_developer_rule_revisions" },
+      { table: "hub_workspace_folders" },
+      { table: "hub_context_shared_rules", columns: ["id", "name", "scope"], includes: row => row + ".id IN (" + policyIds + ")" },
+      { table: "hub_context_rule_links", columns: ["scope_type", "scope_id", "rule_id"],
+        includes: row => "(" + row + ".scope_type = 'folder' AND " + row + ".rule_id IN (" + policyIds + "))" },
+      { table: "hub_workspace_catalog_meta", columns: ["key", "value"],
+        includes: row => "(" + row + ".key IN ('" + WORKSPACE_FOLDER_ORDER_KEY + "', '" + DASHBOT_STREAM_META_KEY
+          + "', '" + DASHBOT_THREAD_META_KEY + "') OR " + row + ".key GLOB 'task_board.dashbot_*:*')" },
+    ]);
     database.exec("COMMIT");
   } catch (error) {
     if (database.isTransaction) database.exec("ROLLBACK");
@@ -648,6 +663,8 @@ export class WorkspaceCatalogStore {
 
   get snapshotRevision() {
     if (!this.#database) return null;
+    const { workspace } = desktopSnapshotRevisions(this.#database, "workspace");
+    if (workspace != null) return "scoped:" + workspace;
     const externalRevision = Number(
       this.#database.prepare("PRAGMA data_version").get()?.data_version,
     ) || 0;

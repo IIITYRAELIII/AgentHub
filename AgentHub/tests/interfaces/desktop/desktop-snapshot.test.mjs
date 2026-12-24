@@ -170,7 +170,7 @@ test("Desktop board retries a moved card before sending either protocol's first 
   assert.equal(reads.length, 2);
 });
 
-test("Desktop board publishes a coherent SQLite snapshot during continuous external commits", async t => {
+test("Desktop board reuses unrelated commits and fences racing card and Workspace edits", async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-board-wal-progress-"));
   const databaseFile = path.join(directory, "journal.sqlite");
   const catalog = new WorkspaceCatalogStore({ databaseFile });
@@ -189,7 +189,7 @@ test("Desktop board publishes a coherent SQLite snapshot during continuous exter
   const task = await board.create({ text: "Unchanged card", workspaceId: workspace.id, bucket: "workspace" });
   writer.exec("CREATE TABLE unrelated_fixture (id INTEGER PRIMARY KEY)");
   let reads = 0;
-  let commitDuringRead = true;
+  let commits = "unrelated";
   let revisionAtDispatch;
   const { desktopSnapshot } = fixture({
     board: {
@@ -197,12 +197,15 @@ test("Desktop board publishes a coherent SQLite snapshot during continuous exter
       get catalogRevision() { return catalog.snapshotRevision; },
       async readBoard() {
         reads += 1;
-        if (commitDuringRead) assert.ok(reads <= 2, "the same request must not wait for SQLite commits to stop");
         revisionAtDispatch = catalog.snapshotRevision;
         const before = board.snapshotRevision;
         const result = await board.readDesktopBoard();
-        if (commitDuringRead) {
+        if (commits === "unrelated") {
           writer.exec("INSERT INTO unrelated_fixture DEFAULT VALUES");
+          assert.equal(board.snapshotRevision, before);
+        } else if (commits === "workspace") {
+          assert.ok(reads <= 3, "the same request must not wait for Workspace edits to stop");
+          writer.prepare("UPDATE hub_workspaces SET name = ? WHERE id = ?").run("Workspace " + reads, workspace.id);
           assert.notEqual(board.snapshotRevision, before);
         }
         return result;
@@ -215,8 +218,8 @@ test("Desktop board publishes a coherent SQLite snapshot during continuous exter
     desktopSnapshot(),
     desktopSnapshot({ snapshotProtocol: 4, compactSnapshot: true }),
   ]);
-  assert.equal(reads, 2);
-  assert.equal(writer.prepare("SELECT COUNT(*) AS count FROM unrelated_fixture").get().count, 2);
+  assert.equal(reads, 1);
+  assert.equal(writer.prepare("SELECT COUNT(*) AS count FROM unrelated_fixture").get().count, 1);
   const expected = board.snapshot({ compactPresentation: true });
   assert.equal(expected[0].id, task.id);
   for (const [snapshot, cards, workspaces] of [
@@ -229,13 +232,23 @@ test("Desktop board publishes a coherent SQLite snapshot during continuous exter
     assert.deepEqual(snapshot.boardLayout, board.layout());
   }
 
-  commitDuringRead = false;
-  const stable = await desktopSnapshot({ knownVersion: legacy.version });
-  assert.equal(reads, 3, "the overlapping read must not certify the cache at the latest revision");
-  assert.equal(stable.catalogRevision, catalog.snapshotRevision);
-  assert.deepEqual(stable.boardTasks, expected);
-  assert.equal((await desktopSnapshot({ knownVersion: stable.version })).notModified, true);
+  writer.exec("INSERT INTO unrelated_fixture DEFAULT VALUES");
+  assert.equal((await desktopSnapshot({ knownVersion: legacy.version })).notModified, true);
+  assert.equal(reads, 1);
+  writer.prepare("UPDATE hub_board_tasks SET title = ? WHERE id = ?").run("Changed card", task.id);
+  commits = "workspace";
+  const overlapping = await desktopSnapshot({ knownVersion: legacy.version });
   assert.equal(reads, 3);
+  assert.equal(overlapping.boardTasks.find(item => item.id === task.id).title, "Changed card");
+  assert.equal(overlapping.workspaces.find(item => item.id === workspace.id).name, "Workspace 2");
+  assert.equal(overlapping.catalogRevision, revisionAtDispatch);
+  commits = "none";
+  const stable = await desktopSnapshot({ knownVersion: overlapping.version });
+  assert.equal(reads, 4, "the overlapping read must not certify the cache at the latest revision");
+  assert.equal(stable.catalogRevision, catalog.snapshotRevision);
+  assert.equal(stable.workspaces.find(item => item.id === workspace.id).name, "Workspace 3");
+  assert.equal((await desktopSnapshot({ knownVersion: stable.version })).notModified, true);
+  assert.equal(reads, 4);
 });
 
 test("Desktop board can read again after a worker failure", async () => {

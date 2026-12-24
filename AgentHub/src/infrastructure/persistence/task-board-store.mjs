@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { configureDesktopSnapshotRevision, desktopSnapshotRevisions } from "./desktop-snapshot-source-revision.mjs";
 import { readClaimCustodyFence, configureClaimCustodyBindingFences, configureClaimCustodyNamespaceFences,
   claimCustodySqlConnection, captureClaimCustodySqlAuthorities } from "./claim-custody-fence.mjs";
 import { claimCustodyState, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../../domain/claim-forward-custody.mjs";
@@ -681,6 +682,12 @@ function configure(database) {
     database.exec("ALTER TABLE hub_task_turn_bindings ADD COLUMN assignment_displaced INTEGER NOT NULL DEFAULT 0");
   }
   configureTaskTurnProjection(database);
+  configureDesktopSnapshotRevision(database, "board", [
+    { table: "hub_board_tasks" },
+    { table: "hub_task_checklist_items" },
+    { table: "hub_board_column_order", columns: ["column_id", "position"] },
+    { table: "hub_board_settings", columns: ["key", "value"], includes: row => row + ".key = 'notes_comment'" },
+  ]);
   // Revision-changing edits are fenced, including updates via the existing
   // revision trigger. Opening a store may perform a no-op housekeeping UPDATE.
   database.exec(`
@@ -1610,6 +1617,10 @@ export class TaskBoardStore {
 
   get snapshotRevision() {
     if (!this.#database) return null;
+    const { board, task_history: history } = desktopSnapshotRevisions(this.#database, "board", "task_history");
+    if (board != null && (history != null || !this.#tableExists(this.#database, "journal_records"))) {
+      return "scoped:" + board + ":" + (history ?? 0);
+    }
     const externalRevision = Number(
       this.#database.prepare("PRAGMA data_version").get()?.data_version,
     ) || 0;

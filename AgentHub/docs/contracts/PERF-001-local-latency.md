@@ -383,7 +383,9 @@ Task-card Git previews run only on explicit request and retain at most 64 KiB of
 diff text per response, with visible truncation. Board snapshots never run Git
 for previews. Task journal projection joins exact bindings to indexed journal
 identities and reads summary scalars, not full prompts, bodies or stored diffs.
-The journal revision participates in Task-board cache invalidation (ADR-0051).
+Changes to the exact Task journal projection participate in board cache
+invalidation. See [ADR-0051](../decisions/ADR-0051-task-journal-and-git-review.md)
+and [ADR-HUB-817](../decisions/ADR-HUB-817-desktop-snapshot-revisions.md).
 
 The shared UI requests a board-only response for Dashboard move/status mutations.
 The owner still awaits durable mutation/lifecycle completion, then returns the
@@ -1187,14 +1189,18 @@ scans. Periodic external history refresh runs only while chat is visible, and
 unchanged Dashboard collections retain their snapshot identity so they do not
 incur stringify comparison or card rebuild.
 The Desktop snapshot owner may reuse Dashboard workspaces, tasks and layout only
-under the TaskBoard's exact authoritative snapshot revision, including mutations
-committed by another supported SQLite owner or connection. Unrelated live-run
-revisions must not rebuild or reserialize those collections. A changed or
-unavailable TaskBoard revision invalidates that reuse atomically and preserves
-the existing content-derived collection versions and delta recovery behavior.
-The TaskBoard snapshot revision deliberately includes its own mutation counter,
-the durable `journal_store_meta` revision and SQLite's external data version, so
-a journal-only write invalidates a cached board even when no Task row changed.
+under the applicable authoritative source revisions. Revisions track board
+records, the Workspace catalog and the exact Task journal projection, including
+changes committed through another supported SQLite connection. A journal write
+that changes the projected history of a bound Task invalidates the board even
+when the Task row stays the same. With the scoped sources ready, unrelated
+journal writes, unrelated SQLite commits and unrelated live-run revisions
+preserve cache reuse. A changed or unavailable authoritative revision
+invalidates reuse atomically and preserves the existing content-derived
+collection versions and delta recovery behavior. Legacy databases with missing
+scoped sources retain conservative revision tracking until their writable
+schema setup completes. See
+[ADR-HUB-817](../decisions/ADR-HUB-817-desktop-snapshot-revisions.md).
 Opening a Task carries the client's exact snapshot and collection versions into
 the selection command. The ordered selection mutation and its exact local
 history read run concurrently; the first response contains the history page and

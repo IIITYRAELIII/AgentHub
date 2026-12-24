@@ -21,8 +21,9 @@ release evidence. Refuse missing worktrees and mismatched ownership.
 Project history by joining exact provider/thread/turn bindings to the persisted
 journal. Include terminal turns without changed files; exclude provisional,
 aggregate and probe records. Multiple bindings of one Task to one turn produce
-one entry. Journal revisions invalidate board caches. Links retain provider,
-task Thread, source Thread and turn identity.
+one entry. Links retain provider, task Thread, source Thread and turn identity.
+[ADR-HUB-817](ADR-HUB-817-desktop-snapshot-revisions.md) supersedes the original
+board cache invalidation rule based on the global journal revision.
 
 ## Migration
 

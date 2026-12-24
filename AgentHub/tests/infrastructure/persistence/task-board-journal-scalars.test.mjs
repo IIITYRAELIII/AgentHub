@@ -59,11 +59,20 @@ test("Task board projects exact terminal scalars from large journal records with
   assert.equal(JSON.stringify(log).includes("private body"), false);
   assert.deepEqual(store.list().find((entry) => entry.id === task.id).workLog, log);
   assert.equal(store.snapshotRevision, beforeRevision);
+  const compact = () => store.list({ includeDetails: false, compactPresentation: true })
+    .find(entry => entry.id === task.id);
+  const detailsRevision = compact().detailsRevision;
+  database.prepare("UPDATE journal_records SET record_json = json_set(record_json, '$.body', 'Other body') WHERE turn_id = 'large'")
+    .run();
+  assert.equal(store.snapshotRevision, beforeRevision);
+  assert.equal(compact().detailsRevision, detailsRevision);
   database.prepare(`UPDATE journal_records SET record_json = ?
     WHERE provider = 'codex' AND thread_id = 'thread' AND turn_id = 'large'`)
     .run(JSON.stringify({ title: "Fresh title", status: "completed", provisional: false }));
   log = project();
   assert.equal(log.find((entry) => entry.turnId === "large").summary, "Fresh title");
   assert.equal(log.find((entry) => entry.turnId === "large").status, "completed");
+  assert.notEqual(store.snapshotRevision, beforeRevision);
+  assert.notEqual(compact().detailsRevision, detailsRevision);
   assert.deepEqual(store.list().find((entry) => entry.id === task.id).workLog, log);
 });
