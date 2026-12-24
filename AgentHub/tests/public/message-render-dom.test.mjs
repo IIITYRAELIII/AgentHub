@@ -736,8 +736,8 @@ test("bounded trace archive loads only on demand and citations recover an evicte
     const actionRequests = await page.evaluate(() => window.__archiveActionRequests);
     const archiveSource = { sourceSize: 12345, generation: "generation", sourceHash: "hash" };
     assert.deepEqual(actionRequests, [
-      { turnId: "turn-trace", scope: "archive", groupId: "reasoning:first", offset: 0, archiveSource },
-      { turnId: "turn-trace", scope: "archive", groupId: "reasoning:first", offset: 1, generation: "action-list", archiveSource },
+      { turnId: "turn-trace", scope: "archive", groupId: "reasoning:first", offset: 0, summaryOnly: true, archiveSource },
+      { turnId: "turn-trace", scope: "archive", groupId: "reasoning:first", offset: 1, generation: "action-list", summaryOnly: true, archiveSource },
     ]);
     await archive.getByRole("button", { name: "Далее", exact: true }).click();
     await archive.getByText("Последний этап", { exact: true }).waitFor();

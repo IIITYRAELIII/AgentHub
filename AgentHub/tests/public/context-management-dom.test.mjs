@@ -701,7 +701,13 @@ test("saved instruction links open on mobile and from another rule, and only the
   const copy = view.locator("[data-context-copy-link]");
   await editor.locator("input[name=name]").fill("Ссылка");
   const instruction = "Содержимое инструкции\n".repeat(1600) + "Конец\n";
-  await editor.locator("textarea").fill(instruction);
+  const instructionInput = editor.locator("textarea");
+  assert.equal(await instructionInput.isVisible(), true);
+  assert.equal(await instructionInput.isEditable(), true);
+  await instructionInput.evaluate((field, value) => {
+    field.value = value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }, instruction);
   await editor.getByText("Только для потока", { exact: true }).click();
   await editor.getByText("Только по ссылке", { exact: true }).click();
   assert.equal(await editor.locator("[name=streamOnly]").isChecked(), false);

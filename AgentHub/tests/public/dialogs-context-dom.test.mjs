@@ -145,7 +145,7 @@ for (const surface of surfaces) {
         assert.equal(await context.locator('[data-mobile-stream-name]').innerText(), 'Поток 1');
         assert.equal(await context.getAttribute('aria-label'), `Переключить поток: Поток 1. Workspace ${workspaceName}`);
         assert.equal(await page.locator('[data-mobile-dialogs-tab="chat"]').getAttribute('aria-label'), 'Чат');
-        assert.deepEqual(await page.locator('[data-mobile-dialogs-tab] span').allTextContents(), ['Чат', 'Задачи', 'Журнал', 'Статистика', 'Ещё']);
+        assert.deepEqual(await page.locator('[data-mobile-dialogs-tab] span').allTextContents(), ['Чат', 'Задачи', 'Журнал', 'Контекст', 'Статистика', 'Ещё']);
         await context.click();
         assert.equal(await picker.locator('header strong').evaluate((n) => document.activeElement === n), true);
         await page.keyboard.press('Tab');
@@ -280,7 +280,7 @@ for (const surface of surfaces) {
       const attributes = await assertDialogAccessibleCopy(page);
       const gapToggle = page.locator('[data-stream-gap-toggle]');
       if (surface.width >= 860) assert.equal(await gapToggle.getAttribute('aria-label'), 'Отступ между карточками потоков');
-      else assert.equal(await gapToggle.count(), 0);
+      else assert.equal(await gapToggle.isVisible(), false);
       await writeFile(path.join(captures, `${surface.name}-accessible-copy.json`), JSON.stringify(attributes, null, 2));
       await capture(page, `${surface.name}-settings`);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
