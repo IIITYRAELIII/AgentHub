@@ -161,6 +161,9 @@ with fractional layout coordinates.
 Compute geometry only for visible Stream cards. In a dense Workspace, check
 that changing width or theme cannot measure hidden contours and that the
 overflow remains usable. Re-enter a card and verify its current geometry.
+Reading layout inside a closed details element can force Chromium to render
+its hidden contents. In a history with many folded forms, verify that title
+measurements start on disclosure and respect width changes after reopening.
 
 ### R33. A filter or limit excludes the requested data
 Apply scope for the current request at the query or projection owner. Verify an

@@ -173,6 +173,14 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   t.after(() => browser.close());
   const mobile = width === 390;
   const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
+  await page.addInitScript(() => {
+    const width = Object.getOwnPropertyDescriptor(Element.prototype, "clientWidth");
+    window.closedFieldReads = 0;
+    Object.defineProperty(Element.prototype, "clientWidth", { ...width, get() {
+      if (this.matches(".turn-input:not([open]) .answered-card fieldset")) window.closedFieldReads++;
+      return width.get.call(this);
+    } });
+  });
   page.setDefaultTimeout(5000);
   let holdAnswers = Promise.withResolvers();
   let formReads = 0;
@@ -265,7 +273,21 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   assert.equal(loadingText.trim(), "Ответ · Загрузка…");
   await firstAnswer.locator(".turn-input").waitFor();
   assert.equal(await firstAnswer.evaluate(node => node.offsetHeight), height);
+  const checkFolded = async () => {
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.evaluate(() => window.closedFieldReads), 0);
+  };
+  await checkFolded();
   await verify();
+  const heading = dialog.locator(".turn-input > summary");
+  await heading.click();
+  await page.setViewportSize({ width: width - 48, height: 844 });
+  await checkFolded();
+  await heading.click();
+  await dialog.locator(".dialog-passage").waitFor();
+  await page.setViewportSize({ width, height: 844 });
+  await checkFolded();
+  assert.equal(await dialog.locator(".dialog-passage").getAttribute("aria-pressed"), "true");
   async function switchTo(id) {
     if (mobile) await page.locator("[data-mobile-stream-switch]").tap();
     await page.locator(mobile ? '[data-mobile-stream-id="' + id + '"]:visible'
@@ -382,6 +404,8 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   }, history());
   await page.reload();
   if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  await dialog.locator(".turn-input > summary").waitFor();
+  await checkFolded();
   await verify(true);
   const final = chat.locator(".msg-agent").filter({ hasText: "Получено 3" });
   const timeline = final.locator(":scope > details[data-turn-history]");
