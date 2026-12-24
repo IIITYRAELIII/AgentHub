@@ -6224,9 +6224,10 @@ function closeWorkspaceCard() {
   returnFocus?.focus?.({ preventScroll: true });
 }
 
-function contextSwitchName(input, name, fallback) {
+function contextSwitchName(input, name, fallbackKey) {
   const label = input?.closest("label")?.querySelector(".switch-text");
-  if (label) label.textContent = name ?? fallback;
+  const language = window.AgentHubInterfaceLanguage;
+  if (label) language.bind(label, () => name ?? language.text(fallbackKey));
 }
 
 function renderWorkspaceContextSwitches(workspace) {
@@ -6237,8 +6238,8 @@ function renderWorkspaceContextSwitches(workspace) {
   workspaceCardAutoReview.checked = workspace?.settings?.autoReviewEnabled === true;
   workspaceCardAutoReview.disabled = inherited.includes("autoReviewEnabled") || policies?.autoReviewEnabled?.scope === "stream";
   workspaceCardAutoReview.closest("[data-workspace-auto-review-field]").hidden = policies?.autoReviewEnabled?.scope === "stream";
-  contextSwitchName(workspaceCardTaskWorkflow, policies?.releaseWorkflowEnabled?.name, "Релизный процесс");
-  contextSwitchName(workspaceCardAutoReview, policies?.autoReviewEnabled?.name, "Авто-ревью");
+  contextSwitchName(workspaceCardTaskWorkflow, policies?.releaseWorkflowEnabled?.name, "ui.releaseWorkflow");
+  contextSwitchName(workspaceCardAutoReview, policies?.autoReviewEnabled?.name, "ui.autoReview");
 }
 
 function openWorkspaceCard(workspaceId) {
@@ -14685,8 +14686,9 @@ function renderDialogSettings() {
   const provider = String(task?.provider ?? selection?.provider ?? "").trim();
   const oppositeProvider = provider === "codex" ? "claude" : provider === "claude" ? "codex" : "";
   const oppositeLabel = oppositeProvider === "claude" ? "Claude" : oppositeProvider === "codex" ? "Codex" : "";
-  dialogSettings.setAttribute("aria-label", newStream ? "Новый поток" : "Карточка потока");
-  dialogSettings.querySelector(".dialog-settings-head .eyebrow").textContent = newStream ? "Новый поток" : "Поток";
+  const language = window.AgentHubInterfaceLanguage;
+  language.bind(dialogSettings, newStream ? "chat.streamList.new" : "ui.streamCard", undefined, ["aria-label"]);
+  language.bind(dialogSettings.querySelector(".dialog-settings-head .eyebrow"), newStream ? "chat.streamList.new" : "ui.stream");
   for (const section of dialogSettings.querySelectorAll("[data-existing-stream-only]")) section.hidden = newStream;
   if (dialogStreamName && document.activeElement !== dialogStreamName) {
     dialogStreamName.value = draft?.name ?? String(task?.streamName ?? task?.streamDisplayName ?? "").trim();
@@ -14716,8 +14718,8 @@ function renderDialogSettings() {
     mode: state.options.mode,
   };
   const catalogLoading = openCodeCatalogStatus === "loading" || openCodeCatalogStatus === "idle";
-  const catalogMessage = catalogLoading ? "Загрузка каталога…"
-    : openCodeCatalogStatus === "error" ? "Каталог недоступен" : "Нет доступных моделей OpenCode";
+  const catalogMessage = catalogLoading ? "stream.card.catalogLoading"
+    : openCodeCatalogStatus === "error" ? "stream.card.catalogUnavailable" : "stream.card.noOpenCodeModels";
   for (const [group, values] of Object.entries(optionGroups)) {
     const container = dialogSettings.querySelector(`[data-dialog-options='${group}']`);
     if (!container) continue;
@@ -14731,18 +14733,23 @@ function renderDialogSettings() {
     const saved = group === "model" && effectiveProvider === "opencode" && configured && !configured.includes("/")
       ? `openai/${configured}` : configured;
     const unsupportedReasoning = openCode && group === "reasoning"
-      ? openCodeVariantOptions ? "У этой модели OpenCode нет вариантов Reasoning"
-        : optionGroups.model?.length ? "Модель OpenCode недоступна" : catalogMessage
+      ? openCodeVariantOptions ? "stream.card.noReasoning"
+        : optionGroups.model?.length ? "stream.card.modelUnavailable" : catalogMessage
       : "";
-    if (openCode && group === "reasoning") container.title = values.length ? "" : unsupportedReasoning;
-    else if (group === "reasoning") container.removeAttribute("title");
+    if (group === "reasoning") {
+      const titleKey = openCode && !values.length ? unsupportedReasoning : null;
+      language.bind(container, titleKey, undefined, ["title"]);
+      if (!titleKey) container.removeAttribute("title");
+    }
     if (!Array.isArray(values) || values.length === 0) {
       if (container instanceof HTMLSelectElement) {
         const explanation = unsupportedReasoning || (openCode && group === "model" ? catalogMessage : "");
-        const text = explanation ? saved ? `Сохранено: ${saved}. ${explanation}` : explanation
-          : saved ? `Сохранено: ${saved} (каталог недоступен)` : "Наследуется";
-        container.append(el("option", { value: "", selected: true,
-          text }));
+        const option = el("option", { value: "", selected: true });
+        if (explanation && saved) language.bind(option, () => language.text("stream.card.savedAndExplanation", {
+          value: saved, explanation: language.text(explanation),
+        }));
+        else language.bind(option, explanation || (saved ? "stream.card.savedNoCatalog" : "stream.card.inherited"), { value: saved });
+        container.append(option);
         container.disabled = true;
       } else {
         container.append(el("span", { class: "setting-empty", text: "—" }));
@@ -14752,15 +14759,15 @@ function renderDialogSettings() {
     if (container instanceof HTMLSelectElement) container.disabled = false;
     if (container instanceof HTMLSelectElement && group !== "provider") {
       if (openCode && group === "reasoning") {
-        container.append(el("option", { value: "", selected: !saved, text: "По умолчанию для модели" }));
+        container.append(language.bind(el("option", { value: "", selected: !saved }), "stream.card.modelDefault"));
       }
       if (!saved) {
         if (!(openCode && group === "reasoning")) {
-          container.append(el("option", { value: "", selected: true, text: "Наследуется" }));
+          container.append(language.bind(el("option", { value: "", selected: true }), "stream.card.inherited"));
         }
       } else if (!values.some((option) => (typeof option === "string" ? option : option.value) === saved)) {
-        container.append(el("option", { value: "", selected: true, disabled: true,
-          text: `Сохранено: ${saved} (сейчас недоступно)` }));
+        container.append(language.bind(el("option", { value: "", selected: true, disabled: true }),
+          "stream.card.savedUnavailable", { value: saved }));
       }
     }
     for (const option of values) {
@@ -14793,13 +14800,11 @@ function renderDialogSettings() {
       streamWorkingDirectoryField?.setValue(String(settings?.workingDirectory ?? ""));
     }
     dialogWorkingDirectory.disabled = !newStream && !streamId;
-    dialogWorkingDirectory.placeholder = workspaceDirectory
-      ? `Workspace: ${workspaceDirectory}`
-      : currentDirectory ? `Текущая: ${currentDirectory}` : "Наследуется от Workspace";
+    language.bind(dialogWorkingDirectory, workspaceDirectory ? "stream.card.workspaceValue"
+      : currentDirectory ? "stream.card.currentDirectory" : "ui.inheritWorkspace",
+    { value: workspaceDirectory || currentDirectory }, ["placeholder"]);
     if (dialogWorkingDirectoryNote) {
-      dialogWorkingDirectoryNote.textContent = editableProvider
-        ? "Будет использована после создания потока; пустое значение наследуется от Workspace."
-        : "Новая директория начнёт использоваться после следующего запуска агента. Текущая работа продолжится в прежней директории.";
+      language.bind(dialogWorkingDirectoryNote, editableProvider ? "stream.card.directoryNew" : "stream.card.directoryExisting");
     }
   }
   if (dialogStreamTaskAcceptance) {
@@ -14819,34 +14824,32 @@ function renderDialogSettings() {
   dialogAutoReview.checked = autoInherited || settings?.autoReviewEnabled === true;
   dialogAutoReview.disabled = autoInherited || !autoInScope || (!newStream && !streamId);
   dialogAutoReview.closest("[data-dialog-auto-review-field]").hidden = !autoInherited && !autoInScope;
-  contextSwitchName(dialogReleaseWorkflow, policyRules?.releaseWorkflowEnabled?.name, "Релизный процесс");
-  contextSwitchName(dialogAutoReview, policyRules?.autoReviewEnabled?.name, "Авто-ревью");
-  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "Роль: Релиз-менеджер");
-  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "Роль: Тим-лид");
+  contextSwitchName(dialogReleaseWorkflow, policyRules?.releaseWorkflowEnabled?.name, "ui.releaseWorkflow");
+  contextSwitchName(dialogAutoReview, policyRules?.autoReviewEnabled?.name, "ui.autoReview");
+  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "ui.releaseManager");
+  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "ui.teamLead");
   const pinned = window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, streamId);
   if (streamCardPin) {
-    streamCardPin.textContent = window.AgentHubStreamTabs.pinnedStreamActionLabel(pinned);
-    streamCardPin.title = window.AgentHubStreamTabs.pinnedStreamActionTitle(pinned);
+    language.bind(streamCardPin, () => window.AgentHubStreamTabs.pinnedStreamActionLabel(pinned));
+    language.bind(streamCardPin, () => window.AgentHubStreamTabs.pinnedStreamActionTitle(pinned), undefined, ["title"]);
     streamCardPin.disabled = !streamId;
   }
   if (streamCardWorkspace) {
     const workspace = workspaceCatalogItem(workspaceId);
-    streamCardWorkspace.textContent = workspace ? `Workspace: ${workspace.name}` : "Открыть карточку Workspace";
+    language.bind(streamCardWorkspace, workspace ? "stream.card.workspaceValue" : "stream.card.openWorkspace", { value: workspace?.name });
     streamCardWorkspace.disabled = !workspace;
   }
   if (streamCardRotate) {
     streamCardRotate.disabled = !streamId || running || !["codex", "claude"].includes(provider);
-    streamCardRotate.title = running ? "Сначала завершите текущий ход" : "Продолжить поток в новом контексте текущего провайдера";
+    language.bind(streamCardRotate, running ? "stream.card.finishTurn" : "stream.card.newContext", undefined, ["title"]);
   }
   if (streamCardContinueProvider) {
-    streamCardContinueProvider.textContent = oppositeProvider
-      ? `Продолжить в ${oppositeLabel}`
-      : "Продолжение недоступно";
+    language.bind(streamCardContinueProvider, oppositeProvider ? "stream.card.continueIn" : "stream.card.continueUnavailable",
+      { provider: oppositeLabel });
     streamCardContinueProvider.dataset.provider = oppositeProvider;
     streamCardContinueProvider.disabled = !streamId || running || !oppositeProvider;
-    streamCardContinueProvider.title = running
-      ? "Сначала завершите текущий ход"
-      : oppositeProvider ? "Продолжить поток в противоположном провайдере" : "Провайдер потока не определён";
+    language.bind(streamCardContinueProvider, running ? "stream.card.finishTurn"
+      : oppositeProvider ? "stream.card.continueOther" : "stream.card.providerUnknown", undefined, ["title"]);
   }
   const moveOptions = workspaceMenuOptions(workspaceId);
   if (streamCardMoveMenu) {
@@ -14861,13 +14864,12 @@ function renderDialogSettings() {
   if (streamCardMove) {
     streamCardMove.disabled = !streamId || moveOptions.length === 0
       || typeof streamCardMoveMenu?.showPopover !== "function";
-    streamCardMove.title = moveOptions.length
-      ? "Выбрать Workspace и сразу перенести поток"
-      : "Нет доступных Workspace для переноса";
+    language.bind(streamCardMove, moveOptions.length ? "stream.card.moveNow" : "stream.card.noDestination",
+      undefined, ["title"]);
   }
   if (streamCardArchive) {
     streamCardArchive.disabled = !streamId || running;
-    streamCardArchive.title = running ? "Сначала завершите активный ход в этом потоке" : "Архивировать поток";
+    language.bind(streamCardArchive, running ? "stream.card.finishStreamTurn" : "ui.archiveStream", undefined, ["title"]);
   }
   renderStreamRulesPreview();
   renderStreamQuickMessagesSettings();

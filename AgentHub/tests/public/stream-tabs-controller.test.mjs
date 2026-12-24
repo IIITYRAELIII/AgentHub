@@ -4185,6 +4185,16 @@ test("Stream card close button does not reopen or hide a legitimately reopened m
     const closeButton = page.locator("[data-dialog-settings-close]");
 
     await tab.dblclick();
+    const streamName = page.locator("[data-dialog-stream-name]");
+    await streamName.fill("Renamed Stream");
+    await streamName.evaluate(input => input.setSelectionRange(8, 14));
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+    assert.equal(await page.locator("[data-dialog-settings]").getAttribute("aria-label"), "Stream card");
+    assert.equal(await page.locator("[data-stream-card-continue-provider]").textContent(), "Continue in Claude");
+    assert.equal(await streamName.inputValue(), "Renamed Stream");
+    assert.deepEqual(await streamName.evaluate(input => [input === document.activeElement, input.selectionStart, input.selectionEnd]), [true, 8, 14]);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 43 }));
+    await streamName.fill("One stream");
     await closeButton.click();
     assert.deepEqual(await dialog.evaluate((node) => ({
       open: node.open,

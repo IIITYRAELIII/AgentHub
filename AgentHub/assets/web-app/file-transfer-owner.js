@@ -4,6 +4,7 @@
   const ui = () => window.AgentHubInterfaceLanguage;
   const t = (key, fallback, parameters) => ui()?.text(key, parameters) ?? fallback;
   const h = (...args) => escapeHtml(t(...args));
+  const bind = (element, key, parameters, attributes) => ui()?.bind?.(element, key, parameters, attributes) ?? element;
   const requestId = () => {
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     let binary = "";
@@ -23,6 +24,15 @@
     if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} КБ`;
     if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(bytes < 10 * 1024 ** 2 ? 1 : 0)} МБ`;
     return `${(bytes / 1024 ** 3).toFixed(1)} ГБ`;
+  };
+  function setText(element, formatter) {
+    if (ui()?.bind) bind(element, formatter);
+    else element.textContent = formatter();
+  }
+  const progressBytes = (written, expected) => {
+    const processed = formatBytes(written);
+    const total = formatBytes(expected);
+    return t("transfer.owner.progressBytes", `${processed} из ${total}`, { processed, total });
   };
   const dateStyle = { dateStyle: "medium", timeStyle: "short" };
   const formatDate = (value) => ui()?.formatDate(value, dateStyle)
@@ -55,7 +65,7 @@
           <p class="file-transfer-owner-kicker" data-i18n="transfer.owner.kicker">${h("transfer.owner.kicker", "Внешняя передача")}</p>
           <h2 id="file-transfer-owner-title" tabindex="-1" data-i18n="transfer.owner.title">${h("transfer.owner.title", "Защищённая внешняя ссылка")}</h2>
         </div>
-        <button type="submit" class="file-transfer-owner-close" value="cancel" aria-label="${h("common.close", "Закрыть")}">×</button>
+        <button type="submit" class="file-transfer-owner-close" value="cancel" data-i18n-aria-label="common.close" aria-label="${h("common.close", "Закрыть")}">×</button>
       </header>
       <p class="file-transfer-semantic-status" data-transfer-semantic-status role="status" aria-live="polite" aria-atomic="true"></p>
       <div id="file-transfer-owner-body" class="file-transfer-owner-body"></div>
@@ -72,21 +82,21 @@
   revokeDialog.innerHTML = `
     <form method="dialog">
       <h2 id="file-transfer-revoke-title" data-i18n="transfer.owner.revokeQuestion">${h("transfer.owner.revokeQuestion", "Отозвать ссылку?")}</h2>
-      <p>${h("transfer.owner.revokeWarning", "Ссылка будет отозвана сразу; загрузка или скачивание по ней станут недоступны.")}</p>
+      <p data-i18n="transfer.owner.revokeWarning">${h("transfer.owner.revokeWarning", "Ссылка будет отозвана сразу; загрузка или скачивание по ней станут недоступны.")}</p>
       <div class="file-transfer-owner-actions">
-        <button type="submit" value="cancel">${h("common.cancel", "Отмена")}</button>
-        <button type="button" class="danger" data-transfer-confirm-revoke>${h("transfer.owner.revoke", "Отозвать")}</button>
+        <button type="submit" value="cancel" data-i18n="common.cancel">${h("common.cancel", "Отмена")}</button>
+        <button type="button" class="danger" data-transfer-confirm-revoke data-i18n="transfer.owner.revoke">${h("transfer.owner.revoke", "Отозвать")}</button>
       </div>
     </form>`;
   document.body.append(revokeDialog);
 
-  const button = (label, handler, className = "") => {
+  const button = (key, fallback, handler, className = "") => {
     const control = document.createElement("button");
     control.type = "button";
-    control.textContent = label;
+    control.textContent = t(key, fallback);
     control.className = className;
     control.addEventListener("click", handler);
-    return control;
+    return bind(control, key);
   };
   const setActions = (...controls) => actions.replaceChildren(...controls.filter(Boolean));
   const fileSummary = (file = snapshot?.file) => `
@@ -116,8 +126,8 @@
     invalidate();
     dialog.close();
   }
-  function announceSemantic(value) {
-    if (semanticStatus.textContent !== value) semanticStatus.textContent = value;
+  function announceSemantic(key, fallback) {
+    if (semanticStatus.textContent !== t(key, fallback)) setText(semanticStatus, () => t(key, fallback));
   }
   function showRevoke() {
     if (!isCurrent(context) || !snapshot?.share) return;
@@ -137,15 +147,18 @@
     const options = snapshot.ttlOptions || [];
     if (!options.includes(selectedTtl)) selectedTtl = options[0] ?? null;
     body.innerHTML = `${fileSummary()}
-      <label class="file-transfer-owner-field"><span>${h("transfer.owner.expiry", "Срок действия")}</span>
+      <label class="file-transfer-owner-field"><span data-i18n="transfer.owner.expiry">${h("transfer.owner.expiry", "Срок действия")}</span>
         <select data-transfer-ttl>${options.map((ttl) => `<option value="${ttl}"${ttl === selectedTtl ? " selected" : ""}>${ttlLabel(ttl)}</option>`).join("")}</select>
       </label>
-      <p class="file-transfer-owner-warning">${h("transfer.owner.claimWarning", "Первый получатель, который нажмёт „Скачать“, закрепит ссылку за этим браузером. После этого другой браузер использовать ссылку не сможет.")}</p>
-      <p class="file-transfer-owner-helper">${h("transfer.owner.resumeHint", "Продолжение возможно только в том же браузере, пока доступен локальный защищённый ключ и не истёк срок сессии.")}</p>`;
+      <p class="file-transfer-owner-warning" data-i18n="transfer.owner.claimWarning">${h("transfer.owner.claimWarning", "Первый получатель, который нажмёт „Скачать“, закрепит ссылку за этим браузером. После этого другой браузер использовать ссылку не сможет.")}</p>
+      <p class="file-transfer-owner-helper" data-i18n="transfer.owner.resumeHint">${h("transfer.owner.resumeHint", "Продолжение возможно только в том же браузере, пока доступен локальный защищённый ключ и не истёк срок сессии.")}</p>`;
+    for (const option of body.querySelectorAll("[data-transfer-ttl] option")) {
+      bind(option, () => ttlLabel(option.value));
+    }
     body.querySelector("[data-transfer-ttl]")?.addEventListener("change", (event) => {
       selectedTtl = Number(event.target.value);
     });
-    setActions(button(t("common.cancel", "Отмена"), closeOwner), button(t("transfer.owner.create", "Создать ссылку"), () => void create(), "primary"));
+    setActions(button("common.cancel", "Отмена", closeOwner), button("transfer.owner.create", "Создать ссылку", () => void create(), "primary"));
   }
   function renderPreparing(artifact) {
     const processed = Number(artifact?.preparedBytes) || 0;
@@ -153,14 +166,17 @@
     const determinate = total > 0 && processed >= 0;
     body.innerHTML = `${fileSummary()}
       <section class="file-transfer-owner-state" aria-labelledby="file-transfer-owner-state-title">
-        <h3 id="file-transfer-owner-state-title">${h("transfer.owner.preparing", "Подготовка файла")}</h3>
-        <p>${h("transfer.owner.preparingHint", "Создаём неизменяемую копию и вычисляем SHA-256.")}</p>
+        <h3 id="file-transfer-owner-state-title" data-i18n="transfer.owner.preparing">${h("transfer.owner.preparing", "Подготовка файла")}</h3>
+        <p data-i18n="transfer.owner.preparingHint">${h("transfer.owner.preparingHint", "Создаём неизменяемую копию и вычисляем SHA-256.")}</p>
         <div class="file-transfer-owner-progress${determinate ? "" : " is-indeterminate"}" role="progressbar"${determinate ? ` aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${Math.min(processed, total)}"` : ""}>
           <span${determinate ? ` style="--progress:${Math.min(100, processed / total * 100)}%"` : ""}></span>
         </div>
-        <p class="file-transfer-owner-helper">${determinate ? `${formatBytes(processed)} из ${formatBytes(total)}. ` : ""}${h("transfer.owner.preparingClose", "Можно закрыть окно: подготовка сохранится на сервере.")}</p>
+        <p class="file-transfer-owner-helper" data-transfer-preparing-copy></p>
       </section>`;
-    setActions(button(t("common.close", "Закрыть"), closeOwner));
+    setText(body.querySelector("[data-transfer-preparing-copy]"), () =>
+      (determinate ? `${progressBytes(processed, total)}. ` : "")
+      + t("transfer.owner.preparingClose", "Можно закрыть окно: подготовка сохранится на сервере."));
+    setActions(button("common.close", "Закрыть", closeOwner));
     schedulePoll();
   }
   function renderLink(share) {
@@ -175,41 +191,46 @@
         <section class="file-transfer-owner-state" data-transfer-link-state aria-labelledby="file-transfer-owner-state-title">
           <h3 id="file-transfer-owner-state-title" data-transfer-state-heading></h3>
           <p data-transfer-state-copy></p>
-          <label class="file-transfer-owner-field"><span>${h("transfer.owner.link", "Внешняя ссылка")}</span>
+          <label class="file-transfer-owner-field"><span data-i18n="transfer.owner.link">${h("transfer.owner.link", "Внешняя ссылка")}</span>
             <input type="text" readonly value="${escapeHtml(share.url)}" data-transfer-url>
           </label>
           <p class="file-transfer-copy-status" data-transfer-copy-status aria-live="polite"></p>
           <div class="file-transfer-owner-progress" data-transfer-link-progress role="progressbar"><span></span></div>
           <p class="file-transfer-owner-helper" data-transfer-progress-copy></p>
           <dl class="file-transfer-owner-details">
-            <div><dt>${h("transfer.owner.validUntil", "Доступна до")}</dt><dd data-transfer-expiry></dd></div>
-            <div><dt>${h("transfer.owner.size", "Размер")}</dt><dd data-transfer-size></dd></div>
+            <div><dt data-i18n="transfer.owner.validUntil">${h("transfer.owner.validUntil", "Доступна до")}</dt><dd data-transfer-expiry></dd></div>
+            <div><dt data-i18n="transfer.owner.size">${h("transfer.owner.size", "Размер")}</dt><dd data-transfer-size></dd></div>
             <div><dt>SHA-256</dt><dd><code data-transfer-sha></code></dd></div>
           </dl>
         </section>`;
       const owner = context;
-      const copy = button(t("transfer.copyLink", "Копировать ссылку"), async () => {
+      const copy = button("transfer.copyLink", "Копировать ссылку", async () => {
         const status = body.querySelector("[data-transfer-copy-status]");
         try {
           await navigator.clipboard.writeText(share.url);
           if (!isCurrent(owner)) return;
           status.textContent = t("transfer.linkCopied", "Ссылка скопирована");
+          bind(status, "transfer.linkCopied");
         } catch {
           if (!isCurrent(owner)) return;
           body.querySelector("[data-transfer-url]")?.select();
           status.textContent = t("transfer.owner.copyFailed", "Не удалось скопировать ссылку. Поле оставлено выделенным.");
+          bind(status, "transfer.owner.copyFailed");
         }
       }, "primary");
-      setActions(copy, button(t("transfer.owner.revokeLink", "Отозвать ссылку"), showRevoke, "danger"));
+      setActions(copy, button("transfer.owner.revokeLink", "Отозвать ссылку", showRevoke, "danger"));
     }
-    body.querySelector("[data-transfer-state-heading]").textContent = preparing ? t("transfer.owner.created", "Ссылка создана") : t("transfer.owner.ready", "Ссылка готова");
-    announceSemantic(preparing ? t("transfer.owner.created", "Ссылка создана") : t("transfer.owner.fileReady", "Файл готов к скачиванию"));
-    body.querySelector("[data-transfer-state-copy]").textContent = preparing
+    setText(body.querySelector("[data-transfer-state-heading]"), () => preparing
+      ? t("transfer.owner.created", "Ссылка создана") : t("transfer.owner.ready", "Ссылка готова"));
+    if (preparing) announceSemantic("transfer.owner.created", "Ссылка создана");
+    else announceSemantic("transfer.owner.fileReady", "Файл готов к скачиванию");
+    setText(body.querySelector("[data-transfer-state-copy]"), () => preparing
       ? t("transfer.owner.uploadingHint", "Файл загружается. Ссылку уже можно отправить — скачивание станет доступно после завершения загрузки.")
-      : t("transfer.owner.uploadedHint", "Файл загружен. Получатель может скачать его по этой же ссылке.");
-    body.querySelector("[data-transfer-expiry]").textContent = formatDate(share.expiresAt);
-    body.querySelector("[data-transfer-size]").textContent = formatBytes(total);
-    body.querySelector("[data-transfer-sha]").textContent = preparing ? t("transfer.owner.calculating", "Вычисляется…") : (share.sha256 || t("transfer.owner.calculating", "Вычисляется…"));
+      : t("transfer.owner.uploadedHint", "Файл загружен. Получатель может скачать его по этой же ссылке."));
+    setText(body.querySelector("[data-transfer-expiry]"), () => formatDate(share.expiresAt));
+    setText(body.querySelector("[data-transfer-size]"), () => formatBytes(total));
+    setText(body.querySelector("[data-transfer-sha]"), () =>
+      (!preparing && share.sha256) || t("transfer.owner.calculating", "Вычисляется…"));
     const progress = body.querySelector("[data-transfer-link-progress]");
     progress.hidden = !preparing;
     progress.classList.toggle("is-indeterminate", preparing && !determinate);
@@ -224,18 +245,18 @@
     const progressBar = progress.querySelector("span");
     if (determinate) progressBar.style.setProperty("--progress", `${Math.min(100, processed / total * 100)}%`);
     else progressBar.style.removeProperty("--progress");
-    body.querySelector("[data-transfer-progress-copy]").textContent = preparing
-      ? `${determinate ? `${formatBytes(processed)} из ${formatBytes(total)}. ` : ""}${t("transfer.owner.uploadClose", "Можно закрыть окно: загрузка продолжится на сервере.")}`
-      : "";
+    setText(body.querySelector("[data-transfer-progress-copy]"), () => preparing
+      ? `${determinate ? `${progressBytes(processed, total)}. ` : ""}${t("transfer.owner.uploadClose", "Можно закрыть окно: загрузка продолжится на сервере.")}`
+      : "");
     if (preparing) schedulePoll();
   }
   function renderReady(share) {
     renderLink(share);
   }
   function renderShare(share) {
-    const states = {
+    const states = () => ({
       claimed: [t("transfer.owner.claimed", "Ссылка использована"), t("transfer.owner.claimedHint", "Защищённая загрузка закреплена за браузером получателя.")],
-      downloading: [t("transfer.owner.transferring", "Файл передаётся"), `${formatBytes(share.bytesServed)} из ${formatBytes(share.size)}`],
+      downloading: [t("transfer.owner.transferring", "Файл передаётся"), progressBytes(share.bytesServed, share.size)],
       completed: [t("transfer.owner.transferred", "Передача завершена"), t("transfer.owner.transferredHint", "Сервер передал файл целиком. Это не подтверждает, что файл сохранён получателем.")],
       expired: [t("transfer.expired", "Срок ссылки истёк"), t("transfer.expiredDetail", "Ссылка больше недоступна.")],
       revoked: [t("transfer.revoked", "Ссылка отозвана"), t("transfer.revokedDetail", "Передача по этой ссылке прекращена.")],
@@ -244,32 +265,41 @@
       ambiguous_terminal: [t("transfer.owner.ambiguous", "Ошибка передачи"), t("transfer.owner.ambiguousHint", "Результат передачи неоднозначен. Ссылка закрыта без возможности возобновления.")],
       revoking: [t("transfer.owner.revoking", "Отзываем ссылку"), t("transfer.owner.revokingHint", "Новые блоки больше не будут разрешены.")],
       expiring: [t("transfer.owner.expiring", "Срок истёк"), t("transfer.owner.expiringHint", "Ссылка закрывается.")],
-    };
-    const [heading, copy] = states[share.state] || [t("transfer.owner.status", "Статус ссылки"), t("transfer.owner.gettingStatus", "Получаем актуальное состояние.")];
+    });
+    const text = () => states()[share.state] ?? [t("transfer.owner.status", "Статус ссылки"),
+      t("transfer.owner.gettingStatus", "Получаем актуальное состояние.")];
     const progress = share.state === "downloading" ? `
       <div class="file-transfer-owner-progress" role="progressbar" aria-valuemin="0" aria-valuemax="${share.size}" aria-valuenow="${share.bytesServed}">
         <span style="--progress:${Math.min(100, share.bytesServed / share.size * 100)}%"></span>
       </div>` : "";
-    const claimed = share.claimedAt ? `<p class="file-transfer-owner-helper">${h("transfer.owner.started", `Начало: ${formatDate(share.claimedAt)}`, { date: formatDate(share.claimedAt) })}</p>` : "";
+    const claimed = share.claimedAt ? '<p class="file-transfer-owner-helper" data-transfer-claimed></p>' : "";
     body.innerHTML = `${fileSummary(share)}
       <section class="file-transfer-owner-state" aria-labelledby="file-transfer-owner-state-title">
-        <h3 id="file-transfer-owner-state-title">${escapeHtml(heading)}</h3>
-        <p>${escapeHtml(copy)}</p>${progress}${claimed}
+        <h3 id="file-transfer-owner-state-title" data-transfer-share-heading></h3>
+        <p data-transfer-share-copy></p>${progress}${claimed}
       </section>`;
+    setText(body.querySelector("[data-transfer-share-heading]"), () => text()[0]);
+    setText(body.querySelector("[data-transfer-share-copy]"), () => text()[1]);
+    if (share.claimedAt) {
+      setText(body.querySelector("[data-transfer-claimed]"), () => {
+        const date = formatDate(share.claimedAt);
+        return t("transfer.owner.started", `Начало: ${date}`, { date });
+      });
+    }
     const terminal = ["completed", "expired", "revoked", "failed", "cancelled", "ambiguous_terminal"].includes(share.state);
     setActions(
-      terminal ? button(t("transfer.owner.newLink", "Создать новую ссылку"), renderCreate, "primary") : null,
-      ["claimed", "downloading"].includes(share.state) ? button(t("transfer.owner.revokeLink", "Отозвать ссылку"), showRevoke, "danger") : null,
-      button(t("common.close", "Закрыть"), closeOwner),
+      terminal ? button("transfer.owner.newLink", "Создать новую ссылку", renderCreate, "primary") : null,
+      ["claimed", "downloading"].includes(share.state) ? button("transfer.owner.revokeLink", "Отозвать ссылку", showRevoke, "danger") : null,
+      button("common.close", "Закрыть", closeOwner),
     );
     if (["claimed", "downloading", "revoking", "expiring"].includes(share.state)) schedulePoll();
   }
   function renderUnknown() {
     body.innerHTML = `${fileSummary(snapshot?.file)}<section role="alert" class="file-transfer-owner-state file-transfer-owner-error" aria-labelledby="file-transfer-owner-state-title">
-      <h3 id="file-transfer-owner-state-title">${h("transfer.owner.statusFailed", "Не удалось получить актуальный статус")}</h3>
-      <p>${h("transfer.owner.statusFailedHint", "Не создавайте новую ссылку, пока статус не обновится.")}</p>
+      <h3 id="file-transfer-owner-state-title" data-i18n="transfer.owner.statusFailed">${h("transfer.owner.statusFailed", "Не удалось получить актуальный статус")}</h3>
+      <p data-i18n="transfer.owner.statusFailedHint">${h("transfer.owner.statusFailedHint", "Не создавайте новую ссылку, пока статус не обновится.")}</p>
     </section>`;
-    setActions(button(t("transfer.owner.refreshStatus", "Обновить статус"), () => void refresh(), "primary"), button(t("common.close", "Закрыть"), closeOwner));
+    setActions(button("transfer.owner.refreshStatus", "Обновить статус", () => void refresh(), "primary"), button("common.close", "Закрыть", closeOwner));
   }
   function render() {
     stopPolling();
@@ -390,11 +420,12 @@
       invalidate();
       const owner = { path: currentPath, request, revision: 0, pendingCreate: null };
       context = owner;
+      bind(semanticStatus, null);
       semanticStatus.textContent = "";
       opener = trigger instanceof HTMLElement ? trigger : document.activeElement;
       snapshot = { file: { name: currentPath.split(/[\\/]/u).at(-1) || t("transfer.owner.file", "Файл"), size: 0 }, artifact: null, share: null, ttlOptions: [] };
-      body.innerHTML = `${fileSummary(snapshot.file)}<p role="status">${h("transfer.owner.statusLoading", "Получаем актуальный статус…")}</p>`;
-      setActions(button(t("common.cancel", "Отмена"), closeOwner));
+      body.innerHTML = `${fileSummary(snapshot.file)}<p role="status" data-i18n="transfer.owner.statusLoading">${h("transfer.owner.statusLoading", "Получаем актуальный статус…")}</p>`;
+      setActions(button("common.cancel", "Отмена", closeOwner));
       dialog.showModal();
       dialog.querySelector("h2")?.focus?.();
       await refresh({ owner });

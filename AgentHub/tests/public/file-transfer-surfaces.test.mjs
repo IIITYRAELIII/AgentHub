@@ -122,7 +122,9 @@ async function assertOwnerState(page, expectedHeading) {
 test("owner dialog performs no publication before explicit create and renders a recoverable ready state", { timeout: 30_000 }, async (t) => {
   await withBrowser(async (browser) => {
     const page = await browser.newPage({ viewport: { width: 390, height: 720 } });
-    await page.setContent(`<!doctype html><html data-theme="orbit"><head><style>${ownerCss}</style></head><body><button id="open">Open</button></body></html>`);
+    await page.setContent(`<!doctype html><html lang="ru" data-theme="orbit"><head><style>${ownerCss}</style></head><body><button id="open">Open</button><select data-interface-language hidden></select></body></html>`);
+    await page.addScriptTag({ content: interfaceLanguage });
+    await page.addScriptTag({ content: await readFile(new URL("../../assets/web-app/interface-language-dom.js", import.meta.url), "utf8") });
     await page.addScriptTag({ content: ownerSource });
     await page.evaluate(() => {
       const state = {
@@ -206,6 +208,15 @@ test("owner dialog performs no publication before explicit create and renders a 
     assert.deepEqual(await page.evaluate(() => window.__semanticAnnouncements), ["Ссылка создана", "Файл готов к скачиванию"],
       "progress repaints must not generate live-region announcements");
     assert.equal((await page.evaluate(() => window.__calls)).filter(([action]) => action === "status").length, 4);
+    const linkInput = page.locator("input[data-transfer-url]");
+    await linkInput.evaluate(input => input.select());
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+    assert.equal(await page.getByRole("heading", { name: "Link ready" }).count(), 1);
+    assert.equal(await linkInput.inputValue(), "https://downloads.example.test/transfer/#secret");
+    assert.equal(await linkInput.evaluate(input => input === document.activeElement
+      && input.selectionStart === 0 && input.selectionEnd === input.value.length), true);
+    assert.equal((await page.evaluate(() => window.__calls)).filter(([action]) => action === "status").length, 4);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 43 }));
     await assertOwnerState(page, "Ссылка готова");
     await capture(page, "owner-mobile-ready-390-dark");
     await page.setViewportSize({ width: 320, height: 640 });
