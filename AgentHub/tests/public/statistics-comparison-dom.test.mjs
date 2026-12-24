@@ -197,6 +197,14 @@ test("account panel and current limits stay visible while either chart changes p
   }
   assert.deepEqual(journalViews, ["statistics"]);
   assert.equal(new Set(charts.map(request => request.clientTraceId)).size, 4);
+  const limitPanel = page.locator('[data-statistics-page="limits"]');
+  assert.match(await limitPanel.locator("[data-limits-subtitle]").textContent(), /Расход лимита/);
+  const chartRequests = charts.length;
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+  assert.match(await limitPanel.locator("[data-limits-subtitle]").textContent(), /Quota usage/);
+  assert.match(await limitPanel.locator("[data-limits-chart]").getAttribute("aria-label"), /^Quota usage over time/);
+  assert.equal(await limitPanel.locator('[data-range="7d"]').getAttribute("aria-pressed"), "true");
+  assert.equal(charts.length, chartRequests);
   await page.evaluate(async () => {
     const trace = window.AgentHubCommandTrace;
     while (trace.diagnostics().pending || trace.diagnostics().flushing) {

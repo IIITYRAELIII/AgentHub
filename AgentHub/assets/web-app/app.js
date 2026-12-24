@@ -877,14 +877,22 @@ const statisticsAccountState = {
     }
   })(),
 };
-const RANGE_LABELS = {
-  "6h": "6 ч",
-  "24h": "24 ч",
-  "7d": "7 д",
-  "15d": "15 д",
-  "30d": "30 д",
-  all: "Всё время",
+const STATISTICS_RANGE_KEYS = {
+  "6h": "time.range6h",
+  "24h": "time.range24h",
+  "7d": "time.range7d",
+  "15d": "time.range15d",
+  "30d": "time.range30d",
+  all: "statistics.limits.allTime",
 };
+function statisticsRangeLabel(range) {
+  const key = STATISTICS_RANGE_KEYS[range];
+  return key ? window.AgentHubInterfaceLanguage.text(key) : "";
+}
+
+function limitsCopy(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("statistics.limits." + key, parameters);
+}
 
 /* Живые частицы тем.
  *
@@ -16975,7 +16983,6 @@ function renderLimitsModes() {
   }
   if (limitsSpeedNote) {
     limitsSpeedNote.hidden = limitsState.mode !== "speed";
-    limitsSpeedNote.textContent = "Основная линия показывает сглаженный текущий темп с чувствительностью около 3 часов, длинный пунктир — средний темп за последние 24 часа, мелкий пунктир — допустимый темп по остатку и времени до сброса. Допустимый темп не меняет масштаб графика: значения выше шкалы прижимаются к верхней границе. Простои снижают текущий темп, а сброс лимита не обрывает историю и не создаёт нулевую точку. Пока доступно меньше суток истории, среднее отмечается как предварительное. Горизонтальная линия — ровный расход 14,3% в сутки.";
   }
 }
 
@@ -17071,7 +17078,7 @@ function renderStatisticsAccountSelects(payload = statisticsAccountSource()) {
     select.replaceChildren(
       el("option", {
         value: ALL_STATISTICS_ACCOUNTS,
-        text: "Все",
+        text: window.AgentHubInterfaceLanguage.text("common.all"),
         selected: selected === ALL_STATISTICS_ACCOUNTS,
       }),
       ...accounts.map((account) => el("option", {
@@ -17156,7 +17163,7 @@ function seriesColor(series, index) {
 function formatLimitsDateTime(value) {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleString("ru-RU", {
+  return window.AgentHubInterfaceLanguage.formatDate(date, {
     day: "2-digit",
     month: "2-digit",
     hour: "2-digit",
@@ -17169,9 +17176,9 @@ function formatAxisTime(ms, spanMs) {
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return "";
   if (spanMs <= 36 * 60 * 60 * 1000) {
-    return date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    return window.AgentHubInterfaceLanguage.formatDate(date, { hour: "2-digit", minute: "2-digit" });
   }
-  return date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
+  return window.AgentHubInterfaceLanguage.formatDate(date, { day: "2-digit", month: "2-digit" });
 }
 
 /* Линия сохраняет все замеры, но маркеры прореживаются по экранному расстоянию.
@@ -17432,15 +17439,15 @@ function formatResetCountdown(point) {
     : parseClaudeResetAt(point?.resetsText);
   if (!Number.isFinite(resetMs)) return "";
   const minutes = Math.max(0, Math.ceil((resetMs - Date.now()) / 60_000));
-  if (minutes <= 0) return "сейчас";
+  if (minutes <= 0) return limitsCopy("countdownNow");
   const days = Math.floor(minutes / 1440);
   const hours = Math.floor((minutes % 1440) / 60);
   const remainder = minutes % 60;
   const parts = [];
-  if (days) parts.push(`${days} д.`);
-  if (hours) parts.push(`${hours} ч.`);
-  if (!days && remainder) parts.push(`${remainder} мин.`);
-  return parts.join(" ") || "< 1 мин.";
+  if (days) parts.push(limitsCopy("countdownDays", { count: days }));
+  if (hours) parts.push(limitsCopy("countdownHours", { count: hours }));
+  if (!days && remainder) parts.push(limitsCopy("minutes", { count: remainder }));
+  return parts.join(" ") || limitsCopy("underMinute");
 }
 
 function currentLimitSeries(payload) {
@@ -17458,9 +17465,9 @@ function openCodeCurrentLimit() {
   const remaining = Number.isFinite(percent) ? Math.max(0, percent) : null;
   let status = "";
   if (remaining === null) {
-    if (account ? account.monthlyBudgetUnavailable : summary.status === "budget-unavailable") status = "Ориентир недоступен";
-    else if (account ? !account.monthlyBudget : summary.status === "budget-not-set") status = "Ориентир не задан";
-    else status = "Расход неизвестен";
+    if (account ? account.monthlyBudgetUnavailable : summary.status === "budget-unavailable") status = limitsCopy("budgetUnavailable");
+    else if (account ? !account.monthlyBudget : summary.status === "budget-not-set") status = limitsCopy("budgetUnset");
+    else status = limitsCopy("usageUnknown");
   }
   return {
     provider: "opencode", label: "OpenCode → OpenAI", remaining,
@@ -17491,7 +17498,7 @@ function updateOpenCodeUsageScopes() {
   const { workspaceId, streamId } = openCodeUsageFilters.elements;
   const pick = (select, values) => {
     const previous = select.value;
-    select.replaceChildren(el("option", { value: "", text: "Все" }), ...values.map(({ value, label }) =>
+    select.replaceChildren(window.AgentHubInterfaceLanguage.bind(el("option", { value: "" }), "common.all"), ...values.map(({ value, label }) =>
       el("option", { value, text: label })));
     if (values.some(option => option.value === previous)) select.value = previous;
   };
@@ -17572,16 +17579,16 @@ function renderLimitsRanges() {
 
 function renderLimitsSubtitle() {
   if (!limitsSubtitle) return;
-  const label = RANGE_LABELS[limitsState.range] ?? "";
+  const label = statisticsRangeLabel(limitsState.range);
   const payload = limitsState.payload;
   let period = "";
   if (payload && !payload.error) {
     const from = payload.from ? formatLimitsDateTime(payload.from) : "";
     const to = payload.to ? formatLimitsDateTime(payload.to) : "";
     if (from && to) period = `${from} — ${to}`;
-    else if (to) period = `по ${to}`;
+    else if (to) period = limitsCopy("through", { date: to });
   }
-  const mode = limitsState.mode === "speed" ? "Скорость недельного расхода" : "Расход лимита";
+  const mode = limitsCopy(limitsState.mode === "speed" ? "speed" : "spent");
   limitsSubtitle.textContent = [mode, label, period].filter(Boolean).join(" · ");
 }
 
@@ -17597,7 +17604,7 @@ function renderLimitsContent() {
   if (limitsChartWrap) limitsChartWrap.hidden = status !== "ready";
   hideLimitsTooltip();
   if (status === "error" && limitsErrorText) {
-    limitsErrorText.textContent = limitsState.error || "Не удалось загрузить историю лимитов.";
+    limitsErrorText.textContent = limitsState.error || window.AgentHubInterfaceLanguage.text("statistics.limitsHistoryFailed");
   }
   if (status === "ready") {
     const series = buildLimitsChart(limitsState.payload);
@@ -17775,7 +17782,7 @@ function buildLimitsChart(payload) {
       y: padT + plotH / 2,
       class: "limits-empty-plot",
       "text-anchor": "middle",
-    }, ["Все серии скрыты"]));
+    }, [limitsCopy("seriesHidden")]));
   }
 
   const summary = series.length
@@ -17789,8 +17796,8 @@ function buildLimitsChart(payload) {
         return `${name}: ${used}%`;
       })
       .join("; ")
-    : "все серии скрыты";
-  limitsChart.setAttribute("aria-label", `Израсходовано лимитов по времени. ${summary}.`);
+    : limitsCopy("seriesHiddenSummary");
+  limitsChart.setAttribute("aria-label", limitsCopy("spentSummary", { summary }));
   limitsChart.replaceChildren(svg);
   return allSeries;
 }
@@ -17856,7 +17863,7 @@ function buildLimitsSpeedChart(payload) {
     x: padL,
     y: padT + 9,
     class: "limits-axis-label limits-speed-unit",
-  }, ["% / сутки"]));
+  }, [limitsCopy("dailyAxis")]));
 
   const normalRateY = yOf(100);
   svg.append(svgEl("line", {
@@ -17871,7 +17878,7 @@ function buildLimitsSpeedChart(payload) {
     y: normalRateY - 6,
     class: "limits-burn-normal-label",
     "text-anchor": "end",
-  }, ["Ровный темп · 14,3%/сутки"]));
+  }, [limitsCopy("steady")]));
 
   const span = tMax - tMin;
   const dayMs = 24 * 60 * 60_000;
@@ -18013,39 +18020,41 @@ function buildLimitsSpeedChart(payload) {
       y: padT + plotH / 2,
       class: "limits-empty-plot",
       "text-anchor": "middle",
-    }, [allSeries.length ? "Все недельные серии скрыты" : "Нет данных недельных лимитов"]));
+    }, [limitsCopy(allSeries.length ? "weeklySeriesHidden" : "noWeeklySeries")]));
   }
   const summary = series.length
     ? series.map((item) => {
       const last = item.ratePoints.findLast((point) => Number.isFinite(point.actualRate));
       return last
-        ? `${item.name || item.id}: сейчас ${formatLimitRateForPeriod(last.actualRate)}% в сутки, за 24 часа ${formatLimitRateForPeriod(last.averageRate)}%`
-        : `${item.name || item.id}: недостаточно истории для фактической скорости`;
+        ? limitsCopy("actualSummary", { name: item.name || item.id, actual: formatLimitRateForPeriod(last.actualRate),
+          average: formatLimitRateForPeriod(last.averageRate) })
+        : limitsCopy("insufficientSummary", { name: item.name || item.id });
     }).join("; ")
-    : allSeries.length ? "все недельные серии скрыты" : "нет недельных лимитов";
-  limitsChart.setAttribute("aria-label", `Скорость расхода недельных лимитов. ${summary}.`);
+    : limitsCopy(allSeries.length ? "weeklyHiddenSummary" : "noWeeklySummary");
+  limitsChart.setAttribute("aria-label", limitsCopy("speedSummary", { summary }));
   limitsChart.replaceChildren(svg);
   return allSeries;
 }
 
 function formatLimitRateForPeriod(weeklyRate) {
   const periodRate = Math.max(0, Number(weeklyRate) || 0) / 7;
-  return new Intl.NumberFormat("ru-RU", {
+  return window.AgentHubInterfaceLanguage.formatNumber(periodRate, {
     maximumFractionDigits: periodRate < 10 ? 1 : 0,
     minimumFractionDigits: periodRate > 0 && periodRate < 10 ? 1 : 0,
-  }).format(periodRate);
+  });
 }
 
 function burnRatePeriodSuffix() {
-  return "%/сутки";
+  return limitsCopy("dailySuffix");
 }
 
 function formatBurnRateSampleSpan(spanMs) {
   const totalMinutes = Math.max(1, Math.round(Number(spanMs) / 60_000));
   if (!Number.isFinite(totalMinutes)) return "";
-  if (totalMinutes < 120) return `${totalMinutes} мин.`;
-  const hours = totalMinutes / 60;
-  return `${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(hours)} ч`;
+  if (totalMinutes < 120) return limitsCopy("minutes", { count: totalMinutes });
+  const language = window.AgentHubInterfaceLanguage;
+  const hours = language.formatNumber(totalMinutes / 60, { maximumFractionDigits: 1 });
+  return language.text("time.hours", { hours });
 }
 
 function renderLimitsSpeedSummary(series) {
@@ -18077,24 +18086,24 @@ function renderLimitsSpeedSummary(series) {
     const overTarget = point.overTarget;
     const status = overTarget
       ? Number.isFinite(ratio)
-        ? `Чтобы лимита хватило, снизьте темп в ${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(ratio)} раза`
-        : "Лимит уже исчерпан"
-      : "Текущий темп укладывается в допустимый";
+        ? limitsCopy("slowDown", { ratio: window.AgentHubInterfaceLanguage.formatNumber(ratio, { maximumFractionDigits: 1 }) })
+        : limitsCopy("exhausted")
+      : limitsCopy("within");
     return el("section", {
       class: `limits-speed-summary-card ${overTarget ? "is-over-target" : "is-safe"}`,
     }, [
       el("span", { class: "limits-speed-summary-name", text: name }),
       el("div", { class: "limits-speed-summary-rates" }, [
-        el("span", {}, ["Сейчас ", el("strong", { text: `${actualPeriod}${periodSuffix}` })]),
+        el("span", {}, [limitsCopy("nowLabel") + " ", el("strong", { text: `${actualPeriod}${periodSuffix}` })]),
         Number.isFinite(point.averageRate)
           ? el("span", {}, [
             point.averagePreliminary
-              ? `Среднее за ${formatBurnRateSampleSpan(point.averageSpanMs)} (предв.) `
-              : "За 24 часа ",
+              ? limitsCopy("preliminaryLabel", { span: formatBurnRateSampleSpan(point.averageSpanMs) }) + " "
+              : limitsCopy("dayLabel") + " ",
             el("strong", { text: `${averagePeriod}${periodSuffix}` }),
           ])
           : null,
-        el("span", {}, ["Допустимо ", el("strong", { text: `${targetPeriod}${periodSuffix}` })]),
+        el("span", {}, [limitsCopy("allowedLabel") + " ", el("strong", { text: `${targetPeriod}${periodSuffix}` })]),
       ]),
       el("strong", { class: "limits-speed-summary-status", text: status }),
     ]);
@@ -18123,7 +18132,7 @@ function renderLimitsLegend(series) {
       type: "button",
       class: `limits-legend-toggle${item.hidden ? " is-hidden" : ""}`,
       "aria-pressed": String(!item.hidden),
-      "aria-label": `${item.hidden ? "Показать" : "Скрыть"} серию ${name}`,
+      "aria-label": limitsCopy(item.hidden ? "showSeries" : "hideSeries", { name }),
       "data-series-id": item.id,
     }, [
       swatch,
@@ -18132,12 +18141,15 @@ function renderLimitsLegend(series) {
       rate
         ? el("span", {
           class: `limits-legend-value limits-speed-value${rate.overTarget ? " is-over-target" : " is-safe"}`,
-          text: `сейчас ${formatLimitRateForPeriod(rate.actualRate)}%/сутки · 24 ч ${formatLimitRateForPeriod(rate.averageRate)}%/сутки`,
-          title: "Сглаженный текущий темп и средний темп за 24 часа",
+          text: limitsCopy("rateLegend", {
+            actual: formatLimitRateForPeriod(rate.actualRate) + burnRatePeriodSuffix(),
+            average: formatLimitRateForPeriod(rate.averageRate) + burnRatePeriodSuffix(),
+          }),
+          title: limitsCopy("rateHelp"),
         })
         : limitsState.mode === "speed"
-          ? el("span", { class: "limits-legend-value", text: "Недостаточно истории" })
-          : used != null ? el("span", { class: "limits-legend-value", text: `Расход ${used}%` }) : null,
+          ? el("span", { class: "limits-legend-value", text: limitsCopy("insufficient") })
+          : used != null ? el("span", { class: "limits-legend-value", text: limitsCopy("usage", { used }) }) : null,
     ]);
     toggle.addEventListener("click", () => toggleSeriesVisibility(item.id));
     return el("li", { class: "limits-legend-item" }, [toggle]);
@@ -18157,13 +18169,13 @@ function renderLimitsCredits(payload) {
   const parts = [];
   if (hasCount) {
     parts.push(el("span", { class: "limits-credit" }, [
-      el("span", { class: "limits-credit-label", text: "Кредиты сброса" }),
+      el("span", { class: "limits-credit-label", text: limitsCopy("resetCredits") }),
       el("strong", { class: "limits-credit-value", text: String(credits.availableCount) }),
     ]));
   }
   if (nearest) {
     parts.push(el("span", { class: "limits-credit" }, [
-      el("span", { class: "limits-credit-label", text: "Ближайшее сгорание" }),
+      el("span", { class: "limits-credit-label", text: limitsCopy("nearestExpiry") }),
       el("strong", { class: "limits-credit-value", text: nearest }),
     ]));
   }
@@ -18180,21 +18192,24 @@ function limitsTooltipText(info) {
     const periodSuffix = burnRatePeriodSuffix();
     const deviation = (Number(info.actualRate) - Number(info.targetRate)) / 7;
     const status = deviation > 0
-      ? `выше допустимой на ${formatLimitRateForPeriod(deviation * 7)}${periodSuffix}`
-      : `запас ${formatLimitRateForPeriod(Math.abs(deviation) * 7)}${periodSuffix}`;
+      ? limitsCopy("above", { value: formatLimitRateForPeriod(deviation * 7) + periodSuffix })
+      : limitsCopy("spare", { value: formatLimitRateForPeriod(Math.abs(deviation) * 7) + periodSuffix });
     const name = info.window ? `${info.name} · ${info.window}` : info.name;
-    const estimate = info.estimated ? ". Оценка по соседним замерам" : "";
+    const estimate = info.estimated ? ". " + limitsCopy("estimate") : "";
     const average = Number.isFinite(info.averageRate)
-      ? `, среднее ${averagePeriod}${periodSuffix}${info.averagePreliminary ? ` за ${formatBurnRateSampleSpan(info.averageSpanMs)}` : " за 24 часа"}`
-      : "";
-    return `${name}. ${time}: сейчас ${actualPeriod}${periodSuffix}${average}, допустимо ${targetPeriod}${periodSuffix}, ${status}${estimate}`;
+      ? limitsCopy(info.averagePreliminary ? "spanAverage" : "dayAverage", {
+        value: averagePeriod + periodSuffix, span: formatBurnRateSampleSpan(info.averageSpanMs),
+      }) : "";
+    return limitsCopy("point", {
+      name, when: time, actual: actualPeriod + periodSuffix, average, target: targetPeriod + periodSuffix, status, estimate,
+    });
   }
   const used = Math.round(Number(info.used) || 0);
   const remaining = info.remaining == null
     ? Math.max(0, 100 - used)
     : Math.round(Number(info.remaining) || 0);
   const name = info.window ? `${info.name} · ${info.window}` : info.name;
-  return `${name}. ${time}: израсходовано ${used}%, осталось ${remaining}%`;
+  return limitsCopy("usedPoint", { name, when: time, used, remaining });
 }
 
 function positionChartTooltip(element, fx, fy, options) {
@@ -18222,21 +18237,21 @@ function showLimitsTooltip(info, fx, fy) {
     limitsTooltip.replaceChildren(
       el("span", { class: "limits-tooltip-title", text: info.window ? `${info.name} · ${info.window}` : info.name }),
       el("span", { class: "limits-tooltip-time", text: formatLimitsDateTime(info.at) }),
-      el("span", { class: "limits-tooltip-row", text: `Сейчас ${actualPeriod}${periodSuffix} · допустимо ${targetPeriod}${periodSuffix}` }),
+      el("span", { class: "limits-tooltip-row", text: limitsCopy("nowAllowed", { actual: actualPeriod + periodSuffix, target: targetPeriod + periodSuffix }) }),
       Number.isFinite(info.averageRate)
         ? el("span", { class: "limits-tooltip-row", text: info.averagePreliminary
-          ? `Среднее ${averagePeriod}${periodSuffix} за ${formatBurnRateSampleSpan(info.averageSpanMs)} · предварительно`
-          : `Среднее за 24 часа ${averagePeriod}${periodSuffix}` })
+          ? limitsCopy("preliminaryAverage", { value: averagePeriod + periodSuffix, span: formatBurnRateSampleSpan(info.averageSpanMs) })
+          : limitsCopy("dayAverageTooltip", { value: averagePeriod + periodSuffix }) })
         : null,
       el("span", {
         class: `limits-tooltip-row limits-speed-deviation${deviation > 0 ? " is-over-target" : " is-safe"}`,
         text: deviation > 0
-          ? `Выше допустимой на ${formatLimitRateForPeriod(deviation * 7)}${periodSuffix}`
-          : `Запас ${formatLimitRateForPeriod(Math.abs(deviation) * 7)}${periodSuffix}`,
+          ? limitsCopy("above", { value: formatLimitRateForPeriod(deviation * 7) + periodSuffix }).replace(/^./u, letter => letter.toLocaleUpperCase())
+          : limitsCopy("spare", { value: formatLimitRateForPeriod(Math.abs(deviation) * 7) + periodSuffix }).replace(/^./u, letter => letter.toLocaleUpperCase()),
       }),
       ...(info.estimated ? [el("span", {
         class: "limits-tooltip-row",
-        text: "Оценка: изменение равномерно распределено между соседними замерами",
+        text: limitsCopy("estimateDetail"),
       })] : []),
     );
     positionChartTooltip(limitsTooltip, fx, fy);
@@ -18250,7 +18265,7 @@ function showLimitsTooltip(info, fx, fy) {
   limitsTooltip.replaceChildren(
     el("span", { class: "limits-tooltip-title", text: info.window ? `${info.name} · ${info.window}` : info.name }),
     el("span", { class: "limits-tooltip-time", text: formatLimitsDateTime(info.at) }),
-    el("span", { class: "limits-tooltip-row", text: `Расход ${used}% · остаток ${remaining}%` }),
+    el("span", { class: "limits-tooltip-row", text: limitsCopy("usageRemaining", { used, remaining }) }),
   );
   positionChartTooltip(limitsTooltip, fx, fy);
   limitsTooltip.hidden = false;
@@ -18465,7 +18480,7 @@ function renderUsageRanges() {
 function formatUsagePeriod(payload) {
   const from = payload?.from ? formatLimitsDateTime(payload.from) : "";
   const to = payload?.to ? formatLimitsDateTime(payload.to) : "";
-  return from && to ? `${from} — ${to}` : RANGE_LABELS[usageState.range] ?? "";
+  return from && to ? `${from} — ${to}` : statisticsRangeLabel(usageState.range);
 }
 
 function formatUsagePointDate(point, daily = false) {
@@ -19013,7 +19028,7 @@ function renderUsageHistoryContent() {
   }
   usageSubtitle.textContent = payload && !payload.error
     ? `${formatUsagePeriod(payload)}${rate ? ` · ${usageRateBasisLabel()}` : intensity ? " · календарная EMA 60 мин" : ""}`
-    : RANGE_LABELS[usageState.range] ?? "";
+    : statisticsRangeLabel(usageState.range);
   /* В режиме скорости итог за период бессмыслен: показывается средний расход
      в час, то есть та же величина, что и на столбиках. */
   usageTotal.textContent = payload && !payload.error
@@ -20088,8 +20103,8 @@ function renderUsageComparisonContent() {
   const extent = payload && !payload.error ? comparisonHistoryExtent(payload) : null;
   if (comparisonSubtitle) {
     comparisonSubtitle.textContent = extent
-      ? `${RANGE_LABELS[comparisonState.range]} · ${formatLimitsDateTime(extent.from)} — ${formatLimitsDateTime(extent.to)}`
-      : RANGE_LABELS[comparisonState.range] ?? "";
+      ? `${statisticsRangeLabel(comparisonState.range)} · ${formatLimitsDateTime(extent.from)} — ${formatLimitsDateTime(extent.to)}`
+      : statisticsRangeLabel(comparisonState.range);
   }
   if (status !== "ready") return;
   const model = buildUsageComparisonModel(payload);
@@ -23318,6 +23333,8 @@ window.addEventListener("agenthub:interface-language-confirmed", () => {
   renderExchangeRateHint();
   refreshTaskDurations();
   mobileDialogs?.sync();
+  renderCurrentLimits();
+  if (root.dataset.view === "statistics" && activeStatisticsPage() === "limits") renderLimits();
 });
 AgentHub.setConnection(telegramMode ? "online" : "connecting");
 
