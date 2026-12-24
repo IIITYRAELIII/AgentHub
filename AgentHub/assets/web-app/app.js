@@ -10415,6 +10415,23 @@ function openTurnInput(article) {
   if (body) syncDeferredUserMessageBody(body, true);
 }
 
+const liveAnswerDisclosures = new WeakMap();
+
+function captureLiveAnswers(trace, owner) {
+  const previous = liveAnswerDisclosures.get(trace);
+  if (previous?.owner !== owner) {
+    liveAnswerDisclosures.set(trace, { owner, open: new Set() });
+    return;
+  }
+  // Reads of the frozen forms can span several updates. Only a rendered
+  // panel can replace the last known choice for its exact client message.
+  for (const panel of trace.querySelectorAll("[data-answer-kind] > .turn-input")) {
+    const key = panel.parentElement.dataset.messageKey;
+    if (panel.open) previous.open.add(key);
+    else previous.open.delete(key);
+  }
+}
+
 function showQuestionAnswer(article, actions, message, task) {
   const { provider, threadId, clientUserMessageId } = message;
   if (!provider || !threadId || !/^question-answer:[a-f0-9]{64}$/.test(clientUserMessageId)) return;
@@ -10440,6 +10457,8 @@ function showQuestionAnswer(article, actions, message, task) {
     const replies = answer.questions.flatMap(question => answer.answers[question.id] ?? []).filter(Boolean);
     compactTurnInput(article, article.dataset.answerKind,
       replies.join(" · ") || answer.answers.comments?.[0]?.comment || "Без ответа");
+    const disclosures = liveAnswerDisclosures.get(article.closest("[data-live-trace]"));
+    if (disclosures?.open.has(article.dataset.messageKey)) openTurnInput(article);
   } });
 }
 
@@ -11412,6 +11431,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       history.groups.map(({ id, activityCount, omittedGroupsBefore, omittedActivities }) =>
         [id, activityCount, omittedGroupsBefore, omittedActivities])]
       : { ...renderParts.trace, owner: traceOwner, activityTimeline: live.activityTimeline }, () => {
+    captureLiveAnswers(liveTrace, JSON.stringify(traceOwner));
     const actionFeeds = new Map(Array.from(liveTrace.querySelectorAll("details[data-trace-group-id]"),
       details => [details.dataset.traceGroupId, details]));
     if (history) {

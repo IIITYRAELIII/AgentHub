@@ -116,6 +116,9 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
     questions: [{ title: "Принять?", options: ["Да", "Нет"] }] });
   await service.resolve(notes.id, "submit", { answers: { dialogId: notes.id, commentSurfaces: { 0: "Принять?" },
     comments: [{ part: "0", start: 0, end: 7, quote: "Принять", comment: "Надо доработать" }] } });
+  const second = await service.observe({ type: "agentMessage", id: "another-question",
+    questions: [{ title: "Перенести?", options: ["Сейчас", "Позже"] }] }, from);
+  await service.resolve(second.key, "submit", { answers: { 0: ["Позже"] } });
   const readStore = new AsyncUserQuestionStore({ dataDir });
   await readStore.load();
   const reader = new AsyncUserQuestionService({ store: readStore });
@@ -148,6 +151,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const mobile = width === 390;
   const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
   page.setDefaultTimeout(5000);
+  let holdAnswers;
   const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history(), followSelection: true,
     surface: "web", localWeb: true, beforeNavigation: () => page.route("**/api/control*", async route => {
       const { action, params } = route.request().postDataJSON();
@@ -156,6 +160,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
         return route.fulfill({ json: { ok: true, result } });
       }
       if (action !== "read-question-answers") return route.fallback();
+      if (holdAnswers) await holdAnswers.promise;
       await route.fulfill({ json: { ok: true, result: reader.readAnswers(params) } });
     }) });
   const chat = page.locator("[data-chat-scroll]");
@@ -225,11 +230,50 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await dialog.waitFor({ state: "detached" });
   await switchTo("stream-a");
   await verify(false, true);
+
+  const live = chat.locator(".live-turn-layout");
+  const notesPanel = live.locator('[data-item-id="steer"] .turn-input');
+  const questionPanel = live.locator('[data-item-id="second"] .turn-input');
+  const next = structuredClone(initial);
+  const advance = async (itemId, clientUserMessageId, text) => {
+    next.version = "same-turn-" + itemId;
+    next.tasks[0].run.userMessages.push({ role: "user", itemId, turnUserSlot: "steer", clientUserMessageId, text });
+    await page.evaluate(value => {
+      window.__agentHubFixture.snapshot = value;
+      localStorage.setItem("fixture:snapshot", JSON.stringify(value));
+      document.querySelector("[data-provider-connection-retry]").click();
+    }, next);
+    await live.locator(`[data-item-id="${itemId}"]`).waitFor();
+  };
+  const openPanels = async () => {
+    await notesPanel.waitFor();
+    await questionPanel.waitFor();
+    return live.locator(".turn-input").evaluateAll(panels =>
+      Object.fromEntries(panels.map(panel => [panel.parentElement.dataset.itemId, panel.open])));
+  };
+  await advance("second", sent[3].clientUserMessageId, sent[3].displayText);
+  assert.deepEqual(await openPanels(), { steer: true, second: false });
+  await notesPanel.locator("summary").click();
+  await questionPanel.locator("summary").click();
+  holdAnswers = Promise.withResolvers();
+  try {
+    await advance("later", "later-client", "Продолжай");
+    assert.equal(await live.locator(".turn-input").count(), 0);
+    await advance("again", "again-client", "Продолжай");
+  } finally {
+    holdAnswers.resolve();
+    holdAnswers = null;
+  }
+  assert.deepEqual(await openPanels(), { steer: false, second: true });
+  await notesPanel.locator("summary").click();
+  await advance("last", "last-client", "Ещё одно уточнение");
+  assert.deepEqual(await openPanels(), { steer: true, second: true });
+
   turns.push(answer);
-  await page.addInitScript(({ next, stored }) => {
-    localStorage.setItem("fixture:snapshot", JSON.stringify(next));
+  await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)), snapshot());
+  await page.addInitScript(stored => {
     document.addEventListener("DOMContentLoaded", () => { window.__agentHubFixture.history = stored; });
-  }, { next: snapshot(), stored: history() });
+  }, history());
   await page.reload();
   if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
   await verify(true);
@@ -241,6 +285,6 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const rule = catalog.contextSharedRule("builtin-task-requirements");
   await page.getByRole("heading", { name: rule.name, exact: true }).waitFor();
   assert.equal(await page.locator("[data-context-shared] textarea").inputValue(), rule.content);
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 4);
   assert.deepEqual(errors, []);
 });
