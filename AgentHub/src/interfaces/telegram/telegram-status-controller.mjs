@@ -57,8 +57,8 @@ export class TelegramStatusController {
     if (this.#limitsInFlight.has(provider)) return this.#limitsInFlight.get(provider);
     const request = (async () => {
       const value = provider === "codex"
-        ? formatCodexRateLimits(await this.readCodexRateLimits())
-        : formatClaudeRateLimits(this.parseClaudeLimits(await this.readClaudeRateLimits()));
+        ? await this.readCodexRateLimits()
+        : this.parseClaudeLimits(await this.readClaudeRateLimits());
       this.#limitsCache.set(provider, { at: Date.now(), value });
       return value;
     })();
@@ -102,10 +102,11 @@ export class TelegramStatusController {
     }
 
     let limits;
-    if (limitsResult.status === "fulfilled") {
-      limits = limitsResult.value;
-    } else {
-      const error = limitsResult.reason;
+    try {
+      if (limitsResult.status === "rejected") throw limitsResult.reason;
+      const formatLimits = codexSelected ? formatCodexRateLimits : formatClaudeRateLimits;
+      limits = formatLimits(limitsResult.value, Date.now(), language);
+    } catch (error) {
       this.logger.error(
         `Cannot read ${codexSelected ? "Codex" : "Claude"} limits for status:`,
         error?.message ?? error,

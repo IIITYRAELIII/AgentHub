@@ -37,12 +37,13 @@
     return option;
   }));
   paint();
-  select.value = "ru";
+  select.selectedIndex = -1;
   select.disabled = true;
 
   window.AgentHubInterfaceLanguage = Object.freeze({
     text: (key, parameters) => translator.text(key, parameters),
     formatDate: (value, options) => translator.formatDate(value, options),
+    language: () => translator.language,
     confirmedLanguage: () => confirmed?.language ?? null,
     accept(setting) {
       if (!localization.isPreference(setting?.value) || !localization.languages.includes(setting.language)

@@ -40,4 +40,13 @@
   <string name="hub_cancel_update_prompt" formatted="false">"¿Cancelar la actualización sin terminar? Se conservarán la aplicación y sus datos. Espera el resultado de Android antes de volver a intentarlo."</string>
   <string name="hub_update_notification_title" formatted="false">"Confirma la actualización de Agent Hub"</string>
   <string name="hub_update_notification_body" formatted="false">"Se necesita una acción en el instalador del sistema."</string>
+  <string name="hub_update_state_unavailable" formatted="false">"El estado de la actualización no está disponible. No se inició otra instalación."</string>
+  <string name="hub_update_start_failed" formatted="false">"No se pudo iniciar la actualización. No se repitió la instalación."</string>
+  <string name="hub_confirm_unavailable" formatted="false">"Confirmación no disponible"</string>
+  <string name="hub_confirm_window_lost" formatted="false">"Android no conservó la ventana de confirmación. Puedes cancelar la instalación sin terminar y conservar Agent Hub y sus datos. Espera la confirmación de Android antes de volver a intentarlo."</string>
+  <string name="hub_apk_restore_failed" formatted="false">"No se pudo descargar el APK original. No se inició otra instalación. Pide al propietario de Hub el APK correspondiente."</string>
+  <string name="hub_install_unknown" formatted="false">"Todavía no se conoce el resultado de la instalación. No se repetirá automáticamente. Vuelve cuando termine el instalador del sistema. Si no termina, copia el diagnóstico y conserva la aplicación instalada."</string>
+  <string name="hub_https_only" formatted="false">"Solo se admite HTTPS."</string>
+  <string name="hub_device_key_missing" formatted="false">"No se encontró la clave del dispositivo."</string>
+  <string name="hub_response_too_large" formatted="false">"La respuesta del servidor es demasiado grande."</string>
 </resources>

@@ -8,14 +8,16 @@ export function createInterfaceLocalization(dictionaries) {
     "zh-Hans": "简体中文",
   });
   const languages = Object.freeze(Object.keys(languageNames));
+  const translators = new Map();
   const isPreference = value => value === "system" || languages.includes(value);
   const preference = value => isPreference(value) ? value : "ru";
   const automaticLocale = value => {
     try {
       const language = new Intl.Locale(value);
       if (language.language === "zh") {
-        const script = language.maximize().script;
-        return script === "Hans" ? "zh-Hans" : "en";
+        const simplified = language.script ? language.script === "Hans"
+          : !language.region || ["CN", "SG", "MY"].includes(language.region);
+        return simplified ? "zh-Hans" : "en";
       }
       return Object.hasOwn(languageNames, language.language) ? language.language : "en";
     } catch {
@@ -29,11 +31,12 @@ export function createInterfaceLocalization(dictionaries) {
 
   function forLocale(locale) {
     const language = automaticLocale(locale);
+    if (translators.has(language)) return translators.get(language);
     const dictionary = dictionaries[language];
     const english = dictionaries.en;
     const plurals = new Intl.PluralRules(language);
     const number = new Intl.NumberFormat(language);
-    return Object.freeze({
+    const translator = Object.freeze({
       language,
       text(key, parameters = {}) {
         const entry = Object.hasOwn(dictionary, key) ? dictionary[key] : english[key];
@@ -52,6 +55,8 @@ export function createInterfaceLocalization(dictionaries) {
         return new Intl.DateTimeFormat(language, options).format(value);
       },
     });
+    translators.set(language, translator);
+    return translator;
   }
 
   return Object.freeze({ languages, languageNames, isPreference, preference, localeFor, forLocale });

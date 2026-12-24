@@ -17,6 +17,8 @@ test("the catalog preserves terminology and renders each language with local plu
   assert.equal(forLocale("de").text("telegram.message.new", { agent: "Codex" }), "Neuer Kontext für Codex erstellt.");
   assert.equal(localeFor("system", "fr-CA"), "fr");
   assert.equal(localeFor("system", "zh-SG"), "zh-Hans");
+  assert.equal(localeFor("system", "zh-MY"), "zh-Hans");
+  assert.equal(localeFor("system", "zh-TW"), "en");
   assert.equal(localeFor("system", "zh-Hant-CN"), "en");
   assert.equal(localeFor("system", "hi-IN"), "en");
   assert.equal(localeFor("es", "de-DE"), "es");

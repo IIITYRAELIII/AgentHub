@@ -309,6 +309,7 @@ class WorkLogViewProvider {
       if (ipv6) frame = await serveVisualizationFrame(runtimeUri, signal).catch(() => null);
       if (signal.aborted) return;
       const shell = await sharedWebviewHtml(panel.webview, {
+        interfaceLanguage: this.interfaceLanguage,
         runtimeUri,
         extensionUri: this.context.extensionUri,
         localWebAddress: ipv6 ? frame?.address : runtimeAddress,

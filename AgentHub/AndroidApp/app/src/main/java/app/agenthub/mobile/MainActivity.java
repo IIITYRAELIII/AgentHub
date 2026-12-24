@@ -718,7 +718,7 @@ public final class MainActivity extends Activity {
             } catch (Exception error) {
                 UpdateInstaller.diagnostic("RESTORE_" + UpdateInstaller.reason(error));
                 runOnUiThread(() -> Toast.makeText(this,
-                    "Не удалось загрузить исходный APK. Новая установка не запущена; получи согласованный APK у владельца Hub.", Toast.LENGTH_LONG).show());
+                    text(R.string.hub_apk_restore_failed), Toast.LENGTH_LONG).show());
             } finally { updateCheckInFlight = false; }
         });
     }
@@ -767,8 +767,7 @@ public final class MainActivity extends Activity {
                 }
                 break;
             default:
-                dialog.setMessage("Результат установки пока неизвестен. Повторная установка автоматически не запускается. "
-                    + "Вернись после завершения системной установки. Если она не завершилась — скопируй диагностику; не удаляй приложение.");
+                dialog.setMessage(text(R.string.hub_install_unknown));
                 if (!state.external && state.session >= 0) {
                     dialog.setPositiveButton(text(R.string.hub_cancel_install), (item, which) -> new AlertDialog.Builder(this)
                         .setMessage(text(R.string.hub_cancel_update_prompt))
@@ -804,7 +803,7 @@ public final class MainActivity extends Activity {
     }
 
     private HttpURLConnection trustedGet(URL url) throws Exception {
-        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException("Разрешён только HTTPS.");
+        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException(text(R.string.hub_https_only));
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("GET");
@@ -860,7 +859,7 @@ public final class MainActivity extends Activity {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         Certificate certificate = store.getCertificate(KEY_ALIAS);
-        if (certificate == null) throw new IllegalStateException("Ключ устройства не найден.");
+        if (certificate == null) throw new IllegalStateException(text(R.string.hub_device_key_missing));
         return base64Url(certificate.getPublicKey().getEncoded());
     }
 
@@ -912,7 +911,7 @@ public final class MainActivity extends Activity {
 
     private JSONObject post(String endpoint, JSONObject payload) throws Exception {
         URL url = new URL(endpoint);
-        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException("Разрешён только HTTPS.");
+        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException(text(R.string.hub_https_only));
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("POST");
@@ -940,7 +939,7 @@ public final class MainActivity extends Activity {
             int total = 0;
             for (int count; (count = input.read(buffer)) != -1;) {
                 total += count;
-                if (total > MAX_RESPONSE_BYTES) throw new IllegalStateException("Слишком большой ответ сервера.");
+                if (total > MAX_RESPONSE_BYTES) throw new IllegalStateException(text(R.string.hub_response_too_large));
                 output.write(buffer, 0, count);
             }
             return output.toByteArray();

@@ -99,7 +99,8 @@ async function perform(command) {
       const original = current ? operation : await control.readOriginal(command.id).catch(() => null);
       if (original?.id === command.id) originalAction = original.action;
       if (!current || !originalAction || terminal.has(operation.phase)) {
-        throw new Error("The original command changed or already finished.");
+        const t = interfaceLocalization.forLocale(await panelLanguage()).text;
+        throw new Error(t("localWindow.originalChanged"));
       }
     }
     await control.request(command, ({ operation }) => { active = operationInfo(operation); });

@@ -40,4 +40,13 @@
   <string name="hub_cancel_update_prompt" formatted="false">"Annuler la mise à jour inachevée ? L’application et ses données seront conservées. Attendez la réponse d’Android avant de réessayer."</string>
   <string name="hub_update_notification_title" formatted="false">"Confirmez la mise à jour d’Agent Hub"</string>
   <string name="hub_update_notification_body" formatted="false">"Une action est requise dans le programme d’installation système."</string>
+  <string name="hub_update_state_unavailable" formatted="false">"L’état de la mise à jour est indisponible. Aucune nouvelle installation n’a été lancée."</string>
+  <string name="hub_update_start_failed" formatted="false">"Impossible de démarrer la mise à jour. L’installation n’a pas été relancée."</string>
+  <string name="hub_confirm_unavailable" formatted="false">"Confirmation indisponible"</string>
+  <string name="hub_confirm_window_lost" formatted="false">"Android n’a pas conservé la fenêtre de confirmation. Vous pouvez annuler l’installation inachevée et conserver Agent Hub ainsi que ses données. Attendez la confirmation d’Android avant de réessayer."</string>
+  <string name="hub_apk_restore_failed" formatted="false">"Impossible de télécharger l’APK d’origine. Aucune nouvelle installation n’a été lancée. Demandez l’APK correspondant au propriétaire de Hub."</string>
+  <string name="hub_install_unknown" formatted="false">"Le résultat de l’installation est encore inconnu. L’installation ne redémarrera pas automatiquement. Revenez une fois l’installation système terminée. Si elle reste bloquée, copiez le diagnostic et conservez l’application installée."</string>
+  <string name="hub_https_only" formatted="false">"Seul HTTPS est pris en charge."</string>
+  <string name="hub_device_key_missing" formatted="false">"Clé de l’appareil introuvable."</string>
+  <string name="hub_response_too_large" formatted="false">"La réponse du serveur est trop volumineuse."</string>
 </resources>

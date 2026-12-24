@@ -40,4 +40,13 @@
   <string name="hub_cancel_update_prompt" formatted="false">"Das unvollständige Update abbrechen? Die App und ihre Daten bleiben erhalten. Warte vor einem neuen Versuch auf das Ergebnis von Android."</string>
   <string name="hub_update_notification_title" formatted="false">"Agent Hub-Update bestätigen"</string>
   <string name="hub_update_notification_body" formatted="false">"Eine Aktion im Systeminstaller ist erforderlich."</string>
+  <string name="hub_update_state_unavailable" formatted="false">"Der Update-Status ist nicht verfügbar. Es wurde keine neue Installation gestartet."</string>
+  <string name="hub_update_start_failed" formatted="false">"Das Update konnte nicht gestartet werden. Die Installation wurde nicht erneut gestartet."</string>
+  <string name="hub_confirm_unavailable" formatted="false">"Bestätigung nicht verfügbar"</string>
+  <string name="hub_confirm_window_lost" formatted="false">"Android hat das Bestätigungsfenster nicht beibehalten. Du kannst die unvollständige Installation abbrechen und Agent Hub samt Daten behalten. Warte vor einem neuen Versuch auf die Bestätigung von Android."</string>
+  <string name="hub_apk_restore_failed" formatted="false">"Die ursprüngliche APK konnte nicht heruntergeladen werden. Es wurde keine neue Installation gestartet. Bitte den Hub-Eigentümer um die passende APK."</string>
+  <string name="hub_install_unknown" formatted="false">"Das Ergebnis der Installation ist noch unbekannt. Die Installation wird nicht automatisch wiederholt. Kehre nach Abschluss der Systeminstallation zurück. Falls sie nicht abgeschlossen wird, kopiere die Diagnose und lass die App installiert."</string>
+  <string name="hub_https_only" formatted="false">"Nur HTTPS wird unterstützt."</string>
+  <string name="hub_device_key_missing" formatted="false">"Geräteschlüssel nicht gefunden."</string>
+  <string name="hub_response_too_large" formatted="false">"Die Serverantwort ist zu groß."</string>
 </resources>

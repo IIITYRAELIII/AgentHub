@@ -1050,6 +1050,48 @@ test("Flat status drop from Backlog asks for a Workspace only when the destinati
   } finally { await browser.close(); }
 });
 
+test("Dashboard status labels can stay in English or follow the installation language", { timeout: 25_000 }, async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const preferenceKey = "agent-hub.task-status-language";
+    await page.addInitScript(key => {
+      if (!localStorage.getItem(key)) localStorage.setItem(key, "ru");
+    }, preferenceKey);
+    await openFixture(page);
+    await setBoard(page);
+    const useHubLanguage = (language, revision) => page.evaluate(({ language, revision }) => {
+      window.AgentHubInterfaceLanguage.accept({ value: language, language, revision });
+    }, { language, revision });
+    const languageChoice = value => page.locator('[data-task-status-language="' + value + '"]');
+    const testing = page.locator('[data-task-board-status-filter] option[value="testing"]');
+    const settings = page.locator("[data-task-board-settings-toggle]");
+    await settings.click();
+    assert.equal(await languageChoice("interface").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), preferenceKey), "interface");
+    await useHubLanguage("fr", 1);
+    assert.equal(await languageChoice("interface").textContent(), "fr");
+    assert.equal(await testing.textContent(), "En cours de test");
+    await languageChoice("en").click();
+    assert.equal(await testing.textContent(), "Testing");
+    await useHubLanguage("de", 2);
+    assert.equal(await languageChoice("interface").textContent(), "de");
+    assert.equal(await testing.textContent(), "Testing");
+    await languageChoice("interface").click();
+    assert.equal(await testing.textContent(), "Im Test");
+    await useHubLanguage("en", 3);
+    assert.equal(await languageChoice("interface").textContent(), "en · Hub");
+    assert.equal(await languageChoice("interface").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => window.__boardActions.filter(action => action.type === "status").length), 0);
+    await page.reload();
+    await setBoard(page);
+    await useHubLanguage("zh-Hans", 4);
+    assert.equal(await languageChoice("interface").textContent(), "zh-Hans");
+    assert.equal(await testing.textContent(), "测试中");
+  } finally { await browser.close(); }
+});
+
 test("Dashboard keeps view and filters visible and restores Workspace grouping", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
@@ -1067,7 +1109,7 @@ test("Dashboard keeps view and filters visible and restores Workspace grouping",
     assert.equal(await page.locator('[data-task-board-completed-toggle]').isVisible(), true);
     await page.locator('[data-task-board-settings-toggle]').click();
     assert.equal(await page.locator('#task-board-settings').isVisible(), true);
-    assert.equal(await page.locator('[data-task-status-language="ru"]').isVisible(), true);
+    assert.equal(await page.locator('[data-task-status-language="interface"]').isVisible(), true);
     await page.locator('[data-task-board-view="workspaces"]').click();
     assert.equal(await page.locator('.task-board-sidebar').isVisible(), true);
     assert.equal(await page.locator('.task-board-scope-control').isVisible(), false);
@@ -1292,7 +1334,7 @@ test("Dashboard preserves scope, create, filter and native drop commands", async
     await page.locator('[data-task-board-view="statuses"]').click();
     assert.equal(await page.locator("[data-task-board-filter-controls]").isVisible(), true);
     await page.locator('[data-task-board-settings-toggle]').click();
-    await page.locator('[data-task-status-language="ru"]').click();
+    await page.locator('[data-task-status-language="interface"]').click();
     await page.locator('[data-task-board-settings-toggle]').click();
     assert.match(await page.locator(".is-status-testing h2").textContent(), /Тест/u);
     await page.locator("[data-task-board-completed-toggle]").click();

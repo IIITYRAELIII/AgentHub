@@ -814,7 +814,7 @@ namespace AgentHub.RuntimeHost
             if (value == "system")
             {
                 string name = CultureInfo.CurrentCulture.Name.ToLowerInvariant();
-                if (name == "zh" || name.StartsWith("zh-hans") || name == "zh-cn" || name == "zh-sg")
+                if (name == "zh" || name.StartsWith("zh-hans") || name == "zh-cn" || name == "zh-sg" || name == "zh-my")
                     return "zh-Hans";
                 value = CultureInfo.CurrentCulture.TwoLetterISOLanguageName;
                 if (value != "ru" && value != "es" && value != "fr" && value != "de") return "en";

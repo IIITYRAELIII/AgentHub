@@ -276,9 +276,9 @@ async function recipientPage(browser, {
   inspectSequence = null, inspectTransportFailures = 0,
   claimTransportFailures = 0, claimCookieStored = false, claimHttpFailures = 0,
   claimHttpFailureStatus = 502,
-  downloadFails = false, planDelayMs = 0, colorScheme = "light", width = 390, fragment = capability,
+  downloadFails = false, planDelayMs = 0, colorScheme = "light", width = 390, fragment = capability, locale = "ru-RU",
 } = {}) {
-  const context = await browser.newContext({ locale: "ru-RU", viewport: { width, height: 760 }, colorScheme });
+  const context = await browser.newContext({ locale, viewport: { width, height: 760 }, colorScheme });
   await context.addInitScript(({ webview, picker }) => {
     if (webview) Object.defineProperty(navigator, "userAgent", { value: "VSCode WebView", configurable: true });
     if (picker) {
@@ -361,6 +361,23 @@ async function recipientPage(browser, {
   return { context, page, calls, claimBodies, claimSessions,
     setInspectState(state) { forcedInspectState = state; } };
 }
+
+test("public recipient uses browser language with an English fallback before any claim", { timeout: 30_000 }, async () => {
+  await withBrowser(async browser => {
+    for (const [locale, language, title, download] of [
+      ["es-MX", "es", "Recibir un archivo", "Descargar"],
+      ["zh-SG", "zh-Hans", "接收文件", "下载"],
+      ["zh-TW", "en", "Receive a file", "Download"],
+    ]) {
+      const { context, page, calls } = await recipientPage(browser, { locale });
+      await page.getByRole("heading", { name: title }).waitFor();
+      await page.getByRole("button", { name: download }).waitFor();
+      assert.equal(await page.locator("html").getAttribute("lang"), language);
+      assert.deepEqual(calls, ["inspect"]);
+      await context.close();
+    }
+  });
+});
 
 test("recipient claims only after picker, local key setup and explicit Download", { timeout: 30_000 }, async () => {
   await withBrowser(async (browser) => {

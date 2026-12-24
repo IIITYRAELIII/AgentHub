@@ -4,17 +4,18 @@ const { randomBytes } = require("node:crypto");
 const { createServer } = require("node:http");
 const path = require("node:path");
 const vscode = require("vscode");
+const { forLocale } = require("./interface-language.js");
 
 const ASSET_ROOT = ["assets", "web-app"];
 
-async function existingFile(uri, label) {
+async function existingFile(uri, label, t) {
   try {
     const info = await vscode.workspace.fs.stat(uri);
     if (info.type & vscode.FileType.File) return uri;
   } catch {
     // The caller reports one stable diagnostic for missing runtime resources.
   }
-  throw new Error(`Не найден ресурс Agent Hub: ${label}`);
+  throw new Error(t("vscode.resourceMissing", { name: label }));
 }
 
 function runtimeAssetUri(runtimeUri, reference, clientAssets) {
@@ -24,11 +25,11 @@ function runtimeAssetUri(runtimeUri, reference, clientAssets) {
     : vscode.Uri.joinPath(runtimeUri, ...ASSET_ROOT, ...pathname.slice(1).split("/"));
 }
 
-async function resolveSharedAssets({ runtimeUri, extensionUri }) {
-  if (!runtimeUri) throw new Error("Активный runtime Agent Hub не найден");
-  if (!extensionUri) throw new Error("Не найден мост VS Code Agent Hub");
-  const index = await existingFile(vscode.Uri.joinPath(runtimeUri, ...ASSET_ROOT, "index.html"), "index.html");
-  const bootstrap = await existingFile(vscode.Uri.joinPath(extensionUri, "vscode-bootstrap.js"), "bootstrap");
+async function resolveSharedAssets({ runtimeUri, extensionUri }, t) {
+  if (!runtimeUri) throw new Error(t("vscode.runtimeMissing"));
+  if (!extensionUri) throw new Error(t("vscode.bridgeMissing"));
+  const index = await existingFile(vscode.Uri.joinPath(runtimeUri, ...ASSET_ROOT, "index.html"), "index.html", t);
+  const bootstrap = await existingFile(vscode.Uri.joinPath(extensionUri, "vscode-bootstrap.js"), "bootstrap", t);
   const registryTools = require(path.join(runtimeUri.fsPath, "theme-registry.cjs"));
   const clientAssets = require(path.join(runtimeUri.fsPath, "client-assets.cjs"));
   const themeRegistry = registryTools.loadThemeRegistry(path.join(runtimeUri.fsPath, ...ASSET_ROOT));
@@ -78,7 +79,7 @@ async function serveVisualizationFrame(runtimeUri, signal) {
   };
 }
 
-function rewriteThemeCssUrls(css, stylesheetPathname, themeRegistry, webview) {
+function rewriteThemeCssUrls(css, stylesheetPathname, themeRegistry, webview, t) {
   const base = path.posix.dirname(stylesheetPathname);
   return String(css).replace(/url\(\s*(["']?)([^"'()]+)\1\s*\)/giu, (match, _quote, rawValue) => {
     const value = String(rawValue).trim();
@@ -88,29 +89,29 @@ function rewriteThemeCssUrls(css, stylesheetPathname, themeRegistry, webview) {
       ? path.posix.normalize(rawPathname)
       : path.posix.resolve(base, rawPathname);
     const item = themeRegistry.resources.get(pathname);
-    if (!item) throw new Error(`Не найден ресурс темы Agent Hub: ${value}`);
+    if (!item) throw new Error(t("vscode.themeResourceMissing", { name: value }));
     return `url("${resource(webview, vscode.Uri.file(item.file))}${suffix}")`;
   });
 }
 
-async function themeStyleContent(themeRegistry, webview) {
+async function themeStyleContent(themeRegistry, webview, t) {
   const entries = await Promise.all(themeRegistry.themes.flatMap((theme) => (
     theme.styles.map(async (file) => {
       const pathname = `/themes/${theme.id}/${file}`;
       const item = themeRegistry.resources.get(pathname);
-      if (!item) throw new Error(`Не найден стиль темы Agent Hub: ${pathname}`);
+      if (!item) throw new Error(t("vscode.themeStyleMissing", { name: pathname }));
       const css = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(item.file))).toString("utf8");
-      return [pathname, rewriteThemeCssUrls(css, pathname, themeRegistry, webview)];
+      return [pathname, rewriteThemeCssUrls(css, pathname, themeRegistry, webview, t)];
     })
   )));
   return new Map(entries);
 }
 
-async function rewriteRuntimeAssetReferences(html, webview, runtimeUri, clientAssets, visualizationFrame) {
+async function rewriteRuntimeAssetReferences(html, webview, runtimeUri, clientAssets, visualizationFrame, t) {
   const references = clientAssets.localAssetReferences(html);
   const entries = await Promise.all(references.map(async (reference) => {
     const uri = runtimeAssetUri(runtimeUri, reference, clientAssets);
-    await existingFile(uri, reference);
+    await existingFile(uri, reference, t);
     return [reference, uri];
   }));
   for (const [reference, uri] of entries) {
@@ -122,9 +123,11 @@ async function rewriteRuntimeAssetReferences(html, webview, runtimeUri, clientAs
 
 async function sharedWebviewHtml(webview, locations) {
   const { runtimeUri } = locations;
-  const { clientAssets, index, bootstrap, themeRegistry, renderThemeHtml } = await resolveSharedAssets(locations);
+  const { text: t, language } = forLocale(locations.interfaceLanguage ?? "ru");
+  const { clientAssets, index, bootstrap, themeRegistry, renderThemeHtml } = await resolveSharedAssets(locations, t);
   const nonce = randomBytes(16).toString("base64");
-  let html = Buffer.from(await vscode.workspace.fs.readFile(index)).toString("utf8");
+  let html = Buffer.from(await vscode.workspace.fs.readFile(index)).toString("utf8")
+    .replace('<html lang="ru"', '<html lang="' + language + '"');
   // VS Code resource URIs load scripts and styles, but nested document navigation uses the local server.
   const visualizationFrame = locations.localWebAddress
     ? new URL("/visualization-frame.html", locations.localWebAddress).href
@@ -135,7 +138,7 @@ async function sharedWebviewHtml(webview, locations) {
   const themeResourceUrls = new Map([...themeRegistry.resources].map(([pathname, item]) => (
     [pathname, resource(webview, vscode.Uri.file(item.file))]
   )));
-  const themeStyles = await themeStyleContent(themeRegistry, webview);
+  const themeStyles = await themeStyleContent(themeRegistry, webview, t);
   html = renderThemeHtml(html, themeRegistry, {
     nonce,
     resourceUrl: (pathname) => themeResourceUrls.get(pathname) ?? pathname,
@@ -145,12 +148,12 @@ async function sharedWebviewHtml(webview, locations) {
     .replace(/<script\b[^>]*\bsrc="https:\/\/telegram\.org\/[^"]+"[^>]*><\/script>\s*/iu, "")
     .replace(/<script\b[^>]*\bsrc="\/browser-device-auth\.js"[^>]*><\/script>\s*/iu, "");
   const firstRuntimeScript = /<script\b(?=[^>]*\bsrc="\/[^"]+")[^>]*><\/script>/iu;
-  if (!firstRuntimeScript.test(html)) throw new Error("Не найдена точка запуска Agent Hub");
+  if (!firstRuntimeScript.test(html)) throw new Error(t("vscode.entryMissing"));
   html = html.replace(
     firstRuntimeScript,
     `<script src="${resource(webview, bootstrap)}" defer></script>$&`,
   );
-  const rewritten = await rewriteRuntimeAssetReferences(html, webview, runtimeUri, clientAssets, visualizationFrame);
+  const rewritten = await rewriteRuntimeAssetReferences(html, webview, runtimeUri, clientAssets, visualizationFrame, t);
   html = rewritten.html;
   const csp = [
     "default-src 'none'",

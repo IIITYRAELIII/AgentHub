@@ -7,6 +7,11 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   let bootstrapInput;
   let runtimeInput;
   let telegramInput;
+  let language = "ru";
+  let languageChanged;
+  const registrations = [];
+  const firstRegistration = Promise.withResolvers();
+  const nextRegistration = Promise.withResolvers();
   const resources = { id: "one-resource-registry", register() {} };
   const runs = new Map();
   const turnEndDelivery = { startProjectionRecovery() {}, stopProjectionRecovery() {} };
@@ -19,6 +24,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   const installerRecoveryEntered = Promise.withResolvers();
   const { createExecutionBootstrapPhase } = await importCompositionWithPorts(
     new URL("../../src/composition/execution-bootstrap-phase-composition.mjs", import.meta.url), {
+      "../application/runtime-health.mjs": { agentHubRuntimeHealth: { snapshot: () => health } },
       "../application/installer-cutover.mjs": { settlePreApplyInstallerRecovery: async () => {
         installerRecoveryEntered.resolve();
         return installerRecovery.promise;
@@ -39,8 +45,12 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
       } },
     });
   const input = {
-    config: { dataDir: import.meta.dirname, components: { telegram: true } }, root: import.meta.dirname,
-    runtimeCommandRoot: import.meta.dirname, settings: {},
+    config: { dataDir: import.meta.dirname, components: { telegram: true }, interfaceLanguageSetting: {
+      snapshot: () => ({ language }), subscribe: listener => { languageChanged = listener; },
+    } }, root: import.meta.dirname,
+    runtimeCommandRoot: import.meta.dirname, settings: { botCommands: [{ command: "help",
+      get description() { return language === "ru" ? "Справка" : "Ayuda"; },
+    }] },
     selection: { hostState: { stopping: false }, providerTitle: () => "Codex", selectedProjectRoot: () => "project" },
     infrastructure: { startupTraceId: "startup-id", workLogUsageStore: {
       prepareUsageHistoryColumns: (id) => {
@@ -54,7 +64,12 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
     provider: { taskRuns: runs, taskCatalog: [], turnEndDelivery,
       codexProviderTasks: { discoverTasks: async () => { events.push(["discover"]); return ["thread-exact"]; } },
       backgroundJobs: { restore: () => events.push(["restore"]) } },
-    clients: { codexTransport: { running: false } },
+    clients: { codexTransport: { running: false }, telegram(method, body) {
+      registrations.push([method, body.commands[0].description]);
+      if (registrations.length === 1) return firstRegistration.promise;
+      nextRegistration.resolve();
+      return true;
+    } },
     interaction: { dispatchApplicationCommand: async () => ({}), telegramTaskActions: {},
       pruneDesktopControlReceipts: async () => {}, runCoordinator: {
       startDeferred: (item) => events.push(["deferred", item]),
@@ -111,6 +126,18 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   } }]);
   await bootstrapInput.prepareStartupCommandAdmission({ startupTraceId: "startup" });
   assert.deepEqual(events.at(-1), ["admission", "startup"]);
+  const registration = bootstrapInput.registerTelegramCommands();
+  await Promise.resolve();
+  assert.deepEqual(registrations, [["setMyCommands", "Справка"]]);
+  language = "es";
+  languageChanged();
+  languageChanged();
+  await Promise.resolve();
+  assert.equal(registrations.length, 1, "the newer registration waits for the pending Telegram call");
+  firstRegistration.resolve(true);
+  await registration;
+  await nextRegistration.promise;
+  assert.deepEqual(registrations, [["setMyCommands", "Справка"], ["setMyCommands", "Ayuda"]]);
   const startupTimers = bootstrapInput.startRuntimeTimers();
   try {
     await installerRecoveryEntered.promise;

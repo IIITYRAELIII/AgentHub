@@ -40,4 +40,13 @@
   <string name="hub_cancel_update_prompt" formatted="false">"要取消尚未完成的更新吗？应用和数据将保留。请等待 Android 返回结果后再试。"</string>
   <string name="hub_update_notification_title" formatted="false">"确认 Agent Hub 更新"</string>
   <string name="hub_update_notification_body" formatted="false">"需要在系统安装程序中执行操作。"</string>
+  <string name="hub_update_state_unavailable" formatted="false">"更新状态不可用。未启动新的安装。"</string>
+  <string name="hub_update_start_failed" formatted="false">"无法启动更新。未重复启动安装。"</string>
+  <string name="hub_confirm_unavailable" formatted="false">"无法确认"</string>
+  <string name="hub_confirm_window_lost" formatted="false">"Android 未保留确认窗口。你可以取消未完成的安装，保留 Agent Hub 及其数据。请先等待 Android 确认取消，再重试。"</string>
+  <string name="hub_apk_restore_failed" formatted="false">"无法下载原始 APK。未启动新的安装。请向 Hub 所有者获取匹配的 APK。"</string>
+  <string name="hub_install_unknown" formatted="false">"安装结果仍未知。系统不会自动重新安装。请在系统安装完成后返回。如果未能完成，请复制诊断信息并保留应用。"</string>
+  <string name="hub_https_only" formatted="false">"仅支持 HTTPS。"</string>
+  <string name="hub_device_key_missing" formatted="false">"找不到设备密钥。"</string>
+  <string name="hub_response_too_large" formatted="false">"服务器响应过大。"</string>
 </resources>

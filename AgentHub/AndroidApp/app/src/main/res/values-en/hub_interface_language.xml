@@ -40,4 +40,13 @@
   <string name="hub_cancel_update_prompt" formatted="false">"Cancel the unfinished update? The app and its data will be kept. Wait for the result from Android before trying again."</string>
   <string name="hub_update_notification_title" formatted="false">"Confirm the Agent Hub update"</string>
   <string name="hub_update_notification_body" formatted="false">"Action is required in the system installer."</string>
+  <string name="hub_update_state_unavailable" formatted="false">"Update status is unavailable. A new installation was not started."</string>
+  <string name="hub_update_start_failed" formatted="false">"Could not start the update. A repeat installation was not started."</string>
+  <string name="hub_confirm_unavailable" formatted="false">"Confirmation unavailable"</string>
+  <string name="hub_confirm_window_lost" formatted="false">"Android did not retain the confirmation window. You can cancel the unfinished installation and keep Agent Hub and its data. Wait for Android to confirm cancellation before trying again."</string>
+  <string name="hub_apk_restore_failed" formatted="false">"Could not download the original APK. A new installation was not started. Ask the Hub owner for the matching APK."</string>
+  <string name="hub_install_unknown" formatted="false">"The installation result is still unknown. Installation will not restart automatically. Return after the system installation finishes. If it does not finish, copy the diagnostics and keep the app installed."</string>
+  <string name="hub_https_only" formatted="false">"Only HTTPS is supported."</string>
+  <string name="hub_device_key_missing" formatted="false">"Device key not found."</string>
+  <string name="hub_response_too_large" formatted="false">"The server response is too large."</string>
 </resources>

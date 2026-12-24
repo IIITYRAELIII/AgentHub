@@ -2,6 +2,8 @@
 
 (() => {
   const modalOverlays = window.AgentHubModalOverlays;
+  const t = (key, fallback, parameters = {}) => window.AgentHubInterfaceLanguage?.text(key, parameters)
+    ?? fallback.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/gu, (token, name) => parameters[name] ?? token);
 
   function fitTaskCardWidth({ baseWidth, maxWidth, maxHeight, measureHeight } = {}) {
     const minimum = Math.max(1, Math.ceil(Number(baseWidth) || 0));
@@ -30,75 +32,80 @@
     fitWidth: fitTaskCardWidth,
   });
 
-  function cleanupValue(value, fallback = "<нет>") {
+  function cleanupValue(value, fallback = t("board.cleanup.none", "<нет>")) {
     const text = String(value ?? "");
     return text.trim() ? text : fallback;
   }
 
   function cleanupPaths(title, values) {
     const paths = (Array.isArray(values) ? values : []).map((value) => cleanupValue(value)).filter(Boolean);
-    return [`${title}:`, ...(paths.length ? paths.map((value) => `  - ${value}`) : ["  - <нет>"])];
+    return [`${title}:`, ...(paths.length ? paths.map((value) => `  - ${value}`) : [`  - ${t("board.cleanup.none", "<нет>")}`])];
   }
 
   function taskCleanupConfirmationText(confirmation = {}) {
     const preview = confirmation.preview ?? {};
-    if (preview.retainedWithoutCleanup) return "Карточка будет закрыта. Статус работы, ветки, рабочие копии и история сохранятся.";
+    if (preview.retainedWithoutCleanup) return t("board.cleanup.retained", "Карточка будет закрыта. Статус работы, ветки, рабочие копии и история сохранятся.");
     if (preview.archive && preview.remainingArtifacts?.length) {
-      return ["Останутся файлы и ветки:", ...preview.remainingArtifacts.map(item => {
-        if (item.kind === "worktree_registration") return "Запись worktree: " + item.path;
-        if (item.kind === "unverified_repository") return ["Репозиторий не проверен", item.path, item.name].filter(Boolean).join(" · ");
+      return [t("board.cleanup.leftArtifacts", "Останутся файлы и ветки:"), ...preview.remainingArtifacts.map(item => {
+        if (item.kind === "worktree_registration") return t("board.cleanup.worktree", "Запись worktree: ") + item.path;
+        if (item.kind === "unverified_repository") return [t("board.cleanup.repoUnverified", "Репозиторий не проверен"), item.path, item.name].filter(Boolean).join(" · ");
         return item.path ?? [item.name, item.repositoryRoot].filter(Boolean).join(" · ");
       })].join("\n");
     }
-    const lines = ["Состояние Git задачи:"];
+    const lines = [t("board.cleanup.gitHeading", "Состояние Git задачи:")];
     const workspaces = Array.isArray(preview.workspaces) ? preview.workspaces : [];
-    if (!workspaces.length) lines.push("  Управляемая рабочая копия отсутствует");
+    if (!workspaces.length) lines.push(`  ${t("board.cleanup.noWorktree", "Управляемая рабочая копия отсутствует")}`);
     for (const [index, workspace] of workspaces.entries()) {
+      const status = workspace.dirty === true ? t("board.cleanup.dirty", "есть изменения") : t("board.cleanup.clean", "без изменений");
       lines.push(
-        `  Рабочая копия ${index + 1}:`,
-        `    Ветка: ${cleanupValue(workspace.branch)}`,
-        `    Путь рабочей копии: ${cleanupValue(workspace.projectRoot)}`,
-        `    Коммит HEAD: ${cleanupValue(workspace.headCommit)}`,
-        `    Состояние: ${workspace.dirty === true ? "есть изменения" : "без изменений"}`,
-        ...cleanupPaths("    Изменённые пути", workspace.changedPaths),
-        ...cleanupPaths("    Неотслеживаемые пути", workspace.untrackedPaths),
+        `  ${t("board.cleanup.worktreeNumber", "Рабочая копия {index}:", { index: index + 1 })}`,
+        `    ${t("board.cleanup.branch", "Ветка: {branch}", { branch: cleanupValue(workspace.branch) })}`,
+        `    ${t("board.cleanup.worktreePath", "Путь рабочей копии: {path}", { path: cleanupValue(workspace.projectRoot) })}`,
+        `    ${t("board.cleanup.head", "Коммит HEAD: {commit}", { commit: cleanupValue(workspace.headCommit) })}`,
+        `    ${t("board.cleanup.status", "Состояние: {status}", { status })}`,
+        ...cleanupPaths(`    ${t("board.cleanup.pathsChanged", "Изменённые пути")}`, workspace.changedPaths),
+        ...cleanupPaths(`    ${t("board.cleanup.pathsUntracked", "Неотслеживаемые пути")}`, workspace.untrackedPaths),
         ...cleanupPaths(preview.deleteWorktreeContents
-          ? "    Игнорируемые данные (будут удалены)"
-          : "    Игнорируемые данные (будут сохранены)", workspace.ignoredPaths),
+          ? `    ${t("board.cleanup.ignoredRemoving", "Игнорируемые данные (будут удалены)")}`
+          : `    ${t("board.cleanup.ignoredRetaining", "Игнорируемые данные (будут сохранены)")}`, workspace.ignoredPaths),
       );
     }
-    lines.push("", `Общее состояние Git: ${preview.dirty === true ? "есть изменения" : "без изменений"}`, "", "Результат и публикация:");
+    const status = preview.dirty === true ? t("board.cleanup.dirty", "есть изменения") : t("board.cleanup.clean", "без изменений");
+    lines.push("", t("board.cleanup.gitSummary", `Общее состояние Git: ${status}`, { status }), "", t("board.cleanup.resultHeading", "Результат и публикация:"));
     const references = Array.isArray(preview.gitReferences) ? preview.gitReferences : [];
-    if (!references.length) lines.push("  Результирующий коммит отсутствует");
+    if (!references.length) lines.push(`  ${t("board.cleanup.noResult", "Результирующий коммит отсутствует")}`);
     for (const [index, reference] of references.entries()) {
+      const status = reference.published === true ? t("board.cleanup.published", "опубликован") : t("board.cleanup.unpublished", "не опубликован");
       lines.push(
-        `  Результат ${index + 1}:`,
-        `    Репозиторий: ${cleanupValue(reference.projectRoot)}`,
-        `    Ветка: ${cleanupValue(reference.branch)}`,
-        `    Результирующий коммит: ${cleanupValue(reference.resultCommit)}`,
-        `    Состояние публикации: ${reference.published === true ? "опубликован" : "не опубликован"}`,
-        `    Ревизия публикации: ${cleanupValue(reference.publishedRevision)}`,
-        `    Поколение публикации: ${cleanupValue(reference.publicationGeneration)}`,
+        `  ${t("board.cleanup.resultNumber", "Результат {index}:", { index: index + 1 })}`,
+        `    ${t("board.cleanup.repository", "Репозиторий: {path}", { path: cleanupValue(reference.projectRoot) })}`,
+        `    ${t("board.cleanup.branch", "Ветка: {branch}", { branch: cleanupValue(reference.branch) })}`,
+        `    ${t("board.cleanup.resultCommit", "Результирующий коммит: {commit}", { commit: cleanupValue(reference.resultCommit) })}`,
+        `    ${t("board.cleanup.publicationStatus", `Состояние публикации: ${status}`, { status })}`,
+        `    ${t("board.cleanup.publicationRevision", "Ревизия публикации: {revision}", { revision: cleanupValue(reference.publishedRevision) })}`,
+        `    ${t("board.cleanup.publicationGeneration", "Поколение публикации: {generation}", { generation: cleanupValue(reference.publicationGeneration) })}`,
       );
     }
-    lines.push("", "Будет удалено:");
+    lines.push("", t("board.cleanup.willDelete", "Будет удалено:"));
     const deleting = Array.isArray(preview.deleting) ? preview.deleting : [];
-    if (!deleting.length) lines.push("  ничего");
+    if (!deleting.length) lines.push(`  ${t("board.cleanup.nothing", "ничего")}`);
     for (const item of deleting) {
       const target = cleanupValue(item.path ?? item.name);
       const repository = cleanupValue(item.repositoryRoot, "");
-      lines.push(`  Тип: ${cleanupValue(item.kind, "неизвестно")}`,
-        `  ${item.path != null ? "Путь" : "Имя"}: ${target}`);
-      if (repository) lines.push(`  Репозиторий: ${repository}`);
+      const type = cleanupValue(item.kind, t("common.unknown", "неизвестно"));
+      lines.push(`  ${t("board.cleanup.type", "Тип: {type}", { type })}`,
+        item.path != null ? `  ${t("board.cleanup.path", "Путь: {path}", { path: target })}`
+          : `  ${t("board.cleanup.name", "Имя: {name}", { name: target })}`);
+      if (repository) lines.push(`  ${t("board.cleanup.repository", "Репозиторий: {path}", { path: repository })}`);
     }
-    if (confirmation.warning) lines.push("", "Сообщение сервера:", String(confirmation.warning));
+    if (confirmation.warning) lines.push("", t("board.cleanup.serverMessage", "Сообщение сервера:"), String(confirmation.warning));
     return lines.join("\n");
   }
 
   let dismissCleanupConfirmation = null;
 
   function showTaskCleanupConfirmation(text, { action, task, deletingCount, remaining, submit } = {}) {
-    if (dismissCleanupConfirmation?.() === false) throw new Error("Дождитесь завершения текущего подтверждения.");
+    if (dismissCleanupConfirmation?.() === false) throw new Error(t("board.cleanup.waitConfirmation", "Дождитесь завершения текущего подтверждения."));
     return new Promise((resolve, reject) => {
       const removing = action === "board-task-remove";
       const opener = document.activeElement;
@@ -112,29 +119,31 @@
       const section = document.createElement("section");
       const eyebrow = document.createElement("p");
       eyebrow.className = "eyebrow";
-      eyebrow.textContent = removing ? "Удаление задачи" : "Закрытие задачи";
+      eyebrow.textContent = removing ? t("ui.deleteTaskTitle", "Удаление задачи") : t("board.cleanup.closeTitle", "Закрытие задачи");
       const title = document.createElement("h2");
       title.id = "task-cleanup-title";
-      const label = removing ? "Удалить задачу" : "Закрыть задачу";
-      const confirmLabel = remaining ? "Да" : label;
-      title.textContent = remaining ? "Всё равно закрыть?"
-        : `${label}${task?.taskNumber ? ` ${task.taskNumber}` : ""}${removing ? " безвозвратно" : ""}?`;
+      const label = removing ? t("ui.deleteTask", "Удалить задачу") : t("board.cleanup.closeAction", "Закрыть задачу");
+      const confirmLabel = remaining ? t("board.cleanup.yes", "Да") : label;
+      const taskNumber = task?.taskNumber ? ` ${task.taskNumber}` : "";
+      title.textContent = remaining ? t("board.cleanup.closeAnyway", "Всё равно закрыть?")
+        : removing ? t("board.cleanup.deleteQuestion", "Удалить задачу{task} безвозвратно?", { task: taskNumber })
+          : t("board.cleanup.closeQuestion", "Закрыть задачу{task}?", { task: taskNumber });
       const summary = document.createElement("p");
       summary.id = "task-cleanup-summary";
       summary.textContent = removing
-        ? "Карточка и вся рабочая папка задачи вместе с локальными файлами будут удалены без возможности восстановления."
-        : "Задача будет закрыта и останется доступной в архиве.";
+        ? t("board.cleanup.irreversible", "Карточка и вся рабочая папка задачи вместе с локальными файлами будут удалены без возможности восстановления.")
+        : t("board.cleanup.archived", "Задача будет закрыта и останется доступной в архиве.");
       const helper = document.createElement("p");
       helper.id = "task-cleanup-helper";
       helper.textContent = deletingCount > 0
-        ? (removing ? "В список удаления входят и файлы, игнорируемые Git."
-          : "Будут удалены только Git-артефакты, перечисленные в предпросмотре.")
-        : "Git-артефакты не будут удалены.";
+        ? (removing ? t("board.cleanup.gitIgnored", "В список удаления входят и файлы, игнорируемые Git.")
+          : t("board.cleanup.onlyPreview", "Будут удалены только Git-артефакты, перечисленные в предпросмотре."))
+        : t("board.cleanup.gitKept", "Git-артефакты не будут удалены.");
       const technical = document.createElement("details");
       technical.className = "task-cleanup-technical";
       technical.open = remaining;
       const technicalHeading = document.createElement("summary");
-      technicalHeading.textContent = "Технические сведения";
+      technicalHeading.textContent = t("board.cleanup.technical", "Технические сведения");
       const preview = document.createElement("pre");
       preview.className = "task-cleanup-preview";
       preview.textContent = text;
@@ -148,7 +157,7 @@
       const cancel = document.createElement("button");
       cancel.type = "button";
       cancel.className = "board-task-quiet";
-      cancel.textContent = "Отмена";
+      cancel.textContent = t("common.cancel", "Отмена");
       cancel.setAttribute("data-task-cleanup-cancel", "");
       const accept = document.createElement("button");
       accept.type = "button";
@@ -184,7 +193,7 @@
         dialog.setAttribute("aria-busy", "true");
         cancel.disabled = accept.disabled = true;
         technical.inert = true;
-        accept.textContent = removing ? "Удаляю…" : "Закрываю…";
+        accept.textContent = removing ? t("board.cleanup.deleting", "Удаляю…") : t("board.cleanup.closing", "Закрываю…");
         dialog.focus();
         try {
           await submit();
@@ -197,7 +206,7 @@
           cancel.disabled = false;
           technical.inert = false;
           accept.textContent = confirmLabel;
-          errorMessage.textContent = "Не удалось выполнить действие. Отмените подтверждение и откройте его заново.";
+          errorMessage.textContent = t("board.cleanup.actionFailed", "Не удалось выполнить действие. Отмените подтверждение и откройте его заново.");
           preview.textContent += `\n\nОшибка сервера:\n${String(error?.message ?? error)}`;
           errorMessage.hidden = false;
           cancel.focus();
@@ -332,7 +341,8 @@
       pendingTaskId = taskId ?? null;
       if (pendingTaskId == null || !dialog) return;
       opener = returnFocus;
-      if (description) description.textContent = `Карточка "${title}" и вся рабочая папка задачи с локальными файлами будут удалены без возможности восстановления. Чтобы сохранить карточку, отмените удаление и выберите "Закрыть в архив".`;
+      if (description) description.textContent = t("board.cleanup.deleteDescription",
+        `Карточка "${title}" и вся рабочая папка задачи с локальными файлами будут удалены без возможности восстановления. Чтобы сохранить карточку, отмените удаление и выберите "Закрыть в архив".`, { title });
       if (errorMessage) { errorMessage.textContent = ""; errorMessage.hidden = true; }
       setBusy(false);
       dialog.showModal?.();
@@ -346,7 +356,7 @@
       if (cancelButton) cancelButton.disabled = value;
       if (confirmButton) {
         confirmButton.disabled = value;
-        confirmButton.textContent = value ? "Удаляю…" : "Удалить задачу";
+        confirmButton.textContent = value ? t("board.cleanup.deleting", "Удаляю…") : t("ui.deleteTask", "Удалить задачу");
       }
     }
 
@@ -356,7 +366,7 @@
       if (succeeded) close({ restoreFocus: false });
       else {
         if (errorMessage) {
-          errorMessage.textContent = cancelled ? "" : error || "Не удалось удалить задачу. Повторите попытку.";
+          errorMessage.textContent = cancelled ? "" : error || t("board.cleanup.deleteFailed", "Не удалось удалить задачу. Повторите попытку.");
           errorMessage.hidden = cancelled;
         }
         cancelButton?.focus?.();
@@ -416,7 +426,12 @@
   const TASK_STATUS_LANGUAGE_STORAGE_KEY = "agent-hub.task-status-language";
 
   function normalizedTaskStatusLanguage(value) {
-    return value === "ru" ? "ru" : "en";
+    return value === "interface" || value === "ru" ? "interface" : "en";
+  }
+
+  function interfaceTaskStatusLocale() {
+    const language = document.documentElement?.lang || "ru";
+    return window.AgentHubInterfaceLocalization?.localeFor("system", language) ?? language;
   }
 
   function taskWorkflowStatus(task) {
@@ -429,15 +444,22 @@
 
   function taskWorkflowPresentation(task, language = "en") {
     const status = taskWorkflowStatus(task);
-    return { status, ...TASK_STATUS_PRESENTATION[normalizedTaskStatusLanguage(language)][status] };
+    const locale = language === "interface" ? interfaceTaskStatusLocale() : language;
+    const translator = window.AgentHubInterfaceLocalization?.forLocale(locale);
+    const fallback = (TASK_STATUS_PRESENTATION[locale] ?? TASK_STATUS_PRESENTATION.en)[status];
+    if (!translator) return { status, ...fallback };
+    return {
+      status,
+      short: translator.text("board.status." + status + ".short"),
+      full: translator.text("board.status." + status + ".full"),
+    };
   }
 
   function syncTaskStatusControl(control, task, language = "en", { pending = false } = {}) {
     if (!control) return { optionsChanged: false, statusChanged: false };
-    const presentation = TASK_STATUS_PRESENTATION[normalizedTaskStatusLanguage(language)];
-    const desiredOptions = TASK_WORKFLOW_STATUSES.map((status) => ({
-      value: status,
-      text: presentation[status].full,
+    const desiredOptions = TASK_WORKFLOW_STATUSES.map((workflowStatus) => ({
+      value: workflowStatus,
+      text: taskWorkflowPresentation({ workflowStatus }, language).full,
     }));
     const currentOptions = Array.from(control.options ?? [], (option) => ({
       value: String(option.value ?? ""),
@@ -445,12 +467,14 @@
     }));
     const optionsChanged = !sameSnapshotValue(currentOptions, desiredOptions);
     if (optionsChanged) {
+      const previous = control.value;
       control.replaceChildren(...desiredOptions.map(({ value, text }) => {
         const option = control.ownerDocument.createElement("option");
         option.value = value;
         option.textContent = text;
         return option;
       }));
+      if (pending && TASK_WORKFLOW_STATUSES.includes(previous)) control.value = previous;
     }
     const status = taskWorkflowStatus(task);
     const statusChanged = !pending && control.value !== status;
@@ -459,9 +483,20 @@
     return { optionsChanged, statusChanged };
   }
 
+  function storeTaskStatusLanguage(language) {
+    try {
+      window.localStorage?.setItem(TASK_STATUS_LANGUAGE_STORAGE_KEY, language);
+    } catch {
+      // The current page can use its choice when browser storage is unavailable.
+    }
+  }
+
   function storedTaskStatusLanguage() {
     try {
-      return normalizedTaskStatusLanguage(window.localStorage?.getItem(TASK_STATUS_LANGUAGE_STORAGE_KEY));
+      const saved = window.localStorage?.getItem(TASK_STATUS_LANGUAGE_STORAGE_KEY);
+      const language = normalizedTaskStatusLanguage(saved);
+      if (saved === "ru") storeTaskStatusLanguage(language);
+      return language;
     } catch {
       return "en";
     }
@@ -3221,10 +3256,7 @@
     for (const button of openModeButtons) button.setAttribute("aria-pressed", String(button.dataset.taskOpenMode === state.taskOpenMode));
     const completedCount = state.tasks.filter((task) => task.status === "done").length;
     const openCount = state.tasks.length - completedCount;
-    for (const button of statusLanguageButtons) {
-      const selected = button.dataset.taskStatusLanguage === state.statusLanguage;
-      button.setAttribute("aria-pressed", String(selected));
-    }
+    renderStatusLanguageChoices();
     if (completedToggle) {
       completedToggle.textContent = state.completedOnly
         ? `Текущие · ${openCount}`
@@ -3427,14 +3459,31 @@
     renderBoard();
     scheduleTaskCardEditorSizing();
   });
+  function renderStatusLanguageChoices() {
+    const language = interfaceTaskStatusLocale();
+    for (const button of statusLanguageButtons) {
+      const follow = button.dataset.taskStatusLanguage === "interface";
+      const label = follow ? language === "en" ? "en · Hub" : language : "en";
+      if (button.textContent !== label) button.textContent = label;
+      button.setAttribute("aria-pressed", String(button.dataset.taskStatusLanguage === state.statusLanguage));
+      button.setAttribute("aria-label", follow
+        ? t("board.status.followHub", "Статусы на языке Hub ({language})", { language })
+        : t("board.status.fixedEnglish", "Статусы на английском"));
+    }
+  }
+
+  window.addEventListener("agenthub:interface-language-confirmed", () => {
+    renderStatusLanguageChoices();
+    if (state.statusLanguage !== "interface") return;
+    renderBoard();
+    renderWorkspacePanel();
+    renderOpenTaskCard();
+  });
+
   for (const button of statusLanguageButtons) {
     button.addEventListener("click", () => {
       state.statusLanguage = normalizedTaskStatusLanguage(button.dataset.taskStatusLanguage);
-      try {
-        window.localStorage?.setItem(TASK_STATUS_LANGUAGE_STORAGE_KEY, state.statusLanguage);
-      } catch {
-        // Language remains active for the current page when storage is unavailable.
-      }
+      storeTaskStatusLanguage(state.statusLanguage);
       renderBoard();
       renderWorkspacePanel();
       renderOpenTaskCard();
