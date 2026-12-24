@@ -1968,6 +1968,35 @@ html[data-view="chat"][data-surface][data-theme] {
   white-space: normal;
 }
 
+.activity-tool-call > summary {
+  align-items: baseline;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  justify-content: space-between;
+  min-width: 0;
+  padding: 3px 0;
+}
+.activity-tool-arrow {
+  flex: 0 0 12px;
+  width: 12px;
+}
+.activity-tool-call[open] > summary .activity-tool-arrow { transform: rotate(90deg); }
+.activity-tool-title { flex: 1; min-width: 90px; overflow-wrap: anywhere; }
+.activity-tool-status { color: var(--dialog-text-4); }
+.activity-tool-detail {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 0 7px;
+}
+.activity-tool-detail pre {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .turn-trace-groups {
   border: 0;
   display: grid;

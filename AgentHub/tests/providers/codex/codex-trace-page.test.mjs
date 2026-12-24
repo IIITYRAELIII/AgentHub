@@ -315,3 +315,25 @@ test("an incomplete last record is reconsidered when it acquires a newline", asy
     await assert.rejects(readCodexTracePageInWorker(file, request), /ambiguous/);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+test("a tool detail is read by exact call without putting arguments in the ordinary trace page", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-tool-detail-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "rollout.jsonl");
+  const call = (id, command, nativeTurn) => ({ type: "response_item", payload: {
+    type: "custom_tool_call", id, name: "exec",
+    input: "await tools.exec_command({ cmd: " + JSON.stringify(command) + " })",
+    internal_chat_message_metadata_passthrough: { turn_id: nativeTurn },
+  } });
+  await writeFile(file, jsonl([meta, started("foreign-turn"), call("second-call", "foreign", "foreign-turn"),
+    started(turnId), row(1), call("first-call", "git diff", turnId), call("second-call", "git status --short", turnId)]));
+  const identity = { turnId, expectedSessionId: meta.payload.id, sourceProof: "turn-range-v1" };
+  const summary = await readCodexTracePageInWorker(file, identity);
+  assert.doesNotMatch(JSON.stringify(summary), /git diff|git status|foreign/);
+  const detail = await readCodexTracePageInWorker(file, { ...identity, activityId: "item:second-call" });
+  assert.equal(detail.activityId, "item:second-call");
+  assert.deepEqual(detail.activityDetail, { toolCommand: "git status --short" });
+  assert.equal(detail.groups, undefined);
+  await appendFile(file, jsonl([call("second-call", "duplicate", turnId)]));
+  await assert.rejects(readCodexTracePageInWorker(file, { ...identity, activityId: "item:second-call" }), /ambiguous/u);
+});

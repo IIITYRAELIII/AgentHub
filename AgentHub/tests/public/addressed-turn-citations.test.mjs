@@ -692,3 +692,53 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     await server.close();
   }
 });
+
+test("tool parameters load on row open and are discarded on close", { timeout: 25_000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+  page.setDefaultTimeout(4_000);
+  const turnId = "lazy-tool-turn";
+  const first = { id: "first-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", status: "completed" };
+  const second = { id: "second-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", status: "completed" };
+  const activityGroups = [{ id: "tool-series-group", activities: [first, second] }];
+  const held = Promise.withResolvers();
+  const requests = [];
+  const errors = await openFixture(page, { fixtureSnapshot: snapshot(),
+    activityPageReader: async ({ activityPage }) => {
+      requests.push(activityPage.activityId);
+      if (activityPage.activityId === first.id) await held.promise;
+      const entries = activityPage.activityId ? [{
+        id: activityPage.activityId, toolName: "exec_command", action: "command", status: "completed",
+        parameters: activityPage.activityId === second.id ? "git status --short" : "git diff",
+      }] : [first, second].map(({ id, type, status }) => ({ id, type, status, action: "command" }));
+      return { ...identity, activityPage: { ...activityPage, generation: "tools-generation", entries, nextOffset: null } };
+    },
+  });
+  await page.evaluate(() => window.AgentHub.showSelectedTask());
+  await page.evaluate(({ identity, turnId, preview }) => window.AgentHub.setLive("stream-a", {
+    ...identity, turnId, ...preview, projectionState: "active", operationKind: "user-turn", text: "Working",
+  }), { identity, turnId, preview: turnActivityPreview({ activityGroups }) });
+  const group = page.locator("[data-chat-live] .activity-feed");
+  await group.waitFor();
+  assert.deepEqual(requests, []);
+  await group.locator(":scope > summary").click();
+  const rows = group.locator(".activity-tool-call");
+  await rows.nth(1).waitFor();
+  assert.deepEqual(requests, [undefined]);
+  assert.doesNotMatch(await group.innerText(), /git status|exec_command/);
+  await rows.nth(0).locator("summary").click();
+  await rows.nth(1).locator("summary").click();
+  await rows.nth(1).getByText("git status --short", { exact: true }).waitFor();
+  assert.deepEqual(requests, [undefined, first.id, second.id]);
+  await rows.nth(0).locator("summary").click();
+  held.resolve();
+  await rows.nth(1).locator("summary").click();
+  await rows.nth(1).locator("pre").waitFor({ state: "detached" });
+  assert.doesNotMatch(await group.textContent(), /git diff|git status/);
+  await rows.nth(1).locator("summary").click();
+  await rows.nth(1).getByText("git status --short", { exact: true }).waitFor();
+  assert.deepEqual(requests, [undefined, first.id, second.id, second.id]);
+  assert.deepEqual(errors, []);
+});

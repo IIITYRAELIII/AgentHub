@@ -23,6 +23,7 @@ function normalizedRunActivity(activity, fallbackId) {
   return {
     id,
     ...(sourceItemId ? { sourceItemId } : {}),
+    ...(activity.toolName ? { toolName: String(activity.toolName).slice(0, 200) } : {}),
     ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
     ...(nativeOrder ? { nativeOrder } : {}),
     type: String(activity.type ?? "stage"),

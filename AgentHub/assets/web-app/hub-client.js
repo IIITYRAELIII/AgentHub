@@ -5886,7 +5886,9 @@ agentHub.on("history:activity-page", ({ identity, activityPage, resolve, reject 
       || page.groupId !== (activityPage.groupId ?? "") || page.offset !== activityPage.offset
       || typeof page.generation !== "string" || (activityPage.generation && page.generation !== activityPage.generation)
       || !Array.isArray(page.entries) || (page.nextOffset != null
-        && (!page.entries.length || page.nextOffset !== page.offset + page.entries.length))) {
+        && (!page.entries.length || page.nextOffset !== page.offset + page.entries.length))
+      || (activityPage.activityId !== undefined && (page.activityId !== activityPage.activityId
+        || page.entries.length !== 1 || page.entries[0]?.id !== activityPage.activityId))) {
       throw new Error("Сервер вернул другую страницу действий");
     }
     resolve(page);

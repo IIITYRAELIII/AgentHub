@@ -3829,3 +3829,37 @@ test("only exact retired local custody marks saved history, until a native termi
     assert.equal(page.focusedItem.terminalProjectionPending, undefined);
   } finally { await rm(dataDir, { recursive: true, force: true }); }
 });
+
+test("tool summaries omit parameters and exact detail returns only the addressed call", async () => {
+  const calls = [
+    { id: "first-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", toolName: "exec_command",
+      status: "completed" },
+    { id: "other-tool", type: "tool", label: "Ошибка", detail: "shell", toolName: "shell",
+      status: "failed" },
+  ];
+  const turn = { id: "tools-turn", completed: true, terminalRevision: 1, activities: calls, messages: [] };
+  const detailReads = [];
+  const { desktopTaskHistory, state } = fixture({ run: null, history: [turn], fit: fitTaskHistoryPayload,
+    readTurn: async () => turn, refresh: async (source, { tracePage }) => {
+      detailReads.push([source.threadId, tracePage.turnId, tracePage.activityId]);
+      return { ...tracePage, activityDetail: {
+        toolCommand: tracePage.activityId === "first-tool" ? "git status --short" : "api_key=SYNTHETIC_PRIVATE value",
+      } };
+    } });
+  state.entries = [{ ...state.entries[0], streamId: "tools-stream" }];
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "tools-stream" };
+  const request = { turnId: turn.id, scope: "turn", offset: 0, summaryOnly: true };
+  const read = activityPage => desktopTaskHistory({ ...identity, activityPage }).then(result => result.activityPage);
+  const list = await read(request);
+  assert.deepEqual(list.entries.map(entry => entry.action), ["command", "command"]);
+  assert.doesNotMatch(JSON.stringify(list), /git status|SYNTHETIC_PRIVATE/);
+  assert.deepEqual(detailReads, []);
+  const first = await read({ ...request, activityId: "first-tool" });
+  assert.equal(first.entries.length, 1);
+  assert.equal(first.entries[0].parameters, "git status --short");
+  const other = await read({ ...request, activityId: "other-tool" });
+  assert.equal(other.entries[0].status, "failed");
+  assert.doesNotMatch(JSON.stringify(other), /SYNTHETIC_PRIVATE|git status/);
+  await assert.rejects(() => read({ ...request, activityId: "missing-tool" }), /недоступен/u);
+  assert.deepEqual(detailReads, [["thread-1", turn.id, "first-tool"], ["thread-1", turn.id, "other-tool"]]);
+});

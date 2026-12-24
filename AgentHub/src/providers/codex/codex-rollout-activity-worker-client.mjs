@@ -206,7 +206,7 @@ export function readCodexAnnotationSourceInWorker(rolloutPath, options) {
 }
 
 export function readCodexTracePageInWorker(rolloutPath, options, timing) {
-  const request = options?.groupId ? requestExactTraceWorker : requestWorker;
+  const request = options?.groupId || options?.activityId ? requestExactTraceWorker : requestWorker;
   return request("trace-page", { rolloutPath, options }, timing);
 }
 

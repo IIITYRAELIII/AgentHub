@@ -1,5 +1,6 @@
 import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
+import { redactSecrets } from "../../infrastructure/diagnostics/secret-redaction.mjs";
 import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -74,7 +75,38 @@ function fitResultTextChunk(text, offset, result, budget) {
   throw new TaskHistoryResponseBudgetError(budget);
 }
 
-function fitActivityPage(identity, request, activities, maxBytes) {
+const toolActivityActions = new Map(Object.entries({
+  exec_command: "command", shell_command: "command", bash: "command", shell: "command",
+  read: "readFile", read_file: "readFile", apply_patch: "changeFiles",
+  hub_task_get: "readTask", hub_task_operation_get: "readTaskOperation",
+  hub_task_status_update: "updateTaskStatus", exec: "code",
+}));
+
+function isToolActivity(activity) {
+  return ["command", "file", "tool"].includes(activity.type);
+}
+
+function activityListEntry(activity) {
+  if (!isToolActivity(activity)) return activity;
+  const value = String(activity.toolName || (activity.type === "tool" ? activity.detail || activity.label : "") || "")
+    .split(/\r?\n/u, 1)[0].trim();
+  const toolName = /^[\w./:-]{1,200}$/u.test(value) ? value : "";
+  const name = toolName.split("/").at(-1).toLowerCase().replace(/^mcp_+agent_hub_+/u, "");
+  const action = activity.type === "command" ? "command" : activity.type === "file" ? "changeFiles"
+    : toolActivityActions.get(name) ?? "tool";
+  return { id: activity.id, type: activity.type, status: activity.status, time: activity.time, toolName, action };
+}
+
+function activityDetailEntry(activity, nativeDetail) {
+  const summary = activityListEntry(activity);
+  const legacyCommand = activity.type === "command" ? String(activity.detail ?? "").split(/\r?\n/u, 1)[0] : "";
+  const value = nativeDetail?.toolCommand || nativeDetail?.toolParameters || legacyCommand
+    || (activity.type === "file" ? activity.detail : "");
+  return { ...summary, parameters: redactSecrets(String(value ?? "")).slice(0, 4_000),
+    ...(activity.status === "failed" && activity.label ? { failure: redactSecrets(activity.label).slice(0, 500) } : {}) };
+}
+
+async function fitActivityPage(identity, request, activities, maxBytes, readNativeDetail) {
   const { offset = 0 } = request;
   const generation = createHash("sha256").update(JSON.stringify(activities.map(activity => activity.id))).digest("base64url");
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > activities.length
@@ -84,9 +116,19 @@ function fitActivityPage(identity, request, activities, maxBytes) {
   const page = { turnId: request.turnId, scope: request.scope, groupId: request.groupId ?? "",
     offset, generation, nextOffset: null, entries: [] };
   const result = { ...identity, activityPage: page };
+  if (request.activityId !== undefined) {
+    const entries = activities.filter(activity => activity.id === request.activityId);
+    if (offset !== 0 || entries.length !== 1 || !isToolActivity(entries[0])) throw new Error("Вызов инструмента недоступен");
+    page.activityId = request.activityId;
+    page.entries.push(activityDetailEntry(entries[0], await readNativeDetail?.(entries[0])));
+    if (utf8ByteLength(JSON.stringify(result)) > maxBytes) throw new TaskHistoryResponseBudgetError(maxBytes);
+    return result;
+  }
   let entriesBytes = 0;
   for (let index = offset; index < activities.length; index += 1) {
-    const bytes = utf8ByteLength(JSON.stringify(activities[index])) + (index > offset ? 1 : 0);
+    const { toolName, ...legacy } = activities[index];
+    const entry = request.summaryOnly === true ? activityListEntry(activities[index]) : legacy;
+    const bytes = utf8ByteLength(JSON.stringify(entry)) + (index > offset ? 1 : 0);
     const nextOffset = index + 1 < activities.length ? index + 1 : null;
     const envelope = { ...result, activityPage: { ...page, nextOffset, entries: [] } };
     if (utf8ByteLength(JSON.stringify(envelope)) + entriesBytes + bytes > maxBytes) {
@@ -94,7 +136,7 @@ function fitActivityPage(identity, request, activities, maxBytes) {
       break;
     }
     entriesBytes += bytes;
-    page.entries.push(activities[index]);
+    page.entries.push(entry);
     page.nextOffset = nextOffset;
   }
   return result;
@@ -1024,6 +1066,8 @@ export function createDesktopTaskHistoryFactory({
       const archive = scope === "archive" || scope === "archive-series";
       const source = threadBindings.find(thread => thread.provider === provider && thread.threadId === selectedThreadId);
       if ((!selectedStreamId && binding.streamId) || !source || typeof turnId !== "string" || !turnId || turnId.length > 200
+        || (request.activityId !== undefined && (typeof request.activityId !== "string"
+          || !request.activityId || request.activityId.length > 300))
         || !["turn", "grouped", "group", "series", "archive", "archive-series"].includes(scope)
         || ((scope === "group" || scope === "series" || archive)
           ? typeof groupId !== "string" || !groupId || groupId.length > 300
@@ -1077,10 +1121,26 @@ export function createDesktopTaskHistoryFactory({
         return matches[0].activities ?? [];
       };
       const activities = await measure("history-activity-read", readActivities);
-      return sync("history-activity-fit", () => fitActivityPage(
-        { provider, threadId: selectedThreadId, streamId: selectedStreamId }, request,
-        activities, historyResponseBytes(params.maxResponseBytes),
-      ));
+      const identity = { provider, threadId: selectedThreadId, streamId: selectedStreamId };
+      const budget = historyResponseBytes(params.maxResponseBytes);
+      if (request.activityId !== undefined && provider === "codex" && historyReader.refresh) {
+        return measure("history-activity-detail", () => fitActivityPage(identity, request, activities, budget, async activity => {
+          const { generation, sourceSize, sourceHash } = request.archiveSource ?? {};
+          const tracePage = { turnId, activityId: activity.id, sourceProof: "turn-range-v1",
+            ...(archive ? { generation, sourceSize, sourceHash } : {}) };
+          let detail;
+          try { detail = await historyReader.refresh(source, { tracePage }); }
+          catch (error) {
+            if (archive || (activity.type === "tool" && activity.toolName)) throw error;
+            return null;
+          }
+          if (detail?.turnId !== turnId || detail.activityId !== activity.id
+            || (archive && (detail.generation !== generation || detail.sourceSize !== sourceSize
+              || detail.sourceHash !== sourceHash))) throw new Error("Сервер прочитал другой вызов инструмента");
+          return detail.activityDetail;
+        }));
+      }
+      return measure("history-activity-fit", () => fitActivityPage(identity, request, activities, budget));
     }
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });
