@@ -1190,5 +1190,16 @@
   "workspace.folder.movingToFolder": "Moviendo «{workspace}» a la carpeta «{folder}»…",
   "workspace.folder.movingUnfiled": "Moviendo «{workspace}» a «Sin carpeta»…",
   "workspace.folder.cannotRefresh": "Se recibió el resultado de la operación, pero no se pudo actualizar el catálogo.",
-  "workspace.folder.confirmedCannotRefresh": "Se confirmó el resultado, pero no se pudo actualizar el catálogo."
+  "workspace.folder.confirmedCannotRefresh": "Se confirmó el resultado, pero no se pudo actualizar el catálogo.",
+  "telegram.media.imageMissingId": "Telegram no proporcionó un identificador de imagen",
+  "telegram.media.imageTooLarge": "La imagen es demasiado grande. Tamaño máximo: 20 MB.",
+  "telegram.media.voiceDisabled": "Los mensajes de voz están desactivados en la configuración.",
+  "telegram.media.voiceTooLarge": "El archivo de voz es demasiado grande. Tamaño máximo: 20 MB.",
+  "telegram.media.transcribing": "🎙 Transcribiendo mensaje de voz…",
+  "telegram.media.speechNotRecognized": "No se pudo reconocer el habla en el mensaje.",
+  "telegram.media.transcribed": "📝 Transcripción:\n{transcript}",
+  "telegram.media.transcriptionFailed": "Error de transcripción: {detail}",
+  "telegram.media.analyzingImage": "🖼 Imagen recibida. Iniciando el análisis…",
+  "telegram.media.imageFailed": "No se pudo procesar la imagen: {detail}",
+  "telegram.media.speechFailed": "No se pudo leer la respuesta en voz alta: {detail}"
 }

@@ -1185,5 +1185,16 @@
   "workspace.folder.movingToFolder": "Arbeitsbereich „{workspace}“ wird in den Ordner „{folder}“ verschoben…",
   "workspace.folder.movingUnfiled": "Arbeitsbereich „{workspace}“ wird nach „Ohne Ordner“ verschoben…",
   "workspace.folder.cannotRefresh": "Das Ergebnis liegt vor, der Katalog konnte jedoch nicht aktualisiert werden.",
-  "workspace.folder.confirmedCannotRefresh": "Das Ergebnis wurde bestätigt, der Katalog konnte jedoch nicht aktualisiert werden."
+  "workspace.folder.confirmedCannotRefresh": "Das Ergebnis wurde bestätigt, der Katalog konnte jedoch nicht aktualisiert werden.",
+  "telegram.media.imageMissingId": "Telegram hat keine Bild-ID geliefert",
+  "telegram.media.imageTooLarge": "Das Bild ist zu groß. Maximale Größe: 20 MB.",
+  "telegram.media.voiceDisabled": "Sprachnachrichten sind in der Konfiguration deaktiviert.",
+  "telegram.media.voiceTooLarge": "Die Sprachdatei ist zu groß. Maximale Größe: 20 MB.",
+  "telegram.media.transcribing": "🎙 Sprachnachricht wird transkribiert…",
+  "telegram.media.speechNotRecognized": "In der Nachricht konnte keine Sprache erkannt werden.",
+  "telegram.media.transcribed": "📝 Transkript:\n{transcript}",
+  "telegram.media.transcriptionFailed": "Transkription fehlgeschlagen: {detail}",
+  "telegram.media.analyzingImage": "🖼 Bild erhalten. Analyse beginnt…",
+  "telegram.media.imageFailed": "Das Bild konnte nicht verarbeitet werden: {detail}",
+  "telegram.media.speechFailed": "Die Antwort konnte nicht vorgelesen werden: {detail}"
 }

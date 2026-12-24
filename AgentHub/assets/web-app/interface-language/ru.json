@@ -1195,5 +1195,16 @@
   "workspace.folder.movingToFolder": "Перемещаем Workspace „{workspace}“ в папку „{folder}“…",
   "workspace.folder.movingUnfiled": "Перемещаем Workspace „{workspace}“ в «Без папки»…",
   "workspace.folder.cannotRefresh": "Получен результат операции. Не удалось обновить каталог.",
-  "workspace.folder.confirmedCannotRefresh": "Результат подтверждён. Не удалось обновить каталог."
+  "workspace.folder.confirmedCannotRefresh": "Результат подтверждён. Не удалось обновить каталог.",
+  "telegram.media.imageMissingId": "Telegram не передал идентификатор изображения",
+  "telegram.media.imageTooLarge": "Изображение слишком большое. Максимальный размер — 20 МБ.",
+  "telegram.media.voiceDisabled": "Голосовые сообщения отключены в конфигурации.",
+  "telegram.media.voiceTooLarge": "Голосовой файл слишком большой. Максимальный размер — 20 МБ.",
+  "telegram.media.transcribing": "🎙 Распознаю голосовое сообщение…",
+  "telegram.media.speechNotRecognized": "Не удалось распознать речь в сообщении.",
+  "telegram.media.transcribed": "📝 Распознано:\n{transcript}",
+  "telegram.media.transcriptionFailed": "Ошибка распознавания: {detail}",
+  "telegram.media.analyzingImage": "🖼 Изображение получено, начинаю анализ…",
+  "telegram.media.imageFailed": "Не удалось обработать изображение: {detail}",
+  "telegram.media.speechFailed": "Не удалось озвучить ответ: {detail}"
 }

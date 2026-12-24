@@ -1185,5 +1185,16 @@
   "workspace.folder.movingToFolder": "Moving Workspace “{workspace}” to folder “{folder}”…",
   "workspace.folder.movingUnfiled": "Moving Workspace “{workspace}” to “No folder”…",
   "workspace.folder.cannotRefresh": "The operation result was received, but the catalog could not be refreshed.",
-  "workspace.folder.confirmedCannotRefresh": "The result was confirmed, but the catalog could not be refreshed."
+  "workspace.folder.confirmedCannotRefresh": "The result was confirmed, but the catalog could not be refreshed.",
+  "telegram.media.imageMissingId": "Telegram did not provide an image ID",
+  "telegram.media.imageTooLarge": "The image is too large. Maximum size: 20 MB.",
+  "telegram.media.voiceDisabled": "Voice messages are disabled in the configuration.",
+  "telegram.media.voiceTooLarge": "The voice file is too large. Maximum size: 20 MB.",
+  "telegram.media.transcribing": "🎙 Transcribing voice message…",
+  "telegram.media.speechNotRecognized": "No speech could be recognized in the message.",
+  "telegram.media.transcribed": "📝 Transcript:\n{transcript}",
+  "telegram.media.transcriptionFailed": "Transcription failed: {detail}",
+  "telegram.media.analyzingImage": "🖼 Image received. Starting analysis…",
+  "telegram.media.imageFailed": "Could not process the image: {detail}",
+  "telegram.media.speechFailed": "Could not read the answer aloud: {detail}"
 }

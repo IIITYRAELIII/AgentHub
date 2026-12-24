@@ -1180,5 +1180,16 @@
   "workspace.folder.movingToFolder": "正在将工作区“{workspace}”移至文件夹“{folder}”…",
   "workspace.folder.movingUnfiled": "正在将工作区“{workspace}”移至“无文件夹”…",
   "workspace.folder.cannotRefresh": "已收到操作结果，但无法刷新目录。",
-  "workspace.folder.confirmedCannotRefresh": "结果已确认，但无法刷新目录。"
+  "workspace.folder.confirmedCannotRefresh": "结果已确认，但无法刷新目录。",
+  "telegram.media.imageMissingId": "Telegram 未提供图片 ID",
+  "telegram.media.imageTooLarge": "图片过大。最大大小为 20 MB。",
+  "telegram.media.voiceDisabled": "配置中已禁用语音消息。",
+  "telegram.media.voiceTooLarge": "语音文件过大。最大大小为 20 MB。",
+  "telegram.media.transcribing": "🎙 正在转写语音消息…",
+  "telegram.media.speechNotRecognized": "未能识别消息中的语音。",
+  "telegram.media.transcribed": "📝 转写内容：\n{transcript}",
+  "telegram.media.transcriptionFailed": "转写失败：{detail}",
+  "telegram.media.analyzingImage": "🖼 已收到图片，正在开始分析…",
+  "telegram.media.imageFailed": "无法处理图片：{detail}",
+  "telegram.media.speechFailed": "无法朗读回答：{detail}"
 }

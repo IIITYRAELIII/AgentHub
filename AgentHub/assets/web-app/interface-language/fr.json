@@ -1190,5 +1190,16 @@
   "workspace.folder.movingToFolder": "Déplacement de l’espace de travail « {workspace} » vers « {folder} »…",
   "workspace.folder.movingUnfiled": "Déplacement de l’espace de travail « {workspace} » vers « Sans dossier »…",
   "workspace.folder.cannotRefresh": "Le résultat de l’opération a été reçu, mais le catalogue n’a pas pu être actualisé.",
-  "workspace.folder.confirmedCannotRefresh": "Le résultat a été confirmé, mais le catalogue n’a pas pu être actualisé."
+  "workspace.folder.confirmedCannotRefresh": "Le résultat a été confirmé, mais le catalogue n’a pas pu être actualisé.",
+  "telegram.media.imageMissingId": "Telegram n’a pas fourni l’identifiant de l’image",
+  "telegram.media.imageTooLarge": "L’image est trop volumineuse. Taille maximale : 20 Mo.",
+  "telegram.media.voiceDisabled": "Les messages vocaux sont désactivés dans la configuration.",
+  "telegram.media.voiceTooLarge": "Le fichier vocal est trop volumineux. Taille maximale : 20 Mo.",
+  "telegram.media.transcribing": "🎙 Transcription du message vocal…",
+  "telegram.media.speechNotRecognized": "Impossible de reconnaître la parole dans le message.",
+  "telegram.media.transcribed": "📝 Transcription :\n{transcript}",
+  "telegram.media.transcriptionFailed": "Échec de la transcription : {detail}",
+  "telegram.media.analyzingImage": "🖼 Image reçue. Analyse en cours…",
+  "telegram.media.imageFailed": "Impossible de traiter l’image : {detail}",
+  "telegram.media.speechFailed": "Impossible de lire la réponse à voix haute : {detail}"
 }
