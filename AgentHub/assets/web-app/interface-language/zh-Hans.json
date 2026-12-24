@@ -2138,5 +2138,8 @@
   "board.task.specification": "规格说明",
   "chat.activity.toolCalls": "工具调用",
   "chat.activity.codexWaiting": "正在等待 Codex 更新…",
-  "chat.activity.codexAccepted": "Codex 已接受此轮。正在等待更新…"
+  "chat.activity.codexAccepted": "Codex 已接受此轮。正在等待更新…",
+  "chat.approval.moreWhileWorking": "代理有一个问题。你可以在它继续工作时回答。",
+  "chat.message.imageOnly": "图片",
+  "chat.message.imagesOnly": "图片"
 }

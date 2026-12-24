@@ -62,6 +62,7 @@
         role: message?.role ?? "",
         kind: message?.kind ?? "",
         text: message?.text ?? "",
+        attachmentCaption: message?.attachmentCaption === true,
         responseAnnotations: rendersResponseAnnotations ? responseAnnotations : [],
         responseAnnotationRequest: rendersResponseAnnotations
           ? String(message?.responseAnnotationRequest ?? message?.text ?? "").trim()

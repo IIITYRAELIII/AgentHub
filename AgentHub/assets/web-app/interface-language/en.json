@@ -179,7 +179,7 @@
   "navigation.dashboard": "Dashboard",
   "navigation.context": "Context",
   "navigation.background": "Background",
-  "navigation.empty": "Empty",
+  "navigation.empty": "Nothing",
   "settings.hubTitle": "Agent Hub settings",
   "settings.limits": "Limits",
   "settings.limitsRemaining": "Remaining usage",
@@ -2152,5 +2152,8 @@
   "board.task.specification": "Specification",
   "chat.activity.toolCalls": "Tool calls",
   "chat.activity.codexWaiting": "Waiting for an update from Codex…",
-  "chat.activity.codexAccepted": "Codex accepted the turn. Waiting for an update…"
+  "chat.activity.codexAccepted": "Codex accepted the turn. Waiting for an update…",
+  "chat.approval.moreWhileWorking": "The agent has a question. You can answer while it keeps working.",
+  "chat.message.imageOnly": "Image",
+  "chat.message.imagesOnly": "Images"
 }

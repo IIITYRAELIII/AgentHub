@@ -2166,5 +2166,8 @@
   "board.task.specification": "Especificación",
   "chat.activity.toolCalls": "Llamadas a herramientas",
   "chat.activity.codexWaiting": "Esperando una actualización de Codex…",
-  "chat.activity.codexAccepted": "Codex aceptó el turno. Esperando una actualización…"
+  "chat.activity.codexAccepted": "Codex aceptó el turno. Esperando una actualización…",
+  "chat.approval.moreWhileWorking": "El agente tiene una pregunta. Puedes responder mientras sigue trabajando.",
+  "chat.message.imageOnly": "Imagen",
+  "chat.message.imagesOnly": "Imágenes"
 }

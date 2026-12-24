@@ -10644,9 +10644,22 @@ document.addEventListener("click", (event) => {
   }));
 });
 
+const attachmentMessageCaptionKeys = new Map([
+  ["Вложение", "board.task.attachment"],
+  ["Вложения", "ui.attachments"],
+  ["Изображение", "chat.message.imageOnly"],
+  ["Изображения", "chat.message.imagesOnly"],
+]);
+
 function renderMessageBody(target, message, task, { role = message.role } = {}) {
   target.replaceChildren();
   if (renderResponseAnnotations(target, message)) return;
+  const captionKey = role === "user" && message.attachmentCaption === true
+    ? attachmentMessageCaptionKeys.get(message.text) : null;
+  if (captionKey) {
+    target.append(localizedTextNode("p", "", captionKey));
+    return;
+  }
   if (role === "agent" && (message.provider || task?.provider) === "codex"
     && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
     visualizationResponseOwners.set(target, {
@@ -10683,7 +10696,7 @@ function renderResponseAnnotations(body, message) {
         title: replying ? "Открыть исходное сообщение" : "Перейти к исходному фрагменту",
       } : {}),
     }, [
-      el("div", { class: "msg-annotation-label", text: replying ? "Ответ на сообщение" : `Цитата ${index + 1}` }),
+      localizedTextNode("div", "msg-annotation-label", replying ? "chat.queue.reply" : "chat.queue.quote", { index: index + 1 }),
       text ? el("div", { class: "msg-annotation-quote", text }) : null,
     ]);
     if (comment) {
@@ -11458,6 +11471,8 @@ function renderApprovals() {
   const approvals = state.approvals.get(state.selectedId) ?? [];
   window.AgentHubApprovalForm.reconcileApprovals(approvalsBox, approvals, (approval) => {
     const asyncQuestion = approval.kind === "async-user-input";
+    const hubQuestion = asyncQuestion && /^question:[a-f0-9]{64}$/u.test(approval.id);
+    const hubQuestionHint = hubQuestion && approval.text === "Вопрос от агента. Можно ответить, пока он продолжает работу.";
     const frozen = asyncQuestion && approval.state === "dispatching";
     const questions = Array.isArray(approval.questions) ? approval.questions : [];
     const options = Array.isArray(approval.options)
@@ -11473,7 +11488,8 @@ function renderApprovals() {
         "data-question-kind": choices.length ? "options" : "text",
         disabled: frozen,
       }, [
-        question.header ? el("legend", { text: question.header })
+        question.header && !(hubQuestion && question.header === `Вопрос ${index + 1}`)
+          ? el("legend", { text: question.header })
           : localizedTextNode("legend", "approval-question-header", "telegram.approval.question", { index: index + 1 }),
         el("div", { class: "approval-question-text", text: question.question || "" }),
       ]);
@@ -11510,7 +11526,8 @@ function renderApprovals() {
           ? localizedTextNode("span", "approval-kind", asyncQuestion ? "chat.approval.agentQuestion" : "chat.approval.confirmation")
           : el("span", { class: "approval-kind", text: approval.kind }),
       ]),
-      el("div", { class: "approval-text", text: approval.text || "" }),
+      hubQuestionHint ? localizedTextNode("div", "approval-text", "chat.approval.moreWhileWorking")
+        : el("div", { class: "approval-text", text: approval.text || "" }),
       ...questionFields,
       frozen ? localizedTextNode("div", "approval-text", "chat.approval.replyRetained") : null,
       el("div", { class: "approval-actions" }, options.map((option) => {

@@ -2152,5 +2152,8 @@
   "board.task.specification": "Spezifikation",
   "chat.activity.toolCalls": "Werkzeugaufrufe",
   "chat.activity.codexWaiting": "Warten auf eine Aktualisierung von Codex…",
-  "chat.activity.codexAccepted": "Codex hat den Zug angenommen. Warten auf eine Aktualisierung…"
+  "chat.activity.codexAccepted": "Codex hat den Zug angenommen. Warten auf eine Aktualisierung…",
+  "chat.approval.moreWhileWorking": "Der Agent hat eine Frage. Du kannst antworten, während er weiterarbeitet.",
+  "chat.message.imageOnly": "Bild",
+  "chat.message.imagesOnly": "Bilder"
 }

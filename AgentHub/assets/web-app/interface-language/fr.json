@@ -2166,5 +2166,8 @@
   "board.task.specification": "Spécification",
   "chat.activity.toolCalls": "Appels d’outils",
   "chat.activity.codexWaiting": "En attente d’une mise à jour de Codex…",
-  "chat.activity.codexAccepted": "Codex a accepté le tour. En attente d’une mise à jour…"
+  "chat.activity.codexAccepted": "Codex a accepté le tour. En attente d’une mise à jour…",
+  "chat.approval.moreWhileWorking": "L’agent a une question. Tu peux répondre pendant qu’il continue de travailler.",
+  "chat.message.imageOnly": "Image",
+  "chat.message.imagesOnly": "Images"
 }
