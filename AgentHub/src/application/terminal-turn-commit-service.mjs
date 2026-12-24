@@ -219,6 +219,7 @@ export class TerminalTurnCommitService {
     }
     const finalAnswer = String(completion.finalAnswer ?? "").trim();
     const durableCompletion = structuredClone(completion);
+    delete durableCompletion.journalProjectRoot;
     if (run?.journalProjectRoot && run.provider === completion.provider
       && run.threadId === completion.threadId && run.turnId === completion.turnId) {
       durableCompletion.journalProjectRoot = run.journalProjectRoot;

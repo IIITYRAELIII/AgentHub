@@ -9,6 +9,7 @@ import {
   createObservedTaskRun,
   applyObservedResponseAnnotationReferences,
   shouldDeliverObservedCompletion,
+  taskRunIsActive,
   updateObservedResponse,
 } from "../domain/task-runs.mjs";
 import {
@@ -239,8 +240,8 @@ export class TaskObservationService {
     if (!journalProjectRoot && this.captureJournalProjectRoot) {
       journalProjectRoot = await this.captureJournalProjectRoot(binding.projectRoot);
       const current = this.taskRuns.forTask(binding);
-      if (current?.provider === binding.provider && current.threadId === binding.threadId
-        && current.status === "running" && (turnId == null || current.turnId === turnId)) return current;
+      if (taskRunIsActive(current) && current.provider === binding.provider
+        && current.threadId === binding.threadId && (turnId == null || current.turnId === turnId)) return current;
     }
     const run = createObservedTaskRun({
       streamId: binding.streamId ?? null,

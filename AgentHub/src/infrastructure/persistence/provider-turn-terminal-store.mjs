@@ -842,6 +842,30 @@ export class ProviderTurnTerminalStore {
           failureCode ?? previous.terminalFailureCode, failureDetail ?? previous.terminalFailureDetail,
         );
         if (current?.contentHash === hash || sparseDuplicate) {
+          const journalProjectRoot = completion?.journalProjectRoot;
+          if (!retainedJournalProject && journalProjectRoot && current.payload?.completion) {
+            // Complete the saved routing evidence without replaying any channel.
+            const payload = {
+              ...current.payload,
+              completion: { ...current.payload.completion, journalProjectRoot },
+            };
+            const payloadJson = JSON.stringify(payload);
+            const revision = [key.provider, key.threadId, key.turnId, current.terminalRevision];
+            database.prepare(`
+              UPDATE provider_turn_terminals SET payload_json = ?, payload_bytes = ?
+              WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+            `).run(payloadJson, Buffer.byteLength(payloadJson, "utf8"), ...revision);
+            // Older outboxes can still hold their own copy of this exact payload.
+            database.prepare(`
+              UPDATE provider_turn_terminal_outbox
+              SET payload_json = json_set(payload_json, '$.completion.journalProjectRoot', ?)
+              WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+                AND payload_json <> ''
+            `).run(journalProjectRoot, ...revision);
+            const outbox = selectOutbox(database, current);
+            database.exec("COMMIT");
+            return { terminal: { ...current, payload }, outbox, created: false };
+          }
           database.exec("COMMIT");
           return { terminal: current, outbox: currentOutbox, created: false };
         }
