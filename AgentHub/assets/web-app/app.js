@@ -22261,7 +22261,7 @@ function localizeJournalUsageDetails(scope) {
     const key = journalBreakdownLabelKeys.get(label);
     if (!key) continue;
     leading.deleteData(0, leading.data.indexOf(label) + label.length);
-    part.prepend(language.bind(el("span"), key));
+    part.prepend(language.bind(el("span", { "data-journal-usage-label": "" }), key));
   }
   for (const summary of scope.querySelectorAll("[data-work-log-duration-seconds]")) {
     const duration = summary.querySelector("[data-work-log-duration]");

@@ -1334,7 +1334,7 @@ main {
 }
 
 .journal summary[data-task-usage] > span,
-.journal span[data-task-usage-part] > span {
+.journal span[data-task-usage-part] > span:not([data-journal-usage-label]) {
   justify-self: end;
   text-align: right;
 }
