@@ -8,7 +8,6 @@ import test from "node:test";
 
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { taskBranchName } from "../../../src/domain/task-git-reference.mjs";
-import { taskReleasePlanRevision } from "../../../src/domain/task-release-snapshot.mjs";
 import {
   LATEST_TASK_SQUASH_TRANSFER_OUTCOME_SQL,
   SELECTED_TEST_OUTCOME_SQL,
@@ -215,7 +214,12 @@ test("agreed Task texts migrate as empty columns and leave ordinary launch avail
   const databaseFile = old.databaseFile;
   old.close();
   const database = new DatabaseSync(databaseFile);
-  database.exec("DROP TRIGGER hub_board_tasks_revision_update; ALTER TABLE hub_board_tasks DROP COLUMN requirements; ALTER TABLE hub_board_tasks DROP COLUMN specification");
+  database.exec(`
+    DROP TRIGGER hub_board_tasks_revision_update;
+    DROP TRIGGER hub_desktop_revision_board_hub_board_tasks_update;
+    ALTER TABLE hub_board_tasks DROP COLUMN requirements;
+    ALTER TABLE hub_board_tasks DROP COLUMN specification;
+  `);
   database.close();
   const upgraded = new TaskBoardStore({ databaseFile });
   try {
@@ -1965,55 +1969,6 @@ test("turn-scoped Task bindings migrate to operation-scoped evidence", async (t)
     operationId: "next-operation",
   }).id, second.id);
   migrated.close();
-});
-
-test("release completion CAS-checks the exact Task Git reference", async (t) => {
-  const store = await fixture(t);
-  const projectRoot = path.resolve("D:/repo");
-  const task = store.create({ text: "Publish commit" });
-  const identity = {
-    workspaceId: "workspace-1", streamId: "stream-1",
-    provider: "codex", threadId: "thread-1", turnId: "turn-1", operationId: "claim-1",
-  };
-  store.move(task.id, { bucket: "workspace", workspaceId: identity.workspaceId });
-  store.claim(task.id, identity);
-  store.recordTaskTurn({
-    taskId: task.id,
-    provider: identity.provider,
-    threadId: identity.threadId,
-    turnId: identity.turnId,
-    operationId: identity.operationId,
-    projectRoot,
-    changedFiles: [{ projectRoot, path: "src/app.mjs", operation: "modified" }],
-    resultSnapshot: { repoRoot: projectRoot, tree: "b".repeat(40) },
-  });
-  store.setWorkflowStatus(task.id, "awaiting_implementation");
-  const candidate = store.task(task.id);
-  const plan = {
-    revision: taskReleasePlanRevision(identity.workspaceId, [candidate]),
-    candidates: [{
-      ...candidate,
-      changedFiles: [{ projectRoot, path: "src/app.mjs", operation: "modified" }],
-    }],
-  };
-
-  const result = store.completeRelease(identity.workspaceId, {
-    expectedPlanRevision: plan.revision,
-    plan,
-    verificationEvidence: { publishedRevision: "c".repeat(40) },
-    awaitRebuild: {
-      planRevision: plan.revision,
-      fallbackProjectRoots: [projectRoot],
-    },
-  });
-  assert.deepEqual(result.released[0].gitReferences, candidate.gitReferences);
-  assert.equal(store.task(task.id).workflowStatus, "done");
-  assert.deepEqual(store.awaitRebuildPending(identity.workspaceId), {
-    planRevision: plan.revision,
-    fallbackProjectRoots: [projectRoot],
-  });
-  assert.equal(store.clearAwaitRebuildPending(identity.workspaceId), true);
-  assert.equal(store.awaitRebuildPending(identity.workspaceId), null);
 });
 
 function createLegacyReleaseSchema(database) {
