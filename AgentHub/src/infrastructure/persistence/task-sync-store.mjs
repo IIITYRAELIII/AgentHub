@@ -23,7 +23,10 @@ import { normalizedNativeTraceOrder, preserveRunActivityNativeOrder, retainParti
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
-import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
+import {
+  mergeCanonicalUserMessages, mergedUserMessageSnapshotAuthority,
+  rebaseActiveCodexUsers, userMessageSnapshotAuthority,
+} from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
 import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureFields, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
@@ -371,14 +374,16 @@ const TERMINAL_TURN_STATUSES = new Set([
   "canceled",
 ]);
 
+function isTerminalHistoryTurn(turn) {
+  const status = String(turn?.status ?? "").trim().toLowerCase();
+  return turn?.completed === true || TERMINAL_TURN_STATUSES.has(status);
+}
+
 function terminalHistoryTurns(history) {
   const terminals = new Map();
   for (const turn of Array.isArray(history) ? history : []) {
     const id = String(turn?.id ?? "").trim();
-    const status = String(turn?.status ?? "").trim().toLowerCase();
-    if (id && (turn?.completed === true || TERMINAL_TURN_STATUSES.has(status))) {
-      terminals.set(id, structuredClone(turn));
-    }
+    if (id && isTerminalHistoryTurn(turn)) terminals.set(id, structuredClone(turn));
   }
   return terminals;
 }
@@ -415,8 +420,7 @@ function uniqueObservedUser(message, observations) {
 function preserveTerminalHistory(terminals, history, allowFileRecovery) {
   const reconciled = (Array.isArray(history) ? history : []).map((turn) => {
     const terminal = terminals.get(String(turn?.id ?? "").trim());
-    const status = String(turn?.status ?? "").trim().toLowerCase();
-    const incomingIsTerminal = turn?.completed === true || TERMINAL_TURN_STATUSES.has(status);
+    const incomingIsTerminal = isTerminalHistoryTurn(turn);
     if (turn?.completedAtRevision > 0 && terminal?.completedAtRevision > turn.completedAtRevision) return terminal;
     if (terminal?.userMessageAuthority === "terminal-ledger" && incomingIsTerminal) {
       return {
@@ -3231,12 +3235,36 @@ export class LocalTaskSyncStore {
   #recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly = false) {
     const existing = this.#readTask(task, true) ?? {};
     if (missingTurnOnly) {
-      const [turn] = history;
-      if (!turn?.id || existing.history?.some(item => item.id === turn.id)) return false;
+      let [turn] = history;
+      if (!turn?.id) return false;
+      const retained = existing.history?.find(item => item.id === turn.id);
+      if (isTerminalHistoryTurn(retained) && terminalFailureRevision(retained) >= terminalFailureRevision(turn)) {
+        return false;
+      }
+      if (retained) {
+        const retainedUsers = (retained.messages ?? []).filter(message => message.role === "user");
+        const incomingMessages = turn.messages ?? [];
+        turn = {
+          ...turn,
+          userMessageSnapshotAuthority: mergedUserMessageSnapshotAuthority(retainedUsers, retained, turn),
+          messages: [
+            ...mergeCanonicalUserMessages(retainedUsers, incomingMessages.filter(message => message.role === "user"), {
+              currentSnapshotAuthority: userMessageSnapshotAuthority(retained),
+              snapshotAuthority: userMessageSnapshotAuthority(turn),
+            }),
+            ...incomingMessages.filter(message => message.role !== "user"),
+          ],
+        };
+      }
       history = cleanHistory(existing.history, this.#historyLimit, { provider: task.provider });
-      const at = Date.parse(turn.startedAt || turn.completedAt);
-      const successor = history.findIndex(item => Date.parse(item.startedAt || item.completedAt) > at);
-      history.splice(successor < 0 ? history.length : successor, 0, turn);
+      const position = history.findIndex(item => item.id === turn.id);
+      if (position >= 0) {
+        history[position] = turn;
+      } else {
+        const at = Date.parse(turn.startedAt || turn.completedAt);
+        const successor = history.findIndex(item => Date.parse(item.startedAt || item.completedAt) > at);
+        history.splice(successor < 0 ? history.length : successor, 0, turn);
+      }
     }
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
