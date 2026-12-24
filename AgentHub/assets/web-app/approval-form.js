@@ -20,20 +20,20 @@
 
   function approvalOptions(approval = {}) {
     if (approval.kind === "async-user-input") {
-      return approval.state === "dispatching" ? [] : [{ id: "decline", label: "Закрыть вопрос", kind: "danger" }];
+      return approval.state === "dispatching" ? [] : [{ id: "decline", labelKey: "chat.approval.closeQuestion", kind: "danger" }];
     }
     if (approval.kind === "user-input") {
-      return [{ id: "decline", label: "Отменить", kind: "danger" }];
+      return [{ id: "decline", labelKey: "common.cancelAction", kind: "danger" }];
     }
     const url = String(approval.url ?? "").trim();
     return [
       ...(url
-        ? [{ id: "once", label: "Открыть и продолжить", kind: "primary", href: url }]
+        ? [{ id: "once", labelKey: "chat.approval.openContinue", kind: "primary", href: url }]
         : approval.canAccept === false
           ? []
-          : [{ id: "once", label: "Разрешить", kind: "primary" }]),
-      ...(approval.canAllowSession === false ? [] : [{ id: "session", label: "На сессию" }]),
-      { id: "decline", label: "Отклонить", kind: "danger" },
+          : [{ id: "once", labelKey: "chat.approval.allow", kind: "primary" }]),
+      ...(approval.canAllowSession === false ? [] : [{ id: "session", labelKey: "chat.approval.session" }]),
+      { id: "decline", labelKey: "chat.approval.decline", kind: "danger" },
     ];
   }
 
@@ -46,7 +46,7 @@
       return serverSelected;
     }).map((approval) => ({
       id: approval.key ?? approval.id,
-      kind: approval.kind ?? "Подтверждение",
+      kind: approval.kind ?? null,
       text: approval.text ?? approval.preview ?? approval.reason ?? "",
       questions: Array.isArray(approval.questions) ? approval.questions : null,
       state: approval.state ?? null,

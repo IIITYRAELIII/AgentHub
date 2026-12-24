@@ -289,6 +289,11 @@
       && date.getFullYear() === now.getFullYear()
       && date.getMonth() === now.getMonth()
       && date.getDate() === now.getDate();
+    const language = window.AgentHubInterfaceLanguage;
+    if (language && language.language() !== "ru") {
+      const clock = { hour: "2-digit", minute: "2-digit" };
+      return language.formatDate(date, today ? clock : { ...clock, year: "numeric", month: "2-digit", day: "2-digit" });
+    }
     if (today) return time;
     const day = String(date.getDate()).padStart(2, "0");
     const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -308,11 +313,13 @@
       return "";
     }
     const totalMinutes = Math.floor((completedAtMs - startedAtMs) / 60_000);
-    if (totalMinutes < 1) return "<1 мин";
+    const { text } = window.AgentHubInterfaceLanguage ?? {};
+    if (totalMinutes < 1) return text?.("chat.duration.underMinute") ?? "<1 мин";
     const hours = Math.floor(totalMinutes / 60);
     const minutes = totalMinutes % 60;
-    if (!hours) return `${minutes} мин`;
-    return minutes ? `${hours} ч ${minutes} мин` : `${hours} ч`;
+    if (!hours) return text?.("chat.duration.minutes", { minutes }) ?? `${minutes} мин`;
+    if (!minutes) return text?.("chat.duration.hours", { hours }) ?? `${hours} ч`;
+    return text?.("chat.duration.hoursMinutes", { hours, minutes }) ?? `${hours} ч ${minutes} мин`;
   }
 
   function composerFollowUpMode(_task, { steerWhileRunning = false } = {}) {

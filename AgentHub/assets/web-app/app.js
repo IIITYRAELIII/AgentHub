@@ -8309,7 +8309,7 @@ function applyUserMessageDisclosure(measurement) {
   const renderButton = (value) => {
     const presentation = MessageView.messageDisclosurePresentation(value);
     button.replaceChildren(
-      el("span", { text: presentation.label }),
+      localizedTextNode("span", "msg-disclosure-label", value ? "chat.history.collapse" : "common.showMore"),
       window.AgentHubStreamTabs.createPhosphorIcon(
         document,
         presentation.icon,
@@ -8388,8 +8388,8 @@ function syncMessageUploadActions(head, message) {
   for (const action of state === "paused" ? ["resume", "cancel"] : ["cancel"]) {
     const button = el("button", {
       type: "button", class: "queue-accept", [`data-upload-${action}`]: "",
-      text: action === "resume" ? "Продолжить загрузку" : "Отменить отправку",
     });
+    window.AgentHubInterfaceLanguage.bind(button, action === "resume" ? "chat.queue.resumeUpload" : "chat.queue.cancelSend");
     button.addEventListener("click", () => emit(`message:upload-${action}`, {
       clientUserMessageId: message.clientUserMessageId,
     }));
@@ -8408,14 +8408,26 @@ function syncRejectedMessageAction(head, message) {
   if (!button) {
     button = el("button", {
       type: "button", class: "queue-action msg-dismiss-rejected", "data-dismiss-rejected-message": "",
-      text: "Убрать из чата",
     });
+    window.AgentHubInterfaceLanguage.bind(button, "chat.message.dismissRejected");
     head.append(button);
   }
   button.onclick = () => emit("message:dismiss-rejected", {
     provider: message.provider, threadId: message.threadId, streamId: message.streamId,
     clientUserMessageId: message.clientUserMessageId,
   });
+}
+
+function syncRetainedDuration(node, { turnStartedAt, turnCompletedAt }) {
+  const { bind } = window.AgentHubInterfaceLanguage;
+  bind(node, "chat.turnDuration", null, ["title", "aria-label"]);
+  return bind(node, () => MessageView.turnDurationLabel(turnStartedAt, turnCompletedAt));
+}
+
+function syncDeliveryLabel(node, message) {
+  window.AgentHubInterfaceLanguage.bind(node, message.deliveryKey);
+  if (!message.deliveryKey) node.textContent = message.delivery ?? "";
+  return node;
 }
 
 function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard = false } = {}) {
@@ -8447,7 +8459,8 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
       time = el("span", { class: "msg-time" });
       head?.insertBefore(time, head.querySelector(".msg-delivery"));
     }
-    time.textContent = MessageView.messageTimestampLabel(message.time);
+    const timestamp = message.time;
+    if (time) window.AgentHubInterfaceLanguage.bind(time, () => MessageView.messageTimestampLabel(timestamp));
   } else {
     time?.remove();
   }
@@ -8457,7 +8470,7 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
       delivery = el("span", { class: "msg-delivery" });
       head?.append(delivery);
     }
-    delivery.textContent = message.delivery;
+    syncDeliveryLabel(delivery, message);
     delivery.classList.toggle("is-failed", message.failed === true);
   } else {
     delivery?.remove();
@@ -8469,14 +8482,10 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
     : "";
   if (durationLabel) {
     if (!duration) {
-      duration = el("span", {
-        class: "msg-turn-duration",
-        title: "Длительность хода",
-        "aria-label": "Длительность хода",
-      });
+      duration = el("span", { class: "msg-turn-duration" });
       head?.append(duration);
     }
-    duration.textContent = durationLabel;
+    syncRetainedDuration(duration, message);
   } else {
     duration?.remove();
   }
@@ -10215,19 +10224,20 @@ function turnTraceNode(identity) {
   return details;
 }
 
-function messageActionButton({ icon, label, action, onClick, ariaLabel = `${label} сообщение`, pressed = null, disabled = false }) {
+function messageActionButton({ icon, labelKey, action, onClick, ariaKey, pressed = null, disabled = false }) {
   const button = el("button", {
     type: "button",
     class: "msg-action",
-    title: action === "reply" ? ariaLabel : label,
-    "aria-label": ariaLabel,
     [`data-message-${action}`]: "",
     ...(pressed === null ? {} : { "aria-pressed": String(pressed) }),
     disabled,
   }, [
     window.AgentHubStreamTabs.createPhosphorIcon(document, icon, "msg-action-icon"),
-    el("span", { text: label }),
+    localizedTextNode("span", "msg-action-caption", labelKey),
   ]);
+  const { bind } = window.AgentHubInterfaceLanguage;
+  bind(button, action === "reply" ? ariaKey : labelKey, null, ["title"]);
+  bind(button, ariaKey, null, ["aria-label"]);
   button.addEventListener("click", onClick);
   return button;
 }
@@ -10265,22 +10275,26 @@ function renderMessageActions(message, role, task) {
   const replyScope = MessageReply.scope(task);
   const replyMessage = { ...message };
   if (MessageReply.eligible(message, replyScope)) actions.push(messageActionButton({
-    icon: "arrow-bend-up-left", label: "Ответить", ariaLabel: "Ответить на сообщение", action: "reply",
+    icon: "arrow-bend-up-left", labelKey: "chat.message.replyAction", ariaKey: "chat.message.replyAria", action: "reply",
     onClick: () => { void replyController.start(replyMessage, replyScope); },
   }));
   const request = MessageView.messageCopyRequest(message);
   if (request) actions.push(messageActionButton({
     icon: "copy",
-    label: "Копировать",
+    labelKey: "common.copy",
+    ariaKey: "chat.message.copyAria",
     action: "copy",
-    onClick: () => emit("clipboard:write", request),
+    onClick: () => emit("clipboard:write", {
+      ...request, successMessage: window.AgentHubInterfaceLanguage.text("chat.copy.message"),
+    }),
   }));
   if (message.pinEligible === true && message.messageKey) {
     const pin = pinsForTask().find((candidate) => candidate.messageKey === message.messageKey);
     const pinned = Boolean(pin);
     actions.push(messageActionButton({
       icon: "push-pin-simple",
-      label: pinned ? "Открепить" : "Закрепить",
+      labelKey: pinned ? "chat.message.unpin" : "chat.message.pin",
+      ariaKey: pinned ? "chat.message.unpinAria" : "chat.message.pinAria",
       action: "pin",
       pressed: pinned,
       disabled: state.pendingMessagePinKeys.has(message.messageKey),
@@ -10292,13 +10306,15 @@ function renderMessageActions(message, role, task) {
   }
   if (role === "user") actions.push(messageActionButton({
     icon: "pencil-simple",
-    label: "Редактировать",
+    labelKey: "chat.message.edit",
+    ariaKey: "chat.message.editAria",
     action: "edit",
     onClick: () => editUserMessage(message),
   }));
   if (role === "agent") actions.push(messageActionButton({
     icon: "arrow-clockwise",
-    label: "Повторить",
+    labelKey: "common.retry",
+    ariaKey: "chat.message.repeatAria",
     action: "repeat",
     onClick: () => repeatAgentMessage(message),
   }));
@@ -10310,13 +10326,14 @@ function syncMessagePinActions() {
     const article = button.closest(".msg-stack")?.querySelector("[data-message-key]");
     const messageKey = String(article?.dataset.messageKey ?? "");
     const pinned = pinsForTask().some((pin) => pin.messageKey === messageKey);
-    const label = pinned ? "Открепить" : "Закрепить";
+    const labelKey = pinned ? "chat.message.unpin" : "chat.message.pin";
+    const { bind } = window.AgentHubInterfaceLanguage;
     button.setAttribute("aria-pressed", String(pinned));
-    button.setAttribute("aria-label", `${label} сообщение`);
-    button.title = label;
+    bind(button, pinned ? "chat.message.unpinAria" : "chat.message.pinAria", null, ["aria-label"]);
+    bind(button, labelKey, null, ["title"]);
     button.disabled = state.pendingMessagePinKeys.has(messageKey);
     const caption = button.querySelector("span");
-    if (caption) caption.textContent = label;
+    if (caption) bind(caption, labelKey);
   }
 }
 
@@ -10376,24 +10393,14 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
       ? el("span", { class: "msg-subagent-title", text: subagentTitle, title: subagentTitle })
       : null,
     message.time
-      ? el("span", {
-          class: "msg-time",
-          text: MessageView.messageTimestampLabel(message.time),
-        })
+      ? window.AgentHubInterfaceLanguage.bind(el("span", { class: "msg-time" }),
+          () => MessageView.messageTimestampLabel(message.time))
       : null,
     message.delivery
-      ? el("span", {
-          class: `msg-delivery${message.failed ? " is-failed" : ""}`,
-          text: message.delivery,
-        })
+      ? syncDeliveryLabel(el("span", { class: `msg-delivery${message.failed ? " is-failed" : ""}` }), message)
       : null,
     role === "agent" && MessageView.turnDurationLabel(message.turnStartedAt, message.turnCompletedAt)
-      ? el("span", {
-          class: "msg-turn-duration",
-          title: "Длительность хода",
-          "aria-label": "Длительность хода",
-          text: MessageView.turnDurationLabel(message.turnStartedAt, message.turnCompletedAt),
-        })
+      ? syncRetainedDuration(el("span", { class: "msg-turn-duration" }), message)
       : null,
   ]);
 
@@ -11416,7 +11423,7 @@ function renderApprovals() {
     const questions = Array.isArray(approval.questions) ? approval.questions : [];
     const options = Array.isArray(approval.options)
       ? approval.options
-      : [{ id: "approve", label: "Разрешить", kind: "primary" }, { id: "deny", label: "Отклонить" }];
+      : [{ id: "approve", labelKey: "chat.approval.allow", kind: "primary" }, { id: "deny", labelKey: "chat.approval.decline" }];
     const questionFields = questions.map((question, index) => {
       const questionId = String(question.id ?? `question-${index}`);
       const choices = Array.isArray(question.options) ? question.options : [];
@@ -11427,7 +11434,8 @@ function renderApprovals() {
         "data-question-kind": choices.length ? "options" : "text",
         disabled: frozen,
       }, [
-        el("legend", { text: question.header || `Вопрос ${index + 1}` }),
+        question.header ? el("legend", { text: question.header })
+          : localizedTextNode("legend", "approval-question-header", "telegram.approval.question", { index: index + 1 }),
         el("div", { class: "approval-question-text", text: question.question || "" }),
       ]);
       if (choices.length) {
@@ -11445,24 +11453,27 @@ function renderApprovals() {
         ])));
       }
       if (!choices.length || question.isOther || asyncQuestion) {
-        field.append(el("input", {
+        const input = el("input", {
           class: "approval-input",
           type: question.isSecret ? "password" : "text",
           "data-approval-other": "",
-          placeholder: choices.length ? "Другой ответ" : "Ваш ответ",
           autocomplete: question.isSecret ? "off" : "on",
           value: frozen && !choices.some((choice) => choice.label === frozenAnswer) ? frozenAnswer : "",
-        }));
+        });
+        window.AgentHubInterfaceLanguage.bind(input, choices.length ? "chat.approval.otherAnswer" : "chat.approval.yourAnswer", null, ["placeholder"]);
+        field.append(input);
       }
       return field;
     });
     return el("div", { class: "approval", "data-approval-id": approval.id }, [
       el("div", { class: "approval-head" }, [
-        el("span", { class: "approval-kind", text: asyncQuestion ? "Вопрос агента" : approval.kind || "Подтверждение" }),
+        asyncQuestion || !approval.kind
+          ? localizedTextNode("span", "approval-kind", asyncQuestion ? "chat.approval.agentQuestion" : "chat.approval.confirmation")
+          : el("span", { class: "approval-kind", text: approval.kind }),
       ]),
       el("div", { class: "approval-text", text: approval.text || "" }),
       ...questionFields,
-      frozen ? el("div", { class: "approval-text", text: "Ответ сохранён. Доставка уточняется; повтор отправит тот же ответ." }) : null,
+      frozen ? localizedTextNode("div", "approval-text", "chat.approval.replyRetained") : null,
       el("div", { class: "approval-actions" }, options.map((option) => {
         const attributes = {
           class: `chip-button ${option.kind === "primary" ? "primary" : option.kind === "danger" ? "danger" : ""}`,
@@ -11471,16 +11482,16 @@ function renderApprovals() {
           "data-decision": option.id,
           text: option.label,
         };
-        return option.href
+        const optionNode = option.href
           ? el("a", { ...attributes, href: option.href, target: "_blank", rel: "noopener noreferrer" })
           : el("button", { ...attributes, type: "button" });
-      }).concat(questions.length ? [el("button", {
+        return option.labelKey ? window.AgentHubInterfaceLanguage.bind(optionNode, option.labelKey) : optionNode;
+      }).concat(questions.length ? [window.AgentHubInterfaceLanguage.bind(el("button", {
           type: "button",
           class: "chip-button primary",
           "data-action": "approval-submit",
           "data-approval-id": approval.id,
-          text: frozen ? "Повторить отправку" : "Ответить",
-        })] : [])),
+        }), frozen ? "chat.queue.retrySend" : "chat.message.replyAction")] : [])),
     ]);
   });
 }
@@ -11494,14 +11505,20 @@ const queueIconPaths = {
   cancel: "M4 4l8 8 M12 4l-8 8",
 };
 
-function queueActionButton(label, symbol, attributes) {
+function localizedTextNode(tag, className, key, parameters) {
+  return window.AgentHubInterfaceLanguage.bind(el(tag, { class: className }), key, parameters);
+}
+
+function queueActionButton(labelKey, symbol, { "aria-description": descriptionKey, ...attributes }) {
   const path = queueIconPaths[symbol];
   const icon = path ? svgEl("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" }, [
     svgEl("path", { d: path, "stroke-width": symbol === "pause" ? 3 : 2 }),
   ]) : symbol;
-  return el("button", {
-    type: "button", class: "queue-action", title: label, "aria-label": label, ...attributes,
-  }, [icon]);
+  const button = el("button", { type: "button", class: "queue-action", ...attributes }, [icon]);
+  const { bind } = window.AgentHubInterfaceLanguage;
+  bind(button, labelKey, null, ["title", "aria-label"]);
+  if (descriptionKey) bind(button, descriptionKey, null, ["aria-description"]);
+  return button;
 }
 
 function renderQueueForTask(taskId, container) {
@@ -11524,12 +11541,15 @@ function renderQueueForTask(taskId, container) {
   if (queued.length === 0) return;
   const queueCounts = MessageView.deferredQueueCounts(queued);
   const counts = [
-    queueCounts.pending ? `Требуют решения: ${queueCounts.pending}` : "",
-    queueCounts.starting ? `Запускается: ${queueCounts.starting}` : "",
-    queueCounts.queued ? `В очереди: ${queueCounts.queued}` : "",
-    queueCounts.paused ? `На паузе: ${queueCounts.paused}` : "",
-  ].filter(Boolean).join(" · ");
-  container.append(el("div", { class: "queue-head", text: counts }));
+    ["chat.queue.pendingCount", queueCounts.pending], ["chat.queue.startingCount", queueCounts.starting],
+    ["chat.queue.waitingCount", queueCounts.queued], ["chat.queue.pausedCount", queueCounts.paused],
+  ].filter(([, count]) => count > 0);
+  const heading = el("div", { class: "queue-head" });
+  counts.forEach(([key, count], index) => {
+    if (index) heading.append(" · ");
+    heading.append(localizedTextNode("span", "queue-count", key, { count }));
+  });
+  container.append(heading);
   const task = state.tasks.find((entry) => entry.id === taskId);
   const movable = queued.filter((entry) => !entry.optimistic && ["queued", "paused"].includes(entry.state));
   for (const entry of queued) {
@@ -11537,14 +11557,16 @@ function renderQueueForTask(taskId, container) {
     const automaticWait = MessageView.deferredQueueIsAutomaticallyWaiting(entry);
     const manuallyPaused = entry.state === "paused" && !automaticWait;
     if (entry.optimistic) {
-      actions.push(el("span", {
-        class: "queue-optimistic",
-        text: String(entry.delivery ?? "").trim() || "Ожидает подтверждения Hub…",
-      }));
+      const label = el("span", { class: "queue-optimistic" });
+      syncDeliveryLabel(label, {
+        delivery: entry.delivery,
+        deliveryKey: entry.deliveryKey || (!String(entry.delivery ?? "").trim() ? "chat.queue.ackPending" : null),
+      });
+      actions.push(label);
       if (entry.uploadState) {
         for (const action of entry.uploadState === "paused" ? ["resume", "cancel"] : ["cancel"]) {
           const resume = action === "resume";
-          const button = queueActionButton(resume ? "Продолжить загрузку" : "Отменить отправку", resume ? "▶" : "cancel", {
+          const button = queueActionButton(resume ? "chat.queue.resumeUpload" : "chat.queue.cancelSend", resume ? "▶" : "cancel", {
             [`data-upload-${action}`]: "",
           });
           button.addEventListener("click", () => emit(`message:upload-${action}`, {
@@ -11554,9 +11576,9 @@ function renderQueueForTask(taskId, container) {
         }
       }
       if (entry.admissionRetryAvailable) {
-        const retry = queueActionButton("Повторить отправку", "↻", {
+        const retry = queueActionButton("chat.queue.retrySend", "↻", {
           "data-message-retry-unconfirmed": "",
-          "aria-description": "Повторить исходный запрос с тем же идентификатором; приём Hub пока не подтверждён",
+          "aria-description": "chat.queue.retryDescription",
         });
         retry.addEventListener("click", () => emit("message:retry-unconfirmed", {
           taskId, clientUserMessageId: entry.clientUserMessageId,
@@ -11564,9 +11586,9 @@ function renderQueueForTask(taskId, container) {
         actions.push(retry);
       }
       if (entry.cancellationAvailable) {
-        actions.push(queueActionButton("Отменить", "cancel", {
+        actions.push(queueActionButton("common.cancelAction", "cancel", {
           "data-action": "queue-remove", "data-queue-id": entry.id,
-          "aria-description": "Отменить отложенное сообщение",
+          "aria-description": "chat.queue.cancelDescription",
         }));
       }
     } else if (!entry.manualOpenCodeSteer) {
@@ -11577,31 +11599,31 @@ function renderQueueForTask(taskId, container) {
         && entry.attentionRequired === true
         && entry.conflictKind === "message-steer";
       if (!exactSteerDecision) {
-        actions.push(queueActionButton("В текущий ход", "steer", {
+        actions.push(queueActionButton("chat.queue.steer", "steer", {
           "data-action": "queue-steer",
           "data-queue-id": entry.id,
           "aria-description": steerAvailable
             ? (task.provider === "claude"
-              ? "Прервать текущий ход и продолжить его этим сообщением"
-              : "Добавить это сообщение в текущий ход")
-            : "Доступно, пока эта задача выполняет ход",
+              ? "chat.queue.claudeSteer"
+              : "chat.queue.steerDescription")
+            : "chat.queue.steerUnavailable",
           disabled: !steerAvailable,
         }));
       }
-      actions.push(queueActionButton("Изменить", "pencil", {
+      actions.push(queueActionButton("common.edit", "pencil", {
         "data-action": "queue-edit",
         "data-queue-id": entry.id,
-        "aria-description": "Вернуть весь исходный черновик в основной композер",
+        "aria-description": "chat.queue.editDescription",
       }));
       if (["queued", "paused"].includes(entry.state)) {
         const movableIndex = movable.findIndex((candidate) => candidate.id === entry.id);
-        actions.push(queueActionButton("Поднять сообщение в очереди", "arrow-up", {
+        actions.push(queueActionButton("chat.queue.moveUp", "arrow-up", {
           "data-action": "queue-move",
           "data-direction": "up",
           "data-queue-id": entry.id,
           disabled: movableIndex <= 0,
         }));
-        actions.push(queueActionButton("Опустить сообщение в очереди", "arrow-down", {
+        actions.push(queueActionButton("chat.queue.moveDown", "arrow-down", {
           "data-action": "queue-move",
           "data-direction": "down",
           "data-queue-id": entry.id,
@@ -11609,7 +11631,7 @@ function renderQueueForTask(taskId, container) {
         }));
         const paused = entry.state === "paused";
         const recheck = automaticWait && entry.waitReason === "provider-thread-active";
-        const pauseLabel = recheck ? "Проверить снова" : paused ? "Продолжить" : "Пауза";
+        const pauseLabel = recheck ? "transfer.checkAgain" : paused ? "chat.queue.resume" : "chat.queue.pause";
         const pauseIcon = recheck ? "↻" : paused ? "▶" : "pause";
         actions.push(queueActionButton(pauseLabel, pauseIcon, {
           "data-action": paused ? "queue-resume" : "queue-pause",
@@ -11618,28 +11640,28 @@ function renderQueueForTask(taskId, container) {
       }
       if (entry.state === "pending") {
         if (entry.lastError) {
-          actions.push(queueActionButton("Повторить", "↻", {
+          actions.push(queueActionButton("common.retry", "↻", {
             "data-action": "queue-retry",
             "data-queue-id": entry.id,
-            "aria-description": "Повторить доставку в исходный ход с тем же идентификатором",
+            "aria-description": "chat.queue.retryTurn",
           }));
         }
         if (!entry.lastError || entry.queueAfterTurnAvailable === true) {
-          actions.push(queueActionButton("После хода", "⇥", {
+          actions.push(queueActionButton("chat.queue.afterTurn", "⇥", {
             "data-action": "queue-accept",
             "data-queue-id": entry.id,
-            "aria-description": "Явно разрешить отправку после завершения текущего хода",
+            "aria-description": "chat.queue.afterTurnDescription",
           }));
         }
       }
-      actions.push(queueActionButton("Отменить", "cancel", {
+      actions.push(queueActionButton("common.cancelAction", "cancel", {
         "data-action": "queue-remove", "data-queue-id": entry.id,
-        "aria-description": "Отменить отложенное сообщение",
+        "aria-description": "chat.queue.cancelDescription",
       }));
     } else {
-      actions.push(queueActionButton("Отменить", "cancel", {
+      actions.push(queueActionButton("common.cancelAction", "cancel", {
         disabled: true,
-        "aria-description": "Hub проверяет результат отправки в текущий ход",
+        "aria-description": "chat.queue.checkingSteer",
       }));
     }
     const entryAnnotations = Array.isArray(entry.annotations) ? entry.annotations : [];
@@ -11661,19 +11683,19 @@ function renderQueueForTask(taskId, container) {
       formattedText,
       entry.manualOpenCodeSteer
         ? entry.waitReason === "provider-steer-unconfirmed"
-          ? el("div", { class: "queue-status", text: "Hub проверяет, дошло ли уточнение до текущего хода." })
+          ? localizedTextNode("div", "queue-status", "chat.queue.checkingSteerStatus")
           : null
         : manuallyPaused
-        ? el("div", { class: "queue-status", text: 'Сообщение на паузе. Нажми "Продолжить", чтобы вернуть его в очередь.' })
+        ? localizedTextNode("div", "queue-status", "chat.queue.paused")
         : entry.waitReason === "provider-thread-active"
-        ? el("div", { class: "queue-status", text: "Сообщение в очереди. Hub проверяет, свободен ли чат." })
+        ? localizedTextNode("div", "queue-status", "chat.queue.busy")
         : entry.waitReason === "provider-temporarily-unavailable"
-          ? el("div", { class: "queue-status", text: `Связь с ${waitingProvider || "провайдером"} временно недоступна; сообщение сохранено и будет отправлено автоматически.` })
+          ? localizedTextNode("div", "queue-status", waitingProvider ? "chat.queue.providerUnavailable" : "chat.queue.unknownProvider", { provider: waitingProvider })
           : entry.waitReason === "opencode-worktree-moving"
-            ? el("div", { class: "queue-status", text: 'Hub проверяет перенос сессии OpenCode. Сообщение сохранено. Чтобы вернуть его в поле ввода, нажми "Изменить".' })
+            ? localizedTextNode("div", "queue-status", "chat.queue.openCodeMoving")
           : ["queued", "pending", "paused"].includes(entry.state)
             && (entry.waitReason || entry.conflictKind) === "runtime-restart"
-            ? el("div", { class: "queue-status", text: "Ожидает перезапуска Hub; сообщение сохранено в очереди." })
+            ? localizedTextNode("div", "queue-status", "chat.queue.restart")
             : null,
       entry.lastError ? el("div", { class: "queue-error", text: entry.lastError }) : null,
       entryAnnotations.length
@@ -11682,14 +11704,14 @@ function renderQueueForTask(taskId, container) {
           const quote = String(replying ? annotation.bodyPrefix ?? "" : annotation?.text ?? "").trim();
           const comment = String(annotation?.annotation ?? "").trim();
           return el("div", { class: "queue-annotation" }, [
-            el("span", { class: "queue-annotation-label", text: replying ? "Ответ на сообщение" : `Цитата ${index + 1}` }),
+            localizedTextNode("span", "queue-annotation-label", replying ? "chat.queue.reply" : "chat.queue.quote", { index: index + 1 }),
             quote ? el("span", { class: "queue-annotation-quote", text: quote }) : null,
             comment ? el("span", { class: "queue-annotation-comment", text: comment }) : null,
           ]);
         }))
         : null,
       !visibleText && !entryAnnotations.length
-        ? el("div", { class: "queue-text", text: "Сообщение" })
+        ? localizedTextNode("div", "queue-text", "chat.queue.message")
         : null,
     ]);
     container.append(el("div", { class: "queue-item", "data-queue-id": entry.id }, [
@@ -23247,6 +23269,7 @@ window.addEventListener("agenthub:interface-language-confirmed", () => {
   renderStreamChatHeader(currentTask());
   renderContextUsage(currentTask());
   renderExchangeRateHint();
+  refreshTaskDurations();
 });
 AgentHub.setConnection(telegramMode ? "online" : "connecting");
 

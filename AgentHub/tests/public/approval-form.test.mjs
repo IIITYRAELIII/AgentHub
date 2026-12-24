@@ -60,11 +60,11 @@ test("URL MCP approval exposes one action that opens the link and continues", as
   }))), [
     {
       id: "once",
-      label: "Открыть и продолжить",
+      labelKey: "chat.approval.openContinue",
       kind: "primary",
       href: "https://example.test/sign-in",
     },
-    { id: "decline", label: "Отклонить", kind: "danger" },
+    { id: "decline", labelKey: "chat.approval.decline", kind: "danger" },
   ]);
 });
 

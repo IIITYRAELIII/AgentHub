@@ -7,6 +7,27 @@
   let confirmed = null;
   let saving = false;
   let translator = localization.forLocale(root.lang);
+  const bindings = new WeakMap();
+
+  function paintBinding(element) {
+    for (const [attribute, { key, parameters }] of bindings.get(element) ?? []) {
+      const value = typeof key === "function" ? key() : translator.text(key, parameters);
+      if (attribute === "textContent") element.textContent = value;
+      else element.setAttribute(attribute, value);
+    }
+  }
+
+  function bind(element, key, parameters, attributes = ["textContent"]) {
+    if (!bindings.has(element)) bindings.set(element, new Map());
+    const labels = bindings.get(element);
+    for (const attribute of attributes) {
+      if (key) labels.set(attribute, { key, parameters });
+      else labels.delete(attribute);
+    }
+    element.toggleAttribute("data-i18n-bound", labels.size > 0);
+    if (key) paintBinding(element);
+    return element;
+  }
 
   function paint() {
     root.lang = translator.language;
@@ -18,6 +39,7 @@
         element.setAttribute(attribute, translator.text(element.getAttribute(`data-i18n-${marker}`)));
       }
     }
+    for (const element of document.querySelectorAll("[data-i18n-bound]")) paintBinding(element);
     root.style.setProperty("--i18n-no-telemetry", JSON.stringify(translator.text("chat.telemetry.noDetails")));
     root.style.setProperty("--i18n-saving", JSON.stringify(" · " + translator.text("common.saving")));
     root.style.setProperty("--i18n-unconfirmed", JSON.stringify(" · " + translator.text("common.resultUnconfirmed")));
@@ -44,6 +66,7 @@
   select.disabled = true;
 
   window.AgentHubInterfaceLanguage = Object.freeze({
+    bind,
     text: (key, parameters) => translator.text(key, parameters),
     formatDate: (value, options) => translator.formatDate(value, options),
     formatNumber: (value, options) => translator.formatNumber(value, options),

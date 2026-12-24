@@ -897,6 +897,7 @@ function deliveryPatch(stateName, projection = null) {
   if (projection?.delivery) return {
     deliveryState: stateName,
     delivery: projection.delivery,
+    deliveryKey: null,
     failed: projection.failed === true,
     terminalRevision: projection.terminalRevision ?? null,
     completedAt: projection.completedAt ?? null,
@@ -919,7 +920,10 @@ function deliveryPatch(stateName, projection = null) {
     unconfirmed: { deliveryState: "unconfirmed", delivery: "Приём не подтверждён", failed: false },
     rejected: { deliveryState: "rejected", delivery: "Не принято", failed: true },
   };
-  return states[stateName] ?? states.unconfirmed;
+  const state = states[stateName] ?? states.unconfirmed;
+  const deliveryKey = !state.delivery ? null : state.deliveryState === "running"
+    ? "chat.status.running" : `chat.delivery.${state.deliveryState}`;
+  return { ...state, deliveryKey };
 }
 
 const attachmentThumbnailUrls = new Map();
@@ -1513,6 +1517,7 @@ function optimisticDeferredEntries(taskIdValue, serverEntries = []) {
         createdAt: admission?.createdAt ?? message.submittedAt ?? message.time,
         ...(admission?.queueOrder !== undefined ? { queueOrder: admission.queueOrder } : {}),
         delivery: message.delivery,
+        deliveryKey: message.deliveryKey,
         deliveryState: message.deliveryState,
         uploadState: message.uploadState,
         admissionRetryAvailable: message.deliveryState === "unconfirmed" && Boolean(message.retryRequest),
@@ -7720,6 +7725,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
       turnUserSlot: "steer",
       ...deliveryPatch("steering"),
       delivery: "Добавляется в ход…",
+      deliveryKey: "chat.delivery.adding",
     });
   }
   renderTaskQueue(taskIdValue);
