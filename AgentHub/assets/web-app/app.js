@@ -9635,10 +9635,25 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
   } else if (liveScope) liveMarkdownPrefixes.delete(target);
 }
 
+const activityCopyKeys = new Map([
+  ["Выполненные действия", "chat.streamList.completedActions"],
+  ["Вызовы инструментов", "chat.activity.toolCalls"],
+  ["Ожидаем обновления от Codex…", "chat.activity.codexWaiting"],
+  ["Codex принял ход. Ожидаем обновления…", "chat.activity.codexAccepted"],
+]);
+
+function localizedActivityCopy(value) {
+  const key = activityCopyKeys.get(value);
+  return key ? window.AgentHubInterfaceLanguage.text(key) : value;
+}
+
 function activityDisclosureSummary({ label = "Выполненные действия", count = 0, stage = "" } = {}) {
+  const heading = el("span", { class: "activity-disclosure-label" });
+  window.AgentHubInterfaceLanguage.bind(heading, () => [localizedActivityCopy(label), localizedActivityCopy(stage)]
+    .filter(Boolean).join(" · "));
   const summary = el("summary", {}, [
     window.AgentHubStreamTabs.createPhosphorIcon(document, "caret-right", "activity-disclosure-icon"),
-    el("span", { class: "activity-disclosure-label", text: stage ? `${label} · ${stage}` : label }),
+    heading,
     el("span", { class: "activity-disclosure-count", text: `(${Math.max(0, Number(count) || 0)})` }),
   ]);
   return summary;
@@ -11202,7 +11217,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const stageNode = node.querySelector("[data-live-stage]");
   stageNode.textContent = liveStage.status === "Ход выполняется"
     ? window.AgentHubStreamTabs.dialogListPresentation(task, { live }).status || "Готовит ответ"
-    : liveStage.status;
+    : localizedActivityCopy(liveStage.status);
   stageNode.hidden = !liveStage.status;
   const durationNode = node.querySelector("[data-live-turn-duration]");
   if (durationNode) {
@@ -11224,7 +11239,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     ? liveStage.detail || [activeActivity?.label, String(activeActivity?.detail ?? "").split(/\r?\n/u, 1)[0]]
       .filter(Boolean).join(" · ")
     : standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
-  stageDetail.textContent = currentAction;
+  stageDetail.textContent = localizedActivityCopy(currentAction);
   stageDetail.hidden = !currentAction;
   const reasoning = node.querySelector("[data-live-reasoning]");
   const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";

@@ -2163,5 +2163,8 @@
   "settings.streamPinTitle": "Afficher ce flux en premier dans les onglets de cet espace de travail",
   "settings.streamUnpinTitle": "Rétablir l’ordre normal des onglets pour ce flux",
   "board.task.requirements": "Exigences",
-  "board.task.specification": "Spécification"
+  "board.task.specification": "Spécification",
+  "chat.activity.toolCalls": "Appels d’outils",
+  "chat.activity.codexWaiting": "En attente d’une mise à jour de Codex…",
+  "chat.activity.codexAccepted": "Codex a accepté le tour. En attente d’une mise à jour…"
 }

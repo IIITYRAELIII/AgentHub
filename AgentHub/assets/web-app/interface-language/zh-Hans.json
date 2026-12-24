@@ -2135,5 +2135,8 @@
   "settings.streamPinTitle": "在此工作区的标签页中优先显示此流",
   "settings.streamUnpinTitle": "将此流恢复到常规标签页顺序",
   "board.task.requirements": "需求",
-  "board.task.specification": "规格说明"
+  "board.task.specification": "规格说明",
+  "chat.activity.toolCalls": "工具调用",
+  "chat.activity.codexWaiting": "正在等待 Codex 更新…",
+  "chat.activity.codexAccepted": "Codex 已接受此轮。正在等待更新…"
 }

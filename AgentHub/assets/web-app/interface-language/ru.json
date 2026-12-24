@@ -2177,5 +2177,8 @@
   "settings.streamPinTitle": "Показывать поток первым во вкладках этого Workspace",
   "settings.streamUnpinTitle": "Вернуть поток в обычный порядок вкладок",
   "board.task.requirements": "Требования",
-  "board.task.specification": "Спецификация"
+  "board.task.specification": "Спецификация",
+  "chat.activity.toolCalls": "Вызовы инструментов",
+  "chat.activity.codexWaiting": "Ожидаем обновления от Codex…",
+  "chat.activity.codexAccepted": "Codex принял ход. Ожидаем обновления…"
 }

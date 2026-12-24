@@ -2163,5 +2163,8 @@
   "settings.streamPinTitle": "Mostrar este flujo primero en las pestañas de este espacio de trabajo",
   "settings.streamUnpinTitle": "Devolver este flujo al orden habitual de las pestañas",
   "board.task.requirements": "Requisitos",
-  "board.task.specification": "Especificación"
+  "board.task.specification": "Especificación",
+  "chat.activity.toolCalls": "Llamadas a herramientas",
+  "chat.activity.codexWaiting": "Esperando una actualización de Codex…",
+  "chat.activity.codexAccepted": "Codex aceptó el turno. Esperando una actualización…"
 }

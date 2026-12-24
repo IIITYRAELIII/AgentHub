@@ -2149,5 +2149,8 @@
   "settings.streamPinTitle": "Show this stream first in this Workspace’s tabs",
   "settings.streamUnpinTitle": "Return this stream to the regular tab order",
   "board.task.requirements": "Requirements",
-  "board.task.specification": "Specification"
+  "board.task.specification": "Specification",
+  "chat.activity.toolCalls": "Tool calls",
+  "chat.activity.codexWaiting": "Waiting for an update from Codex…",
+  "chat.activity.codexAccepted": "Codex accepted the turn. Waiting for an update…"
 }

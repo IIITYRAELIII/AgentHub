@@ -2149,5 +2149,8 @@
   "settings.streamPinTitle": "Diesen Stream in den Tabs dieses Arbeitsbereichs zuerst anzeigen",
   "settings.streamUnpinTitle": "Diesen Stream wieder in der normalen Tab-Reihenfolge anzeigen",
   "board.task.requirements": "Anforderungen",
-  "board.task.specification": "Spezifikation"
+  "board.task.specification": "Spezifikation",
+  "chat.activity.toolCalls": "Werkzeugaufrufe",
+  "chat.activity.codexWaiting": "Warten auf eine Aktualisierung von Codex…",
+  "chat.activity.codexAccepted": "Codex hat den Zug angenommen. Warten auf eine Aktualisierung…"
 }
