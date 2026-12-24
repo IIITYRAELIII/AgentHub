@@ -208,6 +208,7 @@ export function createExecutionBootstrapPhase({
   const telegramRuntime = createTelegramRuntimeComposition({
     shell: {
       taskPicker: {
+        getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
         refreshCatalog: api.refreshTaskCatalog,
         selectedTask: telegramTasks.selectedTask,
         pageSize: settings.taskPickerPageSize,
@@ -372,6 +373,31 @@ export function createExecutionBootstrapPhase({
     name: "release provider CLI updates",
     run: () => providerCliUpgrade,
   });
+  let telegramRegistration = Promise.resolve();
+  let registeredTelegramLanguage;
+  const registerTelegramCommands = ({ signal, force = true } = {}) => {
+    const registration = telegramRegistration.then(async () => {
+      signal?.throwIfAborted();
+      if (selection.hostState.stopping) return;
+      const language = config.interfaceLanguageSetting?.snapshot().language ?? "ru";
+      if (!force && registeredTelegramLanguage === language) return;
+      const commands = settings.botCommands.map(({ command, description }) => ({ command, description }));
+      const result = await clients.telegram("setMyCommands", { commands }, { signal, timeoutMs: 5_000 });
+      registeredTelegramLanguage = language;
+      return result;
+    });
+    telegramRegistration = registration.catch(() => {});
+    return registration;
+  };
+  if (config.components.telegram) {
+    config.interfaceLanguageSetting?.subscribe?.(() => {
+      if (!agentHubRuntimeHealth.snapshot().ready) return;
+      void registerTelegramCommands({ force: false }).catch(error => {
+        console.warn("Cannot refresh Telegram command labels:", error.message);
+      });
+    });
+  }
+
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,
@@ -463,9 +489,7 @@ export function createExecutionBootstrapPhase({
         console.error("Cannot settle installer recovery:", error.message);
       }
     },
-    registerTelegramCommands: ({ signal } = {}) => clients.telegram("setMyCommands", {
-      commands: settings.botCommands,
-    }, { signal, timeoutMs: 5_000 }),
+    registerTelegramCommands,
     hasPendingRestart: () => Boolean(selection.hostState.restartRequest),
     finalizeRestart: api.finalizeRestartMessage,
     markReady: () => infrastructure.instanceGuard.markReady(),

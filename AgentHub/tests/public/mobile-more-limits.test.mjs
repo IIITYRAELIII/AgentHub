@@ -2,12 +2,27 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 import { pathToFileURL } from "node:url";
 
 const assets = process.env.AGENT_HUB_LIMITS_TEST_ASSET_ROOT
   ? pathToFileURL(`${process.env.AGENT_HUB_LIMITS_TEST_ASSET_ROOT.replace(/[\\/]+$/u, "")}/`)
   : new URL("../../assets/web-app/", import.meta.url);
 const source = await readFile(new URL("mobile-dialogs-controller.js", assets), "utf8");
+
+const translator = interfaceLocalization.forLocale("ru");
+const interfaceLanguage = {
+  text: translator.text,
+  language: () => translator.language,
+  bind(element, key, parameters, attributes = ["textContent"]) {
+    const value = translator.text(key, parameters);
+    for (const attribute of attributes) {
+      if (attribute === "textContent") element.textContent = value;
+      else element.setAttribute(attribute, value);
+    }
+    return element;
+  },
+};
 
 // Layout-free DOM: execute the entire production controller, including its
 // actual open/sync/restore lifecycle. No browser, CSSOM or geometry is simulated.
@@ -128,7 +143,7 @@ function fixture({ width = 390, mobile = true, vscode = false, tail = true, init
   const anchor = tail ? el("section", { "data-interface-settings": "" }, settings) : null;
   const statistics = el("div", { "data-current-limits": "statistics" }, doc.body);
   const settingsButton = el("button", { "data-panel-open": "settings" }, doc.body);
-  const window = { queueMicrotask, addEventListener() {},
+  const window = { AgentHubInterfaceLanguage: interfaceLanguage, queueMicrotask, addEventListener() {},
     AgentHubStreamTabs: { createPhosphorIcon: () => el("svg"), streamDisplayName: () => "", dialogListPresentation: () => ({ status: "" }) } };
   const context = { window, document: doc, MutationObserver: class { observe() {} },
     history: { state: {}, pushState() {}, back() {} }, queueMicrotask, localStorage: { getItem() { return null; }, setItem() {} } };

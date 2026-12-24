@@ -1162,6 +1162,7 @@ export function createDesktopSnapshotFactory({
         pinnedWorkspaceStreams: current.pinnedWorkspaceStreams ?? {},
         quickMessages: current.quickMessages ?? { global: [], streams: {}, workspaces: {} },
         quickMessageActionMode: current.quickMessageActionMode === "send" ? "send" : "insert",
+        ...(current.interfaceLanguage ? { interfaceLanguage: current.interfaceLanguage } : {}),
         voiceInputLanguage: current.voiceInputLanguage ?? null,
         voiceInputLanguages: VOICE_INPUT_LANGUAGES,
         textPreviewWordWrap: current.textPreviewWordWrap === true,

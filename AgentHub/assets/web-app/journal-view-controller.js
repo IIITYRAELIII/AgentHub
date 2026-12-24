@@ -1,6 +1,9 @@
 (() => {
   "use strict";
 
+  const ui = () => window.AgentHubInterfaceLanguage;
+  const t = (key, fallback, parameters) => ui()?.text(key, parameters) ?? fallback;
+
   const GROUPINGS = Object.freeze(["stream", "workspace", "date", "week", "month"]);
   const GROUPING_SET = new Set(GROUPINGS);
   const LABELS = Object.freeze({
@@ -18,6 +21,9 @@
     month: "Месяц",
   });
 
+  const LABEL_KEYS = { stream: "telegram.keyboard.streams", workspace: "journal.group.workspaces",
+    date: "journal.group.day", week: "journal.group.week", month: "journal.group.month" };
+
   function normalizeGrouping(value, fallback = "workspace") {
     const candidate = String(value ?? "");
     if (candidate === "task") return "workspace";
@@ -33,7 +39,7 @@
   }
 
   function formatJournalDate(date) {
-    return new Intl.DateTimeFormat("ru-RU", {
+    return new Intl.DateTimeFormat(ui()?.language() ?? "ru-RU", {
       day: "2-digit",
       month: "2-digit",
       year: "numeric",
@@ -49,7 +55,7 @@
       return {
         key: `${start.getUTCFullYear()}-${String(start.getUTCMonth() + 1).padStart(2, "0")}`,
         sort: start.getTime(),
-        label: new Intl.DateTimeFormat("ru-RU", {
+        label: new Intl.DateTimeFormat(ui()?.language() ?? "ru-RU", {
           month: "long",
           year: "numeric",
           timeZone: "UTC",
@@ -254,7 +260,7 @@
         key: scopeKey,
         mode: grouping,
         label: grouping === "stream"
-          ? String(bucket.streamDisplayName || "Поток")
+          ? String(bucket.streamDisplayName || t("ui.stream", "Поток"))
           : grouping === "workspace"
             ? groupedClaude ? "Claude - Work" : String(bucket.workspaceName || "Workspace")
             : grouping === "date"
@@ -282,7 +288,7 @@
       addBucketMetrics(workspace, bucket, includeClaudeUsage);
       const stream = workspace.streams.get(streamId) ?? {
         id: streamId,
-        name: groupedClaude ? "Claude - Work" : String(bucket.streamDisplayName || "Поток"),
+        name: groupedClaude ? "Claude - Work" : String(bucket.streamDisplayName || t("ui.stream", "Поток")),
         ordinal: Math.max(1, Number(bucket.streamOrdinal) || 1),
         queryWorkspaceId: groupedClaude ? "" : workspaceId,
         queryStreamId: groupedClaude ? "" : streamId,
@@ -394,9 +400,9 @@
     const minutes = Math.floor(totalSeconds % 3_600 / 60);
     const seconds = totalSeconds % 60;
     return [
-      hours ? `${hours} ч` : "",
-      minutes ? `${minutes} мин` : "",
-      seconds || (!hours && !minutes) ? `${seconds} с` : "",
+      hours ? t("time.hours", `${hours} ч`, { hours }) : "",
+      minutes ? t("time.minutes", `${minutes} мин`, { minutes }) : "",
+      seconds || (!hours && !minutes) ? t("chat.elapsedSeconds", `${seconds} с`, { seconds }) : "",
     ].filter(Boolean).join(" ");
   }
 
@@ -478,10 +484,17 @@
     GROUPINGS,
     formatDurationHours,
     groupIdentity,
-    groupingLabel: (value) => LABELS[normalizeGrouping(value)],
+    groupingLabel(value) {
+      const grouping = normalizeGrouping(value);
+      return t(LABEL_KEYS[grouping], LABELS[grouping]);
+    },
     normalizeGrouping,
     periodIdentity,
-    primaryColumn: (value) => PRIMARY_COLUMNS[normalizeGrouping(value)],
+    primaryColumn(value) {
+      const grouping = normalizeGrouping(value);
+      const key = grouping === "workspace" ? "navigation.workspace" : grouping === "stream" ? "ui.stream" : LABEL_KEYS[grouping];
+      return t(key, PRIMARY_COLUMNS[grouping]);
+    },
     profileCohort,
     requiresCompleteHistory,
     summarizeGroups,

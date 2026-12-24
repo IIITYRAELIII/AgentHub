@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import { telegramImageDescriptor } from "./media-controller.mjs";
 
 const CALLBACK_PATTERN = /^forward-bundle:(send|undo|cancel):([0-9a-f-]{36})$/i;
@@ -222,20 +223,20 @@ export function restoreForwardBundle(value, {
   };
 }
 
-function bundleKeyboard(bundle) {
+function bundleKeyboard(bundle, t) {
   return {
     inline_keyboard: [
       [{
-        text: "✅ Отправить пачку",
+        text: t("telegram.bundle.send"),
         callback_data: forwardBundleCallbackData("send", bundle.id),
       }],
       [
         {
-          text: "↩️ Убрать последнее",
+          text: t("telegram.bundle.undo"),
           callback_data: forwardBundleCallbackData("undo", bundle.id),
         },
         {
-          text: "🗑 Отменить",
+          text: t("telegram.bundle.cancel"),
           callback_data: forwardBundleCallbackData("cancel", bundle.id),
         },
       ],
@@ -243,19 +244,22 @@ function bundleKeyboard(bundle) {
   };
 }
 
-function bundleCardText(bundle) {
+function bundleCardText(bundle, t) {
   const forwards = bundle.items.filter((item) => item.kind === "forward").length;
   const comments = bundle.items.length - forwards;
   const images = bundle.items.flatMap((item) => item.attachments ?? []);
   const pendingImages = images.filter((attachment) => attachment.status === "pending").length;
   const failedImages = images.filter((attachment) => attachment.status === "failed").length;
   return [
-    `📥 Собираю пачку для «${bundle.target.taskTitle ?? "Без названия"}»`,
+    t("telegram.bundle.title", { task: bundle.target.taskTitle ?? t("telegram.bundle.untitled") }),
     "",
-    `Сообщений: ${bundle.items.length} · переслано: ${forwards} · ваших: ${comments} · изображений: ${images.length}`,
-    pendingImages ? `Загружается изображений: ${pendingImages}` : null,
-    failedImages ? `Не удалось загрузить изображений: ${failedImages}` : null,
-    "Добавляйте следующие сообщения и свои комментарии, затем нажмите «Отправить пачку».",
+    t("telegram.bundle.counts", {
+      count: bundle.items.length, forwards: forwards,
+      comments: comments, images: images.length,
+    }),
+    pendingImages ? t("telegram.bundle.loading", { count: pendingImages }) : null,
+    failedImages ? t("telegram.bundle.imageFailures", { count: failedImages }) : null,
+    t("telegram.bundle.hint"),
   ].filter(Boolean).join("\n");
 }
 
@@ -263,6 +267,7 @@ export class TelegramForwardBundleController {
   constructor({
     bundles = new Map(),
     selectedTarget,
+    getInterfaceLanguage = () => "ru",
     bindIncomingMessage,
     sendCard,
     editCard,
@@ -277,6 +282,7 @@ export class TelegramForwardBundleController {
   }) {
     this.bundles = bundles;
     this.selectedTarget = selectedTarget;
+    this.getInterfaceLanguage = getInterfaceLanguage;
     this.bindIncomingMessage = bindIncomingMessage;
     this.sendCard = sendCard;
     this.editCard = editCard;
@@ -288,6 +294,10 @@ export class TelegramForwardBundleController {
     this.createId = createId;
     this.maxItems = maxItems;
     this.maxChars = maxChars;
+  }
+
+  #language() {
+    return interfaceLocalization.forLocale(this.getInterfaceLanguage());
   }
 
   key(chatId) {
@@ -335,7 +345,7 @@ export class TelegramForwardBundleController {
     const value = String(text ?? "").trim();
     const totalChars = bundle.items.reduce((sum, item) => sum + String(item.text ?? "").length, 0);
     if (bundle.items.length >= this.maxItems || totalChars + value.length > this.maxChars) {
-      await this.show(bundle, "Лимит пачки достигнут. Отправьте её или отмените.");
+      await this.show(bundle, this.#language().text("telegram.bundle.limit"));
       return true;
     }
 
@@ -367,7 +377,7 @@ export class TelegramForwardBundleController {
       return true;
     }
     if (bundle.items.length >= this.maxItems) {
-      await this.show(bundle, "Лимит пачки достигнут. Отправьте её или отмените.");
+      await this.show(bundle, this.#language().text("telegram.bundle.limit"));
       return true;
     }
     const descriptor = telegramImageDescriptor(message);
@@ -375,7 +385,7 @@ export class TelegramForwardBundleController {
     const text = String(message.caption ?? "").trim();
     const totalChars = bundle.items.reduce((sum, item) => sum + String(item.text ?? "").length, 0);
     if (totalChars + text.length > this.maxChars) {
-      await this.show(bundle, "Лимит пачки достигнут. Отправьте её или отмените.");
+      await this.show(bundle, this.#language().text("telegram.bundle.limit"));
       return true;
     }
     const attachment = {
@@ -413,9 +423,9 @@ export class TelegramForwardBundleController {
     }
     if (!queued) {
       attachment.status = "failed";
-      attachment.error = String(queueError?.message ?? "очередь медиа переполнена").slice(0, 500);
+      attachment.error = String(queueError?.message ?? this.#language().text("telegram.bundle.queueFull")).slice(0, 500);
       await this.save();
-      await this.show(bundle, `Изображение не принято: ${attachment.error}.`);
+      await this.show(bundle, this.#language().text("telegram.bundle.rejectedImage", { detail: attachment.error }));
     }
     return true;
   }
@@ -464,16 +474,17 @@ export class TelegramForwardBundleController {
     if (!bundle || !attachment) return false;
     attachment.status = "failed";
     attachment.path = null;
-    attachment.error = String(error?.message ?? error ?? "неизвестная ошибка").slice(0, 500);
+    attachment.error = String(error?.message ?? error ?? this.#language().text("telegram.bundle.unknownError")).slice(0, 500);
     bundle.updatedAt = new Date(this.now()).toISOString();
     await this.save();
-    await this.show(bundle, `Не удалось загрузить изображение: ${attachment.error}`);
+    await this.show(bundle, this.#language().text("telegram.bundle.failedImage", { detail: attachment.error }));
     return true;
   }
 
   async show(bundle, warning = "") {
-    const text = `${bundleCardText(bundle)}${warning ? `\n\n⚠️ ${warning}` : ""}`;
-    const replyMarkup = bundleKeyboard(bundle);
+    const locale = this.#language();
+    const text = `${bundleCardText(bundle, locale.text)}${warning ? `\n\n⚠️ ${warning}` : ""}`;
+    const replyMarkup = bundleKeyboard(bundle, locale.text);
     if (Number.isSafeInteger(bundle.cardMessageId)) {
       try {
         await this.editCard(bundle.chatId, bundle.cardMessageId, text, replyMarkup);
@@ -493,7 +504,7 @@ export class TelegramForwardBundleController {
     if (!bundle || bundle.submitting) return { status: "missing" };
     const attachments = bundle.items.flatMap((item) => item.attachments ?? []);
     if (attachments.some((attachment) => attachment.status === "pending")) {
-      await this.show(bundle, "Дождитесь загрузки всех изображений.");
+      await this.show(bundle, this.#language().text("telegram.bundle.waitImages"));
       return { status: "waiting" };
     }
     const failed = bundle.items.flatMap((item) => (
@@ -525,14 +536,12 @@ export class TelegramForwardBundleController {
         else {
           entry.attachment.status = "failed";
           entry.attachment.error = String(
-            queueError?.message ?? "очередь медиа переполнена",
+            queueError?.message ?? this.#language().text("telegram.bundle.queueFull"),
           ).slice(0, 500);
         }
       }
       await this.save();
-      await this.show(bundle, queued
-        ? "Повторяю загрузку изображений. Нажмите «Отправить пачку» после завершения."
-        : "Не удалось повторить загрузку: очередь медиа переполнена.");
+      await this.show(bundle, this.#language().text(queued ? "telegram.bundle.retryImages" : "telegram.bundle.retryFull"));
       return { status: queued ? "retrying" : "waiting" };
     }
     bundle.submitting = true;
@@ -547,12 +556,14 @@ export class TelegramForwardBundleController {
       });
       this.bundles.delete(this.key(bundle.chatId));
       await this.save();
+      const locale = this.#language();
       await this.editCard(
         bundle.chatId,
         bundle.cardMessageId,
-        outcome?.deferred
-          ? `⏳ Пачка из ${bundle.items.length} сообщений сохранена для потока «${bundle.target.taskTitle}».`
-          : `✅ Пачка из ${bundle.items.length} сообщений отправлена в поток «${bundle.target.taskTitle}».`,
+        locale.text(outcome?.deferred ? "telegram.bundle.saved" : "telegram.bundle.sent", {
+          count: bundle.items.length,
+          task: bundle.target.taskTitle,
+        }),
         { inline_keyboard: [] },
       ).catch(() => {});
       return { status: outcome?.deferred ? "deferred" : "started", outcome };
@@ -584,7 +595,7 @@ export class TelegramForwardBundleController {
     await this.editCard(
       bundle.chatId,
       bundle.cardMessageId,
-      "❌ Сбор пачки отменён.",
+      this.#language().text("telegram.bundle.cancelled"),
       { inline_keyboard: [] },
     ).catch(() => {});
     return { status: "cancelled" };

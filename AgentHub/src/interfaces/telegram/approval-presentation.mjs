@@ -1,31 +1,37 @@
-export function formatCommandApproval(params, run = null, activeProjectRoot = "") {
-  const command = params.command ?? "(команда не указана)";
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
+
+export function formatCommandApproval(params, run = null, activeProjectRoot = "", language = "ru") {
+  const t = interfaceLocalization.forLocale(language).text;
+  const command = params.command ?? t("telegram.approval.unspecified");
   const cwd = params.cwd ?? run?.projectRoot ?? activeProjectRoot;
-  const reason = params.reason ? `\nПричина: ${params.reason}` : "";
-  return `Codex запрашивает запуск команды:\n\n${command}\n\nКаталог: ${cwd}${reason}`;
+  const reason = params.reason ? "\n" + t("telegram.approval.reason", { reason: params.reason }) : "";
+  return t("telegram.approval.command") + "\n\n" + command + "\n\n"
+    + t("telegram.status.directory", { path: cwd }) + reason;
 }
 
-export function formatFileApproval(params) {
-  const reason = params.reason ? `\nПричина: ${params.reason}` : "";
-  return `Codex запрашивает изменение файлов.${reason}\n\nИспользуйте /diff после выполнения для просмотра общего diff.`;
+export function formatFileApproval(params, language = "ru") {
+  const t = interfaceLocalization.forLocale(language).text;
+  const reason = params.reason ? "\n" + t("telegram.approval.reason", { reason: params.reason }) : "";
+  return t("telegram.approval.files") + reason + "\n\n" + t("telegram.approval.diffHint");
 }
 
-export function formatApprovalMode({ provider, autoApprove, autoApproveOnStart, claudePermissionMode }) {
+export function formatApprovalMode({ provider, autoApprove, autoApproveOnStart, claudePermissionMode, language = "ru" }) {
+  const t = interfaceLocalization.forLocale(language).text;
   if (provider !== "codex") {
     return autoApprove
-      ? "⚠️ Claude Code: bypassPermissions включён до перезапуска. Все действия выполняются без проверки разрешений."
-      : `Claude Code: режим ${claudePermissionMode}. Для headless CLI отдельные запросы разрешений в Telegram недоступны.`;
+      ? t("telegram.approval.claudeAuto")
+      : t("telegram.approval.claudeManual", { mode: claudePermissionMode });
   }
-  return autoApprove
-    ? `⚡ Автоподтверждение включено${autoApproveOnStart ? " по умолчанию" : " до перезапуска бота"}. Команды и изменения файлов выполняются без запроса.`
-    : "🔐 Ручной режим. Команды и изменения файлов требуют подтверждения.";
+  if (!autoApprove) return t("telegram.approval.codexManual");
+  return t(autoApproveOnStart ? "telegram.approval.codexAutoDefault" : "telegram.approval.codexAutoTemporary");
 }
 
-export function approvalModeKeyboard({ autoApprove, callback }) {
+export function approvalModeKeyboard({ autoApprove, callback, language = "ru" }) {
+  const t = interfaceLocalization.forLocale(language).text;
   return {
     inline_keyboard: [[
-      { text: autoApprove ? "⚡ Авто: включено" : "⚡ Включить авто", callback_data: callback("approval-mode:auto") },
-      { text: autoApprove ? "🔐 Вернуть ручной" : "🔐 Ручной: включён", callback_data: callback("approval-mode:manual") },
+      { text: t(autoApprove ? "telegram.approval.autoOn" : "telegram.approval.enableAuto"), callback_data: callback("approval-mode:auto") },
+      { text: t(autoApprove ? "telegram.approval.restoreManual" : "telegram.approval.manualOn"), callback_data: callback("approval-mode:manual") },
     ]],
   };
 }

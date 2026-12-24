@@ -1,7 +1,9 @@
 (() => {
   "use strict";
 
-  const scopeLabels = { folder: "Папка", workspace: "Воркспейс", stream: "Поток" };
+  const ui = () => window.AgentHubInterfaceLanguage;
+  const scopeKeys = { folder: "ui.folder", workspace: "context.workspace", stream: "ui.stream" };
+  const scopeLabel = type => ui().text(scopeKeys[type]);
   const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
   const scopeKey = scope => `${scope.scopeType}:${scope.id}`;
   const inputText = value => String(value ?? "").replace(/\r\n?/gu, "\n");
@@ -61,6 +63,19 @@
       return element;
     }
 
+    function translated(tag, key, parameters) {
+      return ui().bind(node(tag), key, parameters);
+    }
+
+    function scopedTitle(scope) {
+      return `${scopeLabel(scope.scopeType)} · ${scope.name}`;
+    }
+
+    function setStatus(key, parameters) {
+      ui().bind(status, key, parameters);
+      if (!key) status.textContent = "";
+    }
+
     function button(text, open, className = "") {
       const element = node("button", text);
       element.type = "button";
@@ -82,21 +97,22 @@
 
     function selectSection(next) {
       showSection(next);
-      status.textContent = "";
+      setStatus(null);
       if (next === "preview") void refreshPreview();
     }
 
     function renderTargets() {
-      const query = search.value.trim().toLocaleLowerCase("ru");
+      const query = search.value.trim().toLocaleLowerCase(ui().language());
       function branch(scope) {
         const children = (scope.children ?? []).map(branch).filter(Boolean);
-        const matches = `${scope.path} ${scopeLabels[scope.scopeType]}`.toLocaleLowerCase("ru").includes(query);
+        const matches = `${scope.path} ${scopeLabel(scope.scopeType)}`.toLocaleLowerCase(ui().language()).includes(query);
         if (!matches && !children.length) return null;
         const entry = node("li");
         const row = node("div");
         row.className = "context-rules-tree-row";
         const select = button(scope.name, () => void openTarget(scope), "context-rules-tree-select");
-        select.append(node("small", [scopeLabels[scope.scopeType], scope.archived ? "архив" : ""].filter(Boolean).join(" · ")));
+        select.append(ui().bind(node("small"), () => [scopeLabel(scope.scopeType),
+          scope.archived ? ui().text("context.rules.archived") : ""].filter(Boolean).join(" · ")));
         const key = scopeKey(scope);
         if (target && scopeKey(target) === key) select.setAttribute("aria-current", "true");
         if (children.length) {
@@ -109,7 +125,8 @@
           function setExpanded(expanded) {
             nested.hidden = !expanded;
             toggle.setAttribute("aria-expanded", String(expanded));
-            toggle.setAttribute("aria-label", `${expanded ? "Свернуть" : "Развернуть"} ${scope.name}`);
+            ui().bind(toggle, expanded ? "context.rules.collapseScope" : "context.rules.expandScope",
+              { name: scope.name }, ["aria-label"]);
             toggle.textContent = expanded ? "▾" : "▸";
           }
           setExpanded(Boolean(query) || (expandedBranches.get(key) ?? scope.scopeType === "folder"));
@@ -121,7 +138,7 @@
       }
       const list = node("ul");
       list.append(...scopeRoots.map(branch).filter(Boolean));
-      targets.replaceChildren(list.childElementCount ? list : node("p", "Объекты не найдены."));
+      targets.replaceChildren(list.childElementCount ? list : translated("p", "context.rules.noTargets"));
     }
 
     function renderLibrary() {
@@ -131,13 +148,21 @@
         if (shared?.id === rule.id) item.setAttribute("aria-current", "true");
         return item;
       }));
-      if (catalog && !catalog.rules.length) library.append(node("p", "Общих правил пока нет."));
+      if (catalog && !catalog.rules.length) library.append(translated("p", "workspace.folder.noSharedRules"));
     }
 
     function option(value, label) {
       const element = node("option", label);
       element.value = value;
       return element;
+    }
+
+    function translatedOption(key, parameters, value = "") {
+      return ui().bind(option(value), key, parameters);
+    }
+
+    function namedOption(value, name, archived) {
+      return archived ? translatedOption("context.rules.archivedName", { name }, value) : option(value, name);
     }
 
     async function loadCatalog() {
@@ -170,8 +195,8 @@
       renderLibrary();
       const previousWorkspace = previewWorkspace.value;
       const previousStream = previewStream.value;
-      previewWorkspace.replaceChildren(option("", "Выбери воркспейс"), ...Array.from(workspaces.values(), workspace =>
-        option(workspace.id, workspace.archived ? `${workspace.path} (архив)` : workspace.path)));
+      previewWorkspace.replaceChildren(translatedOption("context.rules.chooseWorkspace"), ...Array.from(workspaces.values(), workspace =>
+        namedOption(workspace.id, workspace.path, workspace.archived)));
       if (workspaces.has(previousWorkspace)) previewWorkspace.value = previousWorkspace;
       previewWorkspace.disabled = !workspaces.size;
       renderPreviewStreams(previousStream);
@@ -182,8 +207,8 @@
       const workspaceId = previewWorkspace.value;
       const streams = catalog?.streams.filter(stream => stream.workspaceId === workspaceId) ?? [];
       const workspaceArchived = catalog?.workspaces.find(workspace => workspace.id === workspaceId)?.archived;
-      previewStream.replaceChildren(option("", workspaceId ? "Выбери поток" : "Сначала выбери воркспейс"),
-        ...streams.map(stream => option(stream.id, stream.archived || workspaceArchived ? `${stream.name} (архив)` : stream.name)));
+      previewStream.replaceChildren(translatedOption(workspaceId ? "context.rules.chooseStream" : "context.rules.chooseWorkspaceFirst"),
+        ...streams.map(stream => namedOption(stream.id, stream.name, stream.archived || workspaceArchived)));
       if (streams.some(stream => stream.id === previous)) previewStream.value = previous;
       previewStream.disabled = previewStream.options.length === 1;
     }
@@ -216,12 +241,12 @@
         const toggle = ruleSwitch(doc, rule.name, rule.enabled, locked,
           locked ? null : input => void saveLink(rule.id, input, rule.enabled), false);
         if (rule.source) describeInheritedRule(toggle, rule.source);
-        else if (rule.inherited) toggle.title = "Унаследовано";
+        else if (rule.inherited) ui().bind(toggle, "context.rules.inherited", undefined, ["title"]);
         row.append(ruleName(rule), toggle);
         return row;
       });
       links.replaceChildren(...rows);
-      if (!rows.length) links.append(node("li", "Доступных правил нет."));
+      if (!rows.length) links.append(translated("li", "context.rules.noRules"));
     }
 
     async function openTarget(scope, { discard = false, preserveStatus = false } = {}) {
@@ -230,7 +255,7 @@
       if (discard) ownDrafts.delete(key);
       target = scope;
       targetCard.hidden = true;
-      if (!preserveStatus) status.textContent = "Загрузка правил…";
+      if (!preserveStatus) setStatus("context.rules.loading");
       renderTargets();
       try {
         const result = await request("read-context-rules", { scopeType: scope.scopeType, scopeId: scope.id, includeLibrary: true });
@@ -242,7 +267,7 @@
           revision: stored?.revision ?? 0, content: stored?.content ?? "", value: inputText(stored?.content),
         };
         ownDrafts.set(key, draft);
-        get("[data-context-target-title]").textContent = `${scopeLabels[target.scopeType]} · ${target.name}`;
+        ui().bind(get("[data-context-target-title]"), () => scopedTitle(result.target));
         previewTarget.hidden = target.scopeType !== "stream";
         ownContent.value = draft.value;
         refreshReferences();
@@ -250,20 +275,20 @@
         const inherited = get("[data-context-inherited]");
         const parentTexts = result.inherited.filter(parent => parent.own?.content);
         inherited.replaceChildren();
-        if (parentTexts.length) inherited.append(node("h3", "Унаследованные правила"));
+        if (parentTexts.length) inherited.append(translated("h3", "context.rules.inheritedRules"));
         for (const parent of parentTexts) {
           const details = node("details");
           details.className = "context-rules-inherited";
           const text = node("pre", parent.own.content);
           text.className = "context-rules-output";
-          details.append(node("summary", `${scopeLabels[parent.scopeType]} · ${parent.name}`), text);
+          details.append(ui().bind(node("summary"), () => scopedTitle(parent)), text);
           inherited.append(details);
         }
         targetCard.hidden = false;
         syncButtons();
-        if (!preserveStatus) status.textContent = "";
+        if (!preserveStatus) setStatus(null);
       } catch (error) {
-        if (visit === targetVisit) status.textContent = errorMessage(error);
+        if (visit === targetVisit) setStatus(() => errorMessage(error));
       }
     }
 
@@ -287,7 +312,7 @@
         if (visit !== sharedVisit) return;
         showShared(draft ?? { ...stored, savedName: stored.name, value: inputText(stored.content), savedScope: stored.scope });
       } catch (error) {
-        if (visit === sharedVisit) status.textContent = errorMessage(error);
+        if (visit === sharedVisit) setStatus(() => errorMessage(error));
       }
     }
 
@@ -303,17 +328,16 @@
       refreshReferences();
       sharedForm.querySelector("[data-context-discard]").hidden = draft.revision === 0;
       restoreRule.hidden = !draft.predefined;
-      sharedTitle.textContent = draft.predefined ? draft.name : draft.revision ? "Правило" : "Новое правило";
+      ui().bind(sharedTitle, () => draft.predefined ? draft.name
+        : ui().text(draft.revision ? "context.rule" : "context.rules.newRule"));
       sharedHelp.replaceChildren();
       const help = window.AgentHubWorkspaceTaskWorkflow;
       if (draft.id === "builtin-release-workflow") help?.renderTooltip(sharedHelp);
       if (draft.id === "builtin-auto-review") help?.renderAutoReviewTooltip(sharedHelp);
-      if (draft.id === "builtin-release-manager") sharedHelp.append(node("p",
-        "Поток с этой ролью проверяет и публикует выпуск Workspace из зафиксированного dev по явной команде пользователя. Если есть открытые задачи в Test, перечисляет их и предлагает Defer, Accept или \"релизим как есть\". Состав подтверждает пользователь."));
-      if (draft.id === "builtin-team-lead") sharedHelp.append(node("p",
-        "Тим-лид распределяет задачи по потокам Workspace и подключается, когда участникам нужно решение, например при конфликте или смене ревьюера."));
+      if (draft.id === "builtin-release-manager") sharedHelp.append(translated("p", "context.rules.releaseManagerHelp"));
+      if (draft.id === "builtin-team-lead") sharedHelp.append(translated("p", "context.rules.teamLeadHelp"));
       sharedHelpButton.hidden = !draft.predefined || !sharedHelp.childElementCount;
-      sharedHelpButton.setAttribute("aria-label", `Справка о правиле ${draft.name}`);
+      ui().bind(sharedHelpButton, "context.rules.ruleHelp", { name: draft.name }, ["aria-label"]);
       sharedCard.hidden = false;
       renderLibrary();
       syncButtons();
@@ -321,7 +345,7 @@
 
     function confirmScopeChange(paths) {
       scopeConfirm.querySelector("[data-context-scope-conflicts]").replaceChildren(...paths.map(path =>
-        node("li", `${scopeLabels[path.at(-1).scopeType]} · ${path.map(item => item.name).join(" / ")}`)));
+        ui().bind(node("li"), () => `${scopeLabel(path.at(-1).scopeType)} · ${path.map(item => item.name).join(" / ")}`)));
       scopeConfirm.returnValue = "";
       scopeConfirm.showModal();
       return new Promise(resolve => scopeConfirm.addEventListener("close", () => resolve(scopeConfirm.returnValue === "detach"), { once: true }));
@@ -331,14 +355,14 @@
       if (saving) return;
       saving = true;
       syncButtons();
-      status.textContent = "Сохранение…";
+      setStatus("context.rules.saving");
       let committed = false;
       try {
         let result = await request("save-context-rules", params);
         while (result.conflicts?.length) {
           if (!await confirmScopeChange(result.conflicts)) {
             onCancel?.();
-            status.textContent = "";
+            setStatus(null);
             return;
           }
           result = await request("save-context-rules", { ...params, confirmation: result.confirmation });
@@ -346,9 +370,9 @@
         committed = true;
         await onSaved(result);
         if (section === "preview") await refreshPreview();
-        else status.textContent = "Сохранено.";
+        else setStatus("context.rules.saved");
       } catch (error) {
-        status.textContent = committed ? `Сохранено. ${errorMessage(error)}` : errorMessage(error);
+        setStatus(committed ? () => `${ui().text("context.rules.saved")} ${errorMessage(error)}` : () => errorMessage(error));
       } finally {
         saving = false;
         syncButtons();
@@ -371,20 +395,20 @@
       previewNote.hidden = true;
       previewOutput.textContent = "";
       if (!id) {
-        status.textContent = "";
+        setStatus(null);
         return;
       }
-      status.textContent = "Сборка контекста…";
+      setStatus("context.rules.previewLoading");
       try {
         const result = await request("preview-context-rules", { streamId: id });
         if (visit !== previewVisit || section !== "preview") return;
         previewOutput.textContent = result.content;
         previewOutput.hidden = false;
-        previewNote.textContent = `${providerLabels[result.provider] ?? result.provider} · Текст правил Hub. Служебные данные хода добавляются при отправке. AGENTS.md хранится отдельно как файл рабочего каталога.`;
+        ui().bind(previewNote, "context.rules.previewNote", { provider: providerLabels[result.provider] ?? result.provider });
         previewNote.hidden = false;
-        status.textContent = "";
+        setStatus(null);
       } catch (error) {
-        if (visit === previewVisit && section === "preview") status.textContent = errorMessage(error);
+        if (visit === previewVisit && section === "preview") setStatus(() => errorMessage(error));
       }
     }
 
@@ -431,9 +455,9 @@
     });
     function renderRuleTask({ canCreateRuleTask, ruleChangeCard }) {
       const card = canCreateRuleTask && ruleChangeCard;
-      if (!canCreateRuleTask || taskLink.dataset.taskId !== card?.id) taskStatus.textContent = "";
+      if (!canCreateRuleTask || taskLink.dataset.taskId !== card?.id) ui().bind(taskStatus, () => "");
       createTask.hidden = !canCreateRuleTask;
-      createTask.textContent = card ? "Обновить задачу" : "Создать задачу с изменениями";
+      ui().bind(createTask, card ? "context.rules.ruleTaskUpdate" : "context.rules.ruleTaskCreate");
       taskLink.hidden = !card;
       if (card) {
         taskLink.href = window.AgentHubTaskReferences.taskUri(card);
@@ -453,26 +477,26 @@
         await openTask(taskLink.dataset.taskId);
       } catch (error) {
         await loadCatalog().catch(() => {});
-        taskStatus.textContent = errorMessage(error);
+        ui().bind(taskStatus, () => errorMessage(error));
       }
     });
 
     createTask.addEventListener("click", async () => {
       creatingTask = true;
       syncButtons();
-      taskStatus.textContent = taskLink.hidden ? "Создание задачи…" : "Обновление задачи…";
+      ui().bind(taskStatus, taskLink.hidden ? "context.rules.ruleTaskCreating" : "context.rules.ruleTaskUpdating");
       try {
         const result = await request("board-task-create", { contextRuleChanges: true });
         const card = result.lifecycleResult;
         if (!card?.id) return await loadCatalog();
         renderRuleTask({ canCreateRuleTask: true, ruleChangeCard: card });
         const label = card.taskNumber || card.title;
-        taskStatus.textContent = card.ruleTaskAction === "unchanged" ? "Изменения уже в задаче."
-          : card.ruleTaskAction === "updated" ? `Обновлена задача ${label}.`
-          : `Создана задача ${label} в Agent HUB.`;
+        const feedbackKey = card.ruleTaskAction === "unchanged" ? "context.rules.ruleTaskUnchanged"
+          : card.ruleTaskAction === "updated" ? "context.rules.ruleTaskUpdated" : "context.rules.ruleTaskCreated";
+        ui().bind(taskStatus, feedbackKey, { label });
       } catch (error) {
         await loadCatalog().catch(() => {});
-        taskStatus.textContent = errorMessage(error);
+        ui().bind(taskStatus, () => errorMessage(error));
       } finally {
         creatingTask = false;
         syncButtons();
@@ -529,7 +553,8 @@
         draft.savedScope = scope;
         if (shared === draft) {
           if (draft.name.trim() === name) draft.name = sharedForm.elements.name.value = name;
-          sharedTitle.textContent = draft.predefined ? name : "Правило";
+          if (draft.predefined) ui().bind(sharedTitle, () => draft.savedName);
+          else ui().bind(sharedTitle, "context.rule");
           sharedForm.querySelector("[data-context-discard]").hidden = false;
         }
         await loadCatalog();
@@ -573,18 +598,18 @@
         renderRuleTask({ canCreateRuleTask: true, ruleChangeCard: closed ? null : card });
       },
       async activate(ruleId) {
-        status.textContent = "Загрузка списка…";
+        setStatus("context.rules.catalogLoading");
         try {
           if (!await loadCatalog()) return;
           if (ruleId) return await openLinkedRule(ruleId);
           showSection(section);
           if (section === "preview") await refreshPreview();
           else if (target && section === "edit") await openTarget(target);
-          else status.textContent = "";
+          else setStatus(null);
         } catch (error) {
           catalog = null;
           showSection(section);
-          status.textContent = errorMessage(error);
+          setStatus(() => errorMessage(error));
         }
       },
       refreshPreview() {
@@ -635,7 +660,7 @@
 
   function describeInheritedRule(entry, source) {
     entry.title = source;
-    entry.querySelector("input").setAttribute("aria-description", "Унаследовано: " + source);
+    ui().bind(entry.querySelector("input"), "context.rules.inheritedFrom", { source }, ["aria-description"]);
   }
 
   function createCardRuleList(host, request, errorMessage) {
@@ -672,7 +697,7 @@
         if (current !== visit || !dialog.open) return;
         const status = doc.createElement("p");
         status.setAttribute("role", "status");
-        status.textContent = "Не удалось загрузить общие правила. " + errorMessage(error);
+        ui().bind(status, "context.rules.catalogFailed", { detail: errorMessage(error) });
         host.replaceChildren(status);
         host.hidden = false;
       }

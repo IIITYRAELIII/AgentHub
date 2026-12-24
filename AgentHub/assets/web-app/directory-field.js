@@ -68,26 +68,36 @@
   function createDirectoryField(input, options = {}) {
     if (!input?.ownerDocument) throw new TypeError("Directory input is required");
     const documentRef = input.ownerDocument;
+    const language = window.AgentHubInterfaceLanguage;
+    function setCopy(node, key, fallback, attribute = "textContent") {
+      if (language?.bind && key) language.bind(node, key, undefined, [attribute]);
+      else {
+        language?.bind?.(node, null, undefined, [attribute]);
+        if (attribute === "textContent") node.textContent = fallback;
+        else node.setAttribute(attribute, fallback);
+      }
+      return node;
+    }
     const root = element(documentRef, "div", "directory-field");
     const view = element(documentRef, "div", "directory-field-view");
     const pathButton = actionButton(documentRef, "directory-field-path", "", "edit");
     const breadcrumbs = element(documentRef, "span", "directory-field-breadcrumbs");
-    const editButton = actionButton(documentRef, "directory-field-action", "Изменить", "edit");
+    const editButton = setCopy(actionButton(documentRef, "directory-field-action", "", "edit"), "common.edit", "Изменить");
     const empty = element(documentRef, "div", "directory-field-empty");
     const emptyValue = element(documentRef, "span", "directory-field-empty-value");
     const emptyActions = element(documentRef, "span", "directory-field-empty-actions");
-    const emptyBrowse = actionButton(documentRef, "directory-field-action directory-field-action-primary", "Обзор…", "browse");
-    const emptyEdit = actionButton(documentRef, "directory-field-action", "Ввести путь", "edit");
+    const emptyBrowse = setCopy(actionButton(documentRef, "directory-field-action directory-field-action-primary", "", "browse"), "directory.browse", "Обзор…");
+    const emptyEdit = setCopy(actionButton(documentRef, "directory-field-action", "", "edit"), "directory.enterPath", "Ввести путь");
     const editor = element(documentRef, "div", "directory-field-editor");
-    const commitButton = actionButton(documentRef, "directory-field-action directory-field-action-primary", "Готово", "commit");
-    const browseButton = actionButton(documentRef, "directory-field-action", "Обзор…", "browse");
+    const commitButton = setCopy(actionButton(documentRef, "directory-field-action directory-field-action-primary", "", "commit"), "common.done", "Готово");
+    const browseButton = setCopy(actionButton(documentRef, "directory-field-action", "", "browse"), "directory.browse", "Обзор…");
     const status = element(documentRef, "span", "directory-field-status");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
 
     input.replaceWith(root);
     input.classList.add("directory-field-input");
-    input.setAttribute("aria-label", input.getAttribute("aria-label") || "Путь к рабочей директории");
+    if (!input.getAttribute("aria-label")) setCopy(input, "directory.path", "Путь к рабочей директории", "aria-label");
     pathButton.append(icon(documentRef, "folder", "directory-field-folder"), breadcrumbs);
     view.append(pathButton, editButton);
     emptyActions.append(emptyBrowse, emptyEdit);
@@ -128,22 +138,23 @@
       commitButton.disabled = disabled || busy;
       browseButton.disabled = disabled || busy || !browseAvailable;
       emptyBrowse.disabled = disabled || busy || !browseAvailable;
-      const browseTitle = browseAvailable ? options.browseMode === "server"
-        ? "Выбрать каталог на машине Hub" : "Выбрать каталог через Проводник"
-        : "Укажи путь вручную";
-      browseButton.title = browseTitle;
-      emptyBrowse.title = browseTitle;
-      emptyValue.textContent = input.dataset.directoryEmptyLabel || "Каталог не выбран";
+      const [browseKey, browseFallback] = browseAvailable ? options.browseMode === "server"
+        ? ["directory.browseHub", "Выбрать каталог на машине Hub"] : ["directory.browseExplorer", "Выбрать каталог через Проводник"]
+        : ["directory.manual", "Укажи путь вручную"];
+      setCopy(browseButton, browseKey, browseFallback, "title");
+      setCopy(emptyBrowse, browseKey, browseFallback, "title");
+      setCopy(emptyValue, input.dataset.directoryEmptyLabelKey ?? (input.dataset.directoryEmptyLabel ? null : "directory.empty"),
+        input.dataset.directoryEmptyLabel || "Каталог не выбран");
       pathButton.title = value;
       renderBreadcrumbs(value);
       if (errorMessage) {
-        status.textContent = errorMessage;
+        setCopy(status, null, errorMessage);
         status.dataset.tone = "error";
       } else {
         status.removeAttribute("data-tone");
-        status.textContent = value
-          ? "Рабочая директория задана."
-          : input.dataset.directoryEmptyStatus || "Укажите каталог вручную или выберите его.";
+        if (value) setCopy(status, "directory.set", "Рабочая директория задана.");
+        else setCopy(status, input.dataset.directoryEmptyStatusKey ?? (input.dataset.directoryEmptyStatus ? null : "directory.chooseOrEnter"),
+          input.dataset.directoryEmptyStatus || "Укажите каталог вручную или выберите его.");
       }
     }
 
@@ -197,7 +208,7 @@
         root.dataset.mode = "view";
         dispatchCommit("browse");
       } catch (error) {
-        errorMessage = String(error?.message ?? error ?? "Не удалось открыть Проводник");
+        errorMessage = String(error?.message ?? error ?? language?.text("directory.browseFailed") ?? "Не удалось открыть Проводник");
         options.onError?.(error);
       } finally {
         busy = false;
@@ -222,7 +233,8 @@
     });
     input.addEventListener("input", () => {
       errorMessage = "";
-      status.textContent = normalizedPath(input.value) ? "Нажмите «Готово», чтобы применить путь." : "Путь будет очищен.";
+      if (normalizedPath(input.value)) setCopy(status, "directory.commit", "Нажмите «Готово», чтобы применить путь.");
+      else setCopy(status, "directory.clear", "Путь будет очищен.");
       status.removeAttribute("data-tone");
     });
 

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 
 const APPROVAL_ACTIONS = new Set(["once", "session", "decline"]);
 
@@ -110,38 +111,40 @@ export function mcpElicitationAcceptResponse(params = {}) {
   return mcpElicitationAutoResponse(params);
 }
 
-export function formatMcpElicitation(params = {}) {
-  const parts = ["MCP запрашивает подтверждение или дополнительные данные."];
-  if (params.serverName) parts.push(`Сервер: ${params.serverName}`);
+export function formatMcpElicitation(params = {}, language = "ru") {
+  const { text } = interfaceLocalization.forLocale(language);
+  const parts = [text("telegram.approval.mcpRequest")];
+  if (params.serverName) parts.push(text("telegram.approval.server", { name: params.serverName }));
   if (params.message) parts.push(String(params.message));
-  if (params.mode === "url" && params.url) parts.push(`Ссылка: ${params.url}`);
+  if (params.mode === "url" && params.url) parts.push(text("telegram.approval.link", { url: params.url }));
   if (params.mode === "form") {
     const properties = params.requestedSchema?.properties ?? {};
     const required = new Set(params.requestedSchema?.required ?? []);
     const fields = Object.entries(properties).map(([name, schema]) => {
       const title = String(schema?.title ?? name);
-      const marker = required.has(name) ? "обязательно" : "необязательно";
+      const marker = text(required.has(name) ? "telegram.approval.requiredField" : "telegram.approval.optionalField");
       const description = schema?.description ? ` — ${schema.description}` : "";
       return `• ${title} (${marker})${description}`;
     });
-    if (fields.length) parts.push(`Поля:\n${fields.join("\n")}`);
+    if (fields.length) parts.push(text("telegram.approval.fields", { fields: fields.join("\n") }));
   }
   return parts.join("\n\n").slice(0, 3500);
 }
 
-export function formatToolRequestUserInput(params = {}) {
+export function formatToolRequestUserInput(params = {}, language = "ru") {
+  const { text } = interfaceLocalization.forLocale(language);
   const questions = Array.isArray(params.questions) ? params.questions : [];
   const rows = questions.map((question, index) => {
-    const header = String(question?.header ?? `Вопрос ${index + 1}`).trim();
+    const header = String(question?.header ?? text("telegram.approval.question", { index: index + 1 })).trim();
     const prompt = String(question?.question ?? "").trim();
     const options = (question?.options ?? [])
       .map((option) => String(option?.label ?? "").trim())
       .filter(Boolean);
-    return [`${index + 1}. ${header}`, prompt, options.length ? `Варианты: ${options.join(" · ")}` : ""]
+    return [`${index + 1}. ${header}`, prompt, options.length ? text("telegram.approval.options", { options: options.join(" · ") }) : ""]
       .filter(Boolean)
       .join("\n");
   });
-  return ["Codex ожидает ваш ответ, чтобы продолжить ход.", ...rows].join("\n\n").slice(0, 3500);
+  return [text("telegram.approval.waitingForAnswer"), ...rows].join("\n\n").slice(0, 3500);
 }
 
 export function codexToolUserInputResponse(params = {}, submitted = {}) {

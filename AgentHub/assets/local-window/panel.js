@@ -2,17 +2,14 @@ const byId = id => document.getElementById(id);
 const parentOrigin = document.querySelector('meta[name="panel-parent"]')?.content;
 if (!parentOrigin) window.name = "agent-hub-emergency-panel";
 const token = document.querySelector('meta[name="panel-token"]').content;
-const labels = { ready: "Hub готов", running: "Hub запущен, ждём готовности", stopped: "Hub остановлен", unknown: "Состояние Hub неизвестно" };
-const phases = {
-  submitting: "Отправляем команду", checking: "Проверяем сборку", building: "Собираем ветку", prepared: "Сборка проверена",
-  waiting: "Ждём завершения ходов",
-  stopping: "Останавливаем Hub", installing: "Устанавливаем сборку", starting: "Запускаем Hub",
-  ready: "Hub готов", stopped: "Hub остановлен", unknown: "Ждём результата", failed: "Ошибка",
-  superseded: "Другой экземпляр Hub готов",
-  interrupted: "Предыдущий запуск прерван",
-};
-const actions = { "restart-now": "Перезапуск", "stop-now": "Остановка Hub", "launch-branch": "Запуск ветки",
-  "launch-branch-after-turns": "Запуск ветки после ходов", reconcile: "Проверка результата" };
+const localization = window.AgentHubInterfaceLocalization;
+let translator = localization.forLocale(document.documentElement.lang);
+const t = key => translator.text(`localWindow.${key}`);
+const labels = { ready: "ready", running: "running", stopped: "stopped", unknown: "unknownState" };
+const phases = new Set(["submitting", "checking", "building", "prepared", "waiting", "stopping", "installing",
+  "starting", "ready", "stopped", "failed", "superseded", "interrupted"]);
+const actions = { "restart-now": "restart", "stop-now": "stop", "launch-branch": "launchBranch",
+  "launch-branch-after-turns": "launchAfterAction", reconcile: "reconcileAction" };
 const branchOrder = ["origin/main", "main", "dev"];
 const branchCollator = new Intl.Collator("en", { numeric: true });
 const settled = new Set(["ready", "stopped", "failed", "superseded", "interrupted"]);
@@ -28,10 +25,10 @@ let branchWarning = "";
 
 async function call(url, options) {
   const response = await fetch(url, options).catch(() => {
-    throw new Error("Локальная панель недоступна.");
+    throw new Error(t("unavailable"));
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error ?? (response.status === 403 ? "Откройте панель заново." : "Локальная панель недоступна."));
+  if (!response.ok) throw new Error(data?.error ?? t(response.status === 403 ? "reopen" : "unavailable"));
   return data;
 }
 
@@ -71,7 +68,9 @@ function renderOperation(operation, unsettled) {
   const feedback = byId("command-feedback");
   if (feedback.parentElement !== target) target.append(feedback);
   const count = operation?.phase === "waiting" && operation.activeCount > 0 ? ` (${operation.activeCount})` : "";
-  const progress = operation ? `${actions[operation.action] ?? "Команда"} · ${phases[operation.phase] ?? operation.phase}${count}` : "";
+  const phase = operation?.phase === "unknown" ? t("unknownResult")
+    : phases.has(operation?.phase) ? t(operation.phase) : operation?.phase;
+  const progress = operation ? `${t(actions[operation.action] ?? "command")} · ${phase}${count}` : "";
   const error = operation?.error || "";
   const reconcile = byId("reconcile");
   feedback.hidden = !progress && !error;
@@ -109,7 +108,7 @@ function render() {
   const canLaunch = !pending && !status.active && (!unsettled || status.state === "ready" || status.state === "running")
     && status.state !== "unknown" && !!status.release;
   const chosen = selectedBranch();
-  byId("state").textContent = labels[status.state] ?? labels.unknown;
+  byId("state").textContent = t(labels[status.state] ?? labels.unknown);
   byId("state").dataset.state = status.state;
   byId("release").textContent = status.release ?? "—";
   byId("commit").textContent = status.commit ?? "—";
@@ -128,7 +127,10 @@ function render() {
 async function refresh() {
   if (reading) return;
   reading = true;
-  try { status = await call("/api/status"); }
+  try {
+    status = await call("/api/status");
+    if (status.language !== translator.language) localizePanel(status.language);
+  }
   catch (error) { status = { state: "unknown", error: error.message }; }
   finally { reading = false; render(); }
 }
@@ -147,13 +149,13 @@ async function loadBranches() {
     });
     branchWarning = result.warning ?? "";
     const options = branches.map((branch, index) => new Option(branchName(branch), index));
-    branchList.replaceChildren(new Option(options.length ? "Выберите ветку" : "Ветки не найдены", ""), ...options);
+    branchList.replaceChildren(new Option(t(options.length ? "chooseBranch" : "branchListEmpty"), ""), ...options);
     const match = previous ? branches.findIndex(branch => branch.kind === previous.kind && branch.ref === previous.ref
       && branch.repository === previous.repository && branch.commit === previous.commit) : -1;
     if (match >= 0) branchList.value = String(match);
   } catch (error) {
     branches = [];
-    branchList.replaceChildren(new Option("Список веток недоступен", ""));
+    branchList.replaceChildren(new Option(t("branchListUnavailable"), ""));
     branchWarning = error.message;
   } finally { loadingBranches = false; render(); }
 }
@@ -182,6 +184,20 @@ byId("launch-after-turns").addEventListener("click", () => submit("launch-branch
 byId("reconcile").addEventListener("click", () => submit("reconcile"));
 byId("branches").addEventListener("click", loadBranches);
 branchList.addEventListener("change", render);
+function localizePanel(language) {
+  translator = localization.forLocale(language);
+  document.documentElement.lang = translator.language;
+  for (const element of document.querySelectorAll("[data-panel-i18n]")) {
+    element.textContent = t(element.dataset.panelI18n);
+  }
+  const placeholder = branchList.options[0];
+  if (placeholder?.value === "") {
+    placeholder.textContent = t(loadingBranches ? "loadingBranches" : branches.length ? "chooseBranch"
+      : branchWarning ? "branchListUnavailable" : "branchListEmpty");
+  }
+}
+
+localizePanel(document.documentElement.lang);
 void refresh();
 void loadBranches();
 setInterval(refresh, 2500);

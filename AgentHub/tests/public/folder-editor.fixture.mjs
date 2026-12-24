@@ -40,7 +40,7 @@ export function parseHtml(document, html) {
   return root;
 }
 
-export async function clientFixture(backend, { width = 1280, host = "web", mobile = false, storage = new Map() } = {}) {
+export async function clientFixture(backend, { width = 1280, host = "web", mobile = false, storage = new Map(), language = null } = {}) {
   const document = new Document(), window = new Target(); document.eventParent = window;
   document.documentElement.dataset.surface = mobile ? "mobile" : host;
   const parent = document.createElement("aside"), rail = document.createElement("nav");
@@ -48,6 +48,10 @@ export async function clientFixture(backend, { width = 1280, host = "web", mobil
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
   Object.assign(window, { document, localStorage });
   const context = vm.createContext({ window, document, localStorage, crypto: { randomUUID }, CSS: { escape: value => value } });
+  if (language) {
+    vm.runInContext(await source("interface-language.js"), context, { filename: "interface-language.js" });
+    window.AgentHubInterfaceLanguage = window.AgentHubInterfaceLocalization.forLocale(language);
+  }
   for (const name of ["stream-tabs-controller.js", "modal-overlays.js", "workspace-folder-controller.js", "context-rules-controller.js"]) vm.runInContext(await source(name), context, { filename: name });
   let workspaces = backend.snapshot().workspaces;
   const toasts = [], focusEvents = [];

@@ -1,11 +1,19 @@
+const text = (key, fallback) => globalThis.window?.AgentHubInterfaceLanguage?.text(key) ?? fallback;
+
 const OPERATION_STATES = new Set(["pending", "running", "completed", "failed", "skipped"]);
 const SETTLED_STATES = new Set(["completed", "failed", "skipped"]);
+
+function operationLabel(operation, index) {
+  const key = "startup.operation." + operation?.id;
+  const label = text(key, "");
+  return label && label !== key ? label : String(operation?.label ?? "").trim() || `Этап ${index + 1}`;
+}
 
 function normalizedOperation(operation, index) {
   const state = String(operation?.state ?? "pending").trim().toLowerCase();
   return {
     id: String(operation?.id ?? `operation-${index + 1}`),
-    label: String(operation?.label ?? "").trim() || `Этап ${index + 1}`,
+    label: operationLabel(operation, index),
     state: OPERATION_STATES.has(state) ? state : "pending",
     // Authoritative server flag for work that runs outside the startup barrier.
     // It is never inferred from the operation id: only the owner knows whether
@@ -45,9 +53,9 @@ export function createStartupScreenModel(snapshot, nowMs = Date.now()) {
       connectionLost: false,
       startedAtMs: Number(snapshot?.startup?.startedAtMs) || 0,
       status: "starting",
-      eyebrow: "Agent Hub запускается",
-      title: "Ожидание этапов запуска",
-      stageLabel: "Готовность ещё не подтверждена",
+      eyebrow: text("startup.starting", "Agent Hub запускается"),
+      title: text("startup.waitingStages", "Ожидание этапов запуска"),
+      stageLabel: text("startup.readinessUnconfirmed", "Готовность ещё не подтверждена"),
     };
   }
 
@@ -77,10 +85,10 @@ export function createStartupScreenModel(snapshot, nowMs = Date.now()) {
     status: String(snapshot?.status ?? "starting"),
     currentIndex,
     eyebrow: finished
-      ? (failed ? "Требуется внимание" : "Запуск завершён")
+      ? (failed ? text("startup.attention", "Требуется внимание") : text("startup.finished", "Запуск завершён"))
       : "Agent Hub запускается",
     title: activeOperation?.label
-      ?? (failed ? "Запуск завершён с ошибкой" : "Agent Hub готов"),
+      ?? (failed ? text("startup.failed", "Запуск завершён с ошибкой") : text("startup.ready", "Agent Hub готов")),
     elapsed: formatStartupElapsed(snapshot.startup.startedAtMs, snapshot.startup.completedAtMs || nowMs),
     startedAtMs: Number(snapshot.startup.startedAtMs) || Number(nowMs),
     operationId: snapshot.startup.operationId,
@@ -166,14 +174,14 @@ export function createStartupDisconnectedModel(model, {
     failedOperations,
     queueOperations: [],
     connectionLost: true,
-    eyebrow: restarting ? "Agent Hub перезапускается" : "Нет связи с Agent Hub",
-    title: restarting ? "Ожидание нового процесса" : "Ожидание соединения",
+    eyebrow: restarting ? "Agent Hub перезапускается" : text("connection.offline", "Нет связи с Agent Hub"),
+    title: restarting ? text("startup.waitingReplacement", "Ожидание нового процесса") : text("startup.waitingConnection", "Ожидание соединения"),
     waitingSinceMs,
     elapsed: waitingSinceMs ? formatStartupElapsed(waitingSinceMs, nowMs) : "—",
     // Only a successful health response proves the previous process still answers.
     stageLabel: responding
-      ? "Прежний процесс ещё отвечает — ожидаю замену"
-      : "Соединение временно недоступно",
+      ? text("startup.oldProcess", "Прежний процесс ещё отвечает — ожидаю замену")
+      : text("startup.connectionTemporary", "Соединение временно недоступно"),
   };
 }
 

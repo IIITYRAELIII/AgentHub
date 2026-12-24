@@ -5,6 +5,7 @@ const { runtimeReloadAction } = require("./runtime-reload-policy");
 const { execFile } = require("node:child_process");
 const path = require("node:path");
 const os = require("node:os");
+const { forLocale, languages } = require("./interface-language.js");
 const { fileURLToPath } = require("node:url");
 
 const {
@@ -17,6 +18,7 @@ const { serveVisualizationFrame, sharedWebviewHtml } = require("./shared-webview
 const { openVoiceCapture } = require("./voice-capture.js");
 
 const EXTENSION_PROFILE = loadExtensionProfile(__dirname);
+const LANGUAGE_KEY = "interfaceLanguage:" + EXTENSION_PROFILE.runtimeRoot;
 const VIEW_ID = EXTENSION_PROFILE.viewId;
 const THEME_KEY = EXTENSION_PROFILE.themeKey;
 const OPEN_COMMAND = `${EXTENSION_PROFILE.commandPrefix}.open`;
@@ -29,10 +31,11 @@ const FILE_DROP_CLIPBOARD_SCRIPT = Buffer.from([
 ].join("\n"), "utf16le").toString("base64");
 
 function copyWindowsFileObject(file, {
+  t = forLocale("ru").text,
   platform = process.platform,
   execFileImpl = execFile,
 } = {}) {
-  if (platform !== "win32") throw new Error("Копирование файлового объекта поддерживается только в Windows");
+  if (platform !== "win32") throw new Error(t("vscode.clipboardWindows"));
   const target = path.resolve(String(file ?? ""));
   return new Promise((resolve, reject) => {
     execFileImpl("powershell.exe", [
@@ -144,6 +147,8 @@ async function resolveFileLink(rawHref, workspaceFolders) {
 class WorkLogViewProvider {
   constructor(context) {
     this.context = context;
+    const savedLanguage = context.globalState.get(LANGUAGE_KEY);
+    this.interfaceLanguage = languages.includes(savedLanguage) ? savedLanguage : "ru";
     this.panel = null;
     this.timer = null;
     this.bridge = null;
@@ -157,6 +162,10 @@ class WorkLogViewProvider {
     this.disposed = false;
     this.themes = new Set(["orbit"]);
     this.theme = String(context.globalState.get(THEME_KEY) ?? "orbit");
+  }
+
+  text(key, parameters) {
+    return forLocale(this.interfaceLanguage).text(key, parameters);
   }
 
   /* Тема принадлежит расширению, поэтому редактор и вкладка журнала
@@ -222,10 +231,16 @@ class WorkLogViewProvider {
       if (this.panel === panel && webviewPanel.visible) this.scheduleRefresh(0, true);
     }, null, this.context.subscriptions);
     panel.webview.onDidReceiveMessage((message) => {
+      if (message?.type === "agenthub:interface-language" && this.panel === panel
+          && languages.includes(message.language) && this.interfaceLanguage !== message.language) {
+        this.interfaceLanguage = message.language;
+        void this.context.globalState.update(LANGUAGE_KEY, message.language);
+      }
       if (message?.type === "agenthub:answer-ready" && this.panel === panel && typeof message.stream === "string") {
-        const title = message.failed === true ? "Ошибка хода"
-          : message.kind === "question" ? "Вопрос агента"
-          : message.kind === "interstream" ? "Межпоточный ответ" : "Ответ готов";
+        const key = message.failed === true ? "notice.failed"
+          : message.kind === "question" ? "notice.question"
+          : message.kind === "interstream" ? "notice.interstream" : "notice.ready";
+        const title = this.text(key);
         void vscode.window.showInformationMessage(`${title} · ${message.stream}`);
       }
       if (message?.type === "agenthub:session") void this.handleSessionMessage(message, panel);
@@ -243,11 +258,11 @@ class WorkLogViewProvider {
       this.sharedPanel = true;
     } catch (error) {
       if (this.panel !== panel) return;
-      panel.webview.html = `<!doctype html><html lang="ru"><head>
+      panel.webview.html = `<!doctype html><html lang="${forLocale(this.interfaceLanguage).language}"><head>
         <meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
         <style>body{padding:24px;color:#ddd;background:#10161b;font:14px system-ui}</style>
-        </head><body>Ресурсы Agent Hub повреждены. Переустановите расширение.</body></html>`;
+        </head><body>${this.text("vscode.resourcesDamaged")}</body></html>`;
       this.sharedPanel = "unavailable";
       void vscode.window.showErrorMessage(`${EXTENSION_PROFILE.title}: ${error.message}`);
     }
@@ -294,6 +309,7 @@ class WorkLogViewProvider {
       if (ipv6) frame = await serveVisualizationFrame(runtimeUri, signal).catch(() => null);
       if (signal.aborted) return;
       const shell = await sharedWebviewHtml(panel.webview, {
+        interfaceLanguage: this.interfaceLanguage,
         runtimeUri,
         extensionUri: this.context.extensionUri,
         localWebAddress: ipv6 ? frame?.address : runtimeAddress,
@@ -351,6 +367,7 @@ class WorkLogViewProvider {
         const result = await openVoiceCapture({
           bridge, runtimeRoot: await bridge.runtimeReleaseRoot(),
           recordingId: message.params?.recordingId,
+          interfaceLanguage: this.interfaceLanguage,
           language: message.params?.language,
           ticket: message.params?.ticket,
           streaming: message.params?.streaming === true,
@@ -385,7 +402,7 @@ class WorkLogViewProvider {
               os.homedir(),
               path.basename(String(message.params?.name || target)),
             )),
-            saveLabel: "Сохранить вложение",
+            saveLabel: this.text("native.saveAttachment"),
           });
           if (destination) {
             await vscode.workspace.fs.copy(vscode.Uri.file(target), destination, { overwrite: true });
@@ -403,15 +420,15 @@ class WorkLogViewProvider {
         const href = String(message.params?.localPath || message.params?.href || "").trim();
         if (action === "open-link") await this.openLink(href);
         else if (action === "reveal-link") {
-          if (!href) throw new Error("Локальный путь не указан");
+          if (!href) throw new Error(this.text("vscode.pathMissing"));
           // Older webviews put their already resolved path in href.
           const fileUri = !message.params?.localPath && /^file:/iu.test(href);
           const { file } = filePathPosition(fileUri ? fileURLToPath(href) : href);
           const candidates = fileUri ? [vscode.Uri.file(file)] : fileLinkCandidates(file, this.workspaceFolders());
           const target = await firstExistingEntry(candidates, true);
-          if (!target) throw new Error("Путь не найден");
+          if (!target) throw new Error(this.text("vscode.pathNotFound"));
           if (target.directory) {
-            if (!await vscode.env.openExternal(target.uri)) throw new Error("Не удалось открыть папку");
+            if (!await vscode.env.openExternal(target.uri)) throw new Error(this.text("vscode.folderOpenFailed"));
           } else {
             await vscode.commands.executeCommand("revealFileInOS", target.uri);
           }
@@ -420,8 +437,8 @@ class WorkLogViewProvider {
         else if (action === "copy-text") await vscode.env.clipboard.writeText(String(message.params?.text ?? ""));
         else if (action === "copy-link-object") {
           const target = await resolveFileLink(href, this.workspaceFolders());
-          if (!target) throw new Error("Файл ссылки не найден");
-          await copyWindowsFileObject(target.fsPath);
+          if (!target) throw new Error(this.text("vscode.fileNotFound"));
+          await copyWindowsFileObject(target.fsPath, { t: key => this.text(key) });
         }
         else await this.saveLink(href, message.params?.name);
         await this.panel?.webview.postMessage({
@@ -592,14 +609,14 @@ class WorkLogViewProvider {
         || "download";
     } else {
       const source = await this.resolveWorkspaceLink(href);
-      if (!source) throw new Error("Файл ссылки не найден в Workspace");
+      if (!source) throw new Error(this.text("vscode.fileNotInWorkspace"));
       bytes = await vscode.workspace.fs.readFile(source);
       suggestedName = path.basename(source.fsPath);
     }
     const safeName = path.basename(suggestedName || "download");
     const destination = await vscode.window.showSaveDialog({
       defaultUri: vscode.Uri.file(path.join(os.homedir(), safeName)),
-      saveLabel: "Сохранить как",
+      saveLabel: this.text("native.saveAs"),
     });
     if (destination) await vscode.workspace.fs.writeFile(destination, bytes);
   }

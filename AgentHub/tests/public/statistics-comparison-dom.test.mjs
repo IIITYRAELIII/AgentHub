@@ -17,6 +17,52 @@ async function captureLimitPoll(page, chart) {
   }, chart);
 }
 
+for (const view of ["usage", "limits"]) {
+  test(`open 7-day ${view} localizes its axis and values without another request`, { timeout: 20_000 }, async t => {
+    const browser = await launchBrowser();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
+    await page.addInitScript(view => {
+      localStorage.setItem("agent-hub-navigation-tab-v1", "statistics");
+      localStorage.setItem("agent-hub:statistics-page:v1", view);
+      localStorage.setItem(`agent-hub:${view}-range:v1`, "7d");
+    }, view);
+    const action = view === "usage" ? "usage-history" : "rate-limit-history";
+    const requests = [];
+    const diagnostics = await openFixture(page, { surface: "desktop", localWeb: true,
+      beforeNavigation: () => page.route(url => url.pathname === "/api/control", async route => {
+        const { action: requestedAction, params } = route.request().postDataJSON();
+        if (requestedAction !== action) return route.fallback();
+        requests.push(params);
+        const payload = comparison(params);
+        const result = view === "usage" ? { ...payload.usage, bucket: "day", totalCredits: 7.5 } : payload.limits;
+        await route.fulfill({ json: { ok: true, result } });
+      }),
+    });
+    const panel = page.locator(`[data-statistics-page="${view}"]`);
+    const chart = panel.locator(`[data-${view}-chart]`);
+    const range = panel.locator('[data-range="7d"]');
+    if (await range.getAttribute("aria-pressed") !== "true") await range.click();
+    const weekdays = chart.locator(".usage-axis-weekday");
+    await weekdays.first().waitFor();
+    await settleStatisticsPaint(page);
+    const before = await weekdays.allTextContents();
+    assert.ok(before.every(label => /\p{Script=Cyrillic}/u.test(label)));
+    assert.equal(requests.filter(params => !params.currentOnly).at(-1).range, "7d");
+    const count = requests.length;
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+    await settleStatisticsPaint(page);
+    const after = await weekdays.allTextContents();
+    assert.equal(after.length, before.length);
+    assert.ok(after.every(label => /^(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)$/u.test(label)));
+    assert.match(await chart.getAttribute("aria-label"), view === "usage"
+      ? /^Recorded usage: 7\.5 cr\b/u : /^Quota usage over time/u);
+    assert.equal(await range.getAttribute("aria-pressed"), "true");
+    assert.equal(requests.length, count);
+    assert.deepEqual(diagnostics, []);
+  });
+}
+
 async function settleStatisticsPaint(page) {
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
@@ -165,7 +211,10 @@ test("account panel and current limits stay visible while either chart changes p
     beforeNavigation: async () => {
       await page.route(url => url.pathname === "/api/journal", async route => {
         journalViews.push(new URL(route.request().url()).searchParams.get("view"));
-        await route.fulfill({ json: { view: "statistics", html: '<section data-work-log-account-panel>Account totals</section>' } });
+        await route.fulfill({ json: { view: "statistics", html: `<section data-work-log-account-panel>
+          <span>Account totals</span><span data-work-log-account-panel-caption>Расход по аккаунтам</span>
+          <span data-account-quality-copy='[["exact",2],["inferred",1]]'>точно 2 · восст. 1</span>
+        </section>` } });
       });
       await page.route(url => url.pathname === "/api/control", async route => {
         const { action, params } = route.request().postDataJSON();
@@ -197,6 +246,17 @@ test("account panel and current limits stay visible while either chart changes p
   }
   assert.deepEqual(journalViews, ["statistics"]);
   assert.equal(new Set(charts.map(request => request.clientTraceId)).size, 4);
+  const limitPanel = page.locator('[data-statistics-page="limits"]');
+  assert.match(await limitPanel.locator("[data-limits-subtitle]").textContent(), /Расход лимита/);
+  const chartRequests = charts.length;
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+  assert.match(await limitPanel.locator("[data-limits-subtitle]").textContent(), /Quota usage/);
+  const accountPanel = page.locator("[data-statistics-account-panel-host]");
+  assert.equal(await accountPanel.locator("[data-work-log-account-panel-caption]").textContent(), "Usage by account");
+  assert.equal(await accountPanel.locator("[data-account-quality-copy]").textContent(), "exact 2 · inferred 1");
+  assert.match(await limitPanel.locator("[data-limits-chart]").getAttribute("aria-label"), /^Quota usage over time/);
+  assert.equal(await limitPanel.locator('[data-range="7d"]').getAttribute("aria-pressed"), "true");
+  assert.equal(charts.length, chartRequests);
   await page.evaluate(async () => {
     const trace = window.AgentHubCommandTrace;
     while (trace.diagnostics().pending || trace.diagnostics().flushing) {

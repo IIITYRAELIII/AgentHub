@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import { samePath } from "../../infrastructure/filesystem/config.mjs";
 import { modelCallbackAction } from "./callback-context.mjs";
 
@@ -15,6 +16,7 @@ export class TelegramSettingsMenu {
     collaborationModeLabels,
     callbackData,
     sendMessage,
+    getInterfaceLanguage = () => "ru",
   }) {
     this.projects = projects;
     this.codexModels = codexModels;
@@ -28,6 +30,11 @@ export class TelegramSettingsMenu {
     this.collaborationModeLabels = collaborationModeLabels;
     this.callbackData = callbackData;
     this.sendMessage = sendMessage;
+    this.getInterfaceLanguage = getInterfaceLanguage;
+  }
+
+  text(key, parameters) {
+    return interfaceLocalization.forLocale(this.getInterfaceLanguage()).text(key, parameters);
   }
 
   async projectsPicker({ activeProjectRoot }) {
@@ -38,7 +45,7 @@ export class TelegramSettingsMenu {
       callback_data: this.callbackData(`p:${index}`),
     }]);
     await this.sendMessage(
-      `Активный проект: ${project.name}\n${activeProjectRoot}\n\nВыберите проект:`,
+      this.text("telegram.picker.project", { project: project.name, path: activeProjectRoot }),
       { reply_markup: { inline_keyboard: keyboard } },
     );
   }
@@ -49,7 +56,7 @@ export class TelegramSettingsMenu {
       [{ text: `${provider === "codex" ? "✓ " : ""}Codex`, callback_data: this.callbackData("engine:codex") }],
     ];
     await this.sendMessage(
-      `Активный агент: ${provider === "codex" ? "Codex" : "Claude Code"}\n\nВыберите агента:`,
+      this.text("telegram.picker.agent", { agent: provider === "codex" ? "Codex" : "Claude Code" }),
       { reply_markup: { inline_keyboard: keyboard } },
     );
   }
@@ -61,7 +68,7 @@ export class TelegramSettingsMenu {
         callback_data: this.callbackData(modelCallbackAction("codex", model.value)),
       }]);
       await this.sendMessage(
-        `Current Codex model: ${codexModelLabel}\n\nChoose model for next Codex turns:`,
+        this.text("telegram.picker.codexModel", { model: codexModelLabel }),
         { reply_markup: { inline_keyboard: keyboard } },
       );
       return;
@@ -71,7 +78,7 @@ export class TelegramSettingsMenu {
       callback_data: this.callbackData(modelCallbackAction("claude", value)),
     }]);
     await this.sendMessage(
-      `Текущая модель Claude Code: ${this.claudeModelLabels[claudeModel]}\n\nВыберите модель:`,
+      this.text("telegram.picker.claudeModel", { model: this.claudeModelLabels[claudeModel] }),
       { reply_markup: { inline_keyboard: keyboard } },
     );
   }
@@ -84,11 +91,9 @@ export class TelegramSettingsMenu {
       text: `${item === value ? "✓ " : ""}${labels[item]}`,
       callback_data: this.callbackData(`${prefix}:${item}`),
     }]);
-    const hint = provider === "codex"
-      ? "Выберите уровень для следующих запросов:"
-      : "Выберите уровень effort, который Claude Code передаст модели:";
+    const key = provider === "codex" ? "telegram.picker.codexReasoning" : "telegram.picker.claudeReasoning";
     await this.sendMessage(
-      `Reasoning ${provider === "codex" ? "Codex" : "Claude Code"}: ${labels[value]}\n\n${hint}`,
+      this.text(key, { value: labels[value] }),
       { reply_markup: { inline_keyboard: keyboard } },
     );
   }
@@ -99,11 +104,9 @@ export class TelegramSettingsMenu {
       text: `${item === value ? "✓ " : ""}${this.collaborationModeLabels[item]}`,
       callback_data: this.callbackData(`${prefix}:${item}`),
     }))];
-    const hint = provider === "codex"
-      ? "Выберите режим для следующих запросов:"
-      : "Выберите режим (Plan — Claude только планирует, ничего не меняя):";
+    const key = provider === "codex" ? "telegram.picker.codexMode" : "telegram.picker.claudeMode";
     await this.sendMessage(
-      `Режим ${provider === "codex" ? "Codex" : "Claude Code"}: ${this.collaborationModeLabels[value]}\n\n${hint}`,
+      this.text(key, { value: this.collaborationModeLabels[value] }),
       { reply_markup: { inline_keyboard: keyboard } },
     );
   }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -159,6 +160,7 @@ test("local-cookie absence does not renew a valid device session through real tr
     const renewalFailure = new Error("device renewal unavailable"), offline = new Error("network down");
     const window = { location: { origin: "http://127.0.0.1:8787", href: "http://127.0.0.1:8787/" } };
     const context = { window, URL, Response, Date, String, Boolean, Error, Promise,
+      t: interfaceLocalization.forLocale("ru").text,
       document: { createElement: () => ({ click() { downloads.push(this.href); }, remove() {} }), body: { append() {} } },
       vscode: null, localWorkspaceFilesAvailable: true, localSessionReady: Promise.resolve(),
       commandTrace: { http: (_name, action) => action() }, markConnectionFailure: (error) => error,

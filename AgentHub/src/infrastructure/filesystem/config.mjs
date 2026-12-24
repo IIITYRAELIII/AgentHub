@@ -15,6 +15,7 @@ import {
 import { fileTransferPolicy } from "../../domain/file-transfer.mjs";
 import { DEFAULT_DASHBOT_TRIAGE_MODEL } from "../../domain/task-board-task.mjs";
 import { defaultRuntimeRoot, runtimeLayout } from "./runtime-layout.mjs";
+import { loadInterfaceLanguageSetting } from "./interface-language-setting.mjs";
 import { openCodeSettings } from "../../providers/opencode/opencode-server.mjs";
 
 export const AGENT_HUB_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -761,6 +762,7 @@ export async function loadConfig({ configFile } = {}) {
 
   return {
     configPath,
+    interfaceLanguageSetting: await loadInterfaceLanguageSetting(configPath, raw.interfaceLanguage),
     journalSyncEnabled: raw.journalSyncEnabled === true,
     usageSyncServerUrl: Object.hasOwn(raw, "usageSyncServerUrl")
       ? normalizeUsageSyncServerUrl(raw.usageSyncServerUrl) : undefined,

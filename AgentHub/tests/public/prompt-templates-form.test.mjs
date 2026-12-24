@@ -237,7 +237,7 @@ test("общая форма открывается из настроек, кар
     assert.equal(await activeScope(page), "global");
     assert.deepEqual(await summaries(page), ["Принято"]);
     assert.equal(await page.locator("[data-prompt-templates-note]").textContent(),
-      "Видны во всех Workspace и Stream.");
+      "Видны во всех Workspace и потоках.");
 
     // Область переключается внутри формы, данные областей остаются раздельными.
     await page.locator(`${SCOPES} [data-prompt-templates-scope="workspace"]`).click();
@@ -774,3 +774,25 @@ for (const [surface, viewport] of [
     }
   });
 }
+
+test("switching locale keeps a prompt template draft and its selection", async () => {
+  const { context, page } = await openPage({ width: 1280, height: 900 });
+  try {
+    await seed(page, { global: [{ title: "Заголовок", text: "Не менять" }] });
+    await openSettings(page);
+    await openForm(page, "global");
+    await typeTitle(page, "Несохранённый заголовок");
+    const title = page.locator(`${EDITOR} [data-quick-message-title]`).first();
+    await title.evaluate(input => {
+      input.focus();
+      input.setSelectionRange(2, 5);
+      window.savedTemplateInput = input;
+      window.AgentHubInterfaceLanguage.accept({ value: "de", language: "de", revision: 1 });
+    });
+    assert.equal(await title.getAttribute("placeholder"), "Vorlagenname");
+    assert.equal(await title.inputValue(), "Несохранённый заголовок");
+    assert.deepEqual(await title.evaluate(input => [input === window.savedTemplateInput, input.selectionStart, input.selectionEnd]), [true, 2, 5]);
+    assert.equal(await page.locator(`${SCOPES} [data-prompt-templates-scope="global"] .prompt-templates-scope-name`).textContent(), "Global");
+    assert.equal(await writeCount(page), 0);
+  } finally { await context.close(); }
+});

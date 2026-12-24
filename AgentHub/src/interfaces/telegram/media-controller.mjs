@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
@@ -129,6 +130,11 @@ export class MediaController {
     });
   }
 
+  #text(key, parameters) {
+    const language = this.config.interfaceLanguageSetting?.snapshot().language ?? "ru";
+    return interfaceLocalization.forLocale(language).text(key, parameters);
+  }
+
   async load() {
     try {
       const saved = JSON.parse(await readFile(this.speechTextsFile, "utf8"));
@@ -184,9 +190,9 @@ export class MediaController {
   }
 
   async captureImage(descriptor) {
-    if (!descriptor?.fileId) throw new Error("Telegram не передал идентификатор изображения");
+    if (!descriptor?.fileId) throw new Error(this.#text("telegram.media.imageMissingId"));
     if ((descriptor.fileSize ?? 0) > MAX_MEDIA_BYTES) {
-      throw new Error("Изображение слишком большое. Максимальный размер — 20 МБ.");
+      throw new Error(this.#text("telegram.media.imageTooLarge"));
     }
     await mkdir(this.imageDir, { recursive: true });
     const file = await this.telegram("getFile", { file_id: descriptor.fileId });
@@ -208,17 +214,17 @@ export class MediaController {
 
   async transcribeVoice(message, target) {
     if (!this.config.voiceEnabled) {
-      await this.sendMessage(target.chatId, "Голосовые сообщения отключены в конфигурации.");
+      await this.sendMessage(target.chatId, this.#text("telegram.media.voiceDisabled"));
       return;
     }
     const media = message.voice ?? message.audio;
     if (!media?.file_id) return;
     if ((media.file_size ?? 0) > MAX_MEDIA_BYTES) {
-      await this.sendMessage(target.chatId, "Голосовой файл слишком большой. Максимальный размер — 20 МБ.");
+      await this.sendMessage(target.chatId, this.#text("telegram.media.voiceTooLarge"));
       return;
     }
 
-    await this.sendMessage(target.chatId, "🎙 Распознаю голосовое сообщение…");
+    await this.sendMessage(target.chatId, this.#text("telegram.media.transcribing"));
     await mkdir(this.config.audioDir, { recursive: true });
     const extension = message.voice ? ".ogg" : path.extname(media.file_name ?? "") || ".audio";
     const audioPath = path.join(this.config.audioDir, `${randomUUID()}${extension}`);
@@ -226,10 +232,10 @@ export class MediaController {
       await this.download(media.file_id, audioPath);
       const transcript = await this.runTranscription(audioPath);
       if (!transcript) {
-        await this.sendMessage(target.chatId, "Не удалось распознать речь в сообщении.");
+        await this.sendMessage(target.chatId, this.#text("telegram.media.speechNotRecognized"));
         return;
       }
-      await this.sendMessage(target.chatId, `📝 Распознано:\n${transcript}`);
+      await this.sendMessage(target.chatId, this.#text("telegram.media.transcribed", { transcript }));
       const prompt = telegramPrompt(message, transcript);
       const clientUserMessageId = target.clientUserMessageId
         ?? `telegram:${message.chat?.id ?? target.chatId}:${message.message_id}`;
@@ -247,7 +253,7 @@ export class MediaController {
         followUpMode,
       });
     } catch (error) {
-      await this.sendMessage(target.chatId, `Ошибка распознавания: ${error.message}`);
+      await this.sendMessage(target.chatId, this.#text("telegram.media.transcriptionFailed", { detail: error.message }));
     } finally {
       await unlink(audioPath).catch(() => {});
     }
@@ -257,7 +263,7 @@ export class MediaController {
     const descriptor = telegramImageDescriptor(message);
     if (!descriptor) return;
 
-    await this.sendMessage(target.chatId, "🖼 Изображение получено, начинаю анализ…");
+    await this.sendMessage(target.chatId, this.#text("telegram.media.analyzingImage"));
     let imagePath;
     try {
       imagePath = await this.captureImage(descriptor);
@@ -282,7 +288,7 @@ export class MediaController {
       });
     } catch (error) {
       if (imagePath) await unlink(imagePath).catch(() => {});
-      await this.sendMessage(target.chatId, `Не удалось обработать изображение: ${error.message}`);
+      await this.sendMessage(target.chatId, this.#text("telegram.media.imageFailed", { detail: error.message }));
     }
   }
 
@@ -351,7 +357,7 @@ export class MediaController {
       voicePath = await this.synthesizeSpeech(text);
       await this.sendVoiceFile(targetChatId, voicePath);
     } catch (error) {
-      await this.sendMessage(targetChatId, `Не удалось озвучить ответ: ${error.message}`);
+      await this.sendMessage(targetChatId, this.#text("telegram.media.speechFailed", { detail: error.message }));
     } finally {
       clearInterval(activity);
       if (voicePath) await unlink(voicePath).catch(() => {});

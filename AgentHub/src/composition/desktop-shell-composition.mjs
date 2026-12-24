@@ -277,6 +277,7 @@ export function createDesktopShellComposition({
         taskRuns,
         selectionStore,
         agentPreferences,
+        interfaceLanguageSetting: config.interfaceLanguageSetting,
         providerModelDefaults,
         modelCatalogRevision: models.modelCatalogRevision,
         taskBoard,
@@ -601,6 +602,7 @@ export function createDesktopShellComposition({
         agentPreferences.setIncludeClaudeUsage(value);
         workLogUsageStore.setIncludeClaudeUsage(value);
       },
+      interfaceLanguageSetting: config.interfaceLanguageSetting,
       getActivityRecentMinutes: () => agentPreferences.activityRecentMinutes,
       setActivityRecentMinutes: (value) => agentPreferences.setActivityRecentMinutes(value),
       getStreamOrderMode: () => agentPreferences.streamOrderMode,

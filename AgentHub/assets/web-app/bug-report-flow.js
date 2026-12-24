@@ -14,7 +14,7 @@
       sending: true,
       formHidden: false,
       expanded: true,
-      status: "Публикуем отчёт в GitHub…",
+      statusKey: "feedback.pending",
       statusState: "pending",
       focus: false,
     };
@@ -28,21 +28,21 @@
         sending: false,
         formHidden: false,
         expanded: true,
-        status: String(result.error || "GitHub не подтвердил создание issue."),
+        ...(result.error ? { status: String(result.error) } : { statusKey: "feedback.unconfirmed" }),
         statusState: "error",
         focus: true,
         ...(result.unknown === true || result.issueListUrl === issueList
-          ? { link: { url: issueList, label: "Открыть GitHub Issues" } } : {}),
+          ? { link: { url: issueList, labelKey: "feedback.openIssues" } } : {}),
       };
     }
     return {
       sending: false,
       formHidden: true,
       expanded: false,
-      status: "Отчёт опубликован.",
+      statusKey: "feedback.published",
       statusState: "success",
       published: true,
-      link: { url: issueUrl, label: "Открыть issue #" + result.issueNumber },
+      link: { url: issueUrl, labelKey: "feedback.openIssue", parameters: { number: String(result.issueNumber) } },
       focus: false,
     };
   }

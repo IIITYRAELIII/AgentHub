@@ -9,6 +9,7 @@ const ownerCss = await readFile(new URL("../../assets/web-app/styles.css", impor
 const appHtml = await readFile(new URL("../../assets/web-app/index.html", import.meta.url), "utf8");
 const recipientHtml = await readFile(new URL("../../assets/web-app/file-transfer.html", import.meta.url), "utf8");
 const recipientSource = await readFile(new URL("../../assets/web-app/file-transfer-recipient.js", import.meta.url), "utf8");
+const interfaceLanguage = await readFile(new URL("../../assets/web-app/interface-language.js", import.meta.url), "utf8");
 const recipientCss = await readFile(new URL("../../assets/web-app/file-transfer-recipient.css", import.meta.url), "utf8");
 const capability = "#v1.transfer-v1.aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee." + "s".repeat(43);
 const captureDirectory = String(process.env.AGENT_HUB_TRANSFER_CAPTURE_DIR ?? "").trim();
@@ -122,7 +123,9 @@ async function assertOwnerState(page, expectedHeading) {
 test("owner dialog performs no publication before explicit create and renders a recoverable ready state", { timeout: 30_000 }, async (t) => {
   await withBrowser(async (browser) => {
     const page = await browser.newPage({ viewport: { width: 390, height: 720 } });
-    await page.setContent(`<!doctype html><html data-theme="orbit"><head><style>${ownerCss}</style></head><body><button id="open">Open</button></body></html>`);
+    await page.setContent(`<!doctype html><html lang="ru" data-theme="orbit"><head><style>${ownerCss}</style></head><body><button id="open">Open</button><select data-interface-language hidden></select></body></html>`);
+    await page.addScriptTag({ content: interfaceLanguage });
+    await page.addScriptTag({ content: await readFile(new URL("../../assets/web-app/interface-language-dom.js", import.meta.url), "utf8") });
     await page.addScriptTag({ content: ownerSource });
     await page.evaluate(() => {
       const state = {
@@ -206,6 +209,19 @@ test("owner dialog performs no publication before explicit create and renders a 
     assert.deepEqual(await page.evaluate(() => window.__semanticAnnouncements), ["Ссылка создана", "Файл готов к скачиванию"],
       "progress repaints must not generate live-region announcements");
     assert.equal((await page.evaluate(() => window.__calls)).filter(([action]) => action === "status").length, 4);
+    const linkInput = page.locator("input[data-transfer-url]");
+    await linkInput.evaluate(input => input.select());
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+    assert.equal(await page.getByRole("heading", { name: "Link ready" }).count(), 1);
+    assert.equal(await linkInput.inputValue(), "https://downloads.example.test/transfer/#secret");
+    assert.equal(await linkInput.evaluate(input => input === document.activeElement
+      && input.selectionStart === 0 && input.selectionEnd === input.value.length), true);
+    assert.equal((await page.evaluate(() => window.__calls)).filter(([action]) => action === "status").length, 4);
+    await page.locator(".file-transfer-owner-close").click();
+    await page.evaluate(() => window.AgentHubFileTransferOwner.open({ path: "D:/work/file.bin", trigger: document.querySelector("#open") }));
+    assert.match(await page.locator(".file-transfer-owner-file").textContent(), /700\s*MB/u);
+    assert.deepEqual((await page.evaluate(() => window.__calls)).slice(6).map(([action]) => action), ["status"]);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 43 }));
     await assertOwnerState(page, "Ссылка готова");
     await capture(page, "owner-mobile-ready-390-dark");
     await page.setViewportSize({ width: 320, height: 640 });
@@ -276,9 +292,9 @@ async function recipientPage(browser, {
   inspectSequence = null, inspectTransportFailures = 0,
   claimTransportFailures = 0, claimCookieStored = false, claimHttpFailures = 0,
   claimHttpFailureStatus = 502,
-  downloadFails = false, planDelayMs = 0, colorScheme = "light", width = 390, fragment = capability,
+  downloadFails = false, planDelayMs = 0, colorScheme = "light", width = 390, fragment = capability, locale = "ru-RU",
 } = {}) {
-  const context = await browser.newContext({ viewport: { width, height: 760 }, colorScheme });
+  const context = await browser.newContext({ locale, viewport: { width, height: 760 }, colorScheme });
   await context.addInitScript(({ webview, picker }) => {
     if (webview) Object.defineProperty(navigator, "userAgent", { value: "VSCode WebView", configurable: true });
     if (picker) {
@@ -304,6 +320,9 @@ async function recipientPage(browser, {
     const url = new URL(request.url());
     if (url.pathname === "/transfer/" || url.pathname === "/transfer") {
       await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: recipientHtml }); return;
+    }
+    if (url.pathname === "/transfer/interface-language.js") {
+      await route.fulfill({ status: 200, contentType: "text/javascript", body: interfaceLanguage }); return;
     }
     if (url.pathname === "/transfer/app.js") {
       await route.fulfill({ status: 200, contentType: "text/javascript", body: recipientSource }); return;
@@ -358,6 +377,23 @@ async function recipientPage(browser, {
   return { context, page, calls, claimBodies, claimSessions,
     setInspectState(state) { forcedInspectState = state; } };
 }
+
+test("public recipient uses browser language with an English fallback before any claim", { timeout: 30_000 }, async () => {
+  await withBrowser(async browser => {
+    for (const [locale, language, title, download] of [
+      ["es-MX", "es", "Recibir un archivo", "Descargar"],
+      ["zh-SG", "zh-Hans", "接收文件", "下载"],
+      ["zh-TW", "en", "Receive a file", "Download"],
+    ]) {
+      const { context, page, calls } = await recipientPage(browser, { locale });
+      await page.getByRole("heading", { name: title }).waitFor();
+      await page.getByRole("button", { name: download }).waitFor();
+      assert.equal(await page.locator("html").getAttribute("lang"), language);
+      assert.deepEqual(calls, ["inspect"]);
+      await context.close();
+    }
+  });
+});
 
 test("recipient claims only after picker, local key setup and explicit Download", { timeout: 30_000 }, async () => {
   await withBrowser(async (browser) => {
@@ -492,7 +528,7 @@ test("recipient retries only the byte-identical claim after ambiguous transport,
 
 test("two recipient tabs keep distinct scoped sessions through interleaved resume", { timeout: 60_000 }, async () => {
   await withBrowser(async (browser) => {
-    const context = await browser.newContext({ viewport: { width: 390, height: 760 } });
+    const context = await browser.newContext({ locale: "ru-RU", viewport: { width: 390, height: 760 } });
     await context.addInitScript(() => {
       window.showSaveFilePicker = async () => ({ createWritable: async () => ({
         write: async () => {}, close: async () => {}, abort: async () => {},
@@ -511,6 +547,9 @@ test("two recipient tabs keep distinct scoped sessions through interleaved resum
       const url = new URL(request.url());
       if (["/transfer", "/transfer/"].includes(url.pathname)) {
         await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: recipientHtml }); return;
+      }
+      if (url.pathname === "/transfer/interface-language.js") {
+        await route.fulfill({ status: 200, contentType: "text/javascript", body: interfaceLanguage }); return;
       }
       if (url.pathname === "/transfer/app.js") {
         await route.fulfill({ status: 200, contentType: "text/javascript", body: recipientSource }); return;

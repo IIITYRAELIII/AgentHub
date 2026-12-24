@@ -220,6 +220,13 @@ for (const surface of ["web", "vscode"]) {
   test(`workspace search opens a former Thread from page two while indexing in ${surface}`, { timeout: 40_000 }, async t => {
     const f = await fixture(t, surface);
     await f.find();
+    const firstHit = f.dialog.locator("[data-workspace-message-search-result]").first();
+    const input = f.dialog.locator("[data-workspace-message-search-input]");
+    assert.equal(await firstHit.getAttribute("title"), "Открыть сообщение");
+    await f.page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 42 }));
+    assert.equal(await firstHit.getAttribute("title"), "Open message");
+    assert.equal(await input.inputValue(), "workspace needle");
+    assert.equal(await input.evaluate(element => element === document.activeElement), true);
     await f.dialog.locator("[data-workspace-message-search-more]").click();
     await f.hit("historical").click();
     await exactTarget(f, "historical", former.provider, former.threadId);

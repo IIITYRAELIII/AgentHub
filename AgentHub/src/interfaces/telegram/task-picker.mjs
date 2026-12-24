@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import {
   taskCatalogCallback,
 } from "./task-catalog-presentation.mjs";
@@ -31,7 +32,9 @@ export function buildTaskPicker({
   projectName,
   newTaskCallback,
   archiveCallback = null,
+  language = "ru",
 }) {
+  const t = interfaceLocalization.forLocale(language).text;
   const pageCount = Math.max(1, Math.ceil(catalog.length / pageSize));
   const safePage = Math.max(0, Math.min(Number(page) || 0, pageCount - 1));
   const visible = catalog.slice(safePage * pageSize, (safePage + 1) * pageSize);
@@ -47,20 +50,20 @@ export function buildTaskPicker({
     keyboard.push(navigation);
   }
   keyboard.push([{
-    text: `🆕 Новый поток: ${providerTitle} · ${projectName}`,
+    text: t("telegram.taskPicker.new", { agent: providerTitle, project: projectName }),
     callback_data: newTaskCallback,
   }]);
   if (archiveCallback) {
     keyboard.push([{
-      text: "❌ Архивировать текущий поток",
+      text: t("telegram.taskPicker.archive"),
       callback_data: archiveCallback,
     }]);
   }
   const runningCount = catalog.filter((entry) => entry.running).length;
   return {
     text: catalog.length
-      ? `Все потоки Codex и Claude в разрешённых папках: ${catalog.length}\nВыполняются: ${runningCount}\n\nВыберите поток:`
-      : "В разрешённых папках пока нет потоков Codex или Claude.",
+      ? t("telegram.taskPicker.list", { total: catalog.length, running: runningCount })
+      : t("telegram.taskPicker.empty"),
     replyMarkup: { inline_keyboard: keyboard },
     page: safePage,
     pageCount,
@@ -77,6 +80,7 @@ export class TelegramTaskPickerService {
     projectName,
     newTaskCallback,
     archiveCallback,
+    getInterfaceLanguage = () => "ru",
     editMessage,
     sendMessage,
   }) {
@@ -89,6 +93,7 @@ export class TelegramTaskPickerService {
       projectName,
       newTaskCallback,
       archiveCallback,
+      getInterfaceLanguage,
       editMessage,
       sendMessage,
     });
@@ -105,6 +110,7 @@ export class TelegramTaskPickerService {
       projectName: this.projectName(),
       newTaskCallback: this.newTaskCallback(),
       archiveCallback: this.archiveCallback(),
+      language: this.getInterfaceLanguage(),
     });
     if (editMessage) await this.editMessage(editMessage, view);
     else await this.sendMessage(view);

@@ -1,3 +1,5 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
+
 // Routes one authorized Telegram update without owning application state.
 export class TelegramMessageController {
   constructor({
@@ -36,6 +38,10 @@ export class TelegramMessageController {
     this.logger = logger;
   }
 
+  #text(key, parameters) {
+    return interfaceLocalization.forLocale(this.config.interfaceLanguageSetting?.snapshot().language ?? "ru").text(key, parameters);
+  }
+
   allowed(message) {
     const senderId = message.from?.id;
     if (!this.config.allowedUserIds.has(senderId)) {
@@ -63,7 +69,7 @@ export class TelegramMessageController {
       if (activated.changed) await this.notifyTaskSwitch();
       return true;
     } catch (error) {
-      await this.sendMessage(`Не удалось открыть поток из этого сообщения: ${error.message}`);
+      await this.sendMessage(this.#text("telegram.task.replyOpenFailed", { detail: error.message }));
       return false;
     }
   }
@@ -128,7 +134,7 @@ export class TelegramMessageController {
     }
     const handler = this.commandHandlers[parsed.command];
     if (!handler) {
-      await this.sendMessage("Неизвестная команда. Используйте /help.");
+      await this.sendMessage(this.#text("telegram.message.unknownCommand"));
       return;
     }
     await handler({ message, argument: parsed.argument, text });

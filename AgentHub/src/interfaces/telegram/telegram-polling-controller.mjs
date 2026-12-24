@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import { shouldLogPollingFailure, telegramPollingRetryDelay } from "../../infrastructure/telegram/poll-retry.mjs";
 
 export class TelegramPollingController {
@@ -71,7 +72,8 @@ export class TelegramPollingController {
       if (Number.isSafeInteger(targetChatId)) {
         await this.sendMessage(
           targetChatId,
-          `Не удалось обработать сообщение: ${error.message}\n\nОбновление сохранено для диагностики и не потеряно.`,
+          interfaceLocalization.forLocale(this.config.interfaceLanguageSetting?.snapshot().language ?? "ru")
+            .text("telegram.poll.updateFailed", { detail: error.message }),
         ).catch(() => {});
       }
     }

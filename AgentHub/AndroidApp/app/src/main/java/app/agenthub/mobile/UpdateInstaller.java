@@ -96,7 +96,7 @@ final class UpdateInstaller {
             }
         } catch (Exception error) {
             diagnostic("RECEIPT_UNREADABLE");
-            Toast.makeText(activity, "Состояние обновления недоступно. Новая установка не запущена.", Toast.LENGTH_LONG).show();
+            Toast.makeText(activity, MainActivity.interfaceText(activity, R.string.hub_update_state_unavailable), Toast.LENGTH_LONG).show();
         }
     }
 
@@ -117,7 +117,7 @@ final class UpdateInstaller {
             enqueue(activity, state.begin(expectedId, external));
         } catch (Exception error) {
             diagnostic("INSTALL_NOT_STARTED");
-            Toast.makeText(activity, "Не удалось начать обновление. Повторная установка не запущена.", Toast.LENGTH_LONG).show();
+            Toast.makeText(activity, MainActivity.interfaceText(activity, R.string.hub_update_start_failed), Toast.LENGTH_LONG).show();
         }
     }
 
@@ -310,10 +310,10 @@ final class UpdateInstaller {
                 }
             }
             if (action == null) {
-                new AlertDialog.Builder(activity).setTitle("Подтверждение недоступно")
-                    .setMessage("Android не сохранил окно подтверждения. Можно отменить незавершённую установку; Agent Hub и его данные останутся. Перед повтором нужно дождаться результата отмены от Android.")
-                    .setNegativeButton("Оставить", null)
-                    .setPositiveButton("Отменить установку", (dialog, which) -> cancelOwnedSession(activity, state.id)).show();
+                new AlertDialog.Builder(activity).setTitle(MainActivity.interfaceText(activity, R.string.hub_confirm_unavailable))
+                    .setMessage(MainActivity.interfaceText(activity, R.string.hub_confirm_window_lost))
+                    .setNegativeButton(MainActivity.interfaceText(activity, R.string.hub_keep), null)
+                    .setPositiveButton(MainActivity.interfaceText(activity, R.string.hub_cancel_install), (dialog, which) -> cancelOwnedSession(activity, state.id)).show();
                 return;
             }
             save(activity, state.confirmationOpened());
@@ -339,14 +339,14 @@ final class UpdateInstaller {
 
     private static void notifyConfirmation(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Обновление Agent Hub", NotificationManager.IMPORTANCE_DEFAULT));
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, MainActivity.interfaceText(context, R.string.hub_update_title), NotificationManager.IMPORTANCE_DEFAULT));
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return;
         android.os.Bundle extras = new android.os.Bundle();
         extras.putString("operation_id", confirmationId);
         Notification notice = new Notification.Builder(context, CHANNEL)
             .setSmallIcon(app.agenthub.mobile.R.drawable.ic_agent_hub)
-            .setContentTitle("Подтверди обновление Agent Hub")
-            .setContentText("Требуется действие в системном установщике.")
+            .setContentTitle(MainActivity.interfaceText(context, R.string.hub_update_notification_title))
+            .setContentText(MainActivity.interfaceText(context, R.string.hub_update_notification_body))
             .setContentIntent(confirmation).addExtras(extras).setAutoCancel(false).build();
         try { manager.notify(CHANNEL, NOTICE, notice); }
         catch (Exception error) { diagnostic("NOTIFICATION_UNAVAILABLE"); }

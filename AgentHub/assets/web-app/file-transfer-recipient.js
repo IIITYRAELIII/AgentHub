@@ -1,6 +1,13 @@
 (() => {
+  const localization = window.AgentHubInterfaceLocalization;
+  const translator = localization.forLocale(localization.localeFor("system", navigator.language));
+  const t = translator.text;
+  document.documentElement.lang = translator.language;
+  document.title = t("transfer.title");
   const title = document.querySelector("#transfer-title");
   const message = document.querySelector("#transfer-message");
+  title.textContent = t("transfer.title");
+  message.textContent = t("transfer.checking");
   const file = document.querySelector("#transfer-file");
   const name = document.querySelector("#transfer-name");
   const size = document.querySelector("#transfer-size");
@@ -24,9 +31,11 @@
 
   const bytesLabel = (value) => {
     const bytes = Math.max(0, Number(value) || 0);
-    if (bytes < 1024) return `${bytes} Б`;
-    if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} КБ`;
-    return `${(bytes / 1024 ** 2).toFixed(bytes < 10 * 1024 ** 2 ? 1 : 0)} МБ`;
+    const [amount, unit, decimals] = bytes < 1024 ? [bytes, "byte", 0]
+      : bytes < 1024 ** 2 ? [bytes / 1024, "kilobyte", 1]
+        : [bytes / 1024 ** 2, "megabyte", bytes < 10 * 1024 ** 2 ? 1 : 0];
+    return translator.formatNumber(amount, { style: "unit", unit,
+      minimumFractionDigits: decimals, maximumFractionDigits: decimals });
   };
   const base64url = (value) => {
     const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) : value;
@@ -35,7 +44,7 @@
     return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
   };
   const randomToken = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
-  const formatDate = (value) => new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
+  const formatDate = (value) => translator.formatDate(new Date(value), { dateStyle: "medium", timeStyle: "short" });
   const setButton = (button, label, handler) => {
     button.hidden = !label;
     button.textContent = label || "";
@@ -109,38 +118,38 @@
   }
   function showReady() {
     stopInspecting();
-    setState("Получение файла", "Файл готов к защищённой загрузке.");
+    setState(t("transfer.title"), t("transfer.ready"));
     file.hidden = false;
     name.textContent = metadata.name;
     size.textContent = bytesLabel(metadata.size);
-    expiry.textContent = `Доступна до ${formatDate(metadata.expiresAt)}`;
+    expiry.textContent = t("transfer.availableUntil", { date: formatDate(metadata.expiresAt) });
     warning.hidden = false;
-    warning.textContent = "Первый получатель, который нажмёт „Скачать“, закрепит ссылку за этим браузером.";
-    setButton(primary, "Скачать", () => void begin());
+    warning.textContent = t("transfer.claimWarning");
+    setButton(primary, t("transfer.download"), () => void begin());
     setButton(secondary, "");
   }
   function showPreparing() {
-    setState("Файл загружается", "Ссылка уже действует. Скачивание станет доступно после завершения загрузки.");
+    setState(t("transfer.preparing"), t("transfer.preparingDetail"));
     file.hidden = false;
     name.textContent = metadata.name;
     size.textContent = bytesLabel(metadata.size);
-    expiry.textContent = `Доступна до ${formatDate(metadata.expiresAt)}`;
+    expiry.textContent = t("transfer.availableUntil", { date: formatDate(metadata.expiresAt) });
     warning.hidden = true;
     progressWrap.hidden = true;
     clearActions();
     scheduleInspect();
   }
   function showInspectFailure() {
-    setState("Не удалось проверить статус", "Проверьте подключение и попробуйте ещё раз.", { error: true });
+    setState(t("transfer.statusFailed"), t("transfer.retryDetail"), { error: true });
     warning.hidden = true;
     progressWrap.hidden = true;
     if (metadata?.name) {
       file.hidden = false;
       name.textContent = metadata.name;
       size.textContent = bytesLabel(metadata.size);
-      expiry.textContent = `Доступна до ${formatDate(metadata.expiresAt)}`;
+      expiry.textContent = t("transfer.availableUntil", { date: formatDate(metadata.expiresAt) });
     }
-    setButton(primary, "Проверить снова", () => void inspectCapability());
+    setButton(primary, t("transfer.checkAgain"), () => void inspectCapability());
     setButton(secondary, "");
   }
   function showTerminal(state) {
@@ -150,16 +159,16 @@
     progressWrap.hidden = true;
     clearActions();
     const terminal = {
-      revoked: ["Ссылка отозвана", "Передача по этой ссылке прекращена."],
-      expired: ["Срок ссылки истёк", "Ссылка больше недоступна."],
-      failed: ["Не удалось подготовить файл", "Файл не был опубликован. Скачивание по этой ссылке недоступно."],
-      cancelled: ["Загрузка отменена", "Файл не был опубликован. Скачивание по этой ссылке недоступно."],
-      claimed: ["Ссылка уже использована", "Файл уже закреплён за другим браузером."],
-      downloading: ["Ссылка уже использована", "Файл уже закреплён за другим браузером."],
-      completed: ["Ссылка уже использована", "Файл уже закреплён за другим браузером."],
-      ambiguous_terminal: ["Не удалось подготовить файл", "Файл не был опубликован. Скачивание по этой ссылке недоступно."],
+      revoked: [t("transfer.revoked"), t("transfer.revokedDetail")],
+      expired: [t("transfer.expired"), t("transfer.expiredDetail")],
+      failed: [t("transfer.preparationFailed"), t("transfer.unpublished")],
+      cancelled: [t("transfer.cancelled"), t("transfer.unpublished")],
+      claimed: [t("transfer.claimed"), t("transfer.claimedDetail")],
+      downloading: [t("transfer.claimed"), t("transfer.claimedDetail")],
+      completed: [t("transfer.claimed"), t("transfer.claimedDetail")],
+      ambiguous_terminal: [t("transfer.preparationFailed"), t("transfer.unpublished")],
     };
-    const [heading, body] = terminal[state] || ["Ссылка недоступна", "Загрузка по этой ссылке больше недоступна."];
+    const [heading, body] = terminal[state] || [t("transfer.unavailable"), t("transfer.unavailableDetail")];
     setState(heading, body, { error: true });
   }
   function showUnavailable() {
@@ -168,23 +177,23 @@
     warning.hidden = true;
     progressWrap.hidden = true;
     clearActions();
-    setState("Ссылка недоступна", "Загрузка по этой ссылке больше недоступна. Попросите отправителя создать новую ссылку.", { error: true });
+    setState(t("transfer.unavailable"), t("transfer.requestNewLink"), { error: true });
   }
   function showUnsupported() {
     stopInspecting();
     file.hidden = true;
     warning.hidden = true;
     clearActions();
-    setState("Защищённая загрузка недоступна", "В этом браузере нельзя безопасно загрузить файл. Ссылка не использована. Откройте её в поддерживаемом браузере.", { error: true });
+    setState(t("transfer.secureUnavailable"), t("transfer.secureUnavailableDetail"), { error: true });
   }
   function showWebView() {
     stopInspecting();
     file.hidden = true;
     warning.hidden = true;
-    setState("Защищённая загрузка выполняется во внешнем браузере.", "Скопируйте ссылку и откройте её во внешнем браузере. Ссылка не будет использована внутри WebView.");
-    setButton(primary, "Копировать ссылку", async () => {
-      try { await navigator.clipboard.writeText(originalUrl); message.textContent = "Ссылка скопирована"; }
-      catch { message.textContent = "Не удалось скопировать ссылку. Выделите её в адресной строке."; }
+    setState(t("transfer.externalBrowser"), t("transfer.externalBrowserDetail"));
+    setButton(primary, t("transfer.copyLink"), async () => {
+      try { await navigator.clipboard.writeText(originalUrl); message.textContent = t("transfer.linkCopied"); }
+      catch { message.textContent = t("transfer.copyFailed"); }
     });
     setButton(secondary, "");
   }
@@ -196,7 +205,7 @@
     progressWrap.setAttribute("aria-valuemin", "0");
     progressWrap.setAttribute("aria-valuemax", String(metadata.size));
     progressWrap.setAttribute("aria-valuenow", String(written));
-    progressLabel.textContent = `${bytesLabel(written)} из ${bytesLabel(metadata.size)}`;
+    progressLabel.textContent = t("transfer.progress", { written: bytesLabel(written), total: bytesLabel(metadata.size) });
   }
   async function begin() {
     primary.disabled = true;
@@ -233,7 +242,7 @@
         warning.hidden = true;
         progressWrap.hidden = true;
         clearActions();
-        setState("Не удалось подтвердить начало загрузки", "Ссылка могла быть использована. Попросите отправителя проверить статус.", { error: true });
+        setState(t("transfer.startUnconfirmed"), t("transfer.startUnconfirmedDetail"), { error: true });
         return;
       }
       sessionStorage.setItem("agenthub-transfer-last-claimed", capability.shareId);
@@ -244,7 +253,7 @@
       await writable?.abort().catch(() => {});
       writable = null;
       if (error?.name === "AbortError" || error?.name === "NotAllowedError") {
-        message.textContent = "Ссылка не использована. Выберите место сохранения, чтобы продолжить.";
+        message.textContent = t("transfer.chooseDestination");
         primary.disabled = false;
         return;
       }
@@ -254,10 +263,10 @@
   async function download() {
     if (!keyPair || !writable) {
       clearActions();
-      setState("Продолжить загрузку нельзя", "Защищённый ключ этого браузера недоступен. Попросите отправителя создать новую ссылку.", { error: true });
+      setState(t("transfer.resumeUnavailable"), t("transfer.resumeUnavailableDetail"), { error: true });
       return;
     }
-    setState("Загрузка файла", "Не закрывайте эту страницу до завершения записи.");
+    setState(t("transfer.downloading"), t("transfer.keepOpen"));
     warning.hidden = true;
     clearActions();
     updateProgress();
@@ -287,17 +296,17 @@
       writable = null;
       clearActions();
       progressWrap.hidden = true;
-      setState("Файл сохранён", "Передача завершена и запись файла закрыта.");
+      setState(t("transfer.saved"), t("transfer.savedDetail"));
     } catch (error) {
       if (error?.status) {
         await writable?.abort().catch(() => {});
         writable = null;
         clearActions();
-        setState("Продолжить загрузку нельзя", "Защищённый ключ этого браузера недоступен. Попросите отправителя создать новую ссылку.", { error: true });
+        setState(t("transfer.resumeUnavailable"), t("transfer.resumeUnavailableDetail"), { error: true });
         return;
       }
-      setState("Загрузка прервана", "Продолжение возможно только в этом браузере и его локальном хранилище, пока доступен локальный защищённый ключ.", { error: true });
-      setButton(primary, "Продолжить загрузку", () => void download());
+      setState(t("transfer.interrupted"), t("transfer.interruptedDetail"), { error: true });
+      setButton(primary, t("transfer.resume"), () => void download());
     }
   }
   async function inspectCapability() {
@@ -327,7 +336,7 @@
     capability = parseCapability();
     if (!capability) {
       if (sessionStorage.getItem("agenthub-transfer-last-claimed")) {
-        setState("Продолжить загрузку нельзя", "Защищённый ключ этого браузера недоступен. Попросите отправителя создать новую ссылку.", { error: true });
+        setState(t("transfer.resumeUnavailable"), t("transfer.resumeUnavailableDetail"), { error: true });
       } else showUnavailable();
       return;
     }

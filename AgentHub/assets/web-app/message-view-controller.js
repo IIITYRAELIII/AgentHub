@@ -289,6 +289,11 @@
       && date.getFullYear() === now.getFullYear()
       && date.getMonth() === now.getMonth()
       && date.getDate() === now.getDate();
+    const language = window.AgentHubInterfaceLanguage;
+    if (language && language.language() !== "ru") {
+      const clock = { hour: "2-digit", minute: "2-digit" };
+      return language.formatDate(date, today ? clock : { ...clock, year: "numeric", month: "2-digit", day: "2-digit" });
+    }
     if (today) return time;
     const day = String(date.getDate()).padStart(2, "0");
     const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -308,11 +313,13 @@
       return "";
     }
     const totalMinutes = Math.floor((completedAtMs - startedAtMs) / 60_000);
-    if (totalMinutes < 1) return "<1 мин";
+    const { text } = window.AgentHubInterfaceLanguage ?? {};
+    if (totalMinutes < 1) return text?.("chat.duration.underMinute") ?? "<1 мин";
     const hours = Math.floor(totalMinutes / 60);
     const minutes = totalMinutes % 60;
-    if (!hours) return `${minutes} мин`;
-    return minutes ? `${hours} ч ${minutes} мин` : `${hours} ч`;
+    if (!hours) return text?.("chat.duration.minutes", { minutes }) ?? `${minutes} мин`;
+    if (!minutes) return text?.("chat.duration.hours", { hours }) ?? `${hours} ч`;
+    return text?.("chat.duration.hoursMinutes", { hours, minutes }) ?? `${hours} ч ${minutes} мин`;
   }
 
   function composerFollowUpMode(_task, { steerWhileRunning = false } = {}) {
@@ -773,6 +780,11 @@
     return Math.max(loaded, total);
   }
 
+  function localizeTurnText(element, key, fallback) {
+    element.setAttribute("data-i18n", key);
+    element.textContent = window.AgentHubInterfaceLanguage?.text(key) ?? fallback;
+  }
+
   function syncTurnStatus(head, message) {
     if (!head) return;
     const status = message?.role === "agent" && message?.kind !== "subagent"
@@ -791,27 +803,37 @@
       head.append(label);
     }
     label.setAttribute("data-turn-status", interrupted ? "interrupted" : status);
-    label.textContent = interrupted ? "Прерван" : status === "failed" ? "Ошибка" : "Остановлен";
+    if (interrupted) localizeTurnText(label, "chat.status.interrupted", "Прерван");
+    else if (status === "failed") localizeTurnText(label, "chat.status.failed", "Ошибка");
+    else localizeTurnText(label, "chat.status.stopped", "Остановлен");
     if (interrupted || status === "cancelled") {
       reason?.remove();
       return;
     }
     const technical = message.terminalFailureDetail;
     let detail = technical;
+    let detailKey;
     if (message.terminalFailureCode === "cyber_policy") {
+      detailKey = "chat.failure.policy";
       detail = "Codex отклонил запрос по правилам кибербезопасности.";
     } else if (message.terminalFailureCode === "api_key_spend_limit_exceeded") {
+      detailKey = "chat.failure.spendLimit";
       detail = "Достигнут лимит расходов API-ключа (api_key_spend_limit_exceeded)";
     } else if (typeof technical === "string") {
       if (/\b(?:timed?\s*out|timeout|deadline exceeded|HTTP (?:408|504))\b/iu.test(technical)) {
+        detailKey = "chat.failure.timeout";
         detail = "Провайдер не ответил вовремя";
       } else if (/\b(?:rate limit|too many requests|HTTP 429)\b/iu.test(technical)) {
+        detailKey = "chat.failure.rateLimit";
         detail = "Достигнут лимит запросов провайдера";
       } else if (/\b(?:overloaded|service unavailable|HTTP (?:503|529))\b/iu.test(technical)) {
+        detailKey = "chat.failure.unavailable";
         detail = "Провайдер временно недоступен";
       } else if (/\b(?:unauthorized|authentication failed|HTTP (?:401|403))\b/iu.test(technical)) {
+        detailKey = "chat.failure.authorization";
         detail = "Провайдер отклонил авторизацию";
       } else if (/\b(?:stream disconnected|connection (?:reset|closed|lost|refused)|socket hang up)\b/iu.test(technical)) {
+        detailKey = "chat.failure.disconnected";
         detail = "Соединение с провайдером оборвалось";
       }
     }
@@ -824,11 +846,15 @@
       reason.className = "msg-turn-failure-reason";
       head.append(reason);
     }
-    reason.textContent = detail;
+    reason.replaceChildren();
+    const summaryText = head.ownerDocument.createElement("span");
+    if (detailKey) localizeTurnText(summaryText, detailKey, detail);
+    else summaryText.textContent = detail;
+    reason.append(summaryText);
     if (technical && technical !== detail) {
       const details = head.ownerDocument.createElement("details");
       const summary = head.ownerDocument.createElement("summary");
-      summary.textContent = "Технические детали";
+      localizeTurnText(summary, "chat.failure.technicalDetails", "Технические детали");
       details.append(summary, technical);
       reason.append(details);
     }

@@ -64,6 +64,8 @@ import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.spec.ECGenParameterSpec;
 import java.util.Base64;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -73,6 +75,8 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "agent-hub-mobile";
     private static final String PREF_URL = "server-url";
     private static final String PREF_DEVICE_ID = "device-id";
+    private static final String LANGUAGE_PREFIX = "interface-language:";
+    private static final Set<String> INTERFACE_LANGUAGES = Set.of("ru", "en", "es", "fr", "de", "zh-Hans");
     private static final String KEY_ALIAS = "agent-hub-device-v1";
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private static final long MAX_UPDATE_BYTES = 100L * 1024L * 1024L;
@@ -109,7 +113,7 @@ public final class MainActivity extends Activity {
         String configuredUrl = getPreferences().getString(PREF_URL, normalizeUrl(BuildConfig.AGENT_HUB_URL));
         String deviceId = getPreferences().getString(PREF_DEVICE_ID, "");
         if (!configuredUrl.isBlank() && !deviceId.isBlank() && keyExists()) {
-            showBusy("Подключение к Agent Hub…");
+            showBusy(text(R.string.hub_connecting));
             authenticate(configuredUrl, deviceId, false);
         } else {
             showPairing(configuredUrl, "");
@@ -173,12 +177,12 @@ public final class MainActivity extends Activity {
                 Uri target = data.getData();
                 worker.execute(() -> {
                     try (OutputStream output = getContentResolver().openOutputStream(target, "w")) {
-                        if (output == null) throw new IllegalStateException("Файл недоступен для записи");
+                        if (output == null) throw new IllegalStateException(text(R.string.hub_file_write_unavailable));
                         output.write(bytes);
                         output.flush();
-                        runOnUiThread(() -> Toast.makeText(this, "Файл сохранён.", Toast.LENGTH_SHORT).show());
+                        runOnUiThread(() -> Toast.makeText(this, text(R.string.hub_file_saved), Toast.LENGTH_SHORT).show());
                     } catch (Exception error) {
-                        runOnUiThread(() -> Toast.makeText(this, "Не удалось сохранить файл.", Toast.LENGTH_LONG).show());
+                        runOnUiThread(() -> Toast.makeText(this, text(R.string.hub_file_save_failed), Toast.LENGTH_LONG).show());
                     }
                 });
             }
@@ -222,6 +226,19 @@ public final class MainActivity extends Activity {
         return getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    static String interfaceText(Context context, int label) {
+        android.content.SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String url = prefs.getString(PREF_URL, "");
+        String language = prefs.getString(LANGUAGE_PREFIX + url, "ru");
+        android.content.res.Configuration config = new android.content.res.Configuration(context.getResources().getConfiguration());
+        config.setLocale(Locale.forLanguageTag(language));
+        return context.createConfigurationContext(config).getString(label);
+    }
+
+    private String text(int label) {
+        return interfaceText(this, label);
+    }
+
     private void showBusy(String text) {
         LinearLayout root = screen();
         ProgressBar progress = new ProgressBar(this);
@@ -240,11 +257,11 @@ public final class MainActivity extends Activity {
         TextView title = label("Agent Hub", 28);
         title.setTextColor(Color.rgb(141, 221, 203));
         root.addView(title);
-        TextView hint = label("Добавление доверенного устройства", 17);
+        TextView hint = label(text(R.string.hub_add_trusted_device), 17);
         root.addView(hint, margins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 8, 0, 24));
 
-        EditText url = input("HTTPS-адрес Agent Hub", currentUrl);
-        EditText code = input("Одноразовый код сопряжения", "");
+        EditText url = input(text(R.string.hub_hub_address), currentUrl);
+        EditText code = input(text(R.string.hub_pair_code), "");
         root.addView(url);
         root.addView(code, margins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 12, 0, 0));
 
@@ -254,17 +271,17 @@ public final class MainActivity extends Activity {
         root.addView(errorView, margins(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0, 14, 0, 0));
 
         Button pair = new Button(this);
-        pair.setText("Добавить телефон");
+        pair.setText(text(R.string.hub_add_phone));
         pair.setAllCaps(false);
         pair.setOnClickListener(view -> {
             String serverUrl = normalizeUrl(url.getText().toString());
             String pairingCode = code.getText().toString().trim();
             if (serverUrl.isBlank() || pairingCode.isBlank()) {
-                errorView.setText("Укажите HTTPS-адрес и код сопряжения.");
+                errorView.setText(text(R.string.hub_address_and_code));
                 errorView.setVisibility(View.VISIBLE);
                 return;
             }
-            showBusy("Добавление устройства…");
+            showBusy(text(R.string.hub_pairing));
             pair(serverUrl, pairingCode);
         });
         root.addView(pair, margins(ViewGroup.LayoutParams.MATCH_PARENT, dp(52), 0, 22, 0, 0));
@@ -387,7 +404,7 @@ public final class MainActivity extends Activity {
                 } catch (ActivityNotFoundException error) {
                     pendingFileChooser = null;
                     callback.onReceiveValue(null);
-                    Toast.makeText(MainActivity.this, "Выбор изображений недоступен.", Toast.LENGTH_LONG).show();
+                    Toast.makeText(MainActivity.this, text(R.string.hub_image_picker_unavailable), Toast.LENGTH_LONG).show();
                     return false;
                 }
             }
@@ -421,12 +438,12 @@ public final class MainActivity extends Activity {
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, android.net.http.SslError error) {
                 handler.cancel();
-                showPairing(serverUrl, "Ошибка проверки HTTPS-сертификата.");
+                showPairing(serverUrl, text(R.string.hub_certificate_failed));
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) showPairing(serverUrl, "Agent Hub недоступен.");
+                if (request.isForMainFrame()) showPairing(serverUrl, text(R.string.hub_hub_unavailable));
             }
         });
         setHubContentView();
@@ -495,7 +512,7 @@ public final class MainActivity extends Activity {
                         Menu.NONE,
                         MENU_ANNOTATE_SELECTION,
                         Menu.CATEGORY_SECONDARY,
-                        "Цитировать"
+                        text(R.string.hub_quote)
                     );
                     annotation.setShowAsAction(
                         MenuItem.SHOW_AS_ACTION_ALWAYS | MenuItem.SHOW_AS_ACTION_WITH_TEXT
@@ -701,7 +718,7 @@ public final class MainActivity extends Activity {
             } catch (Exception error) {
                 UpdateInstaller.diagnostic("RESTORE_" + UpdateInstaller.reason(error));
                 runOnUiThread(() -> Toast.makeText(this,
-                    "Не удалось загрузить исходный APK. Новая установка не запущена; получи согласованный APK у владельца Hub.", Toast.LENGTH_LONG).show());
+                    text(R.string.hub_apk_restore_failed), Toast.LENGTH_LONG).show());
             } finally { updateCheckInFlight = false; }
         });
     }
@@ -717,46 +734,45 @@ public final class MainActivity extends Activity {
             return;
         }
         AlertDialog.Builder dialog = new AlertDialog.Builder(this)
-            .setTitle("Обновление Agent Hub")
-            .setNegativeButton("Позже", null)
-            .setNeutralButton("Копировать диагностику", (item, which) -> {
+            .setTitle(text(R.string.hub_update_title))
+            .setNegativeButton(text(R.string.hub_later), null)
+            .setNeutralButton(text(R.string.hub_copy_diagnostics), (item, which) -> {
                 android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
                 clipboard.setPrimaryClip(ClipData.newPlainText("Agent Hub update", state.diagnostic(Build.VERSION.SDK_INT)));
-                Toast.makeText(this, "Диагностика скопирована: без ключей и содержимого чата.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, text(R.string.hub_diagnostics_copied), Toast.LENGTH_SHORT).show();
             });
         switch (state.stage) {
             case READY:
-                dialog.setMessage("Новая версия загружена. Размер, SHA-256, пакет и подпись проверены. Android может запросить подтверждение.")
-                    .setPositiveButton("Установить", (item, which) -> requestUpdateFromDialog(key, state.id, false));
+                dialog.setMessage(text(R.string.hub_apk_verified))
+                    .setPositiveButton(text(R.string.hub_install), (item, which) -> requestUpdateFromDialog(key, state.id, false));
                 break;
             case PERMISSION:
-                dialog.setMessage("Разреши установку из Agent Hub в системных настройках. Данные приложения сохраняются.")
-                    .setPositiveButton("Продолжить", (item, which) -> requestUpdateFromDialog(key, state.id, state.external));
+                dialog.setMessage(text(R.string.hub_install_permission))
+                    .setPositiveButton(text(R.string.hub_continue_action), (item, which) -> requestUpdateFromDialog(key, state.id, state.external));
                 break;
             case USER_ACTION:
-                dialog.setMessage("Android ожидает подтверждение в системном установщике. Если приложение было закрыто, открой уведомление обновления.")
-                    .setPositiveButton("Подтвердить", (item, which) -> UpdateInstaller.openConfirmation(this, state.id));
+                dialog.setMessage(text(R.string.hub_installer_waiting))
+                    .setPositiveButton(text(R.string.hub_confirm), (item, which) -> UpdateInstaller.openConfirmation(this, state.id));
                 break;
             case FAILED:
-                String failure = state.status > 0 ? "Android отказал в обновлении. " : "Не удалось подготовить обновление. ";
+                String failure = state.status > 0 ? text(R.string.hub_update_rejected) : text(R.string.hub_update_preparation_failed);
                 if ("ACTIVITY_NOT_VISIBLE".equals(state.code)) {
-                    failure = "Agent Hub был свёрнут до открытия системного установщика. ";
+                    failure = text(R.string.hub_minimized);
                 }
                 dialog.setMessage(failure
-                    + "Можно открыть проверенный APK в системном установщике. Если отказ повторится, скопируй диагностику. Удалять Agent Hub не нужно.")
-                    .setPositiveButton("Открыть APK", (item, which) -> requestUpdateFromDialog(key, state.id, true));
+                    + text(R.string.hub_open_verified_apk))
+                    .setPositiveButton(text(R.string.hub_open_apk), (item, which) -> requestUpdateFromDialog(key, state.id, true));
                 if (state.code.matches("APK_(PATH|SIZE|HASH|PARSE)")) {
-                    dialog.setPositiveButton("Загрузить APK", (item, which) -> restoreUpdateArtifact(state));
+                    dialog.setPositiveButton(text(R.string.hub_download_apk), (item, which) -> restoreUpdateArtifact(state));
                 }
                 break;
             default:
-                dialog.setMessage("Результат установки пока неизвестен. Повторная установка автоматически не запускается. "
-                    + "Вернись после завершения системной установки. Если она не завершилась — скопируй диагностику; не удаляй приложение.");
+                dialog.setMessage(text(R.string.hub_install_unknown));
                 if (!state.external && state.session >= 0) {
-                    dialog.setPositiveButton("Отменить установку", (item, which) -> new AlertDialog.Builder(this)
-                        .setMessage("Отменить незавершённое обновление? Приложение и данные не удаляются. Перед повтором нужно дождаться результата от Android.")
-                        .setNegativeButton("Оставить", null)
-                        .setPositiveButton("Отменить", (confirm, button) -> UpdateInstaller.cancelOwnedSession(this, state.id)).show());
+                    dialog.setPositiveButton(text(R.string.hub_cancel_install), (item, which) -> new AlertDialog.Builder(this)
+                        .setMessage(text(R.string.hub_cancel_update_prompt))
+                        .setNegativeButton(text(R.string.hub_keep), null)
+                        .setPositiveButton(text(R.string.hub_cancel), (confirm, button) -> UpdateInstaller.cancelOwnedSession(this, state.id)).show());
                 }
         }
         dialog.show();
@@ -787,7 +803,7 @@ public final class MainActivity extends Activity {
     }
 
     private HttpURLConnection trustedGet(URL url) throws Exception {
-        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException("Разрешён только HTTPS.");
+        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException(text(R.string.hub_https_only));
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("GET");
@@ -843,7 +859,7 @@ public final class MainActivity extends Activity {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         Certificate certificate = store.getCertificate(KEY_ALIAS);
-        if (certificate == null) throw new IllegalStateException("Ключ устройства не найден.");
+        if (certificate == null) throw new IllegalStateException(text(R.string.hub_device_key_missing));
         return base64Url(certificate.getPublicKey().getEncoded());
     }
 
@@ -895,7 +911,7 @@ public final class MainActivity extends Activity {
 
     private JSONObject post(String endpoint, JSONObject payload) throws Exception {
         URL url = new URL(endpoint);
-        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException("Разрешён только HTTPS.");
+        if (!"https".equalsIgnoreCase(url.getProtocol())) throw new SSLException(text(R.string.hub_https_only));
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod("POST");
@@ -923,7 +939,7 @@ public final class MainActivity extends Activity {
             int total = 0;
             for (int count; (count = input.read(buffer)) != -1;) {
                 total += count;
-                if (total > MAX_RESPONSE_BYTES) throw new IllegalStateException("Слишком большой ответ сервера.");
+                if (total > MAX_RESPONSE_BYTES) throw new IllegalStateException(text(R.string.hub_response_too_large));
                 output.write(buffer, 0, count);
             }
             return output.toByteArray();
@@ -932,7 +948,7 @@ public final class MainActivity extends Activity {
 
     private String readableError(Exception error) {
         String message = error.getMessage();
-        return message == null || message.isBlank() ? "Не удалось подключить устройство." : message;
+        return message == null || message.isBlank() ? text(R.string.hub_pair_failed) : message;
     }
 
     private String base64Url(byte[] value) {
@@ -1024,6 +1040,29 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void onInterfaceLanguageConfirmed() {
+            runOnUiThread(() -> {
+                WebView view = webView;
+                String url = activeServerUrl;
+                if (view == null || url.isBlank() || accessToken.isBlank() || view.getUrl() == null
+                        || !sameOrigin(Uri.parse(url), Uri.parse(view.getUrl()))) return;
+                // Read the confirmed value from the authenticated top-level page.
+                // A frame invoking this bridge has no language argument to override it.
+                view.evaluateJavascript("window.AgentHubInterfaceLanguage?.confirmedLanguage() ?? null", encoded -> {
+                    if (webView != view || !url.equals(activeServerUrl) || view.getUrl() == null
+                            || !sameOrigin(Uri.parse(url), Uri.parse(view.getUrl()))
+                            || !url.equals(getPreferences().getString(PREF_URL, ""))) return;
+                    for (String language : INTERFACE_LANGUAGES) {
+                        if (JSONObject.quote(language).equals(encoded)) {
+                            getPreferences().edit().putString(LANGUAGE_PREFIX + url, language).apply();
+                            break;
+                        }
+                    }
+                });
+            });
+        }
+
+        @JavascriptInterface
         public void saveDataUrl(String name, String dataUrl) {
             worker.execute(() -> {
                 try {
@@ -1046,11 +1085,11 @@ public final class MainActivity extends Activity {
                             startActivityForResult(target, REQUEST_SAVE_RESOURCE);
                         } catch (ActivityNotFoundException error) {
                             pendingResourceBytes = null;
-                            Toast.makeText(MainActivity.this, "Сохранение файлов недоступно.", Toast.LENGTH_LONG).show();
+                            Toast.makeText(MainActivity.this, text(R.string.hub_file_picker_unavailable), Toast.LENGTH_LONG).show();
                         }
                     });
                 } catch (Exception error) {
-                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "Не удалось подготовить файл.", Toast.LENGTH_LONG).show());
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, text(R.string.hub_file_prepare_failed), Toast.LENGTH_LONG).show());
                 }
             });
         }

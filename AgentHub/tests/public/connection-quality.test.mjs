@@ -2,13 +2,23 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 
-async function qualityApi() {
+async function qualityApi(interfaceLanguage) {
   const source = await readFile(new URL("../../assets/web-app/connection-quality.js", import.meta.url), "utf8");
-  const window = {};
+  const window = { AgentHubInterfaceLanguage: interfaceLanguage };
   vm.runInNewContext(source, { window });
   return window.AgentHubConnectionQuality;
 }
+
+test("connection tooltip uses the chosen locale without changing the measurement", async () => {
+  const ui = interfaceLocalization.forLocale("en");
+  const { connectionQualityPresentation } = await qualityApi({ text: ui.text, language: () => ui.language });
+  const result = connectionQualityPresentation({ status: "online", latencyMs: 125 });
+  assert.equal(result.title, "Connection: good · 125 ms");
+  assert.equal(result.quality, "good");
+  assert.equal(result.latencyMs, 125);
+});
 
 test("connection quality classifies Hub control latency", async () => {
   const { connectionQuality } = await qualityApi();

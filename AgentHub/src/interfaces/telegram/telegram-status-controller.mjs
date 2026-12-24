@@ -1,3 +1,4 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import {
   formatClaudeRateLimits,
   formatCodexRateLimits,
@@ -56,8 +57,8 @@ export class TelegramStatusController {
     if (this.#limitsInFlight.has(provider)) return this.#limitsInFlight.get(provider);
     const request = (async () => {
       const value = provider === "codex"
-        ? formatCodexRateLimits(await this.readCodexRateLimits())
-        : formatClaudeRateLimits(this.parseClaudeLimits(await this.readClaudeRateLimits()));
+        ? await this.readCodexRateLimits()
+        : this.parseClaudeLimits(await this.readClaudeRateLimits());
       this.#limitsCache.set(provider, { at: Date.now(), value });
       return value;
     })();
@@ -91,7 +92,9 @@ export class TelegramStatusController {
       );
       catalog = mergeTaskCatalog(catalog, this.currentTaskRuns());
     }
-    let task = "Не выбрана";
+    const language = this.config.interfaceLanguageSetting?.snapshot().language ?? "ru";
+    const t = interfaceLocalization.forLocale(language).text;
+    let task = t("telegram.status.noSelected");
     if (snapshot.threadId) {
       const current = catalog.find((entry) => catalogEntryIsSelected(entry, selected));
       task = current ? taskDisplayTitle(current) : snapshot.taskTitle
@@ -99,15 +102,16 @@ export class TelegramStatusController {
     }
 
     let limits;
-    if (limitsResult.status === "fulfilled") {
-      limits = limitsResult.value;
-    } else {
-      const error = limitsResult.reason;
+    try {
+      if (limitsResult.status === "rejected") throw limitsResult.reason;
+      const formatLimits = codexSelected ? formatCodexRateLimits : formatClaudeRateLimits;
+      limits = formatLimits(limitsResult.value, Date.now(), language);
+    } catch (error) {
       this.logger.error(
         `Cannot read ${codexSelected ? "Codex" : "Claude"} limits for status:`,
         error?.message ?? error,
       );
-      limits = `Не удалось получить: ${error?.message ?? error}`;
+      limits = t("telegram.status.limitsFailed", { detail: error?.message ?? error });
     }
 
     const runningTasks = catalog
@@ -123,6 +127,7 @@ export class TelegramStatusController {
       showProject: this.config.showProjectButton,
     });
     const statusText = formatStatusMessage({
+      language,
       provider: codexSelected ? "CODEX" : "CLAUDE",
       busy: selectedBusy,
       runningTasks,

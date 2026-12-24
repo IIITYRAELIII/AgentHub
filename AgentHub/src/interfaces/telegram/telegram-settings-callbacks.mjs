@@ -1,4 +1,5 @@
 // Handles settings-only callback routes after transport-level parsing.
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import { modelCallbackAction } from "./callback-context.mjs";
 
 const ROUTE_KINDS = new Set([
@@ -36,11 +37,12 @@ export class TelegramSettingsCallbackService {
   async handle(callback, route) {
     if (!ROUTE_KINDS.has(route?.kind)) return false;
     const d = this.#d;
+    const t = interfaceLocalization.forLocale(d.getInterfaceLanguage?.() ?? "ru").text;
     if (route.kind === "approval-mode") {
       await d.dispatchSetting(callback, "approvalMode", route.mode);
       await d.telegram("answerCallbackQuery", {
         callback_query_id: callback.id,
-        text: d.autoApprove() ? "Автоподтверждение включено" : "Ручной режим включён",
+        text: d.autoApprove() ? t("telegram.settings.autoOn") : t("telegram.settings.manualOn"),
       });
       await d.telegram("editMessageText", {
         chat_id: callback.message.chat.id,
@@ -58,19 +60,19 @@ export class TelegramSettingsCallbackService {
         if (result.setting.changed) await this.#syncTaskSelection(callback, result);
         await d.telegram("answerCallbackQuery", {
           callback_query_id: callback.id,
-          text: result.setting.changed ? "Папка изменена" : "Эта папка уже активна",
+          text: result.setting.changed ? t("telegram.settings.folderChanged") : t("telegram.settings.folderSame"),
         });
         await this.#closeMenu(callback);
         if (result.setting.changed) {
-          await d.sendMessage(`Активная папка: ${project.name}\n${project.path}\nСоздан новый контекст ${d.providerTitle()}.`);
+          await d.sendMessage(t("telegram.settings.folderSelected", { name: project.name, path: project.path, agent: d.providerTitle() }));
         }
       } catch (error) {
         await d.telegram("answerCallbackQuery", {
           callback_query_id: callback.id,
-          text: "Не удалось сменить проект",
+          text: t("telegram.settings.projectFailed"),
           show_alert: true,
         });
-        await d.sendMessage(`Ошибка смены папки: ${error.message}`);
+        await d.sendMessage(t("telegram.settings.folderError", { detail: error.message }));
       }
       return true;
     }
@@ -80,43 +82,43 @@ export class TelegramSettingsCallbackService {
         if (result.setting.changed) await this.#syncTaskSelection(callback, result);
         await d.telegram("answerCallbackQuery", {
           callback_query_id: callback.id,
-          text: result.setting.changed ? "Агент переключён" : "Этот агент уже активен",
+          text: result.setting.changed ? t("telegram.settings.agentChanged") : t("telegram.settings.agentSame"),
         });
         await this.#closeMenu(callback);
         if (result.setting.changed) {
-          await d.sendMessage(`Активный агент: ${d.providerTitle()}\nПроект: ${d.activeProject().name}`);
+          await d.sendMessage(t("telegram.settings.agentSelected", { agent: d.providerTitle(), project: d.activeProject().name }));
         }
       } catch (error) {
         await d.telegram("answerCallbackQuery", {
           callback_query_id: callback.id,
-          text: "Не удалось переключить агента",
+          text: t("telegram.settings.agentFailed"),
           show_alert: true,
         });
-        await d.sendMessage(`Ошибка переключения агента: ${error.message}`);
+        await d.sendMessage(t("telegram.settings.agentError", { detail: error.message }));
       }
       return true;
     }
     if (route.kind === "codex-model") {
-      const model = await this.#resolveModel(callback, route, "codex");
+      const model = await this.#resolveModel(callback, route, "codex", t);
       if (!model) return true;
-      await this.#model(callback, model, {
+      await this.#model(callback, model, t, {
         provider: "Codex",
-        success: "Codex model changed",
-        unchanged: "This Codex model is already selected",
-        failed: "Cannot change Codex model",
-        message: () => `Codex model: ${d.codexModelLabel(d.codexModel())}`,
+        success: t("telegram.settings.codexModelChanged"),
+        unchanged: t("telegram.settings.codexModelSame"),
+        failed: t("telegram.settings.codexModelFailed"),
+        message: () => t("telegram.settings.codexModel", { model: d.codexModelLabel(d.codexModel()) }),
       });
       return true;
     }
     if (route.kind === "claude-model") {
-      const model = await this.#resolveModel(callback, route, "claude");
+      const model = await this.#resolveModel(callback, route, "claude", t);
       if (!model) return true;
-      await this.#model(callback, model, {
+      await this.#model(callback, model, t, {
         provider: "Claude Code",
-        success: "Модель изменена",
-        unchanged: "Эта модель уже выбрана",
-        failed: "Не удалось сменить модель",
-        message: () => `Модель Claude Code: ${d.claudeModelLabels[d.claudeModel()]}`,
+        success: t("telegram.settings.claudeModelChanged"),
+        unchanged: t("telegram.settings.claudeModelSame"),
+        failed: t("telegram.settings.claudeModelFailed"),
+        message: () => t("telegram.settings.claudeModel", { model: d.claudeModelLabels[d.claudeModel()] }),
       });
       return true;
     }
@@ -128,28 +130,28 @@ export class TelegramSettingsCallbackService {
       await d.telegram("answerCallbackQuery", {
         callback_query_id: callback.id,
         text: result.setting.changed
-          ? isReasoning ? "Reasoning изменён" : `Режим ${provider === "Codex" ? "Codex" : "Claude"} изменён`
-          : isReasoning ? "Этот уровень уже выбран" : "Этот режим уже выбран",
+          ? isReasoning ? t("telegram.settings.reasoningChanged") : t("telegram.settings.modeChanged", { agent: provider === "Codex" ? "Codex" : "Claude" })
+          : isReasoning ? t("telegram.settings.reasoningSame") : t("telegram.settings.modeSame"),
       });
       await this.#closeMenu(callback);
       if (result.setting.changed) {
         const value = isReasoning
           ? d.reasoningLabels[provider === "Codex" ? d.codexReasoningEffort() : d.claudeReasoningEffort()]
           : d.collaborationModeLabels[provider === "Codex" ? d.codexCollaborationMode() : d.claudeCollaborationMode()];
-        await d.sendMessage(`${isReasoning ? "Reasoning" : "Режим"} ${provider}: ${value}`);
+        await d.sendMessage(t(isReasoning ? "telegram.settings.reasoningSet" : "telegram.settings.modeSet", { agent: provider, value }));
       }
     } catch (error) {
       await d.telegram("answerCallbackQuery", {
         callback_query_id: callback.id,
-        text: isReasoning ? "Не удалось изменить Reasoning" : "Не удалось изменить режим",
+        text: isReasoning ? t("telegram.settings.reasoningFailed") : t("telegram.settings.modeFailed"),
         show_alert: true,
       });
-      await d.sendMessage(`Ошибка смены ${isReasoning ? "Reasoning" : "режима"} ${provider}: ${error.message}`);
+      await d.sendMessage(t(isReasoning ? "telegram.settings.reasoningError" : "telegram.settings.modeError", { agent: provider, detail: error.message }));
     }
     return true;
   }
 
-  async #model(callback, model, labels) {
+  async #model(callback, model, t, labels) {
     const d = this.#d;
     try {
       const result = await d.dispatchSetting(callback, "model", model);
@@ -165,11 +167,11 @@ export class TelegramSettingsCallbackService {
         text: labels.failed,
         show_alert: true,
       });
-      await d.sendMessage(`Ошибка смены модели ${labels.provider}: ${error.message}`);
+      await d.sendMessage(t("telegram.settings.modelError", { agent: labels.provider, detail: error.message }));
     }
   }
 
-  async #resolveModel(callback, route, provider) {
+  async #resolveModel(callback, route, provider, t) {
     if (!route.modelDigest) return route.model;
     const values = provider === "codex"
       ? this.#d.codexModels?.map((model) => model.value)
@@ -179,7 +181,7 @@ export class TelegramSettingsCallbackService {
     if (matches.length === 1) return matches[0];
     await this.#d.telegram("answerCallbackQuery", {
       callback_query_id: callback.id,
-      text: "Это меню устарело. Откройте его заново.",
+      text: t("telegram.settings.menuExpired"),
       show_alert: true,
     });
     return null;

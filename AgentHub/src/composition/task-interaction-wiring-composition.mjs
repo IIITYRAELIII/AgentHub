@@ -15,6 +15,7 @@ export function createTaskInteractionWiring({
   claudePermissionMode,
   activeProjectRoot,
   uiCallback,
+  getInterfaceLanguage = () => "ru",
 }) {
   const taskViewController = createTaskViewComposition(taskView);
 
@@ -43,18 +44,20 @@ export function createTaskInteractionWiring({
       approvalController.requestUserInput(rpcId, params, run)
     ),
     formatCommandApproval: (params, run = null) => (
-      presentCommandApproval(params, run, activeProjectRoot())
+      presentCommandApproval(params, run, activeProjectRoot(), getInterfaceLanguage())
     ),
-    formatFileApproval: (params) => presentFileApproval(params),
+    formatFileApproval: (params) => presentFileApproval(params, getInterfaceLanguage()),
     formatApprovalMode: () => presentApprovalMode({
       provider: activeProvider(),
       autoApprove: autoApprove(),
       autoApproveOnStart,
       claudePermissionMode,
+      language: getInterfaceLanguage(),
     }),
     approvalModeKeyboard: () => presentApprovalModeKeyboard({
       autoApprove: autoApprove(),
       callback: uiCallback,
+      language: getInterfaceLanguage(),
     }),
   };
 }

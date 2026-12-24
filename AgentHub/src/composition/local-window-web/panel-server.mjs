@@ -4,6 +4,8 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { CommandTraceService } from "../../application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../infrastructure/persistence/command-trace-worker-store.mjs";
+import { loadInterfaceLanguageSetting } from "../../infrastructure/filesystem/interface-language-setting.mjs";
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 import { runtimeLayout } from "../../infrastructure/filesystem/runtime-layout.mjs";
 import { localWindowFrameParent } from "../../infrastructure/network/loopback-web-access.mjs";
 import { isLocalBranchLaunch, LocalWindowControl } from "../../runtime/local-window-control.mjs";
@@ -20,6 +22,16 @@ const host = "127.0.0.1";
 const authority = `${host}:${port}`;
 const origin = `http://${authority}`;
 const layout = runtimeLayout(runtimeRoot);
+async function panelLanguage() {
+  const config = await readFile(layout.configFile, "utf8").then(JSON.parse).catch(() => ({}));
+  try {
+    const setting = await loadInterfaceLanguageSetting(layout.configFile, config.interfaceLanguage);
+    return setting.snapshot().language;
+  } catch {
+    return interfaceLocalization.localeFor(config.interfaceLanguage, Intl.DateTimeFormat().resolvedOptions().locale);
+  }
+}
+
 const readLocalSecret = () => readFile(path.join(layout.root, "local-web.secret"), "utf8")
   .then(value => value.trim(), () => "");
 const token = randomBytes(32).toString("hex");
@@ -30,6 +42,7 @@ const assets = new Map(await Promise.all([
   ["/", "local-window/panel.html", "text/html; charset=utf-8"],
   ["/panel.js", "local-window/panel.js", "text/javascript; charset=utf-8"],
   ["/panel.css", "local-window/panel.css", "text/css; charset=utf-8"],
+  ["/interface-language.js", "web-app/interface-language.js", "text/javascript; charset=utf-8"],
   ["/agent-hub-mark.png", "web-app/agent-hub-mark.png", "image/png"],
 ].map(async ([url, filename, type]) => {
   const bytes = await readFile(new URL("../../../assets/" + filename, import.meta.url));
@@ -86,7 +99,8 @@ async function perform(command) {
       const original = current ? operation : await control.readOriginal(command.id).catch(() => null);
       if (original?.id === command.id) originalAction = original.action;
       if (!current || !originalAction || terminal.has(operation.phase)) {
-        throw new Error("The original command changed or already finished.");
+        const t = interfaceLocalization.forLocale(await panelLanguage()).text;
+        throw new Error(t("localWindow.originalChanged"));
       }
     }
     await control.request(command, ({ operation }) => { active = operationInfo(operation); });
@@ -117,11 +131,12 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     const { type, body } = assets.get("/");
     response.setHeader("Content-Security-Policy", policy + parentOrigin);
     return response.writeHead(200, { "Content-Type": type })
-      .end(body.replace("<head>", '<head><meta name="panel-parent" content="' + parentOrigin + '">'));
+      .end(body.replace("__PANEL_LANGUAGE__", await panelLanguage()).replace("<head>", '<head><meta name="panel-parent" content="' + parentOrigin + '">'));
   }
   if (request.method === "GET" && assets.has(request.url)) {
     const { type, body } = assets.get(request.url);
-    return response.writeHead(200, { "Content-Type": type }).end(body);
+    const content = request.url === "/" ? body.replace("__PANEL_LANGUAGE__", await panelLanguage()) : body;
+    return response.writeHead(200, { "Content-Type": type }).end(content);
   }
   if (request.headers.origin && request.headers.origin !== origin) return response.writeHead(403).end();
   if (request.method === "POST" && request.url === "/api/command") {
@@ -131,8 +146,14 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     }
     let command;
     try { command = await readCommand(request); }
-    catch { return json(response, 400, { error: "Invalid panel command." }); }
-    if (active && active.id !== command.id) return json(response, 409, { error: "Another command is in progress." });
+    catch {
+      const t = interfaceLocalization.forLocale(await panelLanguage()).text;
+      return json(response, 400, { error: t("localWindow.invalidCommand") });
+    }
+    if (active && active.id !== command.id) {
+      const t = interfaceLocalization.forLocale(await panelLanguage()).text;
+      return json(response, 409, { error: t("localWindow.busy") });
+    }
     if (!active) {
       commandError = null;
       active = { id: command.id, action: command.action, phase: "submitting" };
@@ -144,7 +165,8 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     if (await handleManualLock(request, response)) return;
     if (request.method === "GET" && request.url === "/api/status") {
       const { state, release, commit, operation } = await control.status();
-      return json(response, 200, { state, release, commit, operation: operationInfo(operation), active, commandError });
+      return json(response, 200, { state, release, commit, operation: operationInfo(operation), active, commandError,
+        language: await panelLanguage() });
     }
     if (request.method === "GET" && request.url === "/api/branches") {
       return json(response, 200, await control.request({ action: "branches" }));

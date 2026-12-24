@@ -924,7 +924,7 @@ html[data-theme="gothic"] body::before {
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .toolbar .view-settings::after {
-    content: "Настройки";
+    content: var(--i18n-settings-title, "Настройки");
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .brand-text .eyebrow {

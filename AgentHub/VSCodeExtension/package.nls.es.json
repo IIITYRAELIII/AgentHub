@@ -1,0 +1,5 @@
+{
+  "vscode.description": "Agent Hub: tareas, chats y un registro de trabajo que se actualiza automáticamente.",
+  "vscode.open": "Abrir Agent Hub",
+  "vscode.refresh": "Actualizar Agent Hub"
+}

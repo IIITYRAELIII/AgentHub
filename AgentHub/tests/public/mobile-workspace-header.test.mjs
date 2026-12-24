@@ -2,8 +2,23 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 
 const source = await readFile(new URL("../../assets/web-app/mobile-dialogs-controller.js", import.meta.url), "utf8");
+
+const translator = interfaceLocalization.forLocale("ru");
+const interfaceLanguage = {
+  text: translator.text,
+  language: () => translator.language,
+  bind(element, key, parameters, attributes = ["textContent"]) {
+    const value = translator.text(key, parameters);
+    for (const attribute of attributes) {
+      if (attribute === "textContent") element.textContent = value;
+      else element.setAttribute(attribute, value);
+    }
+    return element;
+  },
+};
 
 // Layout-free DOM: execute the entire production controller, including its
 // actual open/sync/restore lifecycle. No browser, CSSOM or geometry is simulated.
@@ -98,7 +113,7 @@ function fixture({ enabled = false, tail = true } = {}) {
   el("div", { class: "chat-overlay-actions" }, header); el("div", { class: "stream-chat-meta" }, header);
   el("main", { "data-chat": "" }, home); el("nav", { "data-mobile-nav": "" }, doc.body);
   el("div", { class: "composer-main" }, doc.body);
-  const window = { addEventListener() {}, AgentHubModalOverlays: { createPhosphorXIcon: () => el("svg"), installDismissibleOverlay() {} },
+  const window = { AgentHubInterfaceLanguage: interfaceLanguage, addEventListener() {}, AgentHubModalOverlays: { createPhosphorXIcon: () => el("svg"), installDismissibleOverlay() {} },
     AgentHubStreamTabs: { createPhosphorIcon: () => el("svg"), streamDisplayName: () => "", dialogListPresentation: () => ({ status: "" }) } };
   vm.runInNewContext(source, { window, MutationObserver: class { observe() {} },
     history: { state: {}, pushState() {}, back() {} }, queueMicrotask, localStorage: { getItem() { return null; }, setItem() {} } });

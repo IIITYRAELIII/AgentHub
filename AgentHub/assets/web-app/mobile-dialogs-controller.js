@@ -8,6 +8,8 @@
     openSettings, openWorkspaceCard, workspaceDialog, openWorkspaceMenu, openFolderMenu,
     createStream, retryConnection, closeTransient, closeNative, transientLayers = [], isMobile }) {
     const doc = root.ownerDocument;
+    const language = window.AgentHubInterfaceLanguage;
+    const t = language.text;
     const rail = doc.querySelector("[data-task-rail]");
     const railHome = rail.parentNode;
     const railNext = rail.nextSibling;
@@ -66,12 +68,14 @@
       result.addEventListener("click", run);
       return result;
     };
-    const textButton = (label, glyph, run, attrs = {}) => {
-      const result = button(label, glyph, run, attrs);
-      result.append(node("span", { text: label }));
+    const labeledButton = (key, glyph, run, attrs) =>
+      language.bind(button(t(key), glyph, run, attrs), key, undefined, ["title", "aria-label"]);
+    const textButton = (key, glyph, run, attrs = {}) => {
+      const result = labeledButton(key, glyph, run, attrs);
+      result.append(language.bind(node("span"), key));
       return result;
     };
-    const drawerButton = button("Выбрать Workspace", "list", () => open(drawer),
+    const drawerButton = labeledButton("mobile.chooseWorkspace", "list", () => open(drawer),
       { "data-mobile-workspaces-open": "", "aria-haspopup": "dialog", "aria-expanded": "false" });
     const workspaceName = node("strong", { "data-mobile-workspace-name": "" });
     const workspaceLabel = node("span", { class: "mobile-context-workspace", "data-mobile-workspace-label": "" }, [
@@ -85,12 +89,12 @@
     const headerHome = chatHeader.parentNode;
     const headerNext = chatHeader.nextSibling;
     const chat = doc.querySelector("[data-chat]");
-    const switchButton = button("Переключить поток", "caret-down", (event) => {
+    const switchButton = button(t("mobile.switchStream"), "caret-down", (event) => {
       filter.value = ""; renderSwitcher(); open(switcher);
       (event.detail === 0 ? filter : switchHeading).focus({ preventScroll: true });
     }, { class: "mobile-dialog-button mobile-conversation-switch", "data-mobile-stream-switch": "",
       "aria-haspopup": "dialog", "aria-expanded": "false" });
-    const chatCreate = button("Новый поток", "plus", () => createStream(workspaceId),
+    const chatCreate = labeledButton("chat.streamList.new", "plus", () => createStream(workspaceId),
       { class: "mobile-dialog-button mobile-conversation-create", "data-mobile-chat-stream-create": "" });
     const streamName = node("strong", { "data-mobile-stream-name": "" });
     const streamLine = node("span", { class: "mobile-context-stream" }, [streamName, switchButton.querySelector("svg")]);
@@ -105,8 +109,8 @@
     const composerActions = node("div", { class: "composer-primary-actions" });
     const composerButtons = [...composerMain.querySelectorAll(".context-usage, .chat-stop-bottom, .composer-send-actions")];
     const emptyText = node("h2", { tabindex: "-1" });
-    const emptyHelper = node("p", { text: "Создайте поток, чтобы начать работу." });
-    const emptyCreate = textButton("Новый поток", "plus", () => createStream(workspaceId),
+    const emptyHelper = language.bind(node("p"), "mobile.emptyHint");
+    const emptyCreate = textButton("chat.streamList.new", "plus", () => createStream(workspaceId),
       { "data-mobile-stream-create": "" });
     const empty = node("section", { class: "mobile-conversation-empty", "data-mobile-conversation-empty": "", hidden: "" },
       [emptyText, emptyHelper, emptyCreate]);
@@ -117,37 +121,37 @@
     const currentStatus = node("span", { class: "mobile-current-status", "data-mobile-current-status": "" });
     const currentRuntime = node("span", { class: "mobile-current-runtime", "data-mobile-current-runtime": "" });
     meta.append(currentRuntime, currentStatus);
-    const drawer = dialog("Workspaces", "mobile-workspace-drawer", "data-mobile-workspace-drawer");
+    const drawer = dialog("mobile.workspaces", "mobile-workspace-drawer", "data-mobile-workspace-drawer");
     const drawerHeading = drawer.querySelector("header strong");
     const drawerBody = node("div", { class: "mobile-workspace-drawer-body" });
     drawer.append(drawerBody);
     const drawerFooter = node("div", { class: "mobile-workspace-footer" });
     for (const [label, glyph, action] of [
-      ["Новый Workspace", "plus", "workspace-new"],
-      ["Новая папка", "folder", "workspace-folder-new"],
+      ["workspace.new", "plus", "workspace-new"],
+      ["mobile.newFolder", "folder", "workspace-folder-new"],
     ]) drawerFooter.append(textButton(label, glyph, () => {
       close(drawer);
       rail.querySelector(`[data-action="${action}"]`)?.click();
     }, { "data-mobile-workspace-action": action }));
-    drawerFooter.append(textButton("Настройки Workspace", "sliders-horizontal", () => {
+    drawerFooter.append(textButton("mobile.workspaceSettings", "sliders-horizontal", () => {
       close(drawer); openWorkspaceCard(workspaceId);
     }));
     drawer.append(drawerFooter);
     workspaceDialog.addEventListener("close", () => {
       if (!workspaceDialog.open && editIdentity?.kind === "workspace") restoreEditFocus();
     });
-    const switcher = dialog("Выбрать поток", "mobile-stream-switcher", "data-mobile-stream-switcher");
+    const switcher = dialog("mobile.chooseStream", "mobile-stream-switcher", "data-mobile-stream-switcher");
     const switchHeading = switcher.querySelector("header strong");
     switchHeading.tabIndex = -1;
-    const filter = node("input", { type: "search", placeholder: "Поиск по потокам",
-      "aria-label": "Поиск по потокам", "data-mobile-stream-filter": "", autocomplete: "off" });
-    const clearFilter = button("Очистить поиск по потокам", "x", () => {
+    const filter = language.bind(node("input", { type: "search", "data-mobile-stream-filter": "", autocomplete: "off" }),
+      "mobile.search", undefined, ["placeholder", "aria-label"]);
+    const clearFilter = labeledButton("mobile.clearSearch", "x", () => {
       filter.value = ""; renderSwitcher(); filter.focus();
     }, { "data-mobile-stream-filter-clear": "", hidden: "" });
     const switchSearch = node("div", { class: "mobile-switcher-search" }, [filter, clearFilter]);
     const switchList = node("div", { class: "mobile-switcher-list", "data-mobile-stream-list": "" });
     const switchStatus = node("p", { class: "mobile-dialogs-status", role: "status" });
-    const switchCreate = textButton("Новый поток", "plus", async () => {
+    const switchCreate = textButton("chat.streamList.new", "plus", async () => {
       close(switcher); await settleHistory(); createStream(workspaceId);
     },
       { "data-mobile-switcher-create": "" });
@@ -155,13 +159,13 @@
     switcher.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); event.stopPropagation(); close(switcher); }
     });
-    const more = dialog("Ещё", "mobile-more-sheet", "data-mobile-more-sheet", null,
+    const more = dialog("mobile.more", "mobile-more-sheet", "data-mobile-more-sheet", null,
       () => active ? mobileNav.querySelector('[data-mobile-dialogs-tab="more"]')
         : doc.querySelector('[data-panel-open="settings"]'));
     for (const [label, glyph, view] of [
-      ["Оформление", "image-square", "background"],
-      ["Сервер", "hard-drives", "server"],
-      ["Настройки AgentHub", "sliders-horizontal", "settings"],
+      ["mobile.appearance", "image-square", "background"],
+      ["navigation.server", "hard-drives", "server"],
+      ["mobile.settings", "sliders-horizontal", "settings"],
     ]) more.append(textButton(label, glyph, () => {
       close(more);
       if (view === "settings") openSettings(); else setView(view);
@@ -169,10 +173,10 @@
     }, { class: "mobile-more-entry" }));
     const mobileNav = node("div", { class: "mobile-dialogs-nav", "data-mobile-dialogs-nav": "" });
     for (const [label, glyph, view] of [
-      ["Чат", "chats-circle", "chat"], ["Задачи", "squares-four", "dashboard"],
-      ["Журнал", "notebook", "journal"], ["Контекст", "stack-simple", "context"],
-      ["Статистика", "chart-line-up", "statistics"],
-      ["Ещё", "dots-three", "more"],
+      ["mobile.chat", "chats-circle", "chat"], ["board.tasks", "squares-four", "dashboard"],
+      ["navigation.journal", "notebook", "journal"], ["navigation.context", "stack-simple", "context"],
+      ["navigation.statistics", "chart-line-up", "statistics"],
+      ["mobile.more", "dots-three", "more"],
     ]) mobileNav.append(textButton(label, glyph, () => {
       if (view === "more") open(more);
       else if (view === "chat") showConversation();
@@ -201,12 +205,13 @@
       buttons[next].focus();
     });
 
-    function dialog(label, className, attribute, onDismiss = null, returnFocus = null) {
+    function dialog(key, className, attribute, onDismiss = null, returnFocus = null) {
       const result = node("dialog", { class: `mobile-navigation-dialog ${className}`,
-        [attribute]: "", "aria-label": label });
+        [attribute]: "" });
+      language.bind(result, key, undefined, ["aria-label"]);
       result.append(node("header", { class: "mobile-navigation-head" }, [
-        node("strong", { text: label }),
-        button("Закрыть", "x", () => onDismiss ? onDismiss() : close(result)),
+        language.bind(node("strong"), key),
+        labeledButton("common.close", "x", () => onDismiss ? onDismiss() : close(result)),
       ]));
       doc.body.append(result);
       ownDialogs.push(result);
@@ -325,11 +330,11 @@
       const row = node("button", { type: "button", class: "mobile-stream-row",
         "data-mobile-stream-id": stream.id, "data-state": task?.activityUnknown ? "unknown" : window.AgentHubStreamTabs.streamStatusState(task),
         "aria-current": String(task?.id === currentTask()?.id),
-        "aria-label": [name, presentation.status, task?.unread ? "Новое" : ""].filter(Boolean).join(". ") });
+        "aria-label": [name, presentation.status, task?.unread ? t("mobile.newMessage") : ""].filter(Boolean).join(". ") });
       row.append(node("strong", { text: name, title: name }),
         node("span", { class: "mobile-stream-tail" }, [
           ...(presentation.status ? [node("span", { class: "mobile-stream-running", text: presentation.status })] : []),
-          ...(task?.unread ? [node("span", { class: "mobile-stream-new", text: "Новое" })] : []),
+          ...(task?.unread ? [node("span", { class: "mobile-stream-new", text: t("mobile.newMessage") })] : []),
         ]));
       row.addEventListener("click", () => openStream(task));
       return row;
@@ -351,19 +356,19 @@
       if (!loaded && !state.tasks.length) {
         switchList.setAttribute("aria-busy", String(state.connection !== "offline"));
         switchList.append(node("p", { class: "mobile-dialogs-empty", text: state.connection === "offline"
-          ? "Не удалось загрузить потоки. Повторите подключение." : "Загрузка потоков…" }));
+          ? t("mobile.loadFailed") : t("mobile.loading") }));
       } else {
         switchList.removeAttribute("aria-busy");
         switchList.append(...shown.map((stream) => streamRow(stream, available.length)));
         if (!shown.length) switchList.append(node("p", { class: "mobile-dialogs-empty",
-          text: query ? "Потоки не найдены" : "В этом Workspace пока нет потоков." }));
+          text: query ? t("mobile.noMatches") : t("mobile.emptyList") }));
       }
       switchList.scrollTop = scrollTop;
       if (focusedId && switcher.open) {
         ([...switchList.querySelectorAll("button")].find((item) => item.dataset.mobileStreamId === focusedId) || filter)
           .focus({ preventScroll: true });
       }
-      const resultStatus = query && loaded ? `Найдено потоков: ${shown.length}` : "";
+      const resultStatus = query && loaded ? t("mobile.results", { count: shown.length }) : "";
       if (switchStatus.textContent !== resultStatus) switchStatus.textContent = resultStatus;
       switchStatus.hidden = !switchStatus.textContent;
       clearFilter.hidden = !filter.value;
@@ -377,11 +382,11 @@
       const connection = state.connection;
       empty.setAttribute("aria-busy", String(!loaded && connection !== "offline"));
       emptyText.textContent = !loaded ? connection === "offline"
-        ? "Не удалось загрузить потоки. Повторите подключение." : "Загрузка потоков…"
-        : workspaceId ? "В этом Workspace пока нет потоков" : "Выберите или создайте Workspace";
+        ? t("mobile.loadFailed") : t("mobile.loading")
+        : workspaceId ? t("mobile.emptyWorkspace") : t("mobile.chooseOrCreate");
       emptyHelper.hidden = !loaded || !workspaceId;
       empty.querySelector("[data-mobile-retry]")?.remove();
-      if (connection === "offline") empty.append(textButton("Повторить подключение", "arrow-clockwise", retryConnection,
+      if (connection === "offline") empty.append(textButton("mobile.reconnect", "arrow-clockwise", retryConnection,
         { "data-mobile-retry": "" }));
       emptyCreate.disabled = !workspaceId || !loaded;
     }
@@ -399,9 +404,10 @@
         if (item.querySelector("[data-mobile-workspace-edit]")) continue;
         const id = item.dataset.workspaceSelect;
         const name = state.workspaces?.find((workspace) => workspace.id === id)?.name || item.querySelector(".task-workspace-name")?.textContent || "";
-        const edit = button(`Действия с Workspace «${name}»`, "pencil-simple", (event) => {
+        const edit = button(t("mobile.workspaceActions", { name }), "pencil-simple", (event) => {
           event.stopPropagation(); openDirectEdit(event, id, "workspace");
         }, { "data-mobile-workspace-edit": "", "aria-haspopup": "menu" });
+        language.bind(edit, "mobile.workspaceActions", { name }, ["title", "aria-label"]);
         edit.addEventListener("keydown", (event) => { if (["Enter", " "].includes(event.key)) event.stopPropagation(); });
         item.append(edit);
       }
@@ -413,9 +419,11 @@
         const row = node("div", { class: "mobile-folder-row", "data-mobile-folder-row": "" });
         const details = summary.parentElement;
         details.replaceWith(row); row.append(details);
-        const edit = button(`Действия с папкой «${item.dataset.workspaceFolderName}»`, "pencil-simple", (event) => {
+        const name = item.dataset.workspaceFolderName;
+        const edit = button(t("mobile.folderActions", { name }), "pencil-simple", (event) => {
           event.stopPropagation(); openDirectEdit(event, item.dataset.workspaceFolderName, "folder");
         }, { "data-mobile-folder-rename": "", "aria-haspopup": "menu" });
+        language.bind(edit, "mobile.folderActions", { name }, ["title", "aria-label"]);
         edit.addEventListener("keydown", (event) => { if (["Enter", " "].includes(event.key)) event.stopPropagation(); });
         row.append(edit);
       }
@@ -535,34 +543,37 @@
         root.toggleAttribute("data-mobile-conversation", view === "chat");
         if (view === "chat" && root.dataset.pane !== "chat") setPane("chat");
         workspaceName.textContent = state.workspaces?.find((w) => w.id === workspaceId)?.name
-          || selected?.workspaceName || "Выбрать Workspace";
+          || selected?.workspaceName || t("mobile.chooseWorkspace");
         workspaceName.title = workspaceName.textContent;
         streamName.textContent = selected ? window.AgentHubStreamTabs.streamDisplayName({
           name: selected?.streamName || selected?.streamDisplayName, ordinal: selected?.streamOrdinal,
-        }, streams().length) : "Нет потоков";
+        }, streams().length) : t("mobile.noStreams");
         streamName.title = streamName.textContent;
         breadcrumbStream.textContent = streamName.textContent;
         breadcrumbStream.title = streamName.textContent;
+        const workspace = workspaceName.textContent;
+        const stream = streamName.textContent;
+        const workspaceContext = t("mobile.workspaceAndName", { workspace });
         breadcrumb.setAttribute("aria-label", selected
-          ? `Workspace ${workspaceName.textContent}, поток ${streamName.textContent}`
-          : `Workspace ${workspaceName.textContent}, потоков нет`);
-        const switchLabel = `Переключить поток: ${streamName.textContent}`;
+          ? t("mobile.workspaceAndStream", { workspace, stream })
+          : t("mobile.workspaceNoStreams", { workspace }));
+        const switchLabel = t("mobile.switchNamedStream", { stream });
         switchButton.title = switchLabel;
-        const contextLabel = `Workspace ${workspaceName.textContent} / ${streamName.textContent}`;
-        switchButton.setAttribute("aria-label", `${switchLabel}. Workspace ${workspaceName.textContent}`);
+        const contextLabel = `${workspaceContext} / ${stream}`;
+        switchButton.setAttribute("aria-label", `${switchLabel}. ${workspaceContext}`);
         if (contextLabel !== lastContext) { contextStatus.textContent = contextLabel; lastContext = contextLabel; }
         currentRuntime.textContent = selected?.runtimeLabel || "";
         currentRuntime.title = selected?.runtimeTitle || currentRuntime.textContent;
         currentRuntime.hidden = !currentRuntime.textContent;
-        currentStatus.textContent = state.connection === "offline" ? "Нет связи" : state.connection !== "online"
-          ? "Подключение…" : listPresentation(selected).status;
+        currentStatus.textContent = state.connection === "offline" ? t("mobile.offline") : state.connection !== "online"
+          ? t("server.connecting") : listPresentation(selected).status;
         currentStatus.title = currentStatus.textContent;
         currentStatus.hidden = !currentStatus.textContent;
         chatCreate.disabled = !workspaceId;
         renderEmpty(selected);
         for (const item of mobileNav.children) item.setAttribute("aria-pressed", String(
           item.dataset.mobileDialogsTab === (["chat", "dashboard", "journal", "context", "statistics"].includes(view) ? view : "more")));
-        const model = JSON.stringify([workspaceId, state.tasks.map((task) => [
+        const model = JSON.stringify([language.language(), workspaceId, state.tasks.map((task) => [
           task.id, task.streamId, task.streamName, task.streamDisplayName, task.workspaceId,
           task.running, task.unread, task.lastActivity, task.lastAnswer, task.agentLabel, task.modelLabel, listPresentation(task),
         ]), streams().map((stream) => stream.id), state.connection]);

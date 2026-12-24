@@ -19,19 +19,31 @@
   }
 
   function questionHeader(el, dialog, first) {
-    const title = dialog?.title || first?.question || first?.header || "Вопрос агента";
+    const language = window.AgentHubInterfaceLanguage;
+    const title = () => dialog?.title || first?.question || first?.header
+      || language?.text("chat.approval.agentQuestion") || "Вопрос агента";
     const button = el("button", {
       type: "button", class: "approval-head question-header", "aria-expanded": "true",
-      "aria-label": "Свернуть: " + title,
+      "aria-label": "Свернуть: " + title(),
     }, [
       el("span", { class: "approval-kind", text: dialog ? "Диалог" : "Вопрос агента" }),
-      el("strong", { text: title }),
+      el("strong", { text: title() }),
     ]);
+    if (language) {
+      language.bind(button.querySelector(".approval-kind"), dialog ? "chat.approval.dialog" : "chat.approval.agentQuestion");
+      language.bind(button.querySelector("strong"), title);
+    }
+    function updateLabel(collapsed) {
+      if (language) language.bind(button, () => language.text(collapsed ? "chat.approval.expandQuestion"
+        : "chat.approval.collapseQuestion", { title: title() }), undefined, ["aria-label"]);
+      else button.setAttribute("aria-label", (collapsed ? "Развернуть: " : "Свернуть: ") + title());
+    }
+    updateLabel(false);
     // Keep the form mounted. Only an explicit answer or dismissal resolves a question.
     button.addEventListener("click", () => {
       const collapsed = approvalContainer(button).classList.toggle("question-collapsed");
       button.setAttribute("aria-expanded", String(!collapsed));
-      button.setAttribute("aria-label", (collapsed ? "Развернуть: " : "Свернуть: ") + title);
+      updateLabel(collapsed);
     });
     return button;
   }
@@ -350,21 +362,21 @@
   function approvalOptions(approval = {}) {
     if (approval.kind === "async-user-input") {
       return approval.state === "dispatching" ? [] : [
-        { id: "decline", label: approval.dialog ? "Закрыть диалог" : "Закрыть вопрос", kind: "danger" },
+        { id: "decline", labelKey: approval.dialog ? "chat.approval.closeDialog" : "chat.approval.closeQuestion", kind: "danger" },
       ];
     }
     if (approval.kind === "user-input") {
-      return [{ id: "decline", label: "Отменить", kind: "danger" }];
+      return [{ id: "decline", labelKey: "common.cancelAction", kind: "danger" }];
     }
     const url = String(approval.url ?? "").trim();
     return [
       ...(url
-        ? [{ id: "once", label: "Открыть и продолжить", kind: "primary", href: url }]
+        ? [{ id: "once", labelKey: "chat.approval.openContinue", kind: "primary", href: url }]
         : approval.canAccept === false
           ? []
-          : [{ id: "once", label: "Разрешить", kind: "primary" }]),
-      ...(approval.canAllowSession === false ? [] : [{ id: "session", label: "На сессию" }]),
-      { id: "decline", label: "Отклонить", kind: "danger" },
+          : [{ id: "once", labelKey: "chat.approval.allow", kind: "primary" }]),
+      ...(approval.canAllowSession === false ? [] : [{ id: "session", labelKey: "chat.approval.session" }]),
+      { id: "decline", labelKey: "chat.approval.decline", kind: "danger" },
     ];
   }
 
@@ -377,7 +389,7 @@
       return serverSelected;
     }).map((approval) => ({
       id: approval.key ?? approval.id,
-      kind: approval.kind ?? "Подтверждение",
+      kind: approval.kind ?? null,
       text: approval.text ?? approval.preview ?? approval.reason ?? "",
       questions: Array.isArray(approval.questions) ? approval.questions : null,
       ...(approval.dialog ? { dialog: approval.dialog } : {}),

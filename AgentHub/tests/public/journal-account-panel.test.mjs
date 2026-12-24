@@ -59,7 +59,7 @@ test("usage sync controls live in Statistics instead of the Journal header", () 
   );
   assert.match(
     app,
-    /journalSyncDeviceLabelButton\.textContent = status\?\.deviceLabelPromptRequired \|\| !label \? "Задать ник" : "Ник устройства";/u,
+    /const key = status\?\.deviceLabelPromptRequired \|\| !label \? "journal\.sync\.setName" : "journal\.sync\.name";\s*language\.bind\(journalSyncDeviceLabelButton, key\);/u,
   );
   assert.match(
     app,

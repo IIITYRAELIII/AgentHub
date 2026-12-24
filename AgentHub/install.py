@@ -566,6 +566,8 @@ def main() -> int:
         "dataDir": "data",
     }
     config.pop("profile", None)
+    if fresh_install:
+        config["interfaceLanguage"] = "system"
     config = apply_rollout_image_cleanup_choice(config, args.rollout_image_cleanup)
     if args.install_voice:
         install_voice(target_root)

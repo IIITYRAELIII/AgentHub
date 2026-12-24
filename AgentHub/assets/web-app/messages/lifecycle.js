@@ -1341,7 +1341,8 @@ function receiptDeliveryState(receipt) {
 }
 
 const commandCapacityCode = "MESSAGE_COMMAND_CAPACITY_EXHAUSTED";
-const commandCapacityMessage = "Очередь сообщений Agent Hub заполнена. Сообщение не принято.";
+const commandCapacityMessage = () => window.AgentHubInterfaceLanguage?.text("error.commandCapacity")
+  ?? "Очередь сообщений Agent Hub заполнена. Сообщение не принято.";
 
 function messageReceiptProjection(receipt, { deliveryState = receiptDeliveryState(receipt) } = {}) {
   const submittedAt = receipt?.submittedAt ?? receipt?.createdAt ?? null;
@@ -1360,7 +1361,7 @@ function messageReceiptProjection(receipt, { deliveryState = receiptDeliveryStat
   };
   if (deliveryState === "failed" && receipt?.providerAccepted !== true
     && (receipt?.errorCode ?? receipt?.code) === commandCapacityCode) {
-    labels.failed = commandCapacityMessage;
+    labels.failed = commandCapacityMessage();
   }
   if (["queued", "deferred"].includes(deliveryState)
     && String(receipt?.reason ?? receipt?.conflictKind ?? "").trim() === "runtime-restart") {
@@ -2049,18 +2050,23 @@ async function stopTaskControls({ cancel, pause, queued = [] }) {
 }
 
 function hubErrorMessage(error) {
-  const message = String(error?.message ?? error ?? "Неизвестная ошибка").trim();
-  if (error?.code === commandCapacityCode) return commandCapacityMessage;
+  const ui = window.AgentHubInterfaceLanguage;
+  const t = (key, fallback) => ui?.text(key) ?? fallback;
+  const message = String(error?.message ?? error ?? "").trim();
+  if (error?.code === commandCapacityCode) return commandCapacityMessage();
   if (String(error?.code ?? "").trim().toUpperCase() === "AGENT_HUB_CONTROL_TIMEOUT") {
-    return "Agent Hub не подтвердил приём вовремя. Статус сообщения уточняется.";
+    return t("error.controlTimeout", "Agent Hub не подтвердил приём вовремя. Статус сообщения уточняется.");
   }
-  if (looksLikeConnectionFailure(error)) return "Нет связи с Agent Hub.";
+  if (looksLikeConnectionFailure(error)) return t("connection.offline", "Нет связи с Agent Hub.");
   const translations = new Map([
-    ["remote attachment not found", "Вложение недоступно. Повторите отправку."],
-    ["remote attachment is incomplete", "Вложение загрузилось не полностью. Повторите отправку."],
-    ["remote attachment quota exceeded", "Хранилище вложений временно заполнено. Повторите позже."],
+    ["remote attachment not found", t("error.remoteAttachmentMissing", "Вложение недоступно. Повторите отправку.")],
+    ["remote attachment is incomplete", t("error.remoteAttachmentIncomplete", "Вложение загрузилось не полностью. Повторите отправку.")],
+    ["remote attachment quota exceeded", t("error.remoteAttachmentQuota", "Хранилище вложений временно заполнено. Повторите позже.")],
   ]);
-  return translations.get(message.toLowerCase()) ?? message;
+  const known = translations.get(message.toLowerCase());
+  if (known) return known;
+  if (!message) return t("error.unknown", "Неизвестная ошибка");
+  return ui && ui.language() !== "ru" ? ui.text("error.diagnostic", { detail: message }) : message;
 }
 
 // Pure history projection shared by the complete client and unit callers.

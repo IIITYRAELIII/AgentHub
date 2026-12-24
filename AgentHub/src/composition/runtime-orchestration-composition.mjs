@@ -265,6 +265,7 @@ export function createRuntimeOrchestrationComposition({
   });
 
   ports.taskInteraction.bind(createTaskInteractionWiring({
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
     taskView: {
       ensureCodex: async () => {
         if (codexTransport.running) return;
@@ -337,6 +338,7 @@ export function createRuntimeOrchestrationComposition({
       telegram,
       saveState,
       formatRestartCompleteMessage,
+      getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
       completeMessageState: () => {
         const selected = selectedTask();
         const current = taskCatalogEntries()
@@ -349,6 +351,7 @@ export function createRuntimeOrchestrationComposition({
             selectedTaskTitle()
               || (selectedThreadId() ? `${providerTitle()} · ${selectedThreadId().slice(0, 8)}` : "Не выбрана"),
           ),
+          language: config.interfaceLanguageSetting?.snapshot().language ?? "ru",
           runningTasks: taskRuns.size,
         };
       },

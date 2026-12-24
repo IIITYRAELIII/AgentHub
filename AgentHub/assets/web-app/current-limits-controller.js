@@ -58,21 +58,27 @@
   function createController({ root, header, slots, el, formatResetCountdown, getState,
     view = globalThis.window, measure = measureHeader }) {
     let items = [], message = "", headerKey = "", settingsKey = "", ready = false;
+    const t = (key, fallback, parameters) =>
+      view?.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
 
     function renderLimit({ provider, label, headerLabel = label, remaining, point, status = "" }, compact = false, meter = false) {
       const hasRemaining = Number.isFinite(remaining);
       const progress = hasRemaining ? Math.max(0, Math.min(100, remaining)) : 0;
       const countdown = formatResetCountdown(point);
+      const reset = countdown ? t("statistics.limits.resetSuffix", `; сброс: ${countdown}`, { countdown }) : "";
+      const count = Math.round(remaining);
+      const remainingLabel = t("statistics.limits.remaining", `Осталось ${count} процентов`, { count });
       const ring = el("span", { class: "current-limit-ring" }, [
         el("span", { class: "current-limit-ring-value", text: hasRemaining ? `${Math.round(remaining)}%` : "—" }),
       ]);
       ring.style.setProperty("--current-limit-progress", `${progress}%`);
       if (compact) {
-        const name = `${headerLabel}: осталось ${Math.round(remaining)}%${countdown ? `; сброс: ${countdown}` : ""}`;
+        const name = t("statistics.limits.remainingTitle", `${headerLabel}: осталось ${count}%${reset}`,
+          { name: headerLabel, count, reset });
         ring.setAttribute("aria-hidden", "true");
         return el("span", { class: "current-limit header-current-limit", "data-current-limit-provider": provider,
           role: "meter", "aria-label": headerLabel, "aria-valuemin": "0", "aria-valuemax": "100",
-          "aria-valuenow": remaining, "aria-valuetext": `Осталось ${Math.round(remaining)} процентов`, title: name }, [
+          "aria-valuenow": remaining, "aria-valuetext": remainingLabel, title: name }, [
           ring, el("span", { class: "header-current-limit-name", text: headerLabel, "aria-hidden": "true" }),
         ]);
       }
@@ -82,7 +88,7 @@
         role: meter ? (hasRemaining ? "meter" : "group") : null, "aria-label": meter ? headerLabel : null,
         "aria-valuemin": meter && hasRemaining ? 0 : null, "aria-valuemax": meter && hasRemaining ? 100 : null,
         "aria-valuenow": meter && hasRemaining ? remaining : null,
-        "aria-valuetext": meter && hasRemaining ? `Осталось ${Math.round(remaining)} процентов${countdown ? `; сброс: ${countdown}` : ""}` : null,
+        "aria-valuetext": meter && hasRemaining ? remainingLabel + reset : null,
       }, [
         ring, el("span", { class: "current-limit-copy" }, [
           el("span", { class: "current-limit-primary" }, [
@@ -133,7 +139,9 @@
       const loading = status === "loading" || status === "idle";
       ready = !loading && status !== "error";
       items = normalizeCurrentLimits(loading ? [] : series, apiLimit);
-      message = loading ? "Загрузка…" : !series.length ? (status === "error" ? "Лимиты недоступны" : "Нет данных") : "";
+      message = loading ? t("common.loading", "Загрузка…") : series.length ? ""
+        : status === "error" ? t("statistics.limits.unavailable", "Лимиты недоступны")
+          : t("statistics.limits.noData", "Нет данных");
       for (const slot of slots) {
         if (slot.dataset.currentLimits !== "settings") fill(slot, items);
       }
