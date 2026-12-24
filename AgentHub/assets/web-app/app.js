@@ -23312,6 +23312,7 @@ window.addEventListener("agenthub:interface-language-confirmed", () => {
   renderContextUsage(currentTask());
   renderExchangeRateHint();
   refreshTaskDurations();
+  mobileDialogs?.sync();
 });
 AgentHub.setConnection(telegramMode ? "online" : "connecting");
 

@@ -96,6 +96,33 @@ async function metrics(page) {
   });
 }
 
+test("compact stream search translates in place when Hub confirms a language", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
+    const data = fixture();
+    await openFixture(page, { fixtureSnapshot: data, surface: "web", themeRegistry: registry, followSelection: true });
+    const input = page.locator("[data-composer-input]");
+    await input.fill("Текст черновика");
+    await page.locator("[data-mobile-stream-switch]").click();
+    const picker = page.locator("[data-mobile-stream-switcher]");
+    const filter = picker.locator("[data-mobile-stream-filter]");
+    await filter.fill("Исследование");
+    assert.equal(await picker.locator("header strong").textContent(), "Выбрать поток");
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "de", language: "de", revision: 42 }));
+    assert.equal(await picker.locator("header strong").textContent(), "Stream auswählen");
+    assert.equal(await filter.getAttribute("placeholder"), "Streams suchen");
+    assert.equal(await filter.inputValue(), "Исследование");
+    assert.equal(await filter.evaluate((element) => element === document.activeElement), true);
+    assert.equal(await picker.locator('[data-mobile-stream-id="stream-c"] strong').textContent(), "Исследование");
+    await page.keyboard.press("Escape");
+    assert.equal(await input.inputValue(), "Текст черновика");
+    assert.equal(await page.locator('[data-mobile-dialogs-tab="chat"]').getAttribute("aria-pressed"), "true");
+  } finally {
+    await browser.close();
+  }
+});
+
 for (const surface of surfaces) {
   test(`direct conversation, context, picker and copy: ${surface.name}`, { timeout: 120_000 }, async () => {
     const browser = await launchBrowser();
