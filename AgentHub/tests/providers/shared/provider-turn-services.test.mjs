@@ -122,7 +122,11 @@ for (const mode of ["workspace-write", "danger-full-access"]) test(`Codex preser
         disposition: calls.length === 1 ? "rejected" : "succeeded",
       });
       if (calls.length === 1) throw new Error("thread not found: retained-codex");
-      if (method === "thread/resume") return { thread: { id: params.threadId } };
+      if (method === "thread/resume") {
+        assert.equal(run.providerStart.connection?.state, "resuming");
+        return { thread: { id: params.threadId } };
+      }
+      assert.equal(run.providerStart.connection, null);
       return { turn: { id: "turn-1" } };
     },
   });
@@ -140,6 +144,8 @@ for (const mode of ["workspace-write", "danger-full-access"]) test(`Codex preser
   assert.deepEqual(calls[0].params.sandboxPolicy, policy);
   assert.deepEqual(calls[2].params.sandboxPolicy, policy);
   assert.equal(calls[1].params.sandbox, mode);
+  assert.equal(calls[0].params.clientUserMessageId, "original-command");
+  assert.equal(calls[2].params.clientUserMessageId, "original-command");
   assert.ok(calls[0].params.additionalContext["agent-hub"].value.includes(taskEditDirectory));
   assert.equal(run.projectRoot, projectRoot);
   assert.deepEqual(traces.filter(trace => trace.stage === "codex-rpc-transport")

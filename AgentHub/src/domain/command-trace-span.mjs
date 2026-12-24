@@ -38,9 +38,9 @@ const MAX_METADATA_BYTES = 16 * 1024;
 export function providerReceiptTraceInput(run, turnId, stage, observedAtMs, boundary) {
   const { provider, threadId, id: runId, streamId, clientUserMessageId: commandId } = run;
   if (!commandId || !threadId || !turnId || !Number.isSafeInteger(observedAtMs) || observedAtMs <= 0) return null;
-  // Live and terminal backfill can observe the same Codex receipt. Either may
+  // Live and terminal backfill can observe the same provider receipt. Either may
   // reach the existing INSERT OR IGNORE store first.
-  const spanId = provider === "codex" && boundary === "hub-received"
+  const spanId = boundary === "hub-received"
     ? createHash("sha256").update(JSON.stringify([commandId, provider, threadId, turnId, stage, observedAtMs])).digest("hex")
     : undefined;
   return {

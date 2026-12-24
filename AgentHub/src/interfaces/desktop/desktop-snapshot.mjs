@@ -2,6 +2,7 @@ import { codexAssistantResponseProjection } from "../../domain/codex-response-an
 import { VOICE_INPUT_LANGUAGES } from "../../domain/voice-input-language.mjs";
 import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { turnActivityPreview } from "../../domain/run-activity.mjs";
+import { providerConnectionView } from "../../domain/provider-turn-connection.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "../../providers/opencode/opencode-server.mjs";
 import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
@@ -680,7 +681,7 @@ export function createDesktopSnapshotFactory({
       submittedAt: run.submittedAt ?? runUserMessages[0]?.submittedAt ?? runUserMessages[0]?.time ?? run.startedAt ?? null,
       responseItemId: run.responseItemId ?? null,
       startedAt: run.startedAt ?? null,
-      providerConnection: run.providerStart?.connection ?? null,
+      providerConnection: providerConnectionView(run),
       lastActivityAt: run.lastMeaningfulProgressAt ?? run.progressHeartbeatAt ?? run.startedAt ?? null,
       ...turnActivityPreview(run),
       context: desktopContextSnapshot(run.threadId, run.turnId),

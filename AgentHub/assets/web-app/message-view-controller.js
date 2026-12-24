@@ -796,22 +796,42 @@
       reason?.remove();
       return;
     }
-    let detail = message.terminalFailureDetail;
+    const technical = message.terminalFailureDetail;
+    let detail = technical;
     if (message.terminalFailureCode === "cyber_policy") {
       detail = "Codex отклонил запрос по правилам кибербезопасности.";
     } else if (message.terminalFailureCode === "api_key_spend_limit_exceeded") {
       detail = "Достигнут лимит расходов API-ключа (api_key_spend_limit_exceeded)";
+    } else if (typeof technical === "string") {
+      if (/\b(?:timed?\s*out|timeout|deadline exceeded|HTTP (?:408|504))\b/iu.test(technical)) {
+        detail = "Провайдер не ответил вовремя";
+      } else if (/\b(?:rate limit|too many requests|HTTP 429)\b/iu.test(technical)) {
+        detail = "Достигнут лимит запросов провайдера";
+      } else if (/\b(?:overloaded|service unavailable|HTTP (?:503|529))\b/iu.test(technical)) {
+        detail = "Провайдер временно недоступен";
+      } else if (/\b(?:unauthorized|authentication failed|HTTP (?:401|403))\b/iu.test(technical)) {
+        detail = "Провайдер отклонил авторизацию";
+      } else if (/\b(?:stream disconnected|connection (?:reset|closed|lost|refused)|socket hang up)\b/iu.test(technical)) {
+        detail = "Соединение с провайдером оборвалось";
+      }
     }
     if (!detail) {
       reason?.remove();
       return;
     }
     if (!reason) {
-      reason = head.ownerDocument.createElement("span");
+      reason = head.ownerDocument.createElement("div");
       reason.className = "msg-turn-failure-reason";
       head.append(reason);
     }
     reason.textContent = detail;
+    if (technical && technical !== detail) {
+      const details = head.ownerDocument.createElement("details");
+      const summary = head.ownerDocument.createElement("summary");
+      summary.textContent = "Технические детали";
+      details.append(summary, technical);
+      reason.append(details);
+    }
   }
 
   function sameRenderedMessage(left, right) {

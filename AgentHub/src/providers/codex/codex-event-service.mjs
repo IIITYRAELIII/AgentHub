@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import {
   codexTerminalTraceInput,
@@ -7,6 +7,7 @@ import {
 } from "./codex-terminal-trace.mjs";
 import { emptyTokenUsage, isGpt62UsageModel } from "../../domain/token-usage.mjs";
 import { providerReceiptTraceInput } from "../../domain/command-trace-span.mjs";
+import { providerRetryReason, setProviderConnection } from "../../domain/provider-turn-connection.mjs";
 import { codexNativeExchangeUser } from "../../application/task-history.mjs";
 import {
   appendCodexAgentMessageDelta,
@@ -50,6 +51,50 @@ function startsProviderResponse(method) {
   return String(method ?? "").startsWith("item/")
     || method === "turn/diff/updated"
     || method === "turn/completed";
+}
+
+function codexConnectionUpdate(method, params, previous) {
+  if (method === "account/chatgptAuthTokens/refresh" && params.reason === "unauthorized") {
+    return { state: "authorizing", reason: "auth" };
+  }
+  const error = params.error;
+  const message = typeof error?.message === "string" ? error.message : "";
+  const info = error?.codexErrorInfo ?? error?.codex_error_info;
+  const [code, detail] = typeof info === "string" ? [info] : Object.entries(info ?? {})[0] ?? [];
+  const reason = providerRetryReason({ status: detail?.httpStatusCode, code,
+    message: error?.additionalDetails ?? message });
+  // A thread-only warning, including the 0.179.0 fallback warning, cannot
+  // reach this reducer. The caller requires both native addresses.
+  const warning = method === "warning" ? params.message : message;
+  if ((method === "warning" || (method === "error" && params.willRetry === true))
+    && typeof warning === "string"
+    && /^Falling back from WebSockets to HTTPS transport\.(?: |$)/u.test(warning)) {
+    return { state: "switching-http", transport: "HTTP", reason: reason ?? previous?.reason };
+  }
+  if (method !== "error" || typeof params.willRetry !== "boolean") return null;
+  if (!params.willRetry) return { state: "lost", reason: reason ?? previous?.reason };
+  const count = /^Reconnecting\.\.\. ([1-9]\d{0,5})\/([1-9]\d{0,5})$/u.exec(message);
+  const diagnostic = typeof error?.additionalDetails === "string" ? error.additionalDetails.slice(0, 1000) : "";
+  const scheme = count && code === "responseStreamDisconnected"
+    ? /, url: (wss?|https?):\/\/[^\s]+\/responses(?:[?#][^\s]*)?$/u.exec(diagnostic)?.[1] : null;
+  const transport = scheme ? (scheme.startsWith("ws") ? "WebSocket" : "HTTP")
+    : /^WebSocket (?:connection|stream)\b/iu.test(diagnostic) ? "WebSocket" : previous?.transport;
+  const switched = transport === "HTTP"
+    && (previous?.transport === "WebSocket" || previous?.state === "switching-http");
+  return {
+    state: switched ? "switching-http" : "retrying",
+    reason: reason ?? previous?.reason,
+    attempt: count ? Number(count[1]) : null,
+    limit: count ? Number(count[2]) : null,
+    transport,
+  };
+}
+
+function resumesCodexResponse(method, params) {
+  return method === "turn/diff/updated"
+    || (["item/started", "item/completed"].includes(method)
+      && Boolean(params.item?.type) && params.item.type !== "userMessage")
+    || (/^item\/.+(?:Delta|\/delta)$/u.test(method) && Boolean(params.delta));
 }
 
 function itemTelemetryPhase(item, compaction = false) {
@@ -140,6 +185,30 @@ function contextUsagePercent(context) {
 export class CodexEventService {
   #d;
   #exchangeOrder = new WeakMap();
+  #connectionSignals = new WeakMap();
+
+  #newConnectionSignal(run, message, turnId) {
+    const { method, id, params } = message;
+    const { error, reason, willRetry } = params;
+    const info = error?.codexErrorInfo ?? error?.codex_error_info;
+    const [code, detail] = typeof info === "string" ? [info, null] : Object.entries(info ?? {})[0] ?? [];
+    const boundedText = value => typeof value === "string" ? value.slice(0, 1000) : null;
+    // Keep evidence for the owning turn after the visible state is cleared.
+    // Hash only the native signal, independent of receipt time and UI state.
+    const key = createHash("sha256").update(JSON.stringify([
+      method, id, willRetry, boundedText(reason), boundedText(params.message),
+      boundedText(error?.message), boundedText(error?.additionalDetails),
+      boundedText(code), detail?.httpStatusCode,
+    ])).digest("hex");
+    let seen = this.#connectionSignals.get(run);
+    if (seen?.turnId !== turnId || seen.threadId !== run.threadId) {
+      seen = { threadId: run.threadId, turnId, keys: new Set() };
+      this.#connectionSignals.set(run, seen);
+    }
+    if (seen.keys.has(key)) return false;
+    seen.keys.add(key);
+    return true;
+  }
 
   #observeExchangeOrder(run, message, turnId) {
     const { method, params = {} } = message;
@@ -267,25 +336,19 @@ export class CodexEventService {
     if (terminalTrace) d.commandTrace.recordBestEffort({
       ...terminalTrace, outcome: "succeeded", observedAtMs: receivedAt,
     });
-    if (run && eventTurnId && eventTurnId === run.turnId && run.status === "running") {
-      if (method === "error") {
-        // Structured provider retry evidence, never inferred from error text or age.
-        run.providerStart ??= { turnId: eventTurnId };
-        run.providerStart.connection = {
-          state: params.willRetry === true ? "retrying" : "lost",
-          sinceAt: new Date(receivedAt).toISOString(),
-        };
-        d.setStage(run, params.willRetry === true
-          ? "Связь с Codex потеряна; провайдер повторяет запрос."
-          : "Связь с Codex потеряна; исход уточняется.");
+    if (!replay && run?.status === "running" && params.threadId === run.threadId
+      && eventTurnId && eventTurnId === run.turnId) {
+      if (run.observer === true && !run.providerStart && method === "error" && typeof params.willRetry === "boolean") {
+        run.providerStart = { turnId: eventTurnId };
+      }
+      const previous = run.providerStart?.connection;
+      const update = codexConnectionUpdate(method, params, previous);
+      if (run.providerStart?.turnId === eventTurnId
+        && (update ? this.#newConnectionSignal(run, message, eventTurnId)
+          : method === "turn/completed" || resumesCodexResponse(method, params))
+        && setProviderConnection(run, update, { at: receivedAt })) {
         d.reindexRun(run, { turnId: run.turnId });
         saveStateBestEffort(d);
-      } else if (method === "turn/completed" || startsProviderResponse(method)) {
-        if (run.providerStart?.connection) {
-          run.providerStart.connection = null;
-          d.reindexRun(run, { turnId: run.turnId });
-          saveStateBestEffort(d);
-        }
       }
     }
     if (run) {

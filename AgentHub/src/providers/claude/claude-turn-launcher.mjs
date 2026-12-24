@@ -10,6 +10,7 @@ import {
   resolveClaudeSessionCwd,
 } from "./claude.mjs";
 import { markProviderTurnRequested } from "../../domain/task-runs.mjs";
+import { setProviderConnection } from "../../domain/provider-turn-connection.mjs";
 
 export class ClaudeTurnLauncher {
   #d;
@@ -64,6 +65,9 @@ export class ClaudeTurnLauncher {
     // Отсчёт задержки связи с моделью начинается здесь: дальше остаётся только
     // запуск процесса Claude CLI и его собственный обмен с API.
     markProviderTurnRequested(run, { provider: "claude" });
+    if (args.includes("--resume") && setProviderConnection(run, { state: "resuming" })) {
+      d.taskRuns.reindex(run, { turnId });
+    }
     await d.persistHistory(run);
     const invocation = d.resolveInvocation();
     await d.runController.start(run, {

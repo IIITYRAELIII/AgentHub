@@ -906,7 +906,7 @@ function deliveryPatch(stateName, projection = null) {
     steering: { deliveryState: "steering", delivery: "В текущем ходе", failed: false },
     accepted: { deliveryState: "accepted", delivery: "Сохранено в Hub", failed: false },
     running: { deliveryState: "running", delivery: "Ход выполняется", failed: false },
-    retrying: { deliveryState: "retrying", delivery: "Связь потеряна; повтор запроса Codex", failed: false },
+    retrying: { deliveryState: "retrying", delivery: "Переподключение", failed: false },
     "connection-lost": { deliveryState: "connection-lost", delivery: "Связь потеряна; исход уточняется", failed: false },
     failed: { deliveryState: "failed", delivery: "Ход завершился ошибкой; проверь соединение и ответ", failed: true },
     completed: { deliveryState: "completed", delivery: "Ход завершён", failed: false },
@@ -2310,6 +2310,7 @@ function updateLiveMessage(taskIdValue, selected, inboxSteers = []) {
   const phase = reportedPhase || (sameLiveFinal ? previousLive.responsePhase : "");
   const liveCard = mergeLiveMaintenance({
     author: providerLabels[selected.provider] ?? "Codex",
+    providerConnection: run.providerConnection ?? null,
     stage: window.AgentHubMessageProjection.userRunActivity(run).preparing
       ? "Подготовка хода…" : activeStageLabel(run.stage),
     reasoning: run.progress || "",
@@ -3843,6 +3844,8 @@ function selectedRunFacts(snapshot, id) {
       : active && window.AgentHubStreamTabs.isExactActiveUserTurn(selected) ? "active"
         : active ? "absorbed" : "other",
     providerStart: run?.providerStart || selected.providerStart ? "present" : "missing",
+    connectionState: boundedTraceIdentifier(run?.providerConnection?.state),
+    connectionRevision: boundedTraceIdentifier(run?.providerStart?.connectionRevision),
     unread: selected.unread === true,
     clientId: boundedTraceIdentifier(run?.clientUserMessageId),
     runId: boundedTraceIdentifier(run?.id),
@@ -3866,7 +3869,7 @@ function traceSnapshotGate(snapshot, { decision, id = selectedTaskId, before = l
   const key = [decision, id, previous.run, next.run, previous.providerStart,
     next.providerStart, previous.turnId, next.turnId, previous.clientId, next.clientId,
     previous.finalTurnId, next.finalTurnId, previous.finalRevision, next.finalRevision,
-    previous.unread, next.unread, next.runId, next.receivedText,
+    previous.unread, next.unread, next.runId, next.receivedText, next.connectionRevision,
     releaseId].join("\0");
   const at = Date.now();
   if (lastSnapshotGateTrace.key === key && at - lastSnapshotGateTrace.at < 30_000) return;
@@ -3878,6 +3881,7 @@ function traceSnapshotGate(snapshot, { decision, id = selectedTaskId, before = l
     snapshotVersion: boundedTraceIdentifier(snapshot?.version),
     requestTraceId, turnId: next.turnId || previous.turnId,
     runId: next.runId || previous.runId, receivedText: next.receivedText,
+    connectionState: next.connectionState, connectionRevision: next.connectionRevision,
     beforeTurnId: previous.turnId, afterTurnId: next.turnId,
     finalTurnId: next.finalTurnId, finalRevision: next.finalRevision,
     provider: next.provider || previous.provider,
@@ -3892,11 +3896,16 @@ function traceSnapshotGate(snapshot, { decision, id = selectedTaskId, before = l
   window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
     if (document.hidden || lastSnapshot !== snapshot || selectedTaskId !== id) return;
     const link = document.querySelector("[data-provider-connection-quality]");
+    const stage = document.querySelector("[data-chat-live] [data-live-stage]");
+    const connectionPainted = Boolean(next.connectionState)
+      && stage?.dataset.providerConnectionRevision === next.connectionRevision
+      && stage.dataset.providerConnectionRunId === next.runId && stage.getClientRects().length > 0;
     commandTrace.record("ui-render", "snapshot-live-dom", 0, commandId, {
       ...metadata,
       render: renderedActiveCardState(),
       ...readMarkerSurfaces(id),
       providerLink: String(link?.dataset.linkState ?? "unknown"),
+      connectionPainted,
     });
   }));
 }

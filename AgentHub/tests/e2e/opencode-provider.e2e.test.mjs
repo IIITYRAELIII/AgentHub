@@ -17,6 +17,7 @@ import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi
 import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
+import { providerConnectionView } from "../../src/domain/provider-turn-connection.mjs";
 import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { responseAnnotationSourceMessageKey } from "../../src/domain/response-annotation-source.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
@@ -918,6 +919,92 @@ test("OpenCode 2.4.5 imports the existing session from a SQLite snapshot", {
 });
 
 for (const [generation, binary] of [["V1", executable], ["V2", v2Executable]]) {
+  test(`OpenCode ${generation} continues the admitted input after a real upstream retry`, {
+    skip: !binary || process.platform !== "win32", timeout: 45_000,
+  }, async t => {
+    const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-model-retry-"));
+    const projectRoot = path.join(root, "repo");
+    await mkdir(projectRoot);
+    const original = "Synthetic upstream retry on the original input";
+    const releaseResponse = Promise.withResolvers();
+    const releaseTerminal = Promise.withResolvers();
+    const progressViews = [];
+    const nativePrompts = [];
+    const final = Promise.withResolvers();
+    let origin;
+    const upstream = createServer((request, response) => void (async () => {
+      if (request.method === "GET") {
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", api: origin + "/v1",
+            models: { [OPEN_CODE_MODEL]: {
+              id: OPEN_CODE_MODEL, name: "Synthetic retry model", release_date: "2026-01-01",
+              reasoning: true, attachment: true, tool_call: true, temperature: true,
+              cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+              modalities: { input: ["text"], output: ["text"] },
+            } } },
+        }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+      if (!JSON.stringify(body.input).includes(original)) return textResponse(response, "title", "Fixture");
+      nativePrompts.push(body.input);
+      if (nativePrompts.length === 1) {
+        response.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({
+          error: { type: "server_error", message: "Synthetic model overloaded" },
+        }));
+        return;
+      }
+      await releaseResponse.promise;
+      return textResponse(response, "retried", "Ответ после переподключения", releaseTerminal.promise);
+    })().catch(() => response.destroy()));
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    origin = "http://127.0.0.1:" + upstream.address().port;
+    const server = new OpenCodeServer({ config: { executable: binary }, profileDirectory: path.join(root, "profile"),
+      baseURL: origin + "/v1", modelsURL: origin });
+    t.after(async () => {
+      releaseResponse.resolve();
+      releaseTerminal.resolve();
+      await server.close();
+      upstream.closeAllConnections();
+      await new Promise(resolve => upstream.close(resolve));
+      await cleanupE2eTemporaryRoot(root);
+    });
+    await server.vault.update("openai", "isolated-retry-fixture");
+    const provider = createOpenCodeProvider({
+      server, creationTarget: () => ({ projectRoot, title: "Native retry" }),
+      resolveModel: connection => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL),
+      saveState: async () => {}, reindexRun() {},
+      progress: run => progressViews.push({ turnId: run.turnId, connection: providerConnectionView(run), text: run.responseText }),
+      complete: async (run, result) => final.resolve({ turnId: run.turnId, ...result }),
+    });
+    const target = await provider.createTask();
+    const connection = await server.connect();
+    await server.providers(connection, { refresh: true });
+    const run = createManagedTaskRun({ ...target, clientUserMessageId: "native-retry-original" });
+    await provider.launchTurn(run, original);
+    const turnId = run.turnId;
+    const retry = await waitFor(() => progressViews.find(view => view.connection?.state === "retrying"), "native retry status", 10_000);
+    assert.equal(retry.turnId, turnId);
+    assert.ok(retry.connection.attempt > 0);
+    assert.equal(retry.connection.limit, null);
+    assert.match(retry.connection.label, /OpenAI.*Переподключение/u);
+    releaseResponse.resolve();
+    await waitFor(() => progressViews.find(view => view.turnId === turnId && !view.connection
+      && view.text?.includes("Ответ")), "same answer continued", 12_000);
+    releaseTerminal.resolve();
+    const result = await final.promise;
+    assert.equal(result.turnId, turnId);
+    assert.equal(result.status, "completed");
+    assert.equal(result.answer, "Ответ после переподключения");
+    assert.equal(nativePrompts.length, 2);
+    const nativeHistory = await connection.request(generation === "V2"
+      ? `/api/session/${run.threadId}/message` : `/session/${run.threadId}/message`, { directory: projectRoot });
+    const rows = generation === "V2" ? nativeHistory.data : nativeHistory;
+    assert.deepEqual(rows.filter(row => (row.type ?? row.info?.role) === "user")
+      .map(row => row.info?.id ?? row.id), [turnId]);
+  });
+
   test(`a started Hub manages OpenCode ${generation} credentials and sends native turns`, {
     skip: !binary || process.platform !== "win32", timeout: 180_000,
   }, openCodeBrowserFixture.bind(null, binary, generation === "V2"));

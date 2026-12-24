@@ -162,7 +162,7 @@ export function openCodeTerminalFailureFields(error, status) {
     ?? normalizeTerminalFailureDetail(data.message, status);
   const type = error.type ?? error.name;
   const typeLabel = typeof type === "string" && /^[a-z][a-z0-9_.-]{0,63}$/iu.test(type) ? type : "";
-  const httpStatus = data.response?.status ?? data.statusCode;
+  const httpStatus = data.response?.status ?? data.statusCode ?? data.status;
   const diagnosis = message || (Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599
     ? `HTTP ${httpStatus}` : typeLabel);
   return terminalFailureFields({

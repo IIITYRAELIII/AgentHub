@@ -496,6 +496,7 @@ export async function createProviderApplicationComposition({
     saveState: api.saveState,
   });
   const providerSnapshots = createProviderSnapshotComposition({
+    commandTrace: commandTraceService,
     readStoppedTurnRollout,
     readClaudeSessionSnapshot,
     findProject,
@@ -675,6 +676,7 @@ export async function createProviderApplicationComposition({
     saveState: api.saveState,
     reindexRun: (run, previous) => runtimeData.taskRuns.reindex(run, previous),
     progress: (run) => runtimeData.taskRuns.touch(run),
+    commandTrace: commandTraceService,
     pendingManualSteers: (run) => [
       ...runtimeData.pendingInputs.values(), ...runtimeData.queuedInputs.values(),
     ].filter(item => item.manualOpenCodeSteer && item.provider === run.provider && item.threadId === run.threadId

@@ -10,7 +10,10 @@ import { normalizedResponseAnnotationTarget, responseAnnotationTargetForMessages
 import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { deferredInputText } from "../../domain/deferred-input.mjs";
 import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from "../../domain/opencode-billing-cycle.mjs";
-import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
+import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnContent,
+  markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
+import { providerReceiptTraceInput } from "../../domain/command-trace-span.mjs";
+import { providerRetryReason, setProviderConnection } from "../../domain/provider-turn-connection.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
 import { openCodeTerminalFailureFields, openCodeV2Final, openCodeV2Input, openCodeV2Response, openCodeV2Route, readOpenCodeV2Compaction,
@@ -171,6 +174,7 @@ function finishFromMessage(message, threadId, turnId) {
 
 export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete, compactions, worktreeRecovery,
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
+  commandTrace,
   observeTerminal = () => {},
   pendingManualSteers = () => [],
   wakeManualSteer = () => {},
@@ -399,9 +403,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       const controller = new AbortController();
       const handshake = setTimeout(() => controller.abort(), 15_000);
       try {
-        const response = await connection.request("/global/event", { open: true, signal: controller.signal })
+        const route = connection.v2 ? "/api/event?types=session.retry.scheduled" : "/global/event";
+        const response = await connection.request(route, { open: true, signal: controller.signal })
           .finally(() => clearTimeout(handshake));
+        if (connection.v2 && !response.headers?.get("content-type")?.startsWith("text/event-stream")) {
+          await response.body?.cancel();
+          return forget();
+        }
         void observeEvents(response, envelope => {
+          if (connection.v2) return onV2RetryEvent(connection, envelope);
           const event = envelope?.payload;
           const props = event?.properties;
           const session = props?.info?.sessionID ?? props?.part?.sessionID ?? props?.sessionID;
@@ -410,7 +420,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             && path.relative(state.directory, envelope.directory) === "") onEvent(state, event);
         }).catch(() => {
           if (!connection.lifetime.aborted) warn("OpenCode event stream closed");
-        }).finally(forget);
+        }).finally(() => {
+          if (feed !== current) return;
+          forget();
+          for (const state of active.values()) {
+            if (state.connection === connection && state.accepted) {
+              updateConnection(state, { state: "lost" });
+            }
+          }
+        });
       } catch (error) {
         forget();
         throw error;
@@ -461,11 +479,37 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const { run, turnId, assistantIds, parts } = state;
     const props = event?.properties;
     const info = props?.info;
+    if (event?.type === "session.status" && props?.sessionID === run.threadId
+      && state.accepted && props.status?.type === "retry") {
+      const next = props.status.next;
+      if (Number.isSafeInteger(next)) {
+        if (next <= (state.v1RetryNext ?? 0)) return;
+        state.v1RetryNext = next;
+      }
+      if (state.v1RetryAmbiguous) return;
+      updateConnection(state, {
+        state: "retrying", providerId: state.model.providerID, attempt: props.status.attempt,
+        reason: providerRetryReason({ message: props.status.message }),
+      });
+      return;
+    }
     if (event?.type === "message.updated" && info?.sessionID === run.threadId) {
       if (info.id === turnId && info.role === "user") state.accept(info.time?.created);
-      if (info.parentID === turnId && info.role === "assistant") assistantIds.add(info.id);
-      if (isAssistantForTurn(info, run.threadId, turnId) && info.providerID === "openai") {
+      const exactAssistant = isAssistantForTurn(info, run.threadId, turnId);
+      const foreignAssistant = info.role === "assistant" && Boolean(info.parentID) && !exactAssistant;
+      if (foreignAssistant) assistantIds.delete(info.id);
+      if (state.accepted && ((info.role === "user" && info.id !== turnId) || foreignAssistant)) {
+        state.v1RetryAmbiguous = true;
+        if (run.providerStart?.connection?.state === "retrying") updateConnection(state, null);
+      }
+      if (exactAssistant) assistantIds.add(info.id);
+      if (exactAssistant && info.providerID === "openai") {
         state.spendAssistantStarts?.set(info.id, info.time?.created);
+      }
+      if (state.posting && exactAssistant && info.error && info.time?.completed && info.finish !== "tool-calls") {
+        state.accept();
+        const terminal = finishFromMessage({ info }, run.threadId, turnId);
+        void settleTurn(state, terminal).catch(() => warn("OpenCode terminal persistence failed"));
       }
       return;
     }
@@ -475,22 +519,78 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       recordSpend(state, part, state.spendAssistantStarts.get(part.messageID), props.time);
     }
     if (!state.accepted) state.accept();
-    markProviderFirstEvent(run, { turnId, method: event.type });
-    if (event.type === "message.part.delta" && part.field === "text") {
+    const text = event.type === "message.part.delta" && part.field === "text" ? part.delta
+      : event.type === "message.part.updated" && part.type === "text" ? part.text : null;
+    observeModelProgress(run, turnId, event.type, text);
+    if (event.type === "message.part.delta" && part.field === "text" && part.delta) {
       parts.set(part.partID, (parts.get(part.partID) ?? "") + part.delta);
       run.responseText = [...parts.values()].join("\n");
+      continueV1Turn(state);
       progress(run);
     } else if (event.type === "message.part.updated" && part.type === "text") {
+      if (part.text && parts.get(part.id) !== part.text) continueV1Turn(state);
       parts.set(part.id, part.text ?? "");
       run.responseText = [...parts.values()].join("\n");
       progress(run);
     } else if (event.type === "message.part.updated" && part.type === "tool") {
-      const status = part.state?.status;
+      const nativeStatus = part.state?.status;
+      const status = nativeStatus === "completed" ? "completed" : nativeStatus === "error" ? "failed" : "running";
+      if (run.activities?.find(activity => activity.id === part.id)?.status !== status) continueV1Turn(state);
       appendRunActivity(run, {
         id: part.id, type: "tool", label: part.tool,
-        status: status === "completed" ? "completed" : status === "error" ? "failed" : "running",
+        status,
       });
       progress(run);
+    }
+  }
+
+  function continueV1Turn(state) {
+    state.v1RetryAmbiguous = false;
+    updateConnection(state, null);
+  }
+
+  function updateConnection(state, observation) {
+    const { run } = state;
+    if (active.get(run.threadId) !== state || state.settling || run.turnId !== state.turnId) return;
+    if (setProviderConnection(run, observation)) progress(run);
+  }
+
+  function observeModelProgress(run, turnId, method, text) {
+    const occurredAt = Date.now();
+    const traced = commandTrace?.recordBestEffort
+      ? stage => {
+        const span = providerReceiptTraceInput(run, turnId, stage, occurredAt, "hub-received");
+        if (span) commandTrace.recordBestEffort(span);
+      } : () => {};
+    if (markProviderFirstEvent(run, { turnId, method, occurredAt, observedAtHub: true })) traced("first-event");
+    if (typeof text !== "string" || !text.trim()) return;
+    const first = !run.providerStart?.firstVisibleAtMs;
+    if (markProviderTurnContent(run, { turnId, occurredAt, kind: "answer", visible: true, observedAtHub: true }) && first) {
+      traced("first-content");
+      traced("first-visible");
+    }
+  }
+
+  function onV2RetryEvent(connection, event) {
+    if (event?.type !== "session.retry.scheduled") return;
+    const { data, durable, location } = event;
+    const state = active.get(data?.sessionID);
+    if (!state?.posting || state.connection !== connection || state.settling
+      || durable?.aggregateID !== state.run.threadId || durable.version !== 1
+      || !Number.isSafeInteger(durable.seq) || durable.seq <= (state.v2RetryEvent?.seq ?? -1)
+      || typeof data.assistantMessageID !== "string" || data.assistantMessageID.length > 256
+      || (typeof location?.directory === "string" && path.relative(state.directory, location.directory) !== "")) return;
+    // Keep only bounded fields. The exact message-group read below binds
+    // this assistant to the admitted input and rejects stale observations.
+    state.v2RetryEvent = {
+      seq: durable.seq, assistantId: data.assistantMessageID, attempt: data.attempt, at: data.at,
+      reason: providerRetryReason({ status: data.error?.status, code: data.error?.type, message: data.error?.message }),
+    };
+    const step = state.v2ProgressStep;
+    if (state.accepted && step?.id === data.assistantMessageID && Number.isSafeInteger(event.created)
+      && Math.max(step.time?.firstToken ?? 0, step.time?.streamed ?? 0, step.time?.completed ?? 0) < event.created) {
+      updateConnection(state, { state: "retrying", providerId: step.providerId,
+        attempt: state.v2RetryEvent.attempt, reason: state.v2RetryEvent.reason });
     }
   }
 
@@ -783,10 +883,30 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   function updateV2Progress(state, view, terminal = null) {
     if (!view?.steps.length || state.settling) return;
     const { run, turnId } = state;
-    markProviderFirstEvent(run, { turnId, method: "opencode-v2-message" });
+    const step = view.steps.at(-1);
+    const reported = state.v2RetryEvent;
+    const retry = step.retry;
+    const matchingEvent = retry && reported?.assistantId === step.id && reported.at === retry.at
+      && reported.attempt === retry.attempt ? reported : null;
+    if (!terminal && retry) {
+      updateConnection(state, {
+        state: "retrying", providerId: step.model?.providerID ?? state.model.providerID,
+        attempt: retry.attempt,
+        reason: matchingEvent?.reason ?? providerRetryReason({
+          status: retry.error?.status, code: retry.error?.type, message: retry.error?.message,
+        }),
+      });
+    } else if (terminal || ((step.time?.firstToken || step.time?.streamed || step.time?.completed)
+      && (step.id !== state.v2ProgressStep?.id || !isDeepStrictEqual(step.time, state.v2ProgressStep.time)))) {
+      updateConnection(state, null);
+    }
     const exchange = v2Exchanges(run, view);
     const response = terminal ?? openCodeV2Final(view, exchange) ?? openCodeV2Response(view, { exchange });
-    if (!isDeepStrictEqual(response, state.v2Progress)) {
+    if (!isDeepStrictEqual(response, state.v2Progress) || retry) {
+      observeModelProgress(run, turnId, "opencode-v2-message", retry ? null : response.answer);
+    }
+    state.v2ProgressStep = { id: step.id, time: step.time, providerId: step.model?.providerID ?? state.model.providerID };
+    if (!retry && !isDeepStrictEqual(response, state.v2Progress)) {
       state.v2Progress = response;
       applyV2Response(run, response);
       progress(run);
@@ -835,7 +955,12 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (state.terminalWrite) return state.terminalWrite;
     const { run, connection } = state;
     if (!state.confirmedTerminal) {
-      state.confirmedTerminal = Object.freeze({ ...terminal });
+      updateConnection(state, null);
+      state.confirmedTerminal = Object.freeze({
+        ...terminal,
+        ...(terminal.status !== "completed" && !terminal.answer?.trim() && run.responseText?.trim()
+          ? { answer: run.responseText, responseItemId: run.responseItemId ?? terminal.responseItemId } : {}),
+      });
       state.settling = true;
       observeTerminal(run, state.confirmedTerminal);
       if (state.confirmedTerminal.status === "aborted") afterAbort = connection;
@@ -849,7 +974,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (active.get(run.threadId) === state) active.delete(run.threadId);
     })();
     state.terminalWrite = attempt;
-    if (connection.v2) void attempt.catch(() => {
+    void attempt.catch(() => {
       if (state.terminalWrite === attempt) state.terminalWrite = null;
     });
     return attempt;
@@ -866,7 +991,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         if (!server.ownsConnection(connection)) return;
         const view = await readV2Turn(state).catch(() => null);
         if (active.get(run.threadId) !== state || !server.ownsConnection(connection)) return;
-        if (view?.original) state.accept(view.original.time?.created);
+        if (view?.original) {
+          state.accept(view.original.time?.created);
+          updateV2Progress(state, view);
+        }
         terminal = readV2Final(state, view);
       }
       if (terminal) {
@@ -987,6 +1115,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     try {
       await saveState();
       if (!connection.v2) await ensureEventFeed(connection);
+      else void ensureEventFeed(connection).catch(() => warn("OpenCode V2 event stream unavailable"));
       const work = async () => {
         let terminal;
         let dispatched = false;
@@ -1040,6 +1169,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             return;
           }
           // An exact read can prove completion after the terminal reply was lost.
+          if (!(error.status >= 400 && error.status < 500 && !state.accepted)) {
+            updateConnection(state, { state: "lost" });
+          }
           if (connection.v2) {
             const v2Route = openCodeV2Route(run.threadId);
             const view = await readV2Turn(state).catch(() => null);
@@ -1067,7 +1199,6 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             return;
           } else {
             state.uncertain = true;
-            run.progressStage = "Исход хода OpenCode не подтверждён.";
             try { await saveState(); }
             catch { warn("OpenCode uncertainty could not be saved"); }
             if (!state.accepted) {

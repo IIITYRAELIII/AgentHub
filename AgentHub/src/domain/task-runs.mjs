@@ -413,7 +413,7 @@ export function markProviderTurnAccepted(run, {
   if (!exactTurnId) return null;
   const previous = run.providerStart;
   const sameTurn = String(previous?.turnId ?? "") === exactTurnId;
-  if (sameTurn && previous?.state === "observed") return previous;
+  if (sameTurn && ["accepted-awaiting-first-event", "observed"].includes(previous?.state)) return previous;
   const acceptedAtIso = sameTurn && previous?.acceptedAt
     ? String(previous.acceptedAt)
     : eventTimestamp(acceptedAt);
@@ -427,6 +427,8 @@ export function markProviderTurnAccepted(run, {
     acceptedAt: acceptedAtIso,
     firstEventAt: null,
     firstEventMethod: null,
+    ...((sameTurn || previous?.turnId == null) && previous?.connectionRevision
+      ? { connectionRevision: previous.connectionRevision } : {}),
   };
   run.progressStage = provider === "codex"
     ? CODEX_ACCEPTED_WAITING : `${providerLabel(provider)} принял ход. Ожидается первый ответ…`;
