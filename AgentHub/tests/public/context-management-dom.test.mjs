@@ -384,7 +384,7 @@ test("mobile connected rule names open the matching editor without toggling", { 
   await view.locator("[data-context-targets]").getByRole("button", { name: "Клиенты Папка" }).click();
   const links = view.locator("[data-context-links]");
   const editor = view.locator("[data-context-shared-card]");
-  for (const name of ["Релизный процесс", "Spec-Driven Development", "Авто-ревью", "Формат"]) {
+  for (const name of ["Release workflow", "Spec-Driven Development", "Auto-review", "Формат"]) {
     const control = links.getByRole("switch", { name, exact: true });
     const checked = await control.isChecked();
     await links.getByRole("button", { name, exact: true }).click();
@@ -410,10 +410,10 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   const checks = view.locator("[data-context-links]");
   await checks.getByRole("switch", { name: "Spec-Driven Development", checked: false }).waitFor();
   assert.deepEqual((await checks.locator("li").allTextContents()).slice(0, 3),
-    ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
+    ["Release workflow", "Spec-Driven Development", "Auto-review"]);
   await checks.getByRole("switch", { name: "Spec-Driven Development" }).locator("..").locator(".switch-track").click();
   await checks.getByRole("switch", { name: "Spec-Driven Development", checked: true }).waitFor();
-  for (const name of ["Релизный процесс", "Авто-ревью"]) {
+  for (const name of ["Release workflow", "Auto-review"]) {
     const control = checks.getByRole("switch", { name, exact: true });
     await checks.getByRole("button", { name, exact: true }).click();
     await view.locator("[data-context-shared-card]").getByRole("heading", { name, exact: true }).waitFor();
@@ -422,14 +422,14 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
     await view.getByText("Сохранено.", { exact: true }).waitFor();
   }
   await tree.getByRole("button", { name: "Внедрение Воркспейс" }).click();
-  await checks.getByRole("switch", { name: "Авто-ревью", checked: true }).waitFor();
-  assert.equal(await checks.getByRole("switch", { name: "Авто-ревью" }).isDisabled(), true);
+  await checks.getByRole("switch", { name: "Auto-review", checked: true }).waitFor();
+  assert.equal(await checks.getByRole("switch", { name: "Auto-review" }).isDisabled(), true);
   await tree.getByRole("button", { name: "Развернуть Внедрение" }).click();
   await tree.getByRole("button", { name: "Обсуждение Поток" }).click();
   await checks.getByRole("switch", { name: "Spec-Driven Development", checked: true }).waitFor();
   assert.deepEqual((await checks.locator("li").allTextContents()).slice(0, 3),
-    ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
-  for (const name of ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]) {
+    ["Release workflow", "Spec-Driven Development", "Auto-review"]);
+  for (const name of ["Release workflow", "Spec-Driven Development", "Auto-review"]) {
     const control = checks.getByRole("switch", { name, checked: true, exact: true });
     await control.waitFor();
     assert.equal(await control.isDisabled(), true);
@@ -440,7 +440,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
 
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
-    ["Релизный процесс", "Spec-Driven Development", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид",
+    ["Release workflow", "Spec-Driven Development", "Auto-review", "Role: Release manager (RM)", "Role: Team lead (TL)",
       "Task RequirementsТолько по ссылке", "Task SpecificationТолько по ссылке", "Task OperationsТолько по ссылке", "Формат"]);
   await library.getByRole("button", { name: "Spec-Driven Development" }).click();
   const sharedCard = view.locator("[data-context-shared-card]");
@@ -449,16 +449,16 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   for (const name of ["Task Requirements", "Task Specification"]) {
     await sharedCard.getByRole("button", { name: "Открыть " + name }).waitFor();
   }
-  await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
+  await library.getByRole("button", { name: "Release workflow", exact: true }).click();
   await sharedCard.getByRole("button", { name: "Открыть Task Operations" }).click();
   await sharedCard.getByRole("heading", { name: "Task Operations", exact: true }).waitFor();
   await sharedCard.getByRole("button", { name: "Восстановить стандартное правило" }).waitFor();
   const help = sharedCard.locator("[data-context-shared-help]");
   for (const [name, description] of [
-    ["Релизный процесс", /Defer убирает фактический результат/u],
-    ["Авто-ревью", /независимое ревью/u],
-    ["Роль: Релиз-менеджер", /Defer, Accept или "релизим как есть"/u],
-    ["Роль: Тим-лид", /распределяет задачи/u],
+    ["Release workflow", /Defer убирает фактический результат/u],
+    ["Auto-review", /независимое ревью/u],
+    ["Role: Release manager (RM)", /Defer, Accept или "релизим как есть"/u],
+    ["Role: Team lead (TL)", /распределяет задачи/u],
   ]) {
     await library.getByRole("button", { name, exact: true }).click();
     await sharedCard.getByRole("heading", { name, exact: true }).waitFor();
@@ -468,7 +468,7 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
     await page.keyboard.press("Escape");
     await help.waitFor({ state: "hidden" });
   }
-  await library.getByRole("button", { name: "Релизный процесс", exact: true }).click();
+  await library.getByRole("button", { name: "Release workflow", exact: true }).click();
   const editor = view.locator("[data-context-shared]");
   const parentOnly = editor.getByRole("switch", { name: "Только для Workspace/папки" });
   await view.locator("[data-context-copy-link]").waitFor();
@@ -681,10 +681,10 @@ test("rule cards group controls and save direct links at each available level", 
     const group = rules.getByRole("group", { name: "Подключённые правила" });
     const own = await rules.getByRole("textbox", { name: /^Собственные правила/u }).boundingBox();
     assert.ok((await group.boundingBox()).y >= own.y + own.height);
-    await group.getByRole("switch", { name: "Релизный процесс" }).waitFor();
-    await group.getByRole("switch", { name: "Авто-ревью" }).waitFor();
+    await group.getByRole("switch", { name: "Release workflow" }).waitFor();
+    await group.getByRole("switch", { name: "Auto-review" }).waitFor();
     assert.deepEqual((await group.locator(".switch-text").allTextContents()).slice(0, 3),
-      ["Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
+      ["Release workflow", "Spec-Driven Development", "Auto-review"]);
   };
 
   await openWorkspace();

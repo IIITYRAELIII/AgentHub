@@ -443,7 +443,8 @@ remain authoritative. No new global queue or lock serializes unrelated Tasks.
 
 The persisted settings keys `releaseWorkflowEnabled` and `releaseManager` keep
 their Task branch opt-in and acceptance/cleanup authority. The visible labels are
-"Релизный процесс" and "Релиз-менеджер". Their built-in instructions describe the
+"Release workflow" and "Role: Release manager (RM)" by default. See
+[ADR-HUB-805](../decisions/ADR-HUB-805-english-rule-names.md). Their built-in instructions describe the
 user-agreed manual process, not an API or worker capability (ADR-HUB-463-policy).
 Literal true enables each corresponding policy independently. A Folder
 connection can also enable release workflow for its Workspaces. The Task

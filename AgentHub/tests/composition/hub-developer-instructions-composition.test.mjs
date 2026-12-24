@@ -15,7 +15,7 @@ test("generic annotation Guide editor snapshot composes the canonical rule for C
     const document=await store.loadGuide();
     const storage='Reuse installed dependencies when the lockfile, runtime and platform requirements match; do not create a copy per Task. After successful transfer and verification, remove temporary Git bundles and copies through their owning cleanup mechanism; preserve unique work and required evidence.';
     assert.equal(document.content.split(storage).length,2);
-    const rule='When answering a comment from <response-annotations>, add :agent-annotation{index="N"}, where N is the item\'s 1-based index. This lets the user clearly see which comment you are answering.';
+    const rule='For each comment in <response-annotations> that you answer, always place its reference marker immediately before your answer to that comment. Copy the complete marker as supplied, including the batch if present. If no marker is supplied, use :agent-annotation{index="N"}, where N is the item\'s 1-based index.';
     const closed="- Closed Tasks and Tasks at workflow Done are archives. Read their evidence, but do not reactivate or change them without the user's explicit request to resume that exact Task. Check current state before acting.\n- Track new fixes in a separate Task linked to the archive. Preserve the original result and history.";
     const snapshot = await store.snapshot();
     assert.deepEqual(snapshot.guideSections.map(({ title }) => title),

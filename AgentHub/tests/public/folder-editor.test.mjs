@@ -51,7 +51,7 @@ for (const surface of surfaces) test(`folder editor shared shell and atomic comm
   assert.equal(h.modal().getAttribute("aria-labelledby"),h.modal().querySelector("h2").id);
   await drain(backend);
   assert.deepEqual(h.modal().querySelectorAll("label").map(label => label.querySelector("span").textContent),
-    ["Наименование", "Комментарий", "Собственные правила", "Релизный процесс", "Spec-Driven Development", "Авто-ревью"]);
+    ["Наименование", "Комментарий", "Собственные правила", "Release workflow", "Spec-Driven Development", "Auto-review"]);
   h.field("comment").value = "Комментарий папки"; save(h); await drain(backend);
   assert.equal(h.modal()===null,true);
   assert.equal(backend.raw.workspaceFolderCatalog().folders.find(folder=>folder.id===id).comment,"Комментарий папки");

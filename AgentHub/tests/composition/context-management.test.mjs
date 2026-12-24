@@ -189,7 +189,7 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   assert.match((await preview(stream.id)).content, /Особое правило тим-лида/u);
   await assert.rejects(catalog.saveContextSharedRule({ ruleId: team, expectedRevision: 2, scope: "all", name: "Координатор", content: "Текст" }), /нельзя/u);
   await catalog.saveContextSharedRule({ ruleId: team, expectedRevision: 2, restore: true });
-  assert.equal(catalog.contextSharedRule(team).name, "Роль: Тим-лид");
+  assert.equal(catalog.contextSharedRule(team).name, "Role: Team lead (TL)");
   assert.doesNotMatch((await preview(stream.id)).content, /Особое правило тим-лида/u);
   assert.equal((await preview(stream.id)).content.split(AUTO_REVIEW_DEVELOPER_RULES).length, 2);
 
@@ -334,10 +334,10 @@ test("legacy unmarked defaults refresh once, retaining links and later manual ch
 
   await store.load();
   const migrated = store.contextSharedRule(manager);
-  assert.equal(migrated.name, "Роль: Релиз-менеджер");
+  assert.equal(migrated.name, "Role: Release manager (RM)");
   assert.equal(migrated.content, PREDEFINED_CONTEXT_RULES.find(rule => rule.id === manager).content);
   assert.equal(migrated.revision, 5);
-  assert.equal(store.contextSharedRule(lead).name, "Роль: Тим-лид");
+  assert.equal(store.contextSharedRule(lead).name, "Role: Team lead (TL)");
   assert.equal(store.contextSharedRule(lead).revision, 4);
   assert.equal(store.contextRuleTarget(scope).target.policies.find(rule => rule.id === manager).enabled, true);
 
