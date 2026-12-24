@@ -1640,6 +1640,23 @@ test("agreed Task texts can be written independently through MCP and survive res
   });
   assert.equal(blank.requirements, "");
   assert.equal(blank.specification, "");
+
+  const agreed = { requirements: "Результат\nСохранить порядок", specification: "Алгоритм\nПроверка" };
+  const created = await call("hub_task_create", { request_id: "both-create", title: "Новая задача", ...agreed });
+  const read = () => call("hub_task_get", { task_id: created.id });
+  const current = await read();
+  assert.equal(current.requirements, agreed.requirements);
+  assert.equal(current.specification, agreed.specification);
+  const changes = {
+    requirements: current.requirements.replace("Результат", "Уточнённый результат"),
+    specification: current.specification.replace("Алгоритм", "Новый алгоритм"),
+  };
+  await call("hub_task_update", { task_id: created.id, request_id: "both-update", ...changes });
+  const verified = await read();
+  assert.equal(verified.revision, current.revision + 1);
+  assert.equal(verified.requirements, changes.requirements);
+  assert.equal(verified.specification, changes.specification);
+
   const task = await call("hub_task_create", {
     request_id: "agreed", title: "Задача", description: "Описание", requirements: "Результат\nУсловия",
   });

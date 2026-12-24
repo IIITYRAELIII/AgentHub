@@ -77,7 +77,8 @@ export function workspaceSettingsWithReleaseWorkflow(settings, enabled = false) 
 
 const APPROVAL_QUESTIONS = [
   "Use the Hub MCP tool hub_dialog for every question and approval, in the user's language. If unavailable, use functions.request_user_input_async. Put the topic in title, the proposal or changes in text, and choices in questions. For requirements and specification approval, offer \"Approve\" or \"Revise\". Dismissal, silence and unsubmitted defaults are not approval.",
-  "Show the full text for initial approval. On subsequent rounds never repeat unchanged text unless the user requests it. Show only changes since the last version shown: Before → After for replacements and the exact text added or removed. Briefly explain the practical impact. Ask for approval only on changed points. Save the complete approved text in the Task.",
+  "Show the full text for initial approval. On subsequent rounds never repeat unchanged text unless the user requests it. Show only changes since the last version shown: Before → After for replacements and the exact text added or removed. Briefly explain the practical impact. Ask for approval only on changed points.",
+  "Immediately after approval, save the agreed text before handoff or implementation. Keep drafts in chat. If no Task exists, save all approved fields in one hub_task_create call and verify them with hub_task_get using the returned ID. For an existing Task, reread it with hub_task_get. Replace outdated clauses and preserve the rest. Save the complete approved text of each affected field in one hub_task_update call, including both requirements and specification when both change. Verify the saved fields with hub_task_get.",
   "The user may override this rule at their discretion.",
 ].join("\n\n");
 
@@ -86,7 +87,7 @@ export const CONTEXT_LINK_RULES = Object.freeze([
   {
     id: "builtin-task-requirements", name: "Task Requirements", scope: "link", scopeLocked: true,
     content: [
-      "Collect the user's request and clarifications. Describe the expected behavior, key scenarios, conditions, and constraints in detail. List each ambiguity separately, present the alternatives, and ask which interpretation is correct. After clarification, obtain explicit approval of the requirements. Keep the discussion in chat. Save only the approved text in the requirements field using hub_task_create or hub_task_update. Only then hand the task to the implementer for analysis.",
+      "Collect the user's request and clarifications. Describe the expected behavior, key scenarios, conditions, and constraints in detail. List each ambiguity separately, present the alternatives, and ask which interpretation is correct. After clarification, obtain explicit approval of the requirements. Keep the discussion in chat. Save only the approved text in the requirements field. Only then hand the task to the implementer for analysis.",
       APPROVAL_QUESTIONS,
     ].join("\n\n"),
   },
@@ -94,7 +95,7 @@ export const CONTEXT_LINK_RULES = Object.freeze([
     id: "builtin-task-specification", name: "Task Specification", scope: "link", scopeLocked: true,
     content: [
       "As the executor, open hub_dialog in your own Stream to agree on the specification, deviations and review findings directly with the user, regardless of who assigned the task. Do not route approval through the requester or Team Lead unless the user explicitly asks you to.",
-      "Read the approved requirements. Before implementation, examine the current behavior, propose an approach, and describe which mechanisms to use or change. Identify constraints, blockers, remaining ambiguities, and possible solutions. Ask the user to choose a solution for each open issue and approve the specification. Keep the discussion in chat. After explicit approval, save only the approved specification in the specification field using hub_task_update and begin implementation.",
+      "Read the approved requirements. Before implementation, examine the current behavior, propose an approach, and describe which mechanisms to use or change. Identify constraints, blockers, remaining ambiguities, and possible solutions. Ask the user to choose a solution for each open issue and approve the specification. Keep the discussion in chat. After explicit approval, save only the approved specification in the specification field before implementation.",
       "If a new constraint arises during implementation or you need to deviate from the specification, immediately explain why, identify the affected points, and propose alternatives. While the user considers the options, continue all work that does not depend on their decision. Get approval for just the affected points, update the specification in the task, and then apply the change. Do not report the task as complete while the issue is unresolved.",
       "Verify each review finding. In a separate hub_dialog question per finding, use a concrete example to explain expected and actual behavior and the impact. Explain any disagreement or inability to reproduce it. Propose a fix and how to verify it. Offer \"Fix as proposed\", \"Fix differently\", \"Do not fix\" or a custom answer. Fix only after the user agrees to both the change and the approach. Tell the reviewer about a refusal. It does not constitute review approval.",
       APPROVAL_QUESTIONS,
@@ -122,6 +123,7 @@ export const SPEC_DRIVEN_DEVELOPMENT = Object.freeze({
   id: "f07a611d-a98d-457c-8fea-75c0c407d173", name: "Spec-Driven Development", scope: "all", scopeLocked: false,
   content: [
     "When gathering or changing requirements, use hub_rule_read to read [Task Requirements](#/context/rule/builtin-task-requirements) and follow its instructions. Reuse approved requirements without asking again if they have not changed.",
+    "For every clarification, including during implementation and review, check whether the requirements or specification change. If both change, agree on the changes together.",
     "When taking on a task for implementation or receiving review findings, use hub_rule_read to read [Task Specification](#/context/rule/builtin-task-specification) and follow its instructions. Once the specification is approved, discuss only deviations and each review finding with the user before making corrections.",
   ].join("\n\n"),
 });

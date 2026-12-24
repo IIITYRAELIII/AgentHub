@@ -205,26 +205,19 @@
     }
 
     function ruleName(rule) {
-      return button(rule.name, () => void openShared(rule.id), "context-rules-rule-name");
+      return button(rule.name, () => void openLinkedRule(rule.id), "context-rules-rule-name");
     }
 
     function renderTargetRules(result) {
       const policies = result.target.policies;
       const rows = orderedRules(policies, targetSharedRules(result)).map(rule => {
-        if (!policies.includes(rule)) {
-          const row = node("li");
-          const toggle = ruleSwitch(doc, rule.name, rule.enabled, Boolean(rule.source),
-            rule.source ? null : input => void saveLink(rule.id, input, rule.enabled), false);
-          if (rule.source) describeInheritedRule(toggle, rule.source);
-          row.append(ruleName(rule), toggle);
-          return row;
-        }
         const row = node("li");
-        row.className = "context-rule-policy";
-        const toggle = ruleSwitch(doc, rule.name, rule.enabled, rule.locked,
-          input => void saveLink(rule.id, input, rule.enabled));
-        if (rule.inherited) toggle.title = "Унаследовано";
-        row.append(toggle);
+        const locked = policies.includes(rule) ? rule.locked : Boolean(rule.source);
+        const toggle = ruleSwitch(doc, rule.name, rule.enabled, locked,
+          locked ? null : input => void saveLink(rule.id, input, rule.enabled), false);
+        if (rule.source) describeInheritedRule(toggle, rule.source);
+        else if (rule.inherited) toggle.title = "Унаследовано";
+        row.append(ruleName(rule), toggle);
         return row;
       });
       links.replaceChildren(...rows);

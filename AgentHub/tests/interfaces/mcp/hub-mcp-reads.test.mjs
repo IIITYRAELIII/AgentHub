@@ -202,6 +202,7 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     assert.ok(entry.content.includes("[Task Requirements](#/context/rule/builtin-task-requirements)"));
     assert.ok(entry.content.includes("[Task Specification](#/context/rule/builtin-task-specification)"));
     assert.match(entry.content, /receiving review findings/u);
+    assert.match(entry.content, /every clarification.*implementation and review.*both change.*together/u);
     const workflow = await call("hub_rule_read", { link: "#/context/rule/builtin-release-workflow" });
     const operationsLink = workflow.content.match(/\[Task Operations\]\(([^)]+)\)/u)?.[1];
     assert.equal(operationsLink, "#/context/rule/builtin-task-operations");
@@ -235,7 +236,8 @@ test("MCP reads use retained SQLite history and search across exact scopes witho
     for (const rule of [original, specification]) {
       assert.ok(rule.content.includes("never repeat unchanged text"));
       assert.ok(rule.content.includes("Before → After"));
-      assert.ok(rule.content.includes("Save the complete approved text"));
+      assert.match(rule.content, /If no Task exists.*one hub_task_create.*hub_task_get.*returned ID/u);
+      assert.match(rule.content, /For an existing Task.*hub_task_get.*complete approved text.*one hub_task_update.*both requirements and specification.*Verify.*hub_task_get/u);
       assert.ok(rule.content.includes("The user may override this rule"));
     }
     assert.equal((await call("hub_rule_read", { link: "#/context/rule/builtin-auto-review" })).name, "Авто-ревью");
