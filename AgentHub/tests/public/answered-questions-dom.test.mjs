@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import path from "node:path";
+import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { AsyncUserQuestionService } from "../../src/application/async-user-question-service.mjs";
+import { AsyncUserQuestionStore } from "../../src/infrastructure/persistence/async-user-question-store.mjs";
+import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+
+for (const width of [1280, 390]) test("read-only answers in live chat and retained history at " + width, { timeout: 35000 }, async t => {
+  await mkdir("WIP", { recursive: true });
+  const dataDir = await mkdtemp(path.resolve("WIP", "answer-history-"));
+  const catalog = new WorkspaceCatalogStore({ databaseFile: path.join(dataDir, "journal.sqlite") });
+  t.after(async () => { catalog.close(); await rm(dataDir, { recursive: true, force: true }); });
+  await catalog.load();
+  const store = new AsyncUserQuestionStore({ dataDir });
+  await store.load();
+  const sent = [];
+  const target = { provider: "codex", streamId: "stream-a", threadId: "thread-a" };
+  const service = new AsyncUserQuestionService({ store, resolveTarget: async () => target,
+    sendAnswer: async params => { sent.push(params); return { accepted: true }; } });
+  const from = { ...target, threadId: "older-thread", turnId: "older-turn" };
+  const ordinary = await service.observe({ type: "agentMessage", id: "ordinary",
+    questions: [{ title: "Как открыть?", options: ["Сразу", "Позже"] }] }, from);
+  await service.resolve(ordinary.key, "submit", { answers: { 0: ["Позже"] } });
+  const body = "**Обсуждение** [Правило](#/context/rule/builtin-task-requirements)";
+  const { id } = await service.openDialog({ ...from, requestId: "dialog", title: "Сроки",
+    text: body, questions: [{ title: "Когда?\nЕсть варианты.\nУкажи день.", options: ["Сегодня", "Завтра"] },
+      { title: "Время?" }] });
+  await service.resolve(id, "submit", { answers: { 0: ["Сегодня"], 1: ["После обеда"], dialogId: id,
+    commentSurfaces: { body: "Обсуждение Правило" },
+    comments: [{ part: "body", start: 0, end: 10, quote: "Обсуждение", comment: "Нужны подробности" }] } });
+  const notes = await service.openDialog({ ...from, requestId: "notes", title: "Только замечания",
+    questions: [{ title: "Принять?", options: ["Да", "Нет"] }] });
+  await service.resolve(notes.id, "submit", { answers: { dialogId: notes.id, commentSurfaces: { 0: "Принять?" },
+    comments: [{ part: "0", start: 0, end: 7, quote: "Принять", comment: "Надо доработать" }] } });
+  const readStore = new AsyncUserQuestionStore({ dataDir });
+  await readStore.load();
+  const reader = new AsyncUserQuestionService({ store: readStore });
+  const answer = sent[1];
+  assert.deepEqual(reader.readAnswers({ messages: [{ ...answer, threadId: "older-thread" },
+    { ...answer, provider: "opencode" }, { ...answer, streamId: "stream-b" }] }), [null, null, null]);
+  const initial = snapshot();
+  Object.assign(initial.tasks[0], { running: true, run: { turnId: "live", clientUserMessageId: answer.clientUserMessageId,
+    operationKind: "user-turn", projectionState: "active", stage: "working", prompt: answer.displayText } });
+  const steer = { role: "user", itemId: "steer", turnUserSlot: "steer", clientUserMessageId: sent[2].clientUserMessageId,
+    text: sent[2].displayText };
+  initial.tasks[0].run.userMessages = [
+    { role: "user", itemId: "root", turnUserSlot: "root", clientUserMessageId: answer.clientUserMessageId, text: answer.displayText },
+    steer,
+  ];
+  const turns = [sent[0], { clientUserMessageId: "question-answer:" + "f".repeat(64), displayText: "Старый ответ" },
+    { clientUserMessageId: "other", displayText: "Ответ на диалог [dialog]" }];
+  function history() {
+    return { ...target, start: 0, end: turns.length, total: turns.length, messageTotal: turns.length * 2 + Number(turns.length === 4),
+      nextBefore: null, version: "answers-" + turns.length, items: turns.map(({ clientUserMessageId, displayText }, i) => ({
+        id: i === 3 ? "live" : "history-" + i, completed: true, terminalRevision: 1, messages: [
+          { role: "user", itemId: "user-" + i, clientUserMessageId, text: displayText },
+          ...(i === 3 ? [steer] : []),
+          { role: "agent", itemId: "agent-" + i, phase: "final", text: "Получено " + i },
+        ],
+      })) };
+  }
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const mobile = width === 390;
+  const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
+  page.setDefaultTimeout(5000);
+  const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history(), followSelection: true,
+    surface: "web", localWeb: true, beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action === "read-context-rules") {
+        const result = params.ruleId ? catalog.contextSharedRule(params.ruleId) : catalog.contextRulesCatalog();
+        return route.fulfill({ json: { ok: true, result } });
+      }
+      if (action !== "read-question-answers") return route.fallback();
+      await route.fulfill({ json: { ok: true, result: reader.readAnswers(params) } });
+    }) });
+  const chat = page.locator("[data-chat-scroll]");
+  const dialog = chat.locator('[data-answer-kind="Диалог"]').filter({ hasText: "Сроки" });
+
+  const question = chat.locator('[data-answer-kind="Вопрос"]');
+  const verify = async (retained = false) => {
+    const commentOnly = chat.locator((retained ? "[data-chat-log] " : ".live-turn-layout ") + '[data-answer-kind="Диалог"]')
+      .filter({ hasText: "Только замечания" });
+    await dialog.waitFor();
+    await question.waitFor();
+    if (retained) {
+      const timeline = chat.locator('details:has([data-item-id="steer"])');
+      await timeline.locator(":scope > summary").click();
+    }
+    await commentOnly.waitFor();
+    assert.equal(await commentOnly.locator(".answered-selected").count(), 0);
+    assert.equal(await commentOnly.locator(".answered-skip").textContent(), "Без ответа");
+    assert.match(await commentOnly.innerText(), /Надо доработать/);
+    assert.equal(await chat.locator(".answered-card:visible").count(), 3);
+    assert.equal(await dialog.locator(".msg-author").textContent(), "Диалог");
+    assert.equal(await question.locator(".answered-selected").textContent(), "✓Позже");
+    assert.equal(await dialog.locator(".approval-text strong").textContent(), "Обсуждение");
+    assert.equal(await dialog.locator(".approval-text a").textContent(), "Правило");
+    assert.equal(await dialog.locator(".approval-text a").getAttribute("href"), "#/context/rule/builtin-task-requirements");
+    assert.equal(await dialog.locator("blockquote").textContent(), "Обсуждение");
+    assert.match(await dialog.innerText(), /Нужны подробности/);
+    assert.deepEqual(await dialog.locator(".approval-choice").allTextContents(), ["✓Сегодня", "Завтра", "Ответ: После обеда"]);
+    assert.equal(await chat.locator("[data-answer-kind] :is(input,textarea,[data-action=approval-submit]), .msg-stack:has([data-answer-kind]) [data-message-edit]").count(), 0);
+    assert.match(await chat.innerText(), /Старый ответ/);
+    assert.match(await chat.innerText(), /Ответ на диалог \[dialog\]/);
+    const toggle = dialog.locator(".dialog-passage");
+    await toggle.waitFor();
+    const wasOpen = await toggle.getAttribute("aria-pressed") === "true";
+    if (mobile) await toggle.tap(); else {
+      await page.mouse.move(5, 5);
+      await toggle.hover();
+      await toggle.click();
+    }
+    assert.equal(await toggle.getAttribute("aria-expanded"), String(!wasOpen));
+    assert.ok(await dialog.locator(".answered-card").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  };
+  if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  await verify();
+  async function switchTo(id) {
+    if (mobile) await page.locator("[data-mobile-stream-switch]").tap();
+    await page.locator(mobile ? '[data-mobile-stream-id="' + id + '"]:visible'
+      : '[data-stream-task-id="' + id + '"]:visible').first().click();
+  }
+  await switchTo("stream-b");
+  await dialog.waitFor({ state: "detached" });
+  await switchTo("stream-a");
+  await verify();
+  turns.push(answer);
+  await page.addInitScript(({ next, stored }) => {
+    localStorage.setItem("fixture:snapshot", JSON.stringify(next));
+    document.addEventListener("DOMContentLoaded", () => { window.__agentHubFixture.history = stored; });
+  }, { next: snapshot(), stored: history() });
+  await page.reload();
+  if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  await verify(true);
+  if (process.env.AGENT_HUB_TEST_SCREENSHOT) {
+    await dialog.screenshot({ path: path.resolve("WIP", "answer-" + width + ".png") });
+  }
+  const link = dialog.getByRole("link", { name: "Правило", exact: true });
+  if (mobile) await link.tap(); else await link.click();
+  const rule = catalog.contextSharedRule("builtin-task-requirements");
+  await page.getByRole("heading", { name: rule.name, exact: true }).waitFor();
+  assert.equal(await page.locator("[data-context-shared] textarea").inputValue(), rule.content);
+  assert.equal(sent.length, 3);
+  assert.deepEqual(errors, []);
+});

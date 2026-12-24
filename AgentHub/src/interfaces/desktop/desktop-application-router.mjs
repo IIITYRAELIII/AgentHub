@@ -209,6 +209,7 @@ export function createDesktopApplicationRouter({
         canEditGuide: hasHubOwnerAccess(context),
       }),
       "set-hub-guide-section": handlers.setHubGuideSection,
+      "read-question-answers": handlers.readQuestionAnswers,
       "read-context-rules": handlers.readContextRules,
       "preview-context-rules": handlers.previewContextRules,
       "save-context-rules": handlers.saveContextRules,

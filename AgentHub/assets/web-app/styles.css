@@ -9179,6 +9179,29 @@ legend:not(.measuring) .dialog-passage[aria-expanded="false"] .dialog-question-t
   accent-color: var(--accent);
 }
 
+.answered-card {
+  width: 100%;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
+}
+
+.answered-card .approval-choice, .answered-comment {
+  cursor: text;
+  white-space: pre-wrap;
+  max-width: 100%;
+}
+
+.answered-comment blockquote {
+  margin: .55rem 0 .25rem;
+  padding-inline-start: .65rem;
+  border-inline-start: 2px solid var(--accent);
+  color: var(--text-soft);
+}
+
+.answered-card .approval-question:last-child { margin-bottom: 0; }
+.answered-card .answered-skip { color: var(--text-muted); font-size: .82rem; }
+
+.approval-dialog .approval-choice.answered-selected,
 .approval-dialog .approval-choice:has(:checked) {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, var(--surface-0));

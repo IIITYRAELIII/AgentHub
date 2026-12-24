@@ -132,6 +132,26 @@ export class AsyncUserQuestionService {
     return question;
   }
   snapshot() { return this.store.snapshot(); }
+
+  // Match the destination frozen at submission, which may differ from
+  // the thread that originally asked. Never infer identity from prose.
+  readAnswers({ messages }) {
+    if (!Array.isArray(messages) || !messages.length || messages.length > 8) return [];
+    const keys = messages.map(message => {
+      const match = /^question-answer:([a-f0-9]{64})$/.exec(message?.clientUserMessageId);
+      return match ? "question:" + match[1] : "";
+    });
+    return this.store.getMany(keys).map((question, index) => {
+      const message = messages[index];
+      const target = question?.replyTarget;
+      if (!target || !question.answers || !["submitted", "dispatching"].includes(question.state)
+          || question.clientUserMessageId !== message.clientUserMessageId
+          || target.provider !== message.provider || target.threadId !== message.threadId
+          || (message.streamId && target.streamId !== message.streamId)) return null;
+      const { dialog, text, questions, answers } = question;
+      return { dialog, text: dialog ? text : "", questions, answers };
+    });
+  }
   async resolve(key, action, submitted = {}) {
     if (!["submit", "decline"].includes(action)) throw new Error("Неизвестное действие с вопросом");
     const current = this.store.get(key);

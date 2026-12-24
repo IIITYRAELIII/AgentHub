@@ -28,6 +28,12 @@ export class AsyncUserQuestionStore {
     answers: row.answers ? JSON.parse(row.answers) : null,
     replyTarget: row.target ? JSON.parse(row.target) : null } : null; }
   get(key) { return this.#read((db) => this.#row(db.prepare("SELECT * FROM questions WHERE id=?").get(key))); }
+  getMany(keys) {
+    return this.#read(db => {
+      const lookup = db.prepare("SELECT * FROM questions WHERE id=?");
+      return keys.map(key => this.#row(lookup.get(key)));
+    });
+  }
   snapshot() {
     return this.#read((db) => db.prepare("SELECT * FROM questions WHERE state IN ('pending','dispatching') ORDER BY updated_at,id").all().map((row) => this.#row(row)));
   }

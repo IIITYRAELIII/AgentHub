@@ -129,7 +129,7 @@
     activeSelection = { button };
   }
 
-  function attachDialog(el, card, approval, renderMarkdown) {
+  function renderDialogText(card, approval, renderMarkdown) {
     const body = card.querySelector(".approval-text");
     const titles = [...card.querySelectorAll(".dialog-question-title")];
     const sources = new Map(approval.questions.map(field => [field.id, field.question]));
@@ -147,6 +147,52 @@
         surface.replaceChildren(...paragraph.childNodes);
       }
     }
+    return surfaces;
+  }
+
+  // Reuse the text and folding of the live form without attaching an editor.
+  function answeredCard(el, answer, renderMarkdown) {
+    const { dialog, text, questions, answers } = answer;
+    const card = el("section", { class: "approval-dialog answered-card" });
+    function appendComments(part) {
+      for (const note of answers.comments ?? []) {
+        if (note.part !== part) continue;
+        card.append(el("div", { class: "answered-comment" }, [
+          el("blockquote", { text: note.quote }), el("div", { text: note.comment }),
+        ]));
+      }
+    }
+    if (dialog) card.append(el("strong", { text: dialog.title }));
+    if (text) card.append(el("div", { class: "approval-text" }));
+    appendComments("body");
+    for (const question of questions) {
+      const field = el("fieldset", { class: "approval-question", "data-approval-question": question.id }, [
+        el("legend", { text: question.question }),
+      ]);
+      foldQuestionTitle(el, field);
+      const value = answers[question.id]?.[0];
+      let matched = false;
+      for (const choice of question.options) {
+        const selected = !matched && choice.label.trim() === value;
+        matched ||= selected;
+        field.append(el("span", { class: "approval-choice" + (selected ? " answered-selected" : "") }, [
+          selected ? el("strong", { text: "✓", "aria-label": "Выбрано" }) : null,
+          el("span", { text: choice.label }),
+        ]));
+      }
+      if (!matched) field.append(el("span", {
+        class: value ? "approval-choice answered-selected" : "answered-skip",
+        text: value ? "Ответ: " + value : "Без ответа",
+      }));
+      card.append(field);
+      appendComments(question.id);
+    }
+    renderDialogText(card, answer, renderMarkdown);
+    return card;
+  }
+
+  function attachDialog(el, card, approval, renderMarkdown) {
+    const surfaces = renderDialogText(card, approval, renderMarkdown);
     const actions = card.querySelector(".approval-actions");
     const list = el("div", { class: "dialog-comments" });
     actions.before(list);
@@ -357,6 +403,6 @@
 
   window.AgentHubApprovalForm = Object.freeze({
     dialogView, questionHeader, foldQuestionTitle, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
-    attachDialog, submission,
+    attachDialog, answeredCard, submission,
   });
 })();

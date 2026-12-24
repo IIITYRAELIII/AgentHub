@@ -788,8 +788,13 @@ and answer; routing IDs remain in provider input. Display metadata is applied
 only with exact `provider + threadId + clientUserMessageId` receipt identity and
 retained with the canonical user message across history reload and receipt
 eviction. It does not rewrite raw stored input or supply missing identity.
-Legacy answers without this accepted metadata retain their raw display; neither
-text-prefix guessing nor command replay is a migration path.
+For a canonical answer, the matching frozen form and answers may replace
+the text presentation in place with a single read-only question or dialog.
+The lookup requires the exact client message ID and claimed destination.
+The card preserves options, selection, free text, comments and navigation.
+Missing forms or identity retain the existing message presentation. Never
+infer a form from prose or replay a command to reconstruct one.
+See [read-only answer cards](../decisions/ADR-HUB-805-answer-history.md).
 
 ## Canonical reducer
 
