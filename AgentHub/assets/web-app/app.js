@@ -9262,29 +9262,6 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
   return link;
 }
 
-// Only plain text between Markdown tokens is eligible. Keep the original route
-// on the node so a display name never becomes part of a saved citation.
-function appendInlineText(target, text, fileContext) {
-  if (!fileContext?.userRuleLinks || !text.includes("#/context/rule/")) {
-    target.append(document.createTextNode(text));
-    return;
-  }
-  const routes = /(?:^|[\s(<"'«“\[])(#\/context\/rule\/[^\s/?#<>"\],;:»”]+)(?=$|[\s<>"\],;:»”])/gu;
-  let cursor = 0;
-  for (const match of text.matchAll(routes)) {
-    const raw = match[1];
-    if (!navigationTabs.contextRuleLink(raw, location.href)) continue;
-    const end = match.index + match[0].length;
-    target.append(text.slice(cursor, end - raw.length));
-    const node = el("span", { text: raw });
-    node.dataset.chatRuleSource = raw;
-    target.append(node);
-    cursor = end;
-  }
-  target.append(text.slice(cursor));
-  if (cursor) scheduleRuleLabels();
-}
-
 let ruleLabelUpdate = 0;
 function scheduleRuleLabels() {
   const visit = ++ruleLabelUpdate;
@@ -9298,21 +9275,15 @@ function scheduleRuleLabels() {
       for (const node of nodes) {
         if (!node.isConnected) continue;
         const raw = node.dataset.chatRuleSource;
-        // Prefer a complete ID (including dots and parentheses) over punctuation.
-        let href = navigationTabs.contextRuleLink(raw, location.href);
-        let suffix = "";
-        if (!names.has(href)) {
-          suffix = raw.match(/[.)!']+$/u)?.[0] ?? "";
-          if (suffix) href = navigationTabs.contextRuleLink(raw.slice(0, -suffix.length), location.href);
-        }
+        const href = navigationTabs.contextRuleLink(raw, location.href);
         const name = names.get(href);
         const label = name ? "Правило: " + name : raw;
-        if (node.textContent === label + suffix && node.firstElementChild?.getAttribute("href") === href) continue;
+        if (node.textContent === label && node.firstElementChild?.getAttribute("href") === href) continue;
         if (name) {
           const link = el("a", { href, text: label });
           link.dataset.agentHubRuleLink = "";
-          link.dataset.ruleOriginal = raw.slice(0, raw.length - suffix.length);
-          node.replaceChildren(link, suffix);
+          link.dataset.ruleOriginal = raw;
+          node.replaceChildren(link);
         } else if (node.firstElementChild) node.textContent = raw;
         else continue;
         const article = node.closest(".msg-user");
@@ -9326,10 +9297,17 @@ function scheduleRuleLabels() {
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
   const text = String(source ?? "");
   let cursor = 0;
-  for (const match of MessageView.inlineMarkdownTokens(text)) {
+  for (const match of MessageView.inlineMarkdownTokens(text, Infinity, fileContext?.userRuleLinks)) {
     const token = match.token;
-    appendInlineText(target, text.slice(cursor, match.index), fileContext);
-    if (token.startsWith(":codex-file-citation{")) {
+    target.append(text.slice(cursor, match.index));
+    if (token.startsWith("#/context/rule/")) {
+      if (navigationTabs.contextRuleLink(token, location.href)) {
+        const node = el("span", { text: token });
+        node.dataset.chatRuleSource = token;
+        target.append(node);
+        scheduleRuleLabels();
+      } else target.append(token);
+    } else if (token.startsWith(":codex-file-citation{")) {
       const citation = codexFileCitation(token);
       const targetLink = markdownLink(citation?.path, fileContext);
       const attributes = {
@@ -9386,7 +9364,7 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
     }
     cursor = match.index + token.length;
   }
-  appendInlineText(target, text.slice(cursor), fileContext);
+  target.append(text.slice(cursor));
 }
 
 function appendReportPreviewLine(target, line, end, resolveLink) {

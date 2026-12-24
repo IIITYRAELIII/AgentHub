@@ -517,29 +517,31 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.deepEqual(errors, []);
 });
 
-for (const mobile of [false, true]) test("portable rule references in user history " + (mobile ? "mobile" : "desktop"), async t => {
+for (const ruleId of ["review.v2", "review*part*tail"])
+for (const mobile of [false, true]) test("portable rule references in user history " + ruleId + (mobile ? " mobile" : " desktop"), async t => {
   const { open, store } = await contextFixture(t);
-  const link = "#/context/rule/review.v2";
+  const link = "#/context/rule/" + ruleId;
   const other = "#/context/rule/builtin-task-requirements";
-  for (const id of ["review", "review.v2"]) {
+  const plainText = "https://example.org/#/context/rule/review.v2 #/context/rule/review.missing #/context/rule/review%";
+  for (const id of ["review", ruleId]) {
     store.saveContextSharedRule({ ruleId: id, name: id, content: "Текст " + id, expectedRevision: 0 });
   }
   const prompt = "До " + link + " и " + other + ", ещё " + link + "\n\n"
     + "[Своя подпись](" + link + ") и `" + link + "`\n\n"
-    + "https://example.org/" + link + " #/context/rule/review.missing #/context/rule/review%";
+    + plainText;
   const { page, errors, view } = await open(mobile, undefined, undefined, {
     provider: "codex", threadId: "thread-a", streamId: "stream-a",
     start: 0, end: 1, total: 1, messageTotal: 2, nextBefore: null, version: "portable",
     items: [{ id: "portable", completed: true, terminalRevision: 1, prompt, answer: link }],
   });
   const body = page.locator('[data-chat-log] [data-role="user"] .msg-body').first();
-  const first = body.getByRole("link", { name: "Правило: review.v2", exact: true }).first();
+  const first = body.getByRole("link", { name: "Правило: " + ruleId, exact: true }).first();
   await first.waitFor();
   assert.deepEqual(await body.locator("a").allTextContents(),
-    ["Правило: review.v2", "Правило: Task Requirements", "Правило: review.v2", "Своя подпись"]);
+    ["Правило: " + ruleId, "Правило: Task Requirements", "Правило: " + ruleId, "Своя подпись"]);
   assert.equal(await first.getAttribute("href"), link);
   assert.equal(await body.locator("code").textContent(), link);
-  assert.ok((await body.textContent()).includes("https://example.org/" + link + " #/context/rule/review.missing #/context/rule/review%"));
+  assert.ok((await body.textContent()).includes(plainText));
   assert.equal(await page.locator('[data-chat-log] [data-role="agent"] a[data-agent-hub-rule-link]').count(), 0);
   const clipboard = await body.evaluate(node => {
     const range = document.createRange();
@@ -551,8 +553,8 @@ for (const mobile of [false, true]) test("portable rule references in user histo
   else await first.click();
   await view.getByRole("heading", { name: "Правило", exact: true }).waitFor();
   assert.equal(new URL(page.url()).hash, link);
-  assert.equal(await view.locator("[data-context-shared] textarea").inputValue(), "Текст review.v2");
-  store.saveContextSharedRule({ ruleId: "review.v2", name: "Новое имя", content: "Текст review.v2", expectedRevision: 1 });
+  assert.equal(await view.locator("[data-context-shared] textarea").inputValue(), "Текст " + ruleId);
+  store.saveContextSharedRule({ ruleId, name: "Новое имя", content: "Текст " + ruleId, expectedRevision: 1 });
   if (mobile) await page.goBack();
   else await page.locator('[data-view-button="chat"]:visible').first().click();
   await body.getByRole("link", { name: "Правило: Новое имя" }).first().waitFor();
@@ -580,9 +582,33 @@ test("new user messages use exact rule IDs, preserve code and survive unavailabl
   assert.deepEqual(errors, []);
 });
 
+test("pasted rule IDs keep their stars beside emphasis and never fall back to a shorter rule", async t => {
+  const { open, store } = await contextFixture(t);
+  for (const ruleId of ["review", "review*part*tail"]) {
+    store.saveContextSharedRule({ ruleId, name: ruleId, content: "Текст " + ruleId, expectedRevision: 0 });
+  }
+  const { page, view, errors } = await open(false);
+  await page.evaluate(() => localStorage.setItem("fixture:send-mode", "hold-reject"));
+  const link = "#/context/rule/review*part*tail";
+  const missing = "#/context/rule/review*missing*tail и #/context/rule/review!";
+  const text = "*До* " + link + " *после* " + missing;
+  await submit(page, { text });
+  const body = page.locator('[data-chat-pane] [data-role="user"] .msg-body').last();
+  const label = body.getByRole("link", { name: "Правило: review*part*tail", exact: true });
+  assert.equal(await label.getAttribute("href"), link);
+  assert.equal((await bridgeCalls(page, "send-message"))[0].params.text, text);
+  assert.deepEqual(await body.locator("em").allTextContents(), ["До", "после"]);
+  assert.equal(await body.locator("a").count(), 1);
+  assert.ok((await body.textContent()).endsWith(missing));
+  await label.click();
+  await view.getByRole("heading", { name: "Правило", exact: true }).waitFor();
+  assert.equal(await view.locator("[data-context-shared] textarea").inputValue(), "Текст review*part*tail");
+  assert.deepEqual(errors, []);
+});
+
 test("quoting the second rule link keeps its address and finds it after a rename", async t => {
   const { open, store } = await contextFixture(t);
-  const route = "#/context/rule/repeated";
+  const route = "#/context/rule/review*part*tail";
   const text = route + " или " + route;
   const binding = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
   const turn = withDurableMessageMetadata({
@@ -591,7 +617,7 @@ test("quoting the second rule link keeps its address and finds it after a rename
       { role: "agent", itemId: "answer", phase: "final_answer", text: "OK" },
     ],
   }, binding);
-  const rule = { ruleId: "repeated", name: "Повтор", content: "Текст" };
+  const rule = { ruleId: "review*part*tail", name: "Повтор", content: "Текст" };
   store.saveContextSharedRule({ ...rule, expectedRevision: 0 });
   const { page, errors } = await open(false, undefined, undefined, {
     ...binding, start: 0, end: 1, total: 1, version: "quote", items: [turn],
