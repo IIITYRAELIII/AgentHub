@@ -3,66 +3,131 @@ import { createReadStream } from "node:fs";
 import { open, stat } from "node:fs/promises";
 
 import { readCodexRolloutTail } from "./codex-turn-usage.mjs";
+import { CodexCompactionRecord } from "./codex-compaction-record.mjs";
 import { isRawCompactionItem } from "./context-compaction-tracker.mjs";
 
 const DEFAULT_COMPACTION_TAIL_BYTES = 64 * 1024 * 1024;
+const ESTIMATE_SCAN_BYTES = 128 * 1024 * 1024;
+const ESTIMATE_RECORD_BYTES = 4 * 1024 * 1024;
+const ESTIMATE_CHUNK_BYTES = 1024 * 1024;
 const BOUNDARY_INDEX_LIMIT = 16;
 const SOURCE_ANCHOR_BYTES = 4096;
 const boundaryIndexes = new Map();
 
-// The provider writes this zero-billable estimate immediately after its native
-// compacted record. App Server notifications can omit or reorder that update.
-export function codexCompactionEstimateFromJsonl(text, { turnId, notBefore = "" } = {}) {
+function parseEstimateRecord(line) {
+  if (!/(?:"task_started"|"task_complete"|"token_count"|"compacted"|\\u)/u.test(line)) return null;
+  try { return JSON.parse(line); } catch { return null; }
+}
+
+// The provider writes the zero-billable estimate after the native compacted
+// record. The same turn and a unique boundary must survive a bounded read.
+function compactionEstimate({ turnId, notBefore = "" } = {}) {
   const expectedTurn = String(turnId ?? "").trim();
-  if (!expectedTurn) return null;
   const minimum = parsedTimestamp(notBefore);
   let currentTurn = "";
   let boundaries = 0;
   let boundaryAt = 0;
   let estimate = null;
-  for (const line of String(text ?? "").split(/\r?\n/u)) {
-    if (!line || !/(?:"task_started"|"task_complete"|"token_count"|"type":"compacted")/u.test(line)) continue;
-    let entry;
-    try { entry = JSON.parse(line); } catch { continue; }
-    const kind = entry?.payload?.type;
-    if (entry?.type === "event_msg" && kind === "task_started") {
-      currentTurn = String(entry.payload.turn_id ?? "").trim();
-      continue;
+  return {
+    accept(entry) {
+      if (!expectedTurn || !entry) return;
+      const kind = entry.payload?.type;
+      if (entry.type === "event_msg" && kind === "task_started") {
+        currentTurn = String(entry.payload.turn_id ?? "").trim();
+        return;
+      }
+      if (currentTurn !== expectedTurn) return;
+      if (entry.type === "event_msg" && kind === "task_complete") {
+        currentTurn = "";
+        return;
+      }
+      if (entry.type === "compacted") {
+        const at = parsedTimestamp(entry.timestamp);
+        if (!at || (minimum && at < minimum)) return;
+        boundaries += 1;
+        boundaryAt = at;
+        estimate = null;
+        return;
+      }
+      if (boundaries !== 1 || estimate !== null || entry.type !== "event_msg" || kind !== "token_count") return;
+      const observedAt = parsedTimestamp(entry.timestamp);
+      if (!observedAt || observedAt < boundaryAt) return;
+      const info = entry.payload.info;
+      const last = info?.last_token_usage;
+      const window = Number(info?.model_context_window);
+      const used = Number(last?.total_tokens);
+      if (last?.total_tokens == null || !Number.isFinite(used) || used < 0
+        || !Number.isFinite(window) || window <= 0
+        || [last.input_tokens, last.cached_input_tokens, last.output_tokens,
+          last.reasoning_output_tokens].some((value) => Number(value) !== 0)) return;
+      estimate = { usedTokens: used, modelContextWindow: window };
+    },
+    result: () => boundaries === 1 ? estimate : null,
+  };
+}
+
+export function codexCompactionEstimateFromJsonl(text, options) {
+  const reader = compactionEstimate(options);
+  for (const line of String(text ?? "").split(/\r?\n/u)) reader.accept(parseEstimateRecord(line));
+  return reader.result();
+}
+
+async function scanEstimateRecords(input, skipInitialFragment, reader) {
+  let parts = [];
+  let bytes = 0;
+  let oversized = null;
+  function acceptRecord() {
+    if (oversized) {
+      reader.accept(oversized.finish());
+    } else if (bytes) {
+      const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, bytes);
+      reader.accept(parseEstimateRecord(line.toString("utf8")));
     }
-    if (currentTurn !== expectedTurn) continue;
-    if (entry?.type === "event_msg" && kind === "task_complete") {
-      currentTurn = "";
-      continue;
-    }
-    if (entry?.type === "compacted") {
-      const at = parsedTimestamp(entry.timestamp);
-      if (!at || (minimum && at < minimum)) continue;
-      boundaries += 1;
-      boundaryAt = at;
-      estimate = null;
-      continue;
-    }
-    if (boundaries !== 1 || estimate !== null || entry?.type !== "event_msg" || kind !== "token_count") continue;
-    const observedAt = parsedTimestamp(entry.timestamp);
-    if (!observedAt || observedAt < boundaryAt) continue;
-    const info = entry.payload.info;
-    const last = info?.last_token_usage;
-    const window = Number(info?.model_context_window);
-    const used = Number(last?.total_tokens);
-    if (last?.total_tokens == null || !Number.isFinite(used) || used < 0
-      || !Number.isFinite(window) || window <= 0
-      || [last.input_tokens, last.cached_input_tokens, last.output_tokens,
-        last.reasoning_output_tokens].some((value) => Number(value) !== 0)) continue;
-    estimate = { usedTokens: used, modelContextWindow: window };
+    parts = [];
+    bytes = 0;
+    oversized = null;
   }
-  return boundaries === 1 ? estimate : null;
+  for await (const chunk of input) {
+    for (let cursor = 0; cursor < chunk.length;) {
+      const newline = chunk.indexOf(10, cursor);
+      const part = chunk.subarray(cursor, newline < 0 ? chunk.length : newline);
+      cursor = newline < 0 ? chunk.length : newline + 1;
+      if (skipInitialFragment) {
+        skipInitialFragment = newline < 0;
+        continue;
+      }
+      if (!oversized && bytes + part.length > ESTIMATE_RECORD_BYTES) {
+        oversized = new CodexCompactionRecord();
+        for (const previous of parts) oversized.push(previous);
+        parts = [];
+      }
+      if (oversized) oversized.push(part);
+      else if (part.length) {
+        parts.push(part);
+        bytes += part.length;
+      }
+      if (newline >= 0) acceptRecord();
+    }
+  }
+  acceptRecord();
 }
 
 export async function readCodexCompactionEstimate(rolloutPath, options = {}) {
-  if (!rolloutPath) return null;
-  return codexCompactionEstimateFromJsonl(
-    await readCodexRolloutTail(rolloutPath, { maxBytes: DEFAULT_COMPACTION_TAIL_BYTES }), options,
-  );
+  if (!rolloutPath || !String(options.turnId ?? "").trim()) return null;
+  const file = await open(rolloutPath, "r");
+  try {
+    const { size } = await file.stat();
+    if (!size) return null;
+    const start = Math.max(0, size - ESTIMATE_SCAN_BYTES);
+    const input = file.createReadStream({
+      start, end: size - 1, highWaterMark: ESTIMATE_CHUNK_BYTES, autoClose: false,
+    });
+    const reader = compactionEstimate(options);
+    await scanEstimateRecords(input, start > 0, reader);
+    return reader.result();
+  } finally {
+    await file.close();
+  }
 }
 
 // A cold activity projection may scan the entire rollout for image ownership.

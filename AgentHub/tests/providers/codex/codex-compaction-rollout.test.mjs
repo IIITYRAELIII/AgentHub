@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { open, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 
@@ -7,6 +10,7 @@ import {
   codexCompactionEstimateFromJsonl,
   codexTurnIdleFromJsonl,
   readCodexTurnIdle,
+  readCodexCompactionEstimate,
   codexTurnItemsAfterCompactionFromJsonl,
   readCodexTurnItemsAfterCompaction,
   latestCodexCompactionItemFromJsonl,
@@ -47,6 +51,73 @@ test("native compaction estimate is bound to one current turn and its boundary",
   assert.deepEqual(codexCompactionEstimateFromJsonl([...boundary, usage(73312, {}, "2026-10-01T12:33:53.207Z")].join("\n"), {
     turnId: "current", notBefore: "2026-10-01T12:30:37Z",
   }), { usedTokens: 73312, modelContextWindow: 258400 });
+});
+
+test("file recovery crosses a compaction record larger than the former tail", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "hub-compaction-large-"));
+  const rollout = join(directory, "rollout.jsonl");
+  const file = await open(rollout, "w+");
+  t.after(async () => { await file.close(); await rm(directory, { recursive: true, force: true }); });
+  const turnId = "poe-turn";
+  const notBefore = "2026-12-24T20:00:01.833Z";
+  const boundary = "2026-12-24T20:00:44.626Z";
+  const estimate = "2026-12-24T20:00:45.189Z";
+  const finished = "2026-12-24T20:00:45.212Z";
+  const start = { timestamp: notBefore, type: "event_msg", payload: { type: "task_started", turn_id: turnId } };
+  const usage = { timestamp: estimate, type: "event_msg", payload: { type: "token_count", info: {
+    model_context_window: 475000,
+    last_token_usage: { total_tokens: 91620, input_tokens: 0, cached_input_tokens: 0,
+      output_tokens: 0, reasoning_output_tokens: 0 },
+  } } };
+  const terminal = { timestamp: finished, type: "event_msg", payload: { type: "task_complete", turn_id: turnId } };
+  await file.write(line(start) + "\n");
+  await file.write(`{"timestamp":"${boundary}","type":"compacted","payload":{"replacement_history":["`);
+  const body = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 90; i++) await file.write(body);
+  await file.write('"]}}\n' + line(usage) + "\n");
+  const endOfEstimate = (await file.stat()).size;
+  await file.write(line(terminal) + "\n");
+  assert.deepEqual(await readCodexCompactionEstimate(rollout, { turnId, notBefore }),
+    { usedTokens: 91620, modelContextWindow: 475000 });
+
+  const otherBoundary = { timestamp: estimate, type: "compacted", payload: {} };
+  await file.write(line(otherBoundary) + "\n" + line(terminal) + "\n", endOfEstimate, "utf8");
+  assert.equal(await readCodexCompactionEstimate(rollout, { turnId, notBefore }), null);
+});
+
+test("large compacted history and large neighboring answers retain the exact estimate", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "hub-compaction-records-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rollout = join(directory, "rollout.jsonl");
+  const timestamp = "2026-12-24T20:00:45.189Z";
+  const event = payload => ({ type: "event_msg", timestamp, payload });
+  const start = turn_id => event({ type: "task_started", turn_id });
+  const finish = turn_id => event({ type: "task_complete", turn_id });
+  const boundary = { type: "compacted", timestamp, payload: {} };
+  const estimate = event({ type: "token_count", info: { model_context_window: 475000,
+    last_token_usage: { total_tokens: 91620, input_tokens: 0, cached_input_tokens: 0,
+      output_tokens: 0, reasoning_output_tokens: 0 } } });
+  const assistant = text => ({ type: "response_item", timestamp,
+    payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } });
+  const target = [start("target"), boundary, estimate, finish("target")];
+  const longAnswer = assistant("x".repeat(5 * 1024 * 1024));
+  const history = Array.from({ length: 23000 }, () => assistant("x".repeat(160)).payload);
+  // Put the envelope fields after the large nested value.
+  const largeBoundary = { payload: { replacement_history: history }, timestamp, type: "compacted" };
+  for (const [scenario, entries] of [
+    ["neighbor after", [...target, start("neighbor"), longAnswer, finish("neighbor")]],
+    ["neighbor before", [start("neighbor"), longAnswer, finish("neighbor"), ...target]],
+    ["many small items", [target[0], largeBoundary, ...target.slice(2)]],
+    ["two boundaries", [target[0], largeBoundary, ...target.slice(1)]],
+    ["no top-level boundary", [target[0], { ...longAnswer, payload: { ...longAnswer.payload, marker: boundary } }, ...target.slice(2)]],
+  ]) {
+    await t.test(scenario, async () => {
+      await writeFile(rollout, entries.map(line).join("\n") + "\n");
+      const expected = ["two boundaries", "no top-level boundary"].includes(scenario)
+        ? null : { usedTokens: 91620, modelContextWindow: 475000 };
+      assert.deepEqual(await readCodexCompactionEstimate(rollout, { turnId: "target" }), expected);
+    });
+  }
 });
 
 test("bounded native terminal evidence rejects missing and later active turns", async () => {
