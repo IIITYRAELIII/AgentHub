@@ -139,6 +139,11 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   function history() {
     return { ...target, start: 0, end: turns.length, total: turns.length, messageTotal: turns.length * 2 + Number(turns.length === 4),
       nextBefore: null, version: "answers-" + turns.length, items: turns.map(({ clientUserMessageId, displayText }, i) => ({
+        ...(i === 3 ? { activityGroups: [
+          { id: "reasoning:before", sourceItemId: "before", reasoning: "Сначала", phase: "commentary", activities: [] },
+          { id: "reasoning:after", sourceItemId: "after", reasoning: "После", phase: "commentary", activities: [],
+            exchangeAfterUser: { itemId: "steer" } },
+        ] } : {}),
         id: i === 3 ? "live" : "history-" + i, completed: true, terminalRevision: 1, messages: [
           { role: "user", itemId: "user-" + i, clientUserMessageId, text: displayText },
           ...(i === 3 ? [steer] : []),
@@ -151,7 +156,8 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const mobile = width === 390;
   const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
   page.setDefaultTimeout(5000);
-  let holdAnswers;
+  let holdAnswers = Promise.withResolvers();
+  let formReads = 0;
   const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history(), followSelection: true,
     surface: "web", localWeb: true, beforeNavigation: () => page.route("**/api/control*", async route => {
       const { action, params } = route.request().postDataJSON();
@@ -160,6 +166,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
         return route.fulfill({ json: { ok: true, result } });
       }
       if (action !== "read-question-answers") return route.fallback();
+      formReads++;
       if (holdAnswers) await holdAnswers.promise;
       await route.fulfill({ json: { ok: true, result: reader.readAnswers(params) } });
     }) });
@@ -220,6 +227,15 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
     assert.ok(await dialog.locator(".answered-card").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   };
   if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  const firstAnswer = chat.locator('.live-turn-layout [data-item-id="steer"]');
+  await firstAnswer.locator(".turn-input-loading").waitFor();
+  const height = await firstAnswer.evaluate(node => node.offsetHeight);
+  const loadingText = await firstAnswer.innerText();
+  holdAnswers.resolve();
+  holdAnswers = null;
+  assert.equal(loadingText.trim(), "Ответ · Загрузка…");
+  await firstAnswer.locator(".turn-input").waitFor();
+  assert.equal(await firstAnswer.evaluate(node => node.offsetHeight), height);
   await verify();
   async function switchTo(id) {
     if (mobile) await page.locator("[data-mobile-stream-switch]").tap();
@@ -294,6 +310,19 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await page.reload();
   if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
   await verify(true);
+  const final = chat.locator(".msg-agent").filter({ hasText: "Получено 3" });
+  const timeline = final.locator(":scope > details[data-turn-history]");
+  const panel = final.locator('[data-item-id="steer"] .turn-input');
+  const original = await panel.elementHandle();
+  const reads = formReads;
+  await timeline.locator(":scope > summary").click();
+  await timeline.locator('[data-item-id="steer"] .answered-card').waitFor();
+  assert.deepEqual(await timeline.locator("[data-turn-history-item]").evaluateAll(
+    nodes => nodes.map(node => node.dataset.turnHistoryItem)), ["before", "steer", "after"]);
+  await timeline.locator(":scope > summary").click();
+  await final.locator(".turn-inputs .answered-card").waitFor();
+  assert.equal(await panel.evaluate((node, ref) => node === ref && node.open, original), true);
+  assert.equal(formReads, reads);
   if (process.env.AGENT_HUB_TEST_SCREENSHOT) {
     await dialog.screenshot({ path: path.resolve("WIP", "answer-" + width + ".png") });
   }

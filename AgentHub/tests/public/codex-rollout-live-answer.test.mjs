@@ -438,7 +438,8 @@ async function checkCodexReplyBeforeSteer(delivery) {
         assert.equal(await replyBody(answer).filter({ visible: true }).count(), 0);
       }
       if (!open) await history.locator("summary").click();
-      const input = answer.locator(".turn-inputs .turn-input");
+      const input = history.locator(".turn-input");
+      await input.waitFor();
       if (!await input.evaluate(node => node.open)) await input.locator("summary").click();
       await htmlUser(view, steerId).waitFor();
       await assertReplyBeforeSteer(answer);
@@ -906,7 +907,8 @@ test("late visible native reasoning stays before the tools and clarification tha
     const saved = cold.locator("details[data-turn-history]");
     await saved.locator("summary").click();
     await saved.getByText(summary.reasoning, { exact: true }).waitFor();
-    assert.deepEqual(await readOrder(saved), expected.filter(value => value !== steer.text));
+    await saved.locator(".turn-input > summary").click();
+    assert.deepEqual(await readOrder(saved), expected);
     assert.equal(await cold.locator(".turn-input-preview").textContent(), steer.text);
     assert.deepEqual(errors, []);
     assert.deepEqual(retainedErrors, []);
@@ -936,24 +938,32 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     + message("phase-part-two", "partial_answer", shared);
   const commentaryOrder = ["phase-comment", "phase-browser-control"];
   const exchangeOrder = [...commentaryOrder, "steer-one", "phase-part-one", "steer-two", "phase-part-two"];
-  const actionOrder = exchangeOrder.filter(id => !id.startsWith("steer-"));
   const checkFinalInputs = async (card) => {
+    const timeline = card.locator("details[data-turn-history]");
+    await assertToolOrder(timeline);
     const inputs = card.locator(":scope > details[data-turn-history] + .turn-inputs");
     assert.equal(await card.locator(":scope > .turn-inputs + .msg-body").count(), 1);
+    assert.equal(await inputs.locator(".turn-input").count(), 0);
+    const first = await timeline.locator(".turn-input").first().elementHandle();
+    assert.equal(await timeline.locator(".turn-input[open]").count(), 0);
+    await timeline.locator(".turn-input > summary").first().click();
+    await timeline.locator(":scope > summary").click();
+    await inputs.locator(".turn-input[open]").waitFor();
+    assert.equal(await inputs.locator(".turn-input").first().evaluate((panel, ref) => panel === ref, first), true);
     assert.deepEqual(await exchangeIds(inputs), ["steer-one", "steer-two"]);
     assert.deepEqual(await inputs.locator(".turn-input-preview").allTextContents(), ["First follow-up.", "Second follow-up."]);
-    assert.equal(await inputs.locator(".turn-input[open]").count(), 0);
+    assert.equal(await inputs.locator(".turn-input[open]").count(), 1);
     const toggles = inputs.locator(".turn-input > summary");
-    await toggles.first().click();
     await toggles.last().click();
     await assertRightAlignedFollowups(inputs);
     const actions = await inputs.locator(".msg-actions").first().boundingBox();
     const following = await toggles.last().boundingBox();
     assert.ok(actions.y + actions.height <= following.y);
-    const timeline = card.locator("details[data-turn-history]");
-    assert.deepEqual(await timeline.locator(".turn-history-items > *")
-      .evaluateAll(nodes => nodes.map(node => node.dataset.turnHistoryItem ?? node.className)),
-      [...commentaryOrder, "activity-feed", "phase-part-one", "activity-feed", "activity-feed", "phase-part-two"]);
+    await timeline.locator(":scope > summary").click();
+    await timeline.locator(".turn-input[open]").first().waitFor();
+    assert.equal(await timeline.locator(".turn-input[open]").count(), 2);
+    await assertRightAlignedFollowups(timeline);
+    await assertToolOrder(timeline);
   };
   const exchangeIds = (panel) => panel.locator("[data-turn-history-item]")
     .evaluateAll(nodes => nodes.map(node => node.dataset.turnHistoryItem));
@@ -1137,7 +1147,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         assert.equal(await settledCard.locator(":scope > .msg-body").evaluate((body) => (
           window.AgentHubMessageDisclosure.responseAnnotationSurfaceLocator(body.parentElement, body).surfaceIndex
         )), 0, "nested follow-up bodies cannot change the final answer citation locator");
-        assert.deepEqual(await exchangeIds(historyPanel), actionOrder);
+        assert.deepEqual(await exchangeIds(historyPanel), exchangeOrder);
         await checkFinalInputs(settledCard);
         if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
           path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "right-followups-history.png"),
@@ -1161,7 +1171,7 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         }
         await panel.locator(":scope > summary").click();
         await panel.locator('[data-turn-history-item="phase-comment"]').waitFor();
-        assert.deepEqual(await exchangeIds(panel), expectedFinal ? actionOrder : partialCount ? exchangeOrder : commentaryOrder);
+        assert.deepEqual(await exchangeIds(panel), expectedFinal || partialCount ? exchangeOrder : commentaryOrder);
         if (expectedFinal) {
           await checkFinalInputs(panel.locator(".."));
         } else if (partialCount) {
@@ -1244,10 +1254,14 @@ test("Inter-Stream follow-ups keep their compact disclosure in live and retained
     assert.equal(await retained.locator("[data-item-id='direct-followup']").count(), 0);
     assert.equal(await saved.locator(".turn-input-preview").textContent(), "My first paragraph. My second paragraph.");
     await retained.locator("summary").click();
+    await retained.locator("[data-item-id='direct-followup']").waitFor();
     assert.equal(await more(retained).getAttribute("aria-expanded"), "false");
     assert.equal(await report(retained).getByText("Body only after expansion.", { exact: true }).count(), 0);
     await more(retained).click();
     await report(retained).getByText("Body only after expansion.", { exact: true }).waitFor();
+    await retained.locator(":scope > summary").click();
+    await saved.locator(".turn-inputs [data-item-id='direct-followup']").waitFor();
+    assert.equal(await retained.locator("[data-item-id='foreign-followup']").count(), 1);
     assert.deepEqual(errors, []);
     assert.deepEqual(savedErrors, []);
   } finally { await browser.close(); }

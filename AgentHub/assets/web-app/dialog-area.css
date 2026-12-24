@@ -1377,7 +1377,13 @@ html[data-view="chat"][data-surface][data-theme] {
   margin-block: 8px 12px;
 }
 
-.turn-input {
+.turn-inputs:empty,
+.msg-user:has(> .turn-input-loading) > :not(.turn-input-loading),
+.msg-stack-user:has(> .msg-user > .turn-input-loading) > .msg-actions {
+  display: none;
+}
+
+.turn-input, .turn-input-loading {
   min-width: 0;
   width: 100%;
   background: var(--dialog-bubble-user);
@@ -1385,20 +1391,20 @@ html[data-view="chat"][data-surface][data-theme] {
   border-radius: var(--radius-md);
 }
 
-[data-answer-kind] > .turn-input {
+[data-answer-kind] > .turn-input, .turn-input-loading {
   border-color: var(--accent);
   background: var(--surface-1);
 }
 
-.turn-input > summary.msg-head {
+.turn-input > summary.msg-head, .turn-input-loading > .msg-head {
   align-items: center;
   margin: 0;
   padding: 8px 12px;
-  cursor: pointer;
   list-style: none;
   color: var(--dialog-text);
 }
 
+.turn-input > summary.msg-head { cursor: pointer; }
 .turn-input > summary::-webkit-details-marker { display: none; }
 .turn-input-arrow { width: 14px; height: 14px; flex: none; }
 .turn-input[open] .turn-input-arrow { transform: rotate(90deg); }

@@ -635,9 +635,14 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     const ordinaryDisclosure = final.locator(":scope > details[data-turn-history]");
     assert.equal(await ordinaryDisclosure.evaluate(node => node.open), false);
     assert.equal(await final.locator(":scope > .msg-body").textContent(), "Actual provider final");
+    const actionCount = await historyCount(ordinaryDisclosure);
+    assert.equal(actionCount, 10);
+    await final.locator('.turn-inputs [data-item-id="steer"]').waitFor();
     await ordinaryDisclosure.locator(":scope > summary").click();
     await ordinaryDisclosure.getByText("First commentary", { exact: true }).waitFor();
-    assert.equal(await historyCount(ordinaryDisclosure), await ordinaryDisclosure.locator(".turn-history-items > *").count());
+    await ordinaryDisclosure.locator('[data-item-id="steer"]').waitFor();
+    assert.equal(await historyCount(ordinaryDisclosure), actionCount);
+    assert.equal(await ordinaryDisclosure.locator(".turn-history-items > *").count(), actionCount + 1);
     assert.deepEqual(await historyLayout(final), interruptedLayout, "ordinary and interrupted turn content use the same layout");
 
     Object.assign(item, { completed: false, status: "unknown", terminalRevision: null, localExecutionInterrupted: true,
