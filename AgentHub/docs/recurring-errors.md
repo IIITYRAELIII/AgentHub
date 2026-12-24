@@ -172,6 +172,11 @@ Keep initial defaults, explicit client choices and incoming snapshots distinct.
 Test collapse, selection and scroll through a late snapshot, new messages,
 reload and Task changes on desktop and mobile.
 
+When a live timeline rebuilds, a submitted form may still be loading.
+Keep its disclosure choice by turn and client message ID across updates.
+Exercise two forms with different choices and append another user message
+before the forms finish loading.
+
 A poll can invalidate the full snapshot returned with a successful shared
 setting update. Apply the exact saved-setting acknowledgement independently
 and fence reads issued before it. Check the visible choice during the write,

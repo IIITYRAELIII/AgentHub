@@ -1370,6 +1370,59 @@ html[data-view="chat"][data-surface][data-theme] {
   max-width: 100%;
 }
 
+.turn-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin-block: 8px 12px;
+}
+
+.turn-input {
+  min-width: 0;
+  width: 100%;
+  background: var(--dialog-bubble-user);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-md);
+}
+
+[data-answer-kind] > .turn-input {
+  border-color: var(--accent);
+  background: var(--surface-1);
+}
+
+.turn-input > summary.msg-head {
+  align-items: center;
+  margin: 0;
+  padding: 8px 12px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--dialog-text);
+}
+
+.turn-input > summary::-webkit-details-marker { display: none; }
+.turn-input-arrow { width: 14px; height: 14px; flex: none; }
+.turn-input[open] .turn-input-arrow { transform: rotate(90deg); }
+.turn-input .msg-author, .turn-input .msg-time { flex: none; }
+.turn-input-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: .85rem;
+}
+
+.turn-input[open] .turn-input-preview { visibility: hidden; }
+.turn-input > .answered-card, .turn-input > .msg-user-bubble {
+  background: transparent;
+  border: 0;
+  width: 100%;
+}
+
+.msg-stack-user:has(> .msg-user > .turn-input:not([open])) > .msg-actions {
+  display: none;
+}
+
 .turn-history-items .msg-stack:not(:has(> .msg-transcript-entry)) > .msg-actions {
   flex-wrap: wrap;
   position: static;
