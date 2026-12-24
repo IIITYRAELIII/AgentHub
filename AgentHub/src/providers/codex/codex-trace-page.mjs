@@ -1,6 +1,6 @@
 import { open, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { codexTraceEntry, rolloutObservationGeneration } from "./codex-rollout-activity.mjs";
+import { codexTraceActivityDetails, codexTraceEntry, rolloutObservationGeneration } from "./codex-rollout-activity.mjs";
 import { findCodexTurnStartOffsetFromTail } from "./codex-turn-usage.mjs";
 import { IgnoredTraceRecord } from "./codex-trace-record.mjs";
 
@@ -105,6 +105,10 @@ export async function readCodexTracePage(rolloutPath, request = {}, metrics = {}
   const turnId = String(request.turnId ?? "").trim();
   const offset = request.offset ?? 0;
   const groupId = String(request.groupId ?? "");
+  if (request.activityId !== undefined && (typeof request.activityId !== "string"
+    || !request.activityId || request.activityId.length > 300 || groupId || offset !== 0)) {
+    throw new Error("Invalid trace activity identity");
+  }
   if (!turnId || turnId.length > 300 || !Number.isSafeInteger(offset) || offset < 0
     || offset > 1_000_000 || groupId.length > 300) throw new Error("Invalid trace page identity");
   const file = await open(rolloutPath, "r");
@@ -180,6 +184,7 @@ async function readTracePrefix(file, rolloutPath, request, input, rangeStart, so
   let pageFull = false;
   const groups = [];
   let exactGroup = null;
+  let activityDetail = null;
 
   function collectGroup(group, index, measuredBytes = null) {
     if (pageFull || (groupId ? group.id !== groupId : index < offset)) return;
@@ -253,6 +258,12 @@ async function readTracePrefix(file, rolloutPath, request, input, rangeStart, so
       const exactTurn = String(entry.payload?.internal_chat_message_metadata_passthrough?.turn_id
         ?? entry.payload?.turn_id ?? currentTurnId);
       if (exactTurn !== turnId) continue;
+      if (request.activityId) {
+        const detail = codexTraceActivityDetails(entry, request.activityId);
+        if (detail && activityDetail) throw new Error("Trace activity is ambiguous");
+        if (detail) activityDetail = detail;
+        continue;
+      }
       const group = codexTraceEntry(entry, sequence);
       if (!group) continue;
       if (group.reasoning) sequence += 1;
@@ -286,7 +297,11 @@ async function readTracePrefix(file, rolloutPath, request, input, rangeStart, so
   }
   // Exact-ID lookups reject repeated provider IDs rather than guessing which
   // occurrence a citation meant. Ordinary browsing preserves both records.
-  if (rangeStart !== null && !request.sourceHash && !groups.length && (groupId || offset === 0)) throw rangeBoundaryUnproven();
+  if (rangeStart !== null && !request.sourceHash && !groups.length && !activityDetail
+    && (groupId || offset === 0)) throw rangeBoundaryUnproven();
+  if (request.activityId) {
+    return { turnId, generation, sourceSize: size, sourceHash, activityId: request.activityId, activityDetail };
+  }
   if (groupId && (groups.length !== 1 || nextOffset !== null)) throw new Error("Trace block is missing or ambiguous");
   if (source && endedAtNewline) {
     // A long turn can exceed the shared projection budget. The validated

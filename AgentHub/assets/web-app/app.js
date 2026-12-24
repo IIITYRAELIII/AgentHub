@@ -9716,6 +9716,59 @@ function renderActivityDisclosureSummary(summary, options) {
   summary.replaceChildren(...replacement.childNodes);
 }
 
+const toolActivityText = Object.freeze({
+  ru: ["Запустил команду", "Прочитал файл", "Изменил файлы", "Посмотрел задачу", "Проверил состояние операции", "Обновил статус задачи", "Запустил код", "Вызов инструмента", "Выполняется", "Ожидает", "Завершён", "Ошибка", "Загрузка…", "Не удалось загрузить вызов", "Повторить"],
+  en: ["Ran a command", "Read a file", "Changed files", "Read a task", "Checked an operation", "Updated a task status", "Ran code", "Tool call", "Running", "Waiting", "Completed", "Failed", "Loading…", "Could not load the tool call", "Retry"],
+  es: ["Ejecutó un comando", "Leyó un archivo", "Cambió archivos", "Consultó una tarea", "Comprobó una operación", "Actualizó el estado de una tarea", "Ejecutó código", "Llamada a herramienta", "En curso", "En espera", "Completada", "Error", "Cargando…", "No se pudo cargar la llamada", "Reintentar"],
+  fr: ["A exécuté une commande", "A lu un fichier", "A modifié des fichiers", "A consulté une tâche", "A vérifié une opération", "A mis à jour le statut d’une tâche", "A exécuté du code", "Appel d’outil", "En cours", "En attente", "Terminé", "Échec", "Chargement…", "Impossible de charger l’appel d’outil", "Réessayer"],
+  de: ["Befehl ausgeführt", "Datei gelesen", "Dateien geändert", "Aufgabe gelesen", "Vorgang geprüft", "Aufgabenstatus geändert", "Code ausgeführt", "Werkzeugaufruf", "Läuft", "Wartet", "Abgeschlossen", "Fehlgeschlagen", "Wird geladen…", "Werkzeugaufruf konnte nicht geladen werden", "Erneut versuchen"],
+  "zh-Hans": ["执行了命令", "读取了文件", "修改了文件", "查看了任务", "检查了操作", "更新了任务状态", "执行了代码", "工具调用", "运行中", "等待中", "已完成", "失败", "正在加载…", "无法加载工具调用", "重试"],
+});
+const toolActivityTextIndex = new Map(Object.entries({
+  command: 0, readFile: 1, changeFiles: 2, readTask: 3, readTaskOperation: 4, updateTaskStatus: 5,
+  code: 6, tool: 7, running: 8, waiting: 9, completed: 10, failed: 11, loading: 12, error: 13, retry: 14,
+}));
+
+function toolActivityCopy(key) {
+  const locale = document.documentElement.lang;
+  return (toolActivityText[locale] ?? toolActivityText.en)[toolActivityTextIndex.get(key)] ?? "";
+}
+
+function activityToolNode(activity, readActivity) {
+  const content = el("div", { class: "activity-tool-detail" });
+  const details = el("details", { class: "activity-tool-call", "data-status": activity.status ?? "" }, [
+    el("summary", {}, [
+      window.AgentHubStreamTabs.createPhosphorIcon(document, "caret-right", "activity-tool-arrow"),
+      el("span", { class: "activity-tool-title", text: activity.action === "tool" && activity.toolName
+        ? activity.toolName : toolActivityCopy(activity.action) }),
+      el("span", { class: "activity-tool-status", text: toolActivityCopy(activity.status) }),
+    ]),
+    content,
+  ]);
+  async function load() {
+    const loading = el("span", { role: "status", text: toolActivityCopy("loading") });
+    content.replaceChildren(loading);
+    const current = () => details.isConnected && details.open && content.contains(loading);
+    try {
+      const call = await readActivity(activity.id);
+      if (!current()) return;
+      content.replaceChildren(...[
+        call.toolName ? el("code", { text: call.toolName }) : null,
+        call.parameters ? el("pre", { text: call.parameters }) : null,
+        call.failure ? el("span", { text: call.failure }) : null,
+        !call.toolName && !call.parameters && !call.failure
+          ? el("span", { text: toolActivityCopy(call.status) || toolActivityCopy(activity.action) }) : null,
+      ].filter(Boolean));
+    } catch {
+      if (!current()) return;
+      const retry = el("button", { type: "button", text: toolActivityCopy("retry") });
+      retry.addEventListener("click", load, { once: true });
+      content.replaceChildren(el("span", { role: "status", text: toolActivityCopy("error") }), retry);
+    }
+  }
+  return configureDeferredDisclosure(details, content, load);
+}
+
 function activityItemNode(activity) {
   return el("div", {
     class: "activity-item",
@@ -9785,13 +9838,33 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
   details.addEventListener("toggle", onToggle);
 
   function onToggle() {
-    if (!details.open || !details.isConnected) return;
+    if (!details.isConnected) return;
+    if (!details.open) {
+      for (const row of content.querySelectorAll(".activity-tool-call[open]")) {
+        row.open = false;
+        syncDeferredDisclosure(row);
+      }
+      return;
+    }
     if (owner.pending) {
       if (scope === "series") reopenedWhilePending = true;
       return;
     }
     if (started && (inline || scope === "archive-series" || scope === "series" && requestedCount === owner.count)) return;
     void load(0);
+  }
+  function readPage(offset, generation, activityId) {
+    return new Promise((resolve, reject) => emit("history:activity-page", {
+      identity: { provider, threadId, turnId, streamId },
+      activityPage: { turnId, scope, ...(groupId ? { groupId } : {}), offset, summaryOnly: true,
+        ...(generation ? { generation } : {}), ...(archiveSource ? { archiveSource } : {}),
+        ...(activityId !== undefined ? { activityId } : {}) },
+      resolve, reject,
+    }));
+  }
+  async function readActivity(activityId) {
+    const page = await readPage(0, null, activityId);
+    return page.entries[0];
   }
   async function load(offset, generation) {
     if (owner.pending || !details.isConnected) return;
@@ -9808,15 +9881,10 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
     }
     else content.append(status);
     try {
-      const read = new Promise((resolve, reject) => emit("history:activity-page", {
-        identity: { provider, threadId, turnId, streamId },
-        activityPage: { turnId, scope, ...(groupId ? { groupId } : {}), offset,
-          ...(generation ? { generation } : {}), ...(archiveSource ? { archiveSource } : {}) },
-        resolve, reject,
-      }));
-      const page = await read;
+      const page = await readPage(offset, generation);
       if (!current()) return;
-      status.replaceWith(...(page.entries.length ? page.entries.map(activityItemNode)
+      status.replaceWith(...(page.entries.length ? page.entries.map(activity => activity.action
+        ? activityToolNode(activity, readActivity) : activityItemNode(activity))
         : [el("div", { role: "status", text: window.AgentHubInterfaceLanguage.text("ui.actions.noActions") })]));
       if (page.nextOffset != null) {
         const more = el("button", { type: "button", text: window.AgentHubInterfaceLanguage.text("ui.actions.moreActions") });

@@ -191,7 +191,7 @@ test("history keeps chronological tool series compact and loads only the clicked
     await first.locator(":scope > summary").click();
     await first.getByText("..................", { exact: true }).waitFor();
     assert.equal(await article.getByText("Reasoning after the calls").isVisible(), true);
-    assert.deepEqual(requests, [{ turnId: "previous-turn", scope: "series", groupId: series[0].seriesId, offset: 0 }]);
+    assert.deepEqual(requests, [{ turnId: "previous-turn", scope: "series", groupId: series[0].seriesId, offset: 0, summaryOnly: true }]);
     response.resolve();
     await first.getByText("Synthetic tool 49", { exact: true }).waitFor();
     assert.equal(await first.locator(".activity-item").count(), 50);

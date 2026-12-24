@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { parse as parseJavaScript } from "acorn";
 import { createReadStream } from "node:fs";
 import path from "node:path";
 import { open, stat } from "node:fs/promises";
@@ -824,6 +825,67 @@ function rolloutReasoningSummary(payload) {
     .join("\n\n");
 }
 
+function staticExecToolArguments(input, tool) {
+  let tree;
+  try { tree = parseJavaScript(input, { ecmaVersion: "latest", sourceType: "module",
+    allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true }); } catch { return null; }
+  const pending = [tree];
+  const unknownArgument = Symbol("unknown argument");
+  let result = null;
+  while (pending.length) {
+    const node = pending.pop();
+    const target = node.type === "CallExpression" ? node.callee : null;
+    if (target?.type === "MemberExpression" && target.object.type === "Identifier" && target.object.name === "tools"
+      && (target.computed ? target.property.value : target.property.name) === tool) {
+      if (result || node.arguments[0]?.type !== "ObjectExpression") return null;
+      result = Object.create(null);
+      for (const property of node.arguments[0].properties) {
+        if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
+        const key = property.key.name ?? property.key.value;
+        if (key === "__proto__" || Object.hasOwn(result, key)) return null;
+        const value = property.value;
+        // An unknown value must not fall through to a differently named argument.
+        if (value.type === "Literal") result[key] = value.value;
+        else if (value.type === "TemplateLiteral" && !value.expressions.length) {
+          result[key] = value.quasis[0].value.cooked;
+        } else result[key] = unknownArgument;
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const child of value) if (child?.type) pending.push(child);
+      } else if (value?.type) pending.push(value);
+    }
+  }
+  return result;
+}
+
+function rolloutToolDetails(tool, input, wrapped = false) {
+  const name = tool.split("/").at(-1).toLowerCase().replace(/^mcp_+agent_hub_+/u, "");
+  const command = ["exec_command", "shell_command", "bash", "shell"].includes(name);
+  const readablePath = ["read", "read_file"].includes(name);
+  const task = ["hub_task_get", "hub_task_status_update", "hub_task_operation_get"].includes(name);
+  if (!command && !readablePath && !task) return {};
+  let value;
+  if (wrapped) value = staticExecToolArguments(input, tool);
+  else {
+    try { value = JSON.parse(input); } catch { return {}; }
+  }
+  if (!value || typeof value !== "object") return {};
+  if (command) {
+    const source = value.cmd ?? value.command;
+    return typeof source === "string" && source ? { toolCommand: source.slice(0, 4_000) } : {};
+  }
+  if (readablePath) {
+    const source = value.path ?? value.filePath ?? value.file_path;
+    return typeof source === "string" && source ? { toolParameters: source.slice(0, 2_000) } : {};
+  }
+  const fields = ["task_id", "operation_request_id", "status"]
+    .filter(key => typeof value[key] === "string" && /^[\w.-]{1,150}$/u.test(value[key]))
+    .map(key => key + " = " + value[key]);
+  return fields.length ? { toolParameters: fields.join("\n") } : {};
+}
+
 function rolloutToolActivity(entry) {
   const payload = entry?.payload ?? {};
   const payloadType = String(payload.type ?? "");
@@ -835,7 +897,9 @@ function rolloutToolActivity(entry) {
   const quotedImageTool = nestedTool === "image_gen__imagegen" && !imageGenerationCallId(entry);
   const tool = ((quotedImageTool ? "" : nestedTool) || declaredTool).slice(0, 200);
   const type = tool === "shell_command" ? "command" : tool === "apply_patch" ? "file" : "tool";
-  const completed = !["in_progress", "running", "started"].includes(String(payload.status ?? "").toLowerCase());
+  const nativeStatus = String(payload.status ?? "").toLowerCase();
+  const completed = !["in_progress", "running", "started"].includes(nativeStatus);
+  const failed = nativeStatus === "failed" || nativeStatus === "error" || Boolean(payload.error);
   const labels = {
     command: completed ? "Команда выполнена" : "Выполняется команда",
     file: completed ? "Файлы изменены" : "Изменяются файлы",
@@ -849,9 +913,32 @@ function rolloutToolActivity(entry) {
     type,
     label: labels[type],
     detail: tool,
-    status: completed ? "completed" : "running",
+    toolName: tool,
+    status: failed ? "failed" : completed ? "completed" : "running",
     time: entry.timestamp ?? null,
   };
+}
+
+export function codexTraceActivityDetails(entry, activityId) {
+  const { type, payload } = entry ?? {};
+  if (type === "event_msg" && payload?.type === "item_completed") {
+    const item = payload.item;
+    if (!item?.id || activityId !== "item:" + item.id) return null;
+    if (["CommandExecution", "commandExecution"].includes(item.type) && typeof item.command === "string") {
+      return { toolCommand: item.command.slice(0, 4_000) };
+    }
+    if (["McpToolCall", "mcpToolCall", "DynamicToolCall", "dynamicToolCall"].includes(item.type) && item.tool) {
+      const args = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {});
+      const failure = typeof item.error === "string" ? item.error : item.error?.message;
+      return { ...rolloutToolDetails(String(item.tool), args),
+        ...(typeof failure === "string" ? { failure } : {}) };
+    }
+    return null;
+  }
+  if (type !== "response_item") return null;
+  const activity = rolloutToolActivity(entry);
+  if (activity?.id !== activityId) return null;
+  return rolloutToolDetails(activity.toolName, String(payload.input ?? payload.arguments ?? ""), payload.name === "exec");
 }
 
 function codexActivityGroupIndex(metadata, turnId, groups) {

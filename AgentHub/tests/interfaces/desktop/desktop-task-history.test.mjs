@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ManagedRunHistoryService } from "../../../src/application/managed-run-history-service.mjs";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import { fitTaskHistoryPayload } from "../../../src/domain/response-budget.mjs";
-import { turnActivityPreview } from "../../../src/domain/run-activity.mjs";
+import { codexItemActivity, turnActivityPreview } from "../../../src/domain/run-activity.mjs";
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
 import { readCodexTracePage } from "../../../src/providers/codex/codex-trace-page.mjs";
 import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -3828,4 +3828,89 @@ test("only exact retired local custody marks saved history, until a native termi
     assert.equal(page.focusedItem.localExecutionInterrupted, undefined);
     assert.equal(page.focusedItem.terminalProjectionPending, undefined);
   } finally { await rm(dataDir, { recursive: true, force: true }); }
+});
+
+test("tool summaries omit parameters and exact detail returns only the addressed call", async () => {
+  const calls = [
+    { id: "first-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", toolName: "exec_command",
+      status: "completed" },
+    { id: "other-tool", type: "tool", label: "Ошибка", detail: "shell", toolName: "shell",
+      status: "failed" },
+  ];
+  const turn = { id: "tools-turn", completed: true, terminalRevision: 1, activities: calls, messages: [] };
+  const detailReads = [];
+  const { desktopTaskHistory, state } = fixture({ run: null, history: [turn], fit: fitTaskHistoryPayload,
+    readTurn: async () => turn, refresh: async (source, { tracePage }) => {
+      detailReads.push([source.threadId, tracePage.turnId, tracePage.activityId]);
+      return { ...tracePage, activityDetail: {
+        toolCommand: tracePage.activityId === "first-tool" ? "git status --short" : "api_key=SYNTHETIC_PRIVATE value",
+      } };
+    } });
+  state.entries = [{ ...state.entries[0], streamId: "tools-stream" }];
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "tools-stream" };
+  const request = { turnId: turn.id, scope: "turn", offset: 0, summaryOnly: true };
+  const read = activityPage => desktopTaskHistory({ ...identity, activityPage }).then(result => result.activityPage);
+  const list = await read(request);
+  assert.deepEqual(list.entries.map(entry => entry.action), ["command", "command"]);
+  assert.doesNotMatch(JSON.stringify(list), /git status|SYNTHETIC_PRIVATE/);
+  assert.deepEqual(detailReads, []);
+  const first = await read({ ...request, activityId: "first-tool" });
+  assert.equal(first.entries.length, 1);
+  assert.equal(first.entries[0].parameters, "git status --short");
+  const other = await read({ ...request, activityId: "other-tool" });
+  assert.equal(other.entries[0].status, "failed");
+  assert.doesNotMatch(JSON.stringify(other), /SYNTHETIC_PRIVATE|git status/);
+  await assert.rejects(() => read({ ...request, activityId: "missing-tool" }), /недоступен/u);
+  assert.deepEqual(detailReads, [["thread-1", turn.id, "first-tool"], ["thread-1", turn.id, "other-tool"]]);
+});
+
+test("ordinary trace presentation does not publish private worker fields", async () => {
+  const request = { turnId: "turn-projection", offset: 0 };
+  const page = { turnId: request.turnId, groups: [], nextOffset: null,
+    activityDetail: { toolCommand: "SYNTHETIC_PROJECTION_MARKER" } };
+  let received;
+  const { desktopTaskHistory } = fixture({ refresh: async (_source, options) => {
+    received = options.tracePage;
+    return page;
+  } });
+  const result = await desktopTaskHistory({ provider: "codex", threadId: "thread-1", tracePage: { ...request, activityId: "item:private" } });
+  assert.equal(Object.hasOwn(result.tracePage, "activityDetail"), false,
+    "ordinary trace responses must filter private worker fields");
+  assert.deepEqual(received, request, "ordinary trace requests must omit worker-only fields");
+});
+
+test("an addressed failed tool returns its saved error instead of its generic completion label", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-failed-tool-detail-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const turnId = "turn-tool-failure";
+  const item = { type: "mcpToolCall", id: "mcp-call", server: "agent_hub", tool: "hub_task_get",
+    arguments: { task_id: "missing-task" }, status: "failed", error: { message: "Synthetic task was not found" } };
+  const unsafe = { ...item, id: "unsafe-call", error: { message: "Authorization: Basic SYNTHETIC_PRIVATE" } };
+  const withoutError = { ...item, id: "no-error-call", error: {} };
+  const items = [item, unsafe, withoutError];
+  const rows = [
+    { type: "session_meta", payload: { id: "thread-1" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+    ...items.map(item => ({ type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item } })),
+  ];
+  await writeFile(rollout, rows.map(row => JSON.stringify(row) + "\n").join(""));
+  const activities = items.map(item => codexItemActivity(item, true));
+  const turn = { id: turnId, completed: true, terminalRevision: 1, activities, messages: [] };
+  const { desktopTaskHistory, state } = fixture({ run: null, history: [turn], readTurn: async () => turn,
+    refresh: (owner, { tracePage }) => readCodexTracePage(rollout, { ...tracePage, expectedSessionId: owner.threadId }) });
+  state.entries = [{ ...state.entries[0], streamId: "failure-probe-stream" }];
+  const open = activityId => desktopTaskHistory({
+    provider: "codex", threadId: "thread-1", streamId: "failure-probe-stream",
+    activityPage: { turnId, scope: "turn", offset: 0, summaryOnly: true, activityId },
+  }).then(({ activityPage }) => activityPage.entries[0]);
+  const detail = await open("item:mcp-call");
+  assert.equal(detail.status, "failed");
+  assert.equal(detail.failure, "Synthetic task was not found");
+  for (const id of ["item:unsafe-call", "item:no-error-call"]) {
+    const row = await open(id);
+    assert.equal(row.status, "failed");
+    assert.equal(row.failure, undefined);
+    assert.doesNotMatch(JSON.stringify(row), /SYNTHETIC_PRIVATE/u);
+  }
 });
