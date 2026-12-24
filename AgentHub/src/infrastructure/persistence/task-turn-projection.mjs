@@ -1,3 +1,5 @@
+import { configureDesktopSnapshotRevision } from "./desktop-snapshot-source-revision.mjs";
+
 // A derived SQL index, maintained by the existing journal/binding transactions.
 // No snapshot reader scans journal bodies and no second writer or timer is added.
 export function configureTaskTurnProjection(database) {
@@ -10,6 +12,16 @@ export function configureTaskTurnProjection(database) {
   if (!["provider", "thread_id", "turn_id", "task_thread_id", "project_root",
     "completed_at_ms", "changed_revision", "record_json"].every(name => columns.has(name))) return;
   const migrated = exists("hub_task_turn_projection");
+  const terminalRecord = row => "CASE WHEN json_valid(" + row + ".record_json) THEN "
+    + row + ".completed_at_ms IS NOT NULL "
+    + "AND coalesce(json_extract(" + row + ".record_json, '$.provisional'), 0) = 0 "
+    + "AND coalesce(json_extract(" + row + ".record_json, '$.aggregateOnly'), 0) = 0 "
+    + "AND json_extract(" + row + ".record_json, '$.status') IN ('completed','failed','cancelled','interrupted') "
+    + "ELSE 0 END";
+  const displayedJournalFields = row => "CASE WHEN " + terminalRecord(row)
+    + " THEN json_array(" + row + ".task_thread_id, " + row + ".project_root, " + row + ".completed_at_ms, "
+    + "coalesce(CAST(substr(json_extract(" + row + ".record_json, '$.title'), 1, 2000) AS TEXT), ''), "
+    + "json_extract(" + row + ".record_json, '$.status')) END";
   const select = where => [
     "SELECT b.task_id, j.provider, j.thread_id, j.turn_id, b.operation_id,",
     "j.task_thread_id, j.project_root, j.completed_at_ms, j.changed_revision,",
@@ -17,12 +29,7 @@ export function configureTaskTurnProjection(database) {
     "json_extract(j.record_json, '$.status')",
     "FROM hub_task_turn_bindings b JOIN journal_records j",
     "ON j.provider = b.provider AND j.thread_id = b.provider_thread_id AND j.turn_id = b.turn_id",
-    "WHERE (" + where + ") AND CASE WHEN json_valid(j.record_json) THEN",
-    "j.completed_at_ms IS NOT NULL",
-    "AND coalesce(json_extract(j.record_json, '$.provisional'), 0) = 0",
-    "AND coalesce(json_extract(j.record_json, '$.aggregateOnly'), 0) = 0",
-    "AND json_extract(j.record_json, '$.status') IN ('completed','failed','cancelled','interrupted')",
-    "ELSE 0 END",
+    "WHERE (" + where + ") AND " + terminalRecord("j"),
   ].join(" ");
   const insert = where => "INSERT OR REPLACE INTO hub_task_turn_projection " + select(where) + ";";
   const journalIdentity = prefix => [
@@ -40,6 +47,8 @@ export function configureTaskTurnProjection(database) {
   database.exec("SAVEPOINT task_turn_projection_setup");
   try {
     database.exec([
+      "CREATE INDEX IF NOT EXISTS hub_task_turn_bindings_journal_idx",
+      "ON hub_task_turn_bindings(provider, provider_thread_id, turn_id);",
       "CREATE TABLE IF NOT EXISTS hub_task_turn_projection (",
       "task_id TEXT NOT NULL, provider TEXT NOT NULL, thread_id TEXT NOT NULL,",
       "turn_id TEXT NOT NULL, operation_id TEXT NOT NULL, task_thread_id TEXT NOT NULL,",
@@ -66,8 +75,14 @@ export function configureTaskTurnProjection(database) {
       "DELETE FROM hub_task_turn_projection WHERE " + journalIdentity("NEW") + ";",
       insert("j.provider=NEW.provider AND j.thread_id=NEW.thread_id AND j.turn_id=NEW.turn_id"),
       "END;",
-      "CREATE TRIGGER IF NOT EXISTS hub_task_turn_projection_journal_update",
-      "AFTER UPDATE ON journal_records BEGIN",
+      "DROP TRIGGER IF EXISTS hub_task_turn_projection_journal_update;",
+      "CREATE TRIGGER IF NOT EXISTS hub_task_turn_projection_journal_update_v2",
+      "AFTER UPDATE ON journal_records",
+      "WHEN CASE WHEN EXISTS (SELECT 1 FROM hub_task_turn_projection WHERE " + journalIdentity("OLD") + ")",
+      "OR EXISTS (SELECT 1 FROM hub_task_turn_bindings WHERE provider=NEW.provider",
+      "AND provider_thread_id=NEW.thread_id AND turn_id=NEW.turn_id)",
+      "THEN OLD.provider IS NOT NEW.provider OR OLD.thread_id IS NOT NEW.thread_id OR OLD.turn_id IS NOT NEW.turn_id",
+      "OR " + displayedJournalFields("OLD") + " IS NOT " + displayedJournalFields("NEW") + " ELSE 0 END BEGIN",
       "DELETE FROM hub_task_turn_projection WHERE " + journalIdentity("OLD") + ";",
       insert("j.provider=NEW.provider AND j.thread_id=NEW.thread_id AND j.turn_id=NEW.turn_id"),
       "END;",
@@ -87,6 +102,7 @@ export function configureTaskTurnProjection(database) {
       "DELETE FROM hub_task_turn_projection WHERE " + bindingIdentity("OLD") + ";",
       "END;",
     ].join("\n"));
+    configureDesktopSnapshotRevision(database, "task_history", [{ table: "hub_task_turn_projection_versions" }]);
     // One atomic migration of retained exact bindings, never a per-snapshot scan.
     if (!migrated) database.exec(insert("1"));
     // Journal retention deliberately does not erase already recorded Task history.

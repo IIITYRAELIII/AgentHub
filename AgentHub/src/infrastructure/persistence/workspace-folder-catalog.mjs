@@ -12,7 +12,7 @@ const settingsOf = row => {
 };
 const folderOf = row => row ? { id: row.id, name: row.name, comment: String(row.comment ?? ""), revision: row.revision } : null;
 const FOLDER_SQL = "json_extract(CASE WHEN json_valid(settings_json) THEN settings_json ELSE '{}' END,'$.catalogFolder')";
-const ORDER_KEY = "workspace_folder_order_v1";
+export const WORKSPACE_FOLDER_ORDER_KEY = "workspace_folder_order_v1";
 
 export class WorkspaceFolderConflict extends Error {
   constructor(code, message, details = {}) { super(message); this.code = code; this.details = details; }
@@ -90,7 +90,7 @@ export class WorkspaceFolderCatalog {
       FROM hub_workspace_folders WHERE deleted_at_ms IS NULL
       UNION ALL
       SELECT NULL, NULL, NULL, NULL, value FROM hub_workspace_catalog_meta WHERE key=?
-    `).all(ORDER_KEY);
+    `).all(WORKSPACE_FOLDER_ORDER_KEY);
     const folders = rows.filter(row => row.id !== null).map(folderOf)
       .sort((a,b) => a.name.localeCompare(b.name,"ru") || a.id.localeCompare(b.id));
     const orderJson = rows.find(row => row.id === null)?.order_json;
@@ -120,7 +120,7 @@ export class WorkspaceFolderCatalog {
     if (JSON.stringify(next) !== JSON.stringify(catalog.placements)) {
       this.db.prepare(`INSERT INTO hub_workspace_catalog_meta(key,value) VALUES(?,?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
-        .run(ORDER_KEY, JSON.stringify({ generation: generation + 1, placements: next }));
+        .run(WORKSPACE_FOLDER_ORDER_KEY, JSON.stringify({ generation: generation + 1, placements: next }));
     }
     return { placements: next };
   }
