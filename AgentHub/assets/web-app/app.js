@@ -2467,6 +2467,7 @@ function taskNavigationData(task) {
   if (!task) return null;
   const {
     context,
+    selected: _selected,
     providerStart: _providerStart,
     providerTurnTelemetry: _providerTurnTelemetry,
     streamSettings: _streamSettings,
@@ -4968,10 +4969,7 @@ function renderActivityRail(activity) {
     window.AgentHubTaskBoard?.setWorkspaceActivityOrder(activity.workspaceOrder, state.tasks);
   }
   const selectedTask = currentTask();
-  window.AgentHubTaskBoard?.setSelectedContext({
-    workspaceId: String(selectedTask?.workspaceId ?? "").trim() || null,
-    streamId: String(selectedTask?.streamId ?? "").trim() || null,
-  });
+  selectActivityContext(selectedTask);
   const reusableActivityCards = indexRenderedCards(activityRail, ".activity-stream-item", "data-activity-task-id");
   const sections = activity;
   activityRailCount.textContent = "Активно";
@@ -5031,6 +5029,34 @@ function renderActivityRail(activity) {
   traceActivityRail();
   resumeAdoptedCardAnimations();
   applyActivityRailState();
+}
+
+function selectActivityContext(task) {
+  window.AgentHubTaskBoard?.setSelectedContext({
+    workspaceId: String(task?.workspaceId ?? "").trim() || null,
+    streamId: String(task?.streamId ?? "").trim() || null,
+  });
+}
+
+function renderCatalogSelection(previous, selected) {
+  if (!previous?.workspaceId || previous.workspaceId !== selected?.workspaceId) {
+    renderTasks();
+    return;
+  }
+  window.AgentHubCommandTrace.measure("ui-render", "catalog-selection", () => {
+    const streamId = streamKey(selected);
+    const selectedIds = state.tasks.filter(task =>
+      workspaceKey(task) === workspaceKey(selected) && streamKey(task) === streamId).map(task => task.id);
+    const newCards = selectedIds.map(id => `[data-activity-task-id="${CSS.escape(id)}"]`);
+    const targets = ["[data-activity-task-id][data-current]", ...newCards];
+    for (const card of activityRail?.querySelectorAll(targets.join(",")) ?? []) {
+      const current = selectedIds.includes(card.dataset.activityTaskId);
+      if (card.hasAttribute("data-current") === current) continue;
+      card.toggleAttribute("data-current", current);
+      card.setAttribute("aria-pressed", String(current));
+    }
+    selectActivityContext(selected);
+  });
 }
 
 function visibleWorkspaceStreamTasks() {
@@ -6899,6 +6925,7 @@ function selectTaskFromUi(id, {
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
     return select();
   }
+  const previous = currentTask();
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
@@ -6911,7 +6938,7 @@ function selectTaskFromUi(id, {
   if (preserveTaskList) {
     syncTaskListSelection();
     renderActivityRail();
-  } else renderTasks();
+  } else renderCatalogSelection(previous, selected);
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
   select();
@@ -6921,6 +6948,7 @@ function selectTaskFromUi(id, {
 
 let activeChatId = null;
 let activeChatHistoryBinding = "";
+let activeChatNavigationTraceId = "";
 const INITIAL_MESSAGE_RENDER_LIMIT = 40;
 const MESSAGE_RENDER_PAGE_SIZE = 40;
 const RETAINED_CHAT_DOM_LIMIT = 2;
@@ -7366,6 +7394,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   if (taskChanged) {
     activeChatId = task.id;
     activeChatHistoryBinding = historyBinding;
+    activeChatNavigationTraceId = window.AgentHubCommandTrace.currentId();
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
     restoredScroll = savedChatPosition(task);
     renderChatHistoryOnSwitch(task, restoredScroll);
@@ -8864,6 +8893,17 @@ function scheduleUnderfilledHistoryLoad() {
 
 historyLoadButton.addEventListener("click", requestOlderHistory);
 
+function traceChatScroll() {
+  const taskId = activeChatId;
+  const binding = activeChatHistoryBinding;
+  if (!taskId || document.hidden || chatPane.hidden || root.dataset.view !== "chat") return;
+  window.AgentHubCommandTrace.noteScrollGesture(activeChatNavigationTraceId, () =>
+    taskId === activeChatId && binding === activeChatHistoryBinding && root.dataset.view === "chat");
+}
+
+chatScroll.addEventListener("wheel", traceChatScroll, { passive: true });
+chatScroll.addEventListener("touchmove", traceChatScroll, { passive: true });
+
 chatScroll.addEventListener("touchstart", (event) => {
   const pagination = currentHistoryPagination();
   if (
@@ -10350,6 +10390,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
     "data-terminal-revision": String(Number(message.terminalRevision) || 0),
     "data-message-key": message.messageKey ?? "",
     "data-delivery-state": message.deliveryState ?? "",
+    "data-client-user-message-id": message.role === "user" ? message.clientUserMessageId || null : null,
     "data-provider": String(message.provider ?? task?.provider ?? "none"),
     ...(maintenance && message.measurementKind === "estimated"
       ? { title: String(message.maintenanceDetail ?? "Предварительная оценка провайдера после свёртки") }
@@ -16019,25 +16060,6 @@ const AgentHub = {
     const previousSelectedTask = state.tasks.find((task) => task.id === state.selectedId) ?? null;
     const nextSelectedTask = nextTasks.find((task) => task.id === nextSelectedId) ?? null;
     const selectionChanged = nextSelectedId !== state.selectedId;
-    const taskDataChanged = !sameData(previousTasks, nextTasks);
-    const navigationChangedIds = changedTaskIds(previousTasks, nextTasks, taskNavigationData);
-    const chatChangedIds = changedTaskIds(previousTasks, nextTasks, taskChatData);
-    const tasksChanged = chatChangedIds.size > 0;
-    const navigationChanged = navigationChangedIds.size > 0;
-    const selectedTaskDataChanged = !sameData(previousSelectedTask, nextSelectedTask);
-    const selectedTaskChanged = chatChangedIds.has(nextSelectedId)
-      || !sameData(taskChatData(previousSelectedTask), taskChatData(nextSelectedTask));
-    const selectedTaskLocationChanged = Boolean(previousSelectedTask && nextSelectedTask) && (
-      workspaceKey(previousSelectedTask) !== workspaceKey(nextSelectedTask)
-      || streamKey(previousSelectedTask) !== streamKey(nextSelectedTask)
-    );
-    const nextTaskIds = new Set(nextTasks.map((task) => String(task?.id ?? "").trim()).filter(Boolean));
-    for (const previousTask of previousTasks) {
-      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) {
-        removeComposerTask(previousTask.id);
-        state.messageScrollStates.delete(previousTask.id);
-      }
-    }
     if (state.workspaceMessageSearch.open && nextSelectedTask
       && state.workspaceMessageSearch.workspaceId !== workspaceKey(nextSelectedTask)) {
       closeWorkspaceMessageSearch({ restoreFocus: false });
@@ -16053,9 +16075,25 @@ const AgentHub = {
       });
       if (workspaceMessageSearchInput) workspaceMessageSearchInput.value = "";
     }
-    if (!taskDataChanged && !selectionChanged) {
+    if (!selectionChanged && sameData(previousTasks, nextTasks)) {
       traceActivityRail();
       return;
+    }
+    const navigationChanged = changedTaskIds(previousTasks, nextTasks, taskNavigationData).size > 0;
+    const chatChangedIds = changedTaskIds(previousTasks, nextTasks, taskChatData);
+    const selectedTaskDataChanged = !sameData(previousSelectedTask, nextSelectedTask);
+    const selectedTaskChanged = chatChangedIds.has(nextSelectedId)
+      || !sameData(taskChatData(previousSelectedTask), taskChatData(nextSelectedTask));
+    const selectedTaskLocationChanged = Boolean(previousSelectedTask && nextSelectedTask) && (
+      workspaceKey(previousSelectedTask) !== workspaceKey(nextSelectedTask)
+      || streamKey(previousSelectedTask) !== streamKey(nextSelectedTask)
+    );
+    const nextTaskIds = new Set(nextTasks.map((task) => String(task?.id ?? "").trim()).filter(Boolean));
+    for (const previousTask of previousTasks) {
+      if (!nextTaskIds.has(String(previousTask?.id ?? "").trim())) {
+        removeComposerTask(previousTask.id);
+        state.messageScrollStates.delete(previousTask.id);
+      }
     }
     transientAnswerArrivalTaskIds = window.AgentHubStreamTabs.answerArrivalTaskIds(
       nextTasks,
@@ -16072,7 +16110,8 @@ const AgentHub = {
       persistOpenStreams();
     }
     try {
-      if (navigationChanged || selectionChanged) renderTasks();
+      if (navigationChanged) renderTasks();
+      else if (selectionChanged) renderCatalogSelection(previousSelectedTask, nextSelectedTask);
       else traceActivityRail();
       const chatNeedsRender = selectionChanged || selectedTaskChanged || nextTasks.some((task) => (
         task.id !== nextSelectedId
@@ -16182,6 +16221,7 @@ const AgentHub = {
   /** Выбор задачи со стороны backend (например, смена из Telegram). */
   selectTask(id) {
     if (state.selectedId === id) return;
+    const previous = currentTask();
     saveDraft();
     state.selectedId = id;
     for (const task of state.tasks) task.selected = task.id === id;
@@ -16189,8 +16229,9 @@ const AgentHub = {
     if (selected) state.activeStreamByWorkspace.set(workspaceKey(selected), streamKey(selected));
     ensureTaskStreamVisible(selected);
     persistOpenStreams();
-    renderTasks();
-    renderChat();
+    renderCatalogSelection(previous, selected);
+    renderChat({ preserveStreamTabs: Boolean(selected?.workspaceId
+      && streamTabs?.dataset.workspaceId === workspaceKey(selected)) });
   },
   /** История сообщений задачи. message: { id, role, author, text, time,
    *  attachments }. role: "user" | "agent" | "system". */

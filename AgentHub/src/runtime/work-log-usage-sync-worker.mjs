@@ -4,6 +4,7 @@ import { parentPort, threadId, workerData } from "node:worker_threads";
 
 import {
   normalizePersistedWorkLog,
+  normalizedLedger,
   normalizeProjectRoot,
   projectWorkLogAccountUsage,
   sameProjectRoot,
@@ -174,31 +175,55 @@ async function projectJournal(payload, id) {
   const scope = JSON.stringify([roots, payload.includeClaudeUsage, Boolean(payload.resolveWorkspaces),
     payload.defaultProjectRoot, Intl.DateTimeFormat().resolvedOptions().timeZone,
     ...(dashBotThreadIds.size ? [[...dashBotThreadIds]] : [])]);
-  const selectRecord = record => !roots.some(Boolean) || roots.some(root =>
-    sameProjectRoot(normalizeProjectRoot(record.projectRoot, payload.defaultProjectRoot), root));
+  const scoped = roots.some(Boolean);
+  const selectProjectRoot = candidate => roots.some(root => sameProjectRoot(candidate, root));
+  const selectRecord = record => !scoped
+    || selectProjectRoot(normalizeProjectRoot(record.projectRoot, payload.defaultProjectRoot));
   const accountingProjector = record => accountingRecord(record, payload.defaultProjectRoot);
   // Render filters and workspace bindings change which days to publish. Only
   // the default root changes how accountingRecord normalizes a retained row.
   const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
-    selectRecord, accountingProjector, deferFullTurns: true };
-  let input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput(inputOptions)));
-  if (input.full) phases.fullRenderReason = input.source?.incrementalVersion === 1 ? "scope" : "initial";
+    selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: payload.expectedRevision };
+  const readInput = options => measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput(options)));
+  let input = await readInput(inputOptions);
+  const expectedRevision = payload.expectedRevision ?? input.revision;
+  inputOptions.expectedRevision = expectedRevision;
+  const stale = revision => {
+    journalReuse = null;
+    return { projected: false, conflict: true, projectionDeferred: true, projectionReused: false,
+      reason: "stale-journal-revision", renderSkipped: true, revision, expectedRevision, recordCount: 0,
+      accountingRecordsRead: input.accountingRecordsRead ?? 0, factsSourceRead: false,
+      accountingPointReads: input.accountingPointReads ?? 0, accountingBulkRead: input.accountingBulkRead ?? false,
+      factsReadMs: 0, renderMs: 0, ...phases,
+      durationMs: performance.now() - startedAt, workerThreadId: threadId };
+  };
+  if ((input.full || input.conflict) && input.source?.incrementalVersion === 1 && input.source.scope !== scope) {
+    phases.fullRenderReason = "scope";
+    const components = ["projectRoots", "includeClaudeUsage", "resolveWorkspaces", "defaultProjectRoot",
+      "timeZone", "dashBotThreads"];
+    try {
+      const previous = JSON.parse(input.source.scope);
+      const next = JSON.parse(scope);
+      phases.scopeChanges = components.filter((_, index) =>
+        JSON.stringify(previous?.[index]) !== JSON.stringify(next[index])).join(",") || "unknown";
+    } catch { phases.scopeChanges = "unknown"; }
+  } else if (input.full) phases.fullRenderReason = "initial";
+  if (input.conflict) return stale(input.revision);
+  const readFullInput = () => readInput({ ...inputOptions, full: true });
   let accountingVersionCurrent = await journal.pricingProjectionVersion()
     === WORK_LOG_ACCOUNTING_PROJECTION_VERSION;
   let imageVersionCurrent = payload.imageBackfillVersion == null
     || await journal.imageBackfillVersion() === payload.imageBackfillVersion;
   if (!input.full && (!accountingVersionCurrent || !imageVersionCurrent)) {
     phases.fullRenderReason = accountingVersionCurrent ? "image-version" : "pricing-version";
-    input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput({
-      ...inputOptions, full: true,
-    })));
+    input = await readFullInput();
+    if (input.conflict) return stale(input.revision);
   }
   const previousSource = input.source;
   const current = input.current;
   let full = input.full;
-  const expectedRevision = payload.expectedRevision ?? input.revision;
   const select = turns => Object.fromEntries(Object.entries(turns).filter(([, record]) => (
-    !roots.some(Boolean) || roots.some(root => sameProjectRoot(record.projectRoot, root))
+    !scoped || selectProjectRoot(record.projectRoot)
   )));
   const accounting = select(input.accounting);
   const bindings = new Map();
@@ -259,7 +284,8 @@ async function projectJournal(payload, id) {
     else if (!imageVersionCurrent) phases.fullRenderReason = "image-version";
     else phases.fullRenderReason = "workspace-binding";
     full = true;
-    input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
+    input = await readFullInput();
+    if (input.conflict) return stale(input.revision);
   }
   const factsIdentity = await measure("factsRevisionReadMs", () => store.projectionFactsIdentity());
   const accountCatalog = await measure("accountCatalogReadMs", () => journal.accountCatalog());
@@ -315,12 +341,19 @@ async function projectJournal(payload, id) {
     // observation. Reconstruct fully, preserving the original revision CAS.
     full = true;
     input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
+    if (input.conflict) return stale(input.revision);
   }
   // A cold accounting pass already has the bodies. A warm full rebuild only
   // needs them after workspace resolution and its revision check have passed.
-  const persisted = { version: 9, turns: input.turns
-    ?? (await measure("fullTurnReadMs", () => journal.loadLedger())).turns };
-  const normalized = await measure("normalizeMs", () => normalizePersistedWorkLog(persisted, {
+  let sourceTurns = input.turns;
+  if (!sourceTurns) {
+    const read = await measure("fullTurnReadMs", () => journal.loadProjectionTurns({
+      expectedRevision, selectProjectRoot: scoped ? selectProjectRoot : null, measurements: phases,
+    }));
+    if (read.conflict) return stale(read.revision);
+    sourceTurns = read.turns;
+  }
+  const normalized = await measure("normalizeMs", () => normalizedLedger({ version: 9, turns: sourceTurns }, {
     defaultProjectRoot: payload.defaultProjectRoot,
   }));
   const invalidRecordReasonCounts = {};
@@ -330,9 +363,7 @@ async function projectJournal(payload, id) {
       : invalid.error === "work-log id must be a UUID" ? "invalid-work-log-id" : "normalization-error";
     invalidRecordReasonCounts[reason] = (invalidRecordReasonCounts[reason] ?? 0) + 1;
   }
-  const turns = Object.fromEntries(Object.entries(normalized.ledger.turns).filter(([, record]) => (
-    !roots.some(Boolean) || roots.some((root) => sameProjectRoot(record.projectRoot, root))
-  )));
+  const turns = select(normalized.ledger.turns);
   const factsSnapshot = await measure("factsReadMs", () => store.projectionFacts({
     excludedDeviceId: options.localDeviceId,
   }));

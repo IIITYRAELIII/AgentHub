@@ -786,6 +786,50 @@ export class JournalDatabase {
     return { version: ledgerVersion(database), turns };
   }
 
+  async loadProjectionTurns({ expectedRevision, selectProjectRoot, measurements }) {
+    const database = await this.#open();
+    database.exec("BEGIN");
+    try {
+      const revision = revisionOf(database);
+      if (revision !== expectedRevision) {
+        database.exec("COMMIT");
+        return { conflict: true, revision };
+      }
+
+      const started = performance.now();
+      const roots = selectProjectRoot && database.prepare(
+        "SELECT DISTINCT project_root FROM journal_records",
+      ).all().map(row => row.project_root).filter(selectProjectRoot);
+      const order = "ORDER BY provider, thread_id, turn_id";
+      const select = "SELECT provider, thread_id, turn_id, record_json FROM journal_records";
+      const rows = roots
+        ? database.prepare(`${select} WHERE project_root IN (SELECT value FROM json_each(?)) ${order}`)
+          .iterate(JSON.stringify(roots))
+        : database.prepare(`${select} ${order}`).iterate();
+      const turns = {};
+      let decodeMs = 0;
+      let rowCount = 0;
+      try {
+        for (const row of rows) {
+          rowCount += 1;
+          const decoding = performance.now();
+          const record = parseLedgerRecord(row);
+          if (record) turns[ledgerKey(record)] = record;
+          decodeMs += performance.now() - decoding;
+        }
+      } finally {
+        measurements.fullTurnRowsRead = rowCount;
+        measurements.fullTurnDecodeMs = decodeMs;
+        measurements.fullTurnSqlMs = performance.now() - started - decodeMs;
+      }
+      database.exec("COMMIT");
+      return { revision, turns };
+    } catch (error) {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   async prepareUsageHistoryRead() {
     await this.#open();
   }
@@ -951,13 +995,17 @@ export class JournalDatabase {
   // warm projection for all retained records.
   async projectionInput({
     full = false, scope = null, accountingScope = scope, deferFullTurns = false, selectRecord = () => true,
-    accountingProjector = record => record,
+    accountingProjector = record => record, expectedRevision = null,
   } = {}) {
     const database = await this.#open();
     database.exec("BEGIN");
     try {
       const revision = revisionOf(database);
       const source = JSON.parse(storeMetadataValue(database, "journal_projection_source") || "null");
+      if (expectedRevision != null && revision !== expectedRevision) {
+        database.exec("COMMIT");
+        return { conflict: true, revision, source };
+      }
       const current = publicIndex(database.prepare("SELECT * FROM journal_meta WHERE id = 1").get(), revision);
       full ||= scope !== null && (source?.incrementalVersion !== 1 || source?.scope !== scope);
       const dirtyDates = new Set();

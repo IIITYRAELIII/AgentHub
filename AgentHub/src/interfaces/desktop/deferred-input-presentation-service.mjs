@@ -8,6 +8,27 @@ export function deferredInputAttachments(item, describeAttachments) {
   return [...files, ...references];
 }
 
+export function steeredDeferredResult(item, started, describeAttachments) {
+  return {
+    accepted: true,
+    providerAccepted: Boolean(String(started?.turnId ?? "").trim()),
+    deferred: false,
+    queued: false,
+    reason: null,
+    dispatching: false,
+    steerPending: false,
+    cancelled: false,
+    steered: true,
+    id: item.id,
+    runId: started?.runId ?? null,
+    threadId: started?.threadId ?? item.threadId,
+    turnId: started?.turnId ?? null,
+    ...(started?.nativeMessageId ? { nativeMessageId: started.nativeMessageId } : {}),
+    clientUserMessageId: item.clientUserMessageId,
+    attachments: deferredInputAttachments(item, describeAttachments),
+  };
+}
+
 export class DeferredInputPresentationService {
   constructor({ telegram, receipts, describeAttachments }) {
     this.telegram = telegram;
@@ -59,24 +80,7 @@ export class DeferredInputPresentationService {
       });
     }
     if (state === "steered") {
-      return this.receipts.updateResult(identity, {
-        accepted: true,
-        providerAccepted: Boolean(String(started?.turnId ?? "").trim()),
-        deferred: false,
-        queued: false,
-        reason: null,
-        dispatching: false,
-        steerPending: false,
-        cancelled: false,
-        steered: true,
-        id: item.id,
-        runId: started?.runId ?? null,
-        threadId: started?.threadId ?? item.threadId,
-        turnId: started?.turnId ?? null,
-        ...(started?.nativeMessageId ? { nativeMessageId: started.nativeMessageId } : {}),
-        clientUserMessageId: item.clientUserMessageId,
-        attachments: deferredInputAttachments(item, this.describeAttachments),
-      });
+      return this.receipts.updateResult(identity, steeredDeferredResult(item, started, this.describeAttachments));
     }
     if (state === "cancelled") {
       return this.receipts.updateResult(identity, {

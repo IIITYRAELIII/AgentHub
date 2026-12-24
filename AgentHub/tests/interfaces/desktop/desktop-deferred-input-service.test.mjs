@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { messageCommandLedgerPath } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { RuntimeStateStore } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
-import { DeferredInputPresentationService } from "../../../src/interfaces/desktop/deferred-input-presentation-service.mjs";
+import { DeferredInputPresentationService, steeredDeferredResult } from "../../../src/interfaces/desktop/deferred-input-presentation-service.mjs";
 import { DesktopDeferredInputService } from "../../../src/interfaces/desktop/desktop-deferred-input-service.mjs";
 import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
@@ -1194,6 +1194,77 @@ test("a refused steer checkpoint restores the queue before an explicit retry", a
   assert.equal(item.manualAction, undefined);
   assert.deepEqual(calls, [item.id]);
 });
+
+for (const failure of ["commit-refused", "provider-reply-lost"]) {
+  test(`an owned Codex steer survives ${failure} without a runtime checkpoint or second provider request`, async (t) => {
+    const directory = await mkdtemp(path.join(tmpdir(), "hub-steer-completion-"));
+    let store = new RuntimeStateStore({ dataDir: directory });
+    t.after(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
+    const item = { id: "queued-steer", clientUserMessageId: "original-steer", provider: "codex",
+      streamId: "stream", threadId: "thread", projectRoot: directory, input: "synthetic" };
+    const receipt = { provider: item.provider, threadId: item.threadId, clientUserMessageId: item.clientUserMessageId,
+      fingerprint: "fixed", result: { id: item.id, accepted: true, queued: true, deferred: true } };
+    await store.saveDeferredIntake({ item, destination: "queued", receipt });
+    const title = "x".repeat(16_800_000);
+    await store.save({ activeThreadTitle: title, queuedInputs: [item] });
+    const result = { steered: true, clientUserMessageId: item.clientUserMessageId,
+      runId: "run", threadId: item.threadId, turnId: "turn" };
+    let sends = 0;
+    let readbacks = 0;
+    let refuse = failure === "commit-refused";
+    const makeService = (input, pendingInputs, queuedInputs) => createService(input, {
+      pendingInputs, queuedInputs,
+      reserveSteer: value => store.reserveDeferredSteer(value),
+      saveState: () => assert.fail("An owned Codex steer must not checkpoint the runtime"),
+      completeCodexSteer: (value, accepted) => {
+        if (refuse) throw new Error("Injected SQLite write failure");
+        store.completeCodexSteer(value, steeredDeferredResult(value, accepted));
+      },
+      findCompletedCodexSteer: (id, itemId) => {
+        const record = store.messageCommand(id);
+        return record?.state === "completed" && record.result.id === itemId ? record.result : null;
+      },
+      steerActiveInput: async () => {
+        assert.equal(++sends, 1);
+        if (failure === "provider-reply-lost") throw Object.assign(new Error("Reply lost"), { deliveryOutcome: "unknown" });
+        return result;
+      },
+      readCodexSteer: async (target, id) => {
+        readbacks++;
+        assert.equal(target.threadId, item.threadId);
+        assert.equal(id, item.clientUserMessageId);
+        return result;
+      },
+    });
+    const request = { id: item.id, clientUserMessageId: item.clientUserMessageId, action: "steer" };
+    const service = makeService(item, new Map(), new Map([[item.id, item]]));
+    await assert.rejects(service.handle(request), { code: "ERR_PROVIDER_STEER_UNCONFIRMED" });
+    assert.equal(store.messageCommand(item.clientUserMessageId).state, "attention-required");
+    refuse = false;
+    if (failure === "commit-refused") {
+      assert.equal((await service.handle(request)).turnId, "turn");
+      assert.equal(readbacks, 0);
+    }
+
+    await store.close();
+    store = new RuntimeStateStore({ dataDir: directory });
+    let recovered = (await store.load()).value;
+    if (failure === "provider-reply-lost") {
+      const { item: pending } = restoreDeferredInput(recovered.pendingInputs[0]);
+      const reopened = makeService(pending, new Map([[pending.id, pending]]), new Map());
+      assert.equal((await reopened.handle(request)).turnId, "turn");
+      assert.equal(readbacks, 1);
+      recovered = (await store.load()).value;
+    }
+    const reopened = makeService(item, new Map(), new Map());
+    assert.equal((await reopened.handle(request)).turnId, "turn");
+    assert.equal(sends, 1);
+    assert.equal(recovered.activeThreadTitle, title);
+    assert.equal(recovered.pendingInputs.length, 0);
+    assert.equal(recovered.queuedInputs.length, 0);
+    assert.equal(recovered.desktopMessageReceipts[0].result.steered, true);
+  });
+}
 
 test("a busy steer reservation restores a pending input and its existing wake", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "hub-steer-wake-"));

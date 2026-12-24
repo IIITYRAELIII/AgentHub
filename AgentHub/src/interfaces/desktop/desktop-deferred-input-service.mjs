@@ -25,6 +25,7 @@ export class DesktopDeferredInputService {
   #d;
   #actions = new Map();
   #reorders = new Map();
+  #acceptedCodexSteers = new WeakMap();
 
   constructor(dependencies = {}) {
     for (const name of [
@@ -105,9 +106,25 @@ export class DesktopDeferredInputService {
         const transferred = d.composerTransfers.itemForCommit(params);
         if (transferred) return this.#finishComposerTransfer(transferred, measure, { retry: true });
       }
-      const completed = action === "steer" ? d.findReceiptByResultId(id)?.result : null;
-      if (completed?.steered === true) return completed;
+      const completed = action === "steer"
+        ? d.findCompletedCodexSteer?.(params.clientUserMessageId, id) ?? d.findReceiptByResultId(id)?.result
+        : null;
+      if (completed?.steered === true && (!params.clientUserMessageId
+        || completed.clientUserMessageId === params.clientUserMessageId)) return completed;
       throw new Error("Сохранённое сообщение уже обработано");
+    }
+    if (item.codexSteerReadback) {
+      if (action !== "steer") throw this.#unconfirmedCodexSteer();
+      let accepted = this.#acceptedCodexSteers.get(item);
+      if (!accepted) {
+        try {
+          accepted = await measure("steer-readback", () => d.readCodexSteer?.(this.#binding(item), item.clientUserMessageId));
+        } catch (error) {
+          throw this.#unconfirmedCodexSteer(error);
+        }
+      }
+      if (!accepted) throw this.#unconfirmedCodexSteer();
+      return this.#finishCodexSteer(item, accepted, measure, commandId);
     }
     if (item.manualOpenCodeSteer) {
       if (action === "steer") {
@@ -205,10 +222,16 @@ export class DesktopDeferredInputService {
       d.pendingInputs.delete(id);
       d.queuedInputs.delete(id);
       item.manualAction = "steer";
+      if (item.provider === "codex" && d.completeCodexSteer && item.clientUserMessageId) {
+        item.codexSteerReadback = true;
+      }
       (item.manualOpenCodeSteer ? d.queuedInputs : d.pendingInputs).set(id, item);
       try {
         const owned = await measure("steer-reservation", () => d.reserveSteer?.(item));
-        if (owned !== true) await save();
+        if (owned !== true) {
+          delete item.codexSteerReadback;
+          await save();
+        }
       } catch (error) {
         d.pendingInputs.delete(id);
         d.queuedInputs.delete(id);
@@ -231,6 +254,9 @@ export class DesktopDeferredInputService {
           clientUserMessageId: item.clientUserMessageId,
         }));
       } catch (error) {
+        if (item.codexSteerReadback && (error?.deliveryOutcome === "unknown" || error?.uncertain)) {
+          throw this.#unconfirmedCodexSteer(error);
+        }
         d.pendingInputs.delete(id);
         this.#restoreItemState(item, previous);
         (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(id, item);
@@ -238,6 +264,7 @@ export class DesktopDeferredInputService {
         if (destination === "queued") d.scheduleQueued(item, 500);
         throw error;
       }
+      if (item.codexSteerReadback) return this.#finishCodexSteer(item, result, measure, commandId);
       d.pendingInputs.delete(id);
       delete item.manualAction;
       d.updateReceipt(item, "steered", result);
@@ -399,6 +426,32 @@ export class DesktopDeferredInputService {
       return { accepted: true, message: "Сообщение принудительно запущено" };
     }
     throw new Error("Неизвестное действие с сохранённым сообщением");
+  }
+
+  #unconfirmedCodexSteer(cause) {
+    return Object.assign(new Error("Codex пока не подтвердил результат уточнения.", { cause }), {
+      code: "ERR_PROVIDER_STEER_UNCONFIRMED", deliveryOutcome: "unknown",
+    });
+  }
+
+  async #finishCodexSteer(item, result, measure, commandId) {
+    const d = this.#d;
+    if (result?.steered !== true || result.clientUserMessageId !== item.clientUserMessageId
+      || result.threadId !== item.threadId || !result.turnId) throw this.#unconfirmedCodexSteer();
+    this.#acceptedCodexSteers.set(item, result);
+    try {
+      await measure("steer-result", () => d.completeCodexSteer(item, result, commandId));
+    } catch (error) {
+      throw this.#unconfirmedCodexSteer(error);
+    }
+    this.#acceptedCodexSteers.delete(item);
+    d.pendingInputs.delete(item.id);
+    delete item.codexSteerReadback;
+    delete item.manualAction;
+    d.updateReceipt(item, "steered", result);
+    await measure("presentation", () => d.updateMessage(item, "⚠️ Сообщение добавлено в текущий ход."));
+    d.scheduleNext(item);
+    return { accepted: true, ...result, clientUserMessageId: item.clientUserMessageId };
   }
 
   #composerDraft(item) {

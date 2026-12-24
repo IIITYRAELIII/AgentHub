@@ -156,6 +156,10 @@ export function restoreDeferredInput(item, {
     composerTransfer: interruptedComposerTransfer,
     ...restoredItem
   } = candidate;
+  if (candidate.provider === "codex" && candidate.manualAction === "steer" && candidate.codexSteerReadback) {
+    restoredItem.manualAction = "steer";
+    return { destination: "pending", item: restoredItem };
+  }
   if (candidate.provider === "opencode" && candidate.manualAction === "steer") {
     // The reservation was saved before the POST. A crash is not a refusal.
     restoredItem.manualOpenCodeSteer = true;

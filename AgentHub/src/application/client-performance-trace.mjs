@@ -71,6 +71,12 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if (key === "streamStatusEffect" && ["static", "dynamic"].includes(value)) metadata[key] = value;
         if ((key === "reducedMotion" || key === "documentHidden") && typeof value === "boolean") metadata[key] = value;
       }
+      if (event.stage === "ui-render" && action === "chat-scroll-series") {
+        if (["inputCount", "frameCount", "maxFrameGapMs", "estimatedMissedFrames60Hz",
+          "snapshotCount", "snapshotApplyMs"].includes(key)
+          && Number.isFinite(value) && value >= 0 && value <= 86_400_000) metadata[key] = value;
+        if (key === "snapshotTraceId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
+      }
       if (key === "operationSpanId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (["uploadId", "uploadAttemptId", "messageRequestId", "httpRequestId"].includes(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (key === "uploadState" && ["absent", "expired", "cancelled"].includes(value)) metadata[key] = value;
@@ -130,6 +136,8 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if (key === "targetClientUserMessageId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
         if (key === "retained" && typeof value === "boolean") metadata[key] = value;
       }
+      if (action === "queue-steer-ack-paint" && key === "targetClientUserMessageId"
+        && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (["opencode-steer-message-paint", "opencode-steer-inbox-paint"].includes(action)) {
         if (key === "nativeMessageId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
         if (key === "rendered" && typeof value === "boolean") metadata[key] = value;

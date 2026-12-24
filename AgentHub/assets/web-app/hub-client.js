@@ -10,7 +10,7 @@ const boardMoveTrace = { trigger: "board-task-move" };
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
-const clientAssetRevision = "hub353.codex-wait.3";
+const clientAssetRevision = "hub823.chat-latency.1";
 const documentInstanceId = commandTrace.newId();
 commandTrace.bindDocument(documentInstanceId, clientAssetRevision);
 let previousDocumentInstanceId = "";
@@ -1028,13 +1028,28 @@ function patchOutgoing(taskIdValue, clientUserMessageId, patch) {
   renderTaskMessages(resolvedTaskId);
 }
 
-function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, conversation = true } = {}) {
-  try {
-    if (queue) renderTaskQueue(taskIdValue);
-    if (conversation) renderTaskMessages(taskIdValue);
-  } catch (error) {
-    console.error("Agent Hub outgoing message render failed", error);
-  }
+function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, conversation = true, commandId } = {}) {
+  commandTrace.measure("ui-render", "outgoing-message-projection", () => {
+    try {
+      if (queue) renderTaskQueue(taskIdValue);
+      if (conversation) renderTaskMessages(taskIdValue);
+    } catch (error) {
+      console.error("Agent Hub outgoing message render failed", error);
+    }
+  }, commandId);
+}
+
+function visibleMessageAcknowledgement({ clientUserMessageId, queueItemId }) {
+  const selectors = [
+    `[data-chat-pane] [data-client-user-message-id="${CSS.escape(clientUserMessageId)}"]`,
+    `[data-chat-pane] [data-queue-id="${CSS.escape(queueItemId || `local:${clientUserMessageId}`)}"]`,
+  ];
+  const visible = [...document.querySelectorAll(selectors.join(","))].some(node => {
+    if (!node.getClientRects().length) return false;
+    const viewport = node.closest("[data-chat-scroll]");
+    return !viewport || liveContentIntersectsViewport(node, viewport);
+  });
+  return { outcome: visible ? "succeeded" : "cancelled" };
 }
 
 const firstResponsePaints = new Map();
@@ -6097,14 +6112,12 @@ function sendUserMessage(request, frozenParams = null) {
   const visibleAttachments = [...requestAttachments, ...requestTaskReferences];
   const queuesOptimistically = request.followUpMode === "queue"
     || request.deferWhileRunning === true;
-  const snapshotTask = representativeSnapshotTasks(lastSnapshot?.tasks).find((task) => (
-    taskId(task.provider, task.threadId, task.streamId) === request.taskId
-  ));
+  const currentTask = snapshotTask(lastSnapshot, request.taskId);
   const steersOptimistically = request.followUpMode === "steer" && !queuesOptimistically
-    && snapshotTask?.running === true;
-  const knownBusy = snapshotTask?.running === true || snapshotTask?.canStop === true;
+    && currentTask?.running === true;
+  const knownBusy = currentTask?.running === true || currentTask?.canStop === true;
   const usesQueueOptimistically = optimisticSubmissionUsesQueue(request, {
-    knownIdle: snapshotTask?.running === false && !knownBusy,
+    knownIdle: currentTask?.running === false && !knownBusy,
     knownBusy,
   });
   const clientProjectionIntent = usesQueueOptimistically ? "queue" : "conversation";
@@ -6143,8 +6156,10 @@ function sendUserMessage(request, frozenParams = null) {
     deferredClientUserMessageIds.add(request.requestId);
   }
   const queueOnlyUpload = usesQueueOptimistically && requestAttachments.length > 0;
-  renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically,
-    conversation: !queueOnlyUpload || previousAttempt?.clientProjectionIntent === "conversation" });
+  const directSend = !frozenParams && !request.draftStream && !requestAttachments.length;
+  if (!directSend) renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically,
+    conversation: !queueOnlyUpload || previousAttempt?.clientProjectionIntent === "conversation",
+    commandId: request.requestId });
   if (queueOnlyUpload) {
     const showing = () => selectedTaskId === request.taskId && document.documentElement.dataset.view === "chat";
     if (showing()) commandTrace.afterPaint("ui-render", "message-upload-queue-paint",
@@ -6209,7 +6224,7 @@ function sendUserMessage(request, frozenParams = null) {
         (request.attachments ?? []).length,
         { remote: !vscode },
       );
-      if (!paths.length) {
+      if (requestAttachments.length && !paths.length) {
         const session = { controller: new AbortController(), resume: null, operation: sendTaskOperation };
         const total = requestAttachments.reduce((sum, file) => sum + Number(file.size || 0), 0);
         let uploaded = 0;
@@ -6276,15 +6291,24 @@ function sendUserMessage(request, frozenParams = null) {
           commandTrace.record("ui-interaction", "message-upload-bytes-ready",
             commandTrace.now() - request.submittedMonotonicMs, request.requestId, { render: clientProjectionIntent });
         }
-        renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
       }
       assertCurrentSendTaskOperation(sendTaskOperation);
+      const delivery = queuesOptimistically ? "sending" : steersOptimistically ? "steering" : "sending";
       updateOutgoing(
         request.taskId,
         request.requestId,
-        deliveryPatch(queuesOptimistically ? "sending" : steersOptimistically ? "steering" : "sending"),
+        deliveryPatch(delivery),
       );
-      renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
+      const renderSubmission = () => renderOutgoingWithoutBlockingSend(request.taskId, {
+        queue: usesQueueOptimistically, commandId: request.requestId,
+      });
+      if (directSend) window.requestAnimationFrame(() => {
+        // An ACK or rejection that reaches the next frame already projects
+        // the newer state. A pending card can paint while transport is in flight.
+        const pending = outgoingByTask.get(request.taskId)?.get(request.requestId);
+        if (pending?.projectionAuthority === "optimistic" && pending.deliveryState === delivery) renderSubmission();
+      });
+      else renderSubmission();
       const params = {
         text: annotated.text,
         displayText: visibleText,
@@ -6369,10 +6393,15 @@ function sendUserMessage(request, frozenParams = null) {
         optimisticDeferredClientUserMessageIds.delete(request.requestId);
         deferredClientUserMessageIds.delete(request.requestId);
       }
-      renderOutgoingWithoutBlockingSend(request.taskId, { queue: true });
-      commandTrace.afterPaint("ui-render", "message-ack-projection", projectionStarted, request.requestId, {
+      renderOutgoingWithoutBlockingSend(request.taskId, { queue: true, commandId: request.requestId });
+      const showing = () => selectedTaskId === request.taskId && document.documentElement.dataset.view === "chat";
+      commandTrace.afterPaint("ui-render", "message-ack-projection",
+        Number.isFinite(request.submittedMonotonicMs) ? request.submittedMonotonicMs : projectionStarted, request.requestId, {
         render: ownsDeferredQueue ? "queued" : "conversation",
-      });
+      }, () => visibleMessageAcknowledgement({
+        clientUserMessageId: request.requestId,
+        queueItemId: ownsDeferredQueue ? admitted?.id || result?.id || optimisticId : null,
+      }), showing);
     },
     synchronize: async (result) => {
       if (result?.snapshot) applySnapshot(result.snapshot);
@@ -7677,6 +7706,7 @@ agentHub.on("queue:accept", ({ id, taskId: taskIdValue, clientTraceId = commandT
   agentHub.toast(result?.message ?? "Сообщение будет отправлено после текущего хода");
 })));
 agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(id, taskIdValue, clientTraceId, async () => {
+  const started = commandTrace.now();
   const deferred = (lastSnapshot?.deferredInputs ?? []).find((item) => item.id === id)
     ?? [...(outgoingByTask.get(taskIdValue)?.values() ?? [])].find((item) => item.queueAdmission?.id === id);
   const clientUserMessageId = String(deferred?.clientUserMessageId ?? "").trim();
@@ -7730,6 +7760,10 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
   }
   renderTaskQueue(taskIdValue);
   agentHub.toast(result.message ?? "Сообщение добавлено в текущий ход");
+  if (clientUserMessageId) commandTrace.afterPaint("ui-render", "queue-steer-ack-paint", started, clientTraceId,
+    { targetClientUserMessageId: clientUserMessageId },
+    () => visibleMessageAcknowledgement({ clientUserMessageId }),
+    () => selectedTaskId === deferredTaskId && document.documentElement.dataset.view === "chat");
 }, { settleSteerBeforeReadback: true })));
 async function composerAttachmentFromQueue(attachment, clientTraceId) {
   const { blob, name, type } = await attachmentBlob(attachment, clientTraceId);
