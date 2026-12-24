@@ -23,7 +23,10 @@ import { normalizedNativeTraceOrder, preserveRunActivityNativeOrder, retainParti
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
-import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
+import {
+  mergeCanonicalUserMessages, mergedUserMessageSnapshotAuthority,
+  rebaseActiveCodexUsers, userMessageSnapshotAuthority,
+} from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
 import { applyTerminalFailureFields, retainedTerminalFailure, terminalFailureFields, terminalFailureRevision } from "../../domain/provider-terminal-failure.mjs";
 import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
@@ -371,14 +374,16 @@ const TERMINAL_TURN_STATUSES = new Set([
   "canceled",
 ]);
 
+function isTerminalHistoryTurn(turn) {
+  const status = String(turn?.status ?? "").trim().toLowerCase();
+  return turn?.completed === true || TERMINAL_TURN_STATUSES.has(status);
+}
+
 function terminalHistoryTurns(history) {
   const terminals = new Map();
   for (const turn of Array.isArray(history) ? history : []) {
     const id = String(turn?.id ?? "").trim();
-    const status = String(turn?.status ?? "").trim().toLowerCase();
-    if (id && (turn?.completed === true || TERMINAL_TURN_STATUSES.has(status))) {
-      terminals.set(id, structuredClone(turn));
-    }
+    if (id && isTerminalHistoryTurn(turn)) terminals.set(id, structuredClone(turn));
   }
   return terminals;
 }
@@ -415,8 +420,7 @@ function uniqueObservedUser(message, observations) {
 function preserveTerminalHistory(terminals, history, allowFileRecovery) {
   const reconciled = (Array.isArray(history) ? history : []).map((turn) => {
     const terminal = terminals.get(String(turn?.id ?? "").trim());
-    const status = String(turn?.status ?? "").trim().toLowerCase();
-    const incomingIsTerminal = turn?.completed === true || TERMINAL_TURN_STATUSES.has(status);
+    const incomingIsTerminal = isTerminalHistoryTurn(turn);
     if (turn?.completedAtRevision > 0 && terminal?.completedAtRevision > turn.completedAtRevision) return terminal;
     if (terminal?.userMessageAuthority === "terminal-ledger" && incomingIsTerminal) {
       return {
@@ -957,6 +961,11 @@ function searchHistoryFingerprint(history) {
   return createHash("sha256")
     .update(JSON.stringify(Array.isArray(history) ? history : []))
     .digest("hex");
+}
+
+function replaceChangedColumns(columns) {
+  return `DO UPDATE SET ${columns.map(column => `${column} = excluded.${column}`).join(", ")}
+    WHERE ${columns.map(column => `${column} IS NOT excluded.${column}`).join(" OR ")}`;
 }
 
 function migrateReceiptBackedUserItemIds(database) {
@@ -1579,7 +1588,13 @@ function hasHistoryTotals(database, { provider, threadId }) {
 function rebuildHistoryOrder(database, task, positions = null, projectResultDates = true) {
   const keys = [task.provider, task.threadId];
   const { base, params } = historyPageQuery([{ ...task, sourceOrder: 0 }], CHAT_HISTORY_VISIBILITY, positions);
-  if (!positions) database.prepare("DELETE FROM chat_turn_order WHERE provider = ? AND thread_id = ?").run(...keys);
+  if (!positions) {
+    database.prepare("DELETE FROM chat_turn_order WHERE provider = ? AND thread_id = ?").run(...keys);
+  } else if (positions.length) {
+    // An updated turn can become invisible while retaining its SQLite position.
+    database.prepare(`DELETE FROM chat_turn_order WHERE provider = ? AND thread_id = ?
+      AND position IN (SELECT value FROM json_each(?))`).run(...keys, JSON.stringify(positions));
+  }
   database.prepare(`INSERT OR REPLACE INTO chat_turn_order (provider, thread_id, position, sort_time, message_count)
     ${base} SELECT provider, thread_id, position, sort_time, message_count FROM base_turns`).run(...params);
   database.prepare(`INSERT OR REPLACE INTO chat_thread_totals
@@ -1762,12 +1777,12 @@ export class LocalTaskSyncStore {
         port.close();
         return;
       }
-      const { task, history, snapshot, nowMs, trace } = request;
+      const { task, history, snapshot, nowMs, trace, missingTurnOnly } = request;
       const timing = trace ? { transactionMs: 0, committedAt: null } : null;
       const started = timing ? performance.now() : 0;
       const previousRevision = store.revision;
       try {
-        const changed = store.#recordHistory(task, history, snapshot, nowMs, timing);
+        const changed = store.#recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly);
         port.postMessage({ value: {
           changed, wrote: store.revision !== previousRevision,
           ...(timing ? { timing: { ...timing, workerExecutionMs: performance.now() - started } } : {}),
@@ -2385,7 +2400,8 @@ export class LocalTaskSyncStore {
   } = {}) {
     const provider = task.provider;
     const threadId = task.threadId;
-    const indexedPositions = rebuildOrder && positions && hasHistoryTotals(this.#database, task) ? positions : null;
+    const hadTotals = rebuildOrder && hasHistoryTotals(this.#database, task);
+    const changedPositions = new Set();
     if (removePositions) {
       const remove = this.#database.prepare(`
         DELETE FROM task_read_model_turns WHERE provider = ? AND thread_id = ? AND position = ?
@@ -2394,30 +2410,39 @@ export class LocalTaskSyncStore {
     } else {
       this.#database.prepare(`
         DELETE FROM task_read_model_turns WHERE provider = ? AND thread_id = ?
-      `).run(provider, threadId);
+          AND position NOT BETWEEN 0 AND ?
+      `).run(provider, threadId, history.length - 1);
     }
+    const turnColumns = [
+      "id", "prompt", "answer", "status", "active", "completed",
+      "terminal_failure_code", "terminal_failure_detail", "started_at", "completed_at",
+      "prompt_author", "prompt_origin_json", "prompt_annotations_json", "prompt_request",
+      "attachments_json", "activities_json", "activity_groups_json", "user_message_authority",
+      "user_message_snapshot_authority", "user_message_recovery_version", "completed_at_revision",
+    ];
+    const messageColumns = [
+      "item_id", "client_user_message_id", "source_occurrence_id", "role", "text", "author", "kind",
+      "agent_thread_id", "model", "phase", "time", "origin_json", "response_annotations_json",
+      "response_annotation_request", "response_annotation_references_json", "attachments_json", "display_text",
+    ];
+    const removeMessages = removePositions ? null : this.#database.prepare(`
+      DELETE FROM task_read_model_messages
+      WHERE provider = ? AND thread_id = ? AND turn_position = ? AND position NOT BETWEEN 0 AND ?
+    `);
     const insertTurn = this.#database.prepare(`
-      INSERT INTO task_read_model_turns (
-        provider, thread_id, position, id, prompt, answer, status, active,
-        completed, terminal_failure_code, terminal_failure_detail, started_at, completed_at, prompt_author, prompt_origin_json,
-        prompt_annotations_json, prompt_request,
-        attachments_json, activities_json, activity_groups_json, user_message_authority,
-        user_message_snapshot_authority, user_message_recovery_version, completed_at_revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO task_read_model_turns (provider, thread_id, position, ${turnColumns.join(", ")})
+      VALUES (?, ?, ?, ${turnColumns.map(() => "?").join(", ")})
+      ON CONFLICT(provider, thread_id, position) ${replaceChangedColumns(turnColumns)}
     `);
     const insertMessage = this.#database.prepare(`
-      INSERT INTO task_read_model_messages (
-        provider, thread_id, turn_position, position, item_id,
-        client_user_message_id, source_occurrence_id, role, text, author, kind,
-        agent_thread_id, model, phase, time,
-        origin_json, response_annotations_json, response_annotation_request,
-        response_annotation_references_json, attachments_json, display_text
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO task_read_model_messages (provider, thread_id, turn_position, position, ${messageColumns.join(", ")})
+      VALUES (?, ?, ?, ?, ${messageColumns.map(() => "?").join(", ")})
+      ON CONFLICT(provider, thread_id, turn_position, position) ${replaceChangedColumns(messageColumns)}
     `);
     history.forEach((sourceTurn, index) => {
       const turn = withDurableMessageMetadata(sourceTurn, { provider, threadId });
       const turnPosition = positions ? positions[index] : index;
-      insertTurn.run(
+      const savedTurn = insertTurn.run(
         provider,
         threadId,
         turnPosition,
@@ -2443,8 +2468,12 @@ export class LocalTaskSyncStore {
         turn.userMessageRecoveryVersion ?? 0,
         turn.completedAtRevision ?? 0,
       );
+      const removedMessages = removeMessages?.run(provider, threadId, turnPosition, turn.messages.length - 1);
+      if (savedTurn.changes || removedMessages?.changes) {
+        changedPositions.add(turnPosition);
+      }
       turn.messages.forEach((message, messagePosition) => {
-        insertMessage.run(
+        const savedMessage = insertMessage.run(
           provider,
           threadId,
           turnPosition,
@@ -2471,9 +2500,13 @@ export class LocalTaskSyncStore {
             provider, threadId, clientUserMessageId: message.clientUserMessageId,
           }) : null,
         );
+        if (savedMessage.changes) changedPositions.add(turnPosition);
       });
     });
-    if (rebuildOrder) rebuildHistoryOrder(this.#database, task, indexedPositions, projectResultDates);
+    if (rebuildOrder) {
+      const indexedPositions = hadTotals ? positions ?? [...changedPositions] : null;
+      rebuildHistoryOrder(this.#database, task, indexedPositions, projectResultDates);
+    }
   }
 
   #searchDocumentWriter({ replace = true } = {}) {
@@ -2481,20 +2514,12 @@ export class LocalTaskSyncStore {
       DELETE FROM task_message_search_documents
       WHERE document_key = ? AND source = ?
     `);
-    const conflict = replace ? `DO UPDATE SET
-      turn_thread_id = excluded.turn_thread_id,
-      client_user_message_id = excluded.client_user_message_id,
-      message_key = excluded.message_key,
-      source_alias = excluded.source_alias,
-      semantic_slot = excluded.semantic_slot,
-      pin_eligible = excluded.pin_eligible,
-      message_text = excluded.message_text,
-      author = excluded.author,
-      annotation_text = excluded.annotation_text,
-      attachment_names = excluded.attachment_names,
-      occurred_at = excluded.occurred_at,
-      occurred_at_ms = excluded.occurred_at_ms,
-      source = excluded.source` : "DO NOTHING";
+    const mutableColumns = [
+      "turn_thread_id", "client_user_message_id", "message_key", "source_alias", "semantic_slot",
+      "pin_eligible", "message_text", "author", "annotation_text", "attachment_names",
+      "occurred_at", "occurred_at_ms", "source",
+    ];
+    const conflict = replace ? replaceChangedColumns(mutableColumns) : "DO NOTHING";
     const write = this.#database.prepare(`
       INSERT INTO task_message_search_documents (
         document_key, provider, thread_id, turn_thread_id, turn_id, item_id,
@@ -2508,9 +2533,10 @@ export class LocalTaskSyncStore {
       const occurredAt = String(document.occurredAt ?? "").trim() || null;
       const occurredAtMs = occurredAt ? Date.parse(occurredAt) : 0;
       const source = document.source ?? "history";
+      const documentKey = searchDocumentKey(document);
       removeLegacy.run(legacySearchDocumentKey(document), source);
       write.run(
-        searchDocumentKey(document),
+        documentKey,
         document.provider,
         document.threadId,
         document.turnThreadId ?? document.threadId,
@@ -2530,6 +2556,7 @@ export class LocalTaskSyncStore {
         Number.isFinite(occurredAtMs) ? occurredAtMs : 0,
         source,
       );
+      return documentKey;
     };
   }
 
@@ -2582,9 +2609,10 @@ export class LocalTaskSyncStore {
     const threadId = cleanText(task?.threadId, 100);
     if (!provider || !threadId) return;
     const turns = Array.isArray(history) ? history : [];
-    const removeTurn = this.#database.prepare(`
+    const removeStaleDocuments = this.#database.prepare(`
       DELETE FROM task_message_search_documents
       WHERE provider = ? AND thread_id = ? AND turn_id = ? AND source = 'history'
+        AND document_key NOT IN (SELECT value FROM json_each(?))
     `);
     const writeDocument = this.#searchDocumentWriter();
     const writeResults = saveResults ? chatResultWriter(this.#database, {
@@ -2639,7 +2667,8 @@ export class LocalTaskSyncStore {
         knownAnswer: message => Boolean(knownAnswer.get(provider, threadId, turn.id, message.itemId,
           String(message.text ?? "").trim(), String(message.time ?? turn.completedAt ?? "").trim() || null)),
       });
-      removeTurn.run(provider, threadId, turn.id);
+      // Rewriting an unchanged document also rewrites its full-text index entry.
+      const documentKeys = [];
       for (const [position, message] of durableMessages.entries()) {
         const text = String(message?.text ?? "").trim();
         const annotations = [
@@ -2652,7 +2681,7 @@ export class LocalTaskSyncStore {
         const attachmentNames = (Array.isArray(message?.attachments) ? message.attachments : [])
           .map((attachment) => String(attachment?.name ?? "").trim()).filter(Boolean).join(" \n");
         if (!text && !annotationText && !attachmentNames) continue;
-        writeDocument({
+        documentKeys.push(writeDocument({
           provider,
           threadId,
           turnThreadId: threadId,
@@ -2671,8 +2700,9 @@ export class LocalTaskSyncStore {
             ?? (message.role === "user" ? turn.startedAt : turn.completedAt),
           source: "history",
           occurrence: position,
-        });
+        }));
       }
+      removeStaleDocuments.run(provider, threadId, turn.id, JSON.stringify(documentKeys));
     }
     this.#database.prepare(`
       INSERT INTO task_message_search_inputs (provider, thread_id, fingerprint)
@@ -3104,7 +3134,9 @@ export class LocalTaskSyncStore {
     return count + missing <= this.#taskLimit;
   }
 
-  recordHistory(task, history, snapshot = null, nowMs = Date.now(), { onTiming = null, historyPriority = null } = {}) {
+  recordHistory(task, history, snapshot = null, nowMs = Date.now(), {
+    onTiming = null, historyPriority = null, missingTurnOnly = false,
+  } = {}) {
     const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
@@ -3115,8 +3147,8 @@ export class LocalTaskSyncStore {
       committedAt: null,
     } : null;
     return this.#mutations.run(() => this.#writeHistoryInWorker
-      ? this.#persistHistoryInWorker(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing)
-      : this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing), {
+      ? this.#persistHistoryInWorker(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly)
+      : this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
       yieldBeforeExecute: !this.#writeHistoryInWorker,
@@ -3127,7 +3159,7 @@ export class LocalTaskSyncStore {
     });
   }
 
-  async #persistHistoryInWorker(task, history, snapshot, nowMs, timing) {
+  async #persistHistoryInWorker(task, history, snapshot, nowMs, timing, missingTurnOnly) {
     if (!this.#database) throw new Error("Task history store is not open");
     if (!this.#historyWriter || this.#historyWriter.exited) {
       this.#historyWriter = new TaskSyncHistoryWriter({
@@ -3157,7 +3189,9 @@ export class LocalTaskSyncStore {
       timing.committedAt = attempt.committedAt;
     };
     try {
-      const reply = await this.#historyWriter.write({ task: entry, history, snapshot: projection, nowMs, trace: Boolean(timing) });
+      const reply = await this.#historyWriter.write({
+        task: entry, history, snapshot: projection, nowMs, trace: Boolean(timing), missingTurnOnly,
+      });
       if (reply.wrote) this.#revision++;
       record(reply.timing);
       return reply.changed;
@@ -3204,8 +3238,40 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #recordHistory(task, history, snapshot, nowMs, timing) {
+  #recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly = false) {
     const existing = this.#readTask(task, true) ?? {};
+    if (missingTurnOnly) {
+      let [turn] = history;
+      if (!turn?.id) return false;
+      const retained = existing.history?.find(item => item.id === turn.id);
+      if (isTerminalHistoryTurn(retained) && terminalFailureRevision(retained) >= terminalFailureRevision(turn)) {
+        return false;
+      }
+      if (retained) {
+        const retainedUsers = (retained.messages ?? []).filter(message => message.role === "user");
+        const incomingMessages = turn.messages ?? [];
+        turn = {
+          ...turn,
+          userMessageSnapshotAuthority: mergedUserMessageSnapshotAuthority(retainedUsers, retained, turn),
+          messages: [
+            ...mergeCanonicalUserMessages(retainedUsers, incomingMessages.filter(message => message.role === "user"), {
+              currentSnapshotAuthority: userMessageSnapshotAuthority(retained),
+              snapshotAuthority: userMessageSnapshotAuthority(turn),
+            }),
+            ...incomingMessages.filter(message => message.role !== "user"),
+          ],
+        };
+      }
+      history = cleanHistory(existing.history, this.#historyLimit, { provider: task.provider });
+      const position = history.findIndex(item => item.id === turn.id);
+      if (position >= 0) {
+        history[position] = turn;
+      } else {
+        const at = Date.parse(turn.startedAt || turn.completedAt);
+        const successor = history.findIndex(item => Date.parse(item.startedAt || item.completedAt) > at);
+        history.splice(successor < 0 ? history.length : successor, 0, turn);
+      }
+    }
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
     const journalHistory = this.#reconcileHistoryWithJournal(task, rebasedHistory);

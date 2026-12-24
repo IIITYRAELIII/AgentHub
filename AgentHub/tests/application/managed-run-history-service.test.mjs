@@ -304,6 +304,92 @@ test("concurrent terminal history writes retain both turns from the same Thread"
     [[run.turnId, completion.answer], [later.turnId, "Another final"]]);
 });
 
+test("missing terminal recovery merges in the writer without rewriting unchanged rows", async t => {
+  const { store, writer, service, run, completion } = await sqliteHistoryFixture(t);
+  const before = { ...run, turnId: "first" };
+  const after = { ...run, turnId: "last" };
+  await service.persist(before, { ...completion, answer: "First result", completedAt: "2026-08-05T11:00:00.000Z" });
+  await service.persist(after, { ...completion, answer: "Last result", completedAt: "2026-08-05T11:02:00.000Z" });
+  for (const [table, column] of [["task_read_model_turns", "id"], ["task_message_search_documents", "turn_id"]]) {
+    for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+      const row = event === "DELETE" ? "OLD" : "NEW";
+      writer.exec(`CREATE TRIGGER forbid_${table}_${event} AFTER ${event} ON ${table}
+        WHEN ${row}.${column} = 'first'
+        BEGIN SELECT RAISE(ABORT, 'unchanged projection rewritten'); END`);
+    }
+  }
+  const readHistory = store.history.bind(store);
+  store.history = () => assert.fail("Recovery must not read the entire Thread in the caller");
+  const recovery = { ...completion, answer: "Recovered result", completedAt: "2026-08-05T11:01:00.000Z",
+    historyOnly: true, missingTurnOnly: true };
+  const writes = await Promise.all([
+    service.persist(run, recovery),
+    service.persist(run, { ...recovery, answer: "Stale retry" }),
+  ]);
+  assert.ok(writes.every(result => !result.failed));
+  assert.deepEqual(readHistory(run).map(turn => [turn.id, turn.answer]),
+    [["first", "First result"], [run.turnId, "Recovered result"], ["last", "Last result"]]);
+  const search = store.searchMessages({ references: [run], query: "Recovered", role: "agent" });
+  assert.deepEqual(new Set(search.results.map(row => row.turnId)), new Set([run.turnId]));
+  assert.equal(store.searchMessages({ references: [run], query: "Stale" }).total, 0);
+});
+
+test("terminal recovery completes the partial row admitted before it", async t => {
+  const { store, writer, service, run, completion } = await sqliteHistoryFixture(t);
+  const completedAt = "2026-08-05T11:01:00.000Z";
+  const history = { ...run, promptPreview: "Recovered question", startedAt: "2026-08-05T11:00:00.000Z" };
+  const projector = new TurnEndDeliveryService({
+    notifications: {},
+    readHistoryProjection: identity => store.historyTurn(identity),
+    readHistoryTerminal: () => ({ ...run, terminalRevision: 1, payload: {
+      completion: { ...history, status: completion.status, finalAnswer: completion.answer, completedAt },
+      history,
+    } }),
+    persistHistory: service.persist.bind(service),
+  });
+  const queued = Promise.withResolvers();
+  const actualWrite = store.recordHistory.bind(store);
+  store.recordHistory = (task, turns, snapshot, ...args) => {
+    const operation = actualWrite(task, turns, snapshot, ...args);
+    if (snapshot?.historyOnly) queued.resolve();
+    return operation;
+  };
+  let active, recovery;
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    // Previously admitted provider history, not a new turn or a stale terminal.
+    active = store.recordHistory(run, [{ id: run.turnId, prompt: "Recovered question", answer: "Partial response",
+      active: true, completed: false, status: "inProgress", startedAt: history.startedAt,
+      messages: [
+        { role: "user", itemId: "root", clientUserMessageId: run.clientUserMessageId, text: "Recovered question" },
+        { role: "user", itemId: "follow-up", clientUserMessageId: "follow-up-command", text: "An admitted follow-up" },
+      ] }]);
+    assert.equal(store.historyTurn(run), null);
+    recovery = projector.restoreMissingHistoryTurn(run);
+    await Promise.race([queued.promise, recovery.then(() => assert.fail("Recovery never reached the writer"))]);
+    writer.exec("ROLLBACK");
+    await Promise.all([active, recovery]);
+    const exact = store.historyTurn(run);
+    assert.equal(store.history(run).length, 1);
+    assert.equal(exact?.completed, true);
+    assert.equal(exact?.active, false);
+    assert.equal(exact?.answer, completion.answer);
+    assert.equal(exact?.completedAtRevision, 1);
+    assert.deepEqual(exact.messages.filter(message => message.role === "user").map(message => message.clientUserMessageId),
+      [run.clientUserMessageId, "follow-up-command"]);
+    const recoveryOptions = { ...completion, historyOnly: true, missingTurnOnly: true, completedAt };
+    const advanced = await service.persist(run, { ...recoveryOptions, terminalRevision: 2, answer: "Corrected final" });
+    assert.equal(advanced.failed, undefined);
+    const stale = await service.persist(run, { ...recoveryOptions, terminalRevision: 1, answer: "Stale retry" });
+    assert.equal(stale.failed, undefined);
+    assert.deepEqual(store.history(run).map(turn => [turn.id, turn.answer, turn.completedAtRevision]),
+      [[run.turnId, "Corrected final", 2]]);
+  } finally {
+    if (writer.isTransaction) writer.exec("ROLLBACK");
+    await Promise.allSettled([active, recovery]);
+  }
+});
+
 test("prepare trace retains the revision wait and the failing history read under the original ID", async (t) => {
   const { store, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
   const revision = Promise.withResolvers();

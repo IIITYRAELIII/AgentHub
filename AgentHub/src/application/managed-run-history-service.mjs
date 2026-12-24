@@ -43,6 +43,7 @@ export class ManagedRunHistoryService {
     historyOnly = false,
     historyPriority = null,
     onHistoryWriteTiming,
+    missingTurnOnly = false,
   } = {}) {
     if (!run?.threadId || !turnId) return;
     // Служебная свёртка контекста Claude не является ходом разговора.
@@ -95,7 +96,9 @@ export class ManagedRunHistoryService {
       });
       const projection = codexAssistantResponseProjection(answer || run.responseText, run.responseAnnotationReferences);
       advancePreparePhase?.("historyReadMs");
-      const history = this.taskSyncStore.history(run);
+      // The writer reads and merges the current Thread after this exact turn
+      // reaches the queue. Do not copy the whole history into the runtime.
+      const history = missingTurnOnly ? [] : this.taskSyncStore.history(run);
       const hadTurn = history.some(item => item?.id === turnId);
       advancePreparePhase?.("historyMergeMs");
       this.mergeActiveHistory(history, {
@@ -201,8 +204,8 @@ export class ManagedRunHistoryService {
         writeTiming = timing;
         onHistoryWriteTiming?.(timing);
       } : null;
-      if (onTiming || historyPriority) {
-        await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, { onTiming, historyPriority });
+      if (onTiming || historyPriority || missingTurnOnly) {
+        await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, { onTiming, historyPriority, missingTurnOnly });
       } else {
         await this.taskSyncStore.recordHistory(run, history, snapshot);
       }
