@@ -128,6 +128,26 @@ test("unknown delivery survives restart with immutable answer and destination", 
   assert.deepEqual(second, first);
 });
 
+test("the claim freezes answer origin without adding it to the agent message", async t => {
+  const sent = [];
+  const { service, question, store } = await fixture(t, async params => {
+    sent.push(params);
+    return { accepted: sent.length > 1 };
+  });
+  const typed = { 0: ["Первый"], optionIndexes: { 0: null } };
+  await assert.rejects(service.resolve(question.key, "submit", { answers: typed }), /Приём ответа/u);
+  assert.deepEqual(store.get(question.key).answers, typed);
+  await assert.rejects(service.resolve(question.key, "submit", {
+    answers: { 0: ["Первый"], optionIndexes: { 0: 0 } },
+  }), /тем же содержимым/u);
+  // An older UI retrying the frozen text cannot drop the saved origin.
+  await service.resolve(question.key, "submit", { answers: { 0: ["Первый"] } });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], sent[0]);
+  assert.equal(sent[1].displayText, "Какой профиль?\nОтвет: Первый");
+  assert.deepEqual(store.get(question.key).answers, typed);
+});
+
 test("missing or unconfirmed receipt never closes a question as submitted", async (t) => {
   const f = await fixture(t, async () => ({ accepted: true, pending: true }));
   await assert.rejects(f.service.resolve(f.question.key, "submit", { answers: { 0: ["Первый"] } }), /не подтверждён/);

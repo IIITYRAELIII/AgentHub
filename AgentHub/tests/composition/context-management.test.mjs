@@ -281,26 +281,21 @@ test("Spec-Driven Development keeps the shared rule identity, edits and explicit
   assert.equal(store.contextSharedRule(ruleId).name, "Spec-Driven Development");
   assert.equal(store.contextSharedRule(ruleId).predefined, true);
   assert.ok(store.contextRuleTarget({ ...target, includeLibrary: true }).rules.some(rule => rule.id === ruleId));
+  store.saveContextSharedRule({ ruleId, expectedRevision: 1, name: "Local name", content: "Local text" });
+  store.setContextRuleLink({ ...target, ruleId, enabled: true });
   store.close();
-
-  const db = new DatabaseSync(databaseFile);
-  db.prepare("UPDATE hub_context_shared_rules SET name=?, content=?, revision=7 WHERE id=?")
-    .run("Local name", "Local text", ruleId);
-  db.prepare("INSERT INTO hub_context_rule_links(scope_type, scope_id, rule_id) VALUES ('workspace', ?, ?)")
-    .run(workspace.id, ruleId);
-  db.close();
   await store.load();
   assert.equal(store.contextRulesCatalog().rules.filter(rule => rule.id === ruleId).length, 1);
   assert.equal(store.contextSharedRule(ruleId).name, "Local name");
   assert.equal(effective(), "Local text");
-  store.saveContextSharedRule({ ruleId, expectedRevision: 7, restore: true });
+  store.saveContextSharedRule({ ruleId, expectedRevision: 2, restore: true });
   assert.equal(effective(), SPEC_DRIVEN_DEVELOPMENT.content);
   for (const instruction of CONTEXT_LINK_RULES) {
     const taskInstructions = ["builtin-task-requirements", "builtin-task-specification"];
     assert.equal(effective().includes("#/context/rule/" + instruction.id), taskInstructions.includes(instruction.id));
     assert.ok(!effective().includes(instruction.content));
   }
-  const edit = { ruleId, name: "Custom", content: "Stream text", expectedRevision: 8, scope: "stream" };
+  const edit = { ruleId, name: "Custom", content: "Stream text", expectedRevision: 3, scope: "stream" };
   const pending = store.saveContextSharedRule(edit);
   assert.equal(pending.conflicts.length, 1);
   assert.equal(effective(), SPEC_DRIVEN_DEVELOPMENT.content);
@@ -311,7 +306,7 @@ test("Spec-Driven Development keeps the shared rule identity, edits and explicit
   assert.equal(store.developerRulesForStream(stream.id).stream.content, "Stream text");
 });
 
-test("retained role rules get the new standard names without losing customizations", async t => {
+test("legacy unmarked defaults refresh once, retaining links and later manual changes", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-role-names-"));
   const databaseFile = path.join(root, "journal.sqlite");
   const store = new WorkspaceCatalogStore({ databaseFile });
@@ -330,7 +325,7 @@ test("retained role rules get the new standard names without losing customizatio
 
   const legacy = new DatabaseSync(databaseFile);
   legacy.exec(`
-    DELETE FROM hub_workspace_catalog_meta WHERE key='context_role_names_v1';
+    ALTER TABLE hub_context_shared_rules DROP COLUMN manually_modified;
     UPDATE hub_context_shared_rules SET name='Релиз-менеджер', revision=4, content='Свой текст'
       WHERE id='builtin-release-manager';
     UPDATE hub_context_shared_rules SET name='Координатор', revision=3 WHERE id='builtin-team-lead';
@@ -340,14 +335,69 @@ test("retained role rules get the new standard names without losing customizatio
   await store.load();
   const migrated = store.contextSharedRule(manager);
   assert.equal(migrated.name, "Роль: Релиз-менеджер");
-  assert.equal(migrated.content, "Свой текст");
+  assert.equal(migrated.content, PREDEFINED_CONTEXT_RULES.find(rule => rule.id === manager).content);
   assert.equal(migrated.revision, 5);
-  assert.equal(store.contextSharedRule(lead).name, "Координатор");
-  assert.equal(store.contextSharedRule(lead).revision, 3);
+  assert.equal(store.contextSharedRule(lead).name, "Роль: Тим-лид");
+  assert.equal(store.contextSharedRule(lead).revision, 4);
   assert.equal(store.contextRuleTarget(scope).target.policies.find(rule => rule.id === manager).enabled, true);
 
   store.saveContextSharedRule({ ruleId: manager, expectedRevision: 5, name: "Релиз-менеджер", content: migrated.content });
   store.close();
   await store.load();
   assert.equal(store.contextSharedRule(manager).name, "Релиз-менеджер");
+  assert.equal(store.contextSharedRule(lead).revision, 4);
+});
+
+test("default refresh follows manual edits and explicit restore independently of connections", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-rule-refresh-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const store = new WorkspaceCatalogStore({ databaseFile });
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+  await store.load();
+  const workspace = store.createWorkspace({ name: "Project" });
+  const target = { scopeType: "workspace", scopeId: workspace.id };
+  const id = SPEC_DRIVEN_DEVELOPMENT.id;
+  const get = () => store.contextSharedRule(id);
+  const save = patch => store.saveContextSharedRule({ ruleId: id, expectedRevision: get().revision,
+    name: get().name, content: get().content, ...patch });
+  const reopen = async () => { store.close(); await store.load(); };
+  const oldPackage = async () => {
+    store.close();
+    const db = new DatabaseSync(databaseFile);
+    try {
+      db.prepare("UPDATE hub_context_shared_rules SET content=?, scope='workspace' WHERE id=?")
+        .run("Earlier package", id);
+    } finally { db.close(); }
+    await store.load();
+  };
+  store.saveContextSharedRule({ ruleId: "custom", name: "Custom", content: "Own text", expectedRevision: 0 });
+  store.setContextRuleLink({ ...target, ruleId: id, enabled: true });
+  save({});
+  await oldPackage();
+  assert.equal(get().content, SPEC_DRIVEN_DEVELOPMENT.content);
+  assert.equal(get().scope, "all");
+  assert.equal(get().revision, 2);
+  assert.equal(store.contextRuleTarget(target).target.links.some(rule => rule.id === id), true);
+  assert.throws(() => store.saveContextSharedRule({ ruleId: id, expectedRevision: 1, restore: true }), /изменились/u);
+  for (const patch of [{ name: "Personal" }, { content: "My text" }, { scope: "workspace" }]) {
+    save(patch);
+    const edited = get();
+    store.setContextRuleLink({ ...target, ruleId: id, enabled: false });
+    store.setContextRuleLink({ ...target, ruleId: id, enabled: true });
+    await reopen();
+    assert.deepEqual(get(), edited);
+    save({ restore: true });
+    await oldPackage();
+    assert.equal(get().revision, edited.revision + 2);
+    assert.equal(get().content, SPEC_DRIVEN_DEVELOPMENT.content);
+  }
+  save({ content: "Personal" });
+  save({ content: SPEC_DRIVEN_DEVELOPMENT.content });
+  const before = get().revision;
+  save({ restore: true });
+  assert.equal(get().revision, before + 1);
+  await oldPackage();
+  assert.equal(get().content, SPEC_DRIVEN_DEVELOPMENT.content);
+  assert.equal(store.contextSharedRule("custom").content, "Own text");
+  assert.equal(store.contextSharedRule("custom").revision, 1);
 });

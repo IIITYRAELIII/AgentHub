@@ -49,6 +49,17 @@ test("Desktop application router requires the Task workflow status handler", () 
   );
 });
 
+test("question history is a read on Desktop and paired clients", async () => {
+  const calls = [];
+  const messages = [{ provider: "codex", threadId: "thread", clientUserMessageId: "question-answer:" + "1".repeat(64) }];
+  const control = router(calls, { overrides: { readQuestionAnswers: params => params.messages } });
+  for (const source of ["desktop-control", "trusted-device"]) {
+    const result = await control.handleDesktopControl({ action: "read-question-answers", params: { messages }, context: { source } });
+    assert.deepEqual(result, messages);
+  }
+  assert.deepEqual(calls, []);
+});
+
 test("Desktop startup needs no retired Spark handler and cannot dispatch the retired retry", async () => {
   const calls = [];
   const control = router(calls);

@@ -5853,6 +5853,21 @@ agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed,
   }
 })());
 
+// Group visible answer messages from the same render into bounded SQLite reads.
+const answerReads = [];
+agentHub.on("history:question-answer", ({ identity, resolve }) => {
+  answerReads.push({ identity, resolve });
+  if (answerReads.length !== 1) return;
+  queueMicrotask(() => {
+    while (answerReads.length) {
+      const batch = answerReads.splice(0, 8);
+      const messages = batch.map(item => item.identity);
+      void control("read-question-answers", { messages }).catch(() => []).then(results => {
+        batch.forEach((item, index) => item.resolve(results?.[index]));
+      });
+    }
+  });
+});
 agentHub.on("history:trace-page", ({ identity, tracePage, commandId, resolve, reject }) => {
   void control("task-history", {
     provider: identity.provider, threadId: identity.threadId,

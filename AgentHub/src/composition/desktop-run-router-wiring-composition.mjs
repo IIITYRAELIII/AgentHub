@@ -347,6 +347,7 @@ export function createDesktopRunRouterWiring({
       cancelProviderLogin: services.cancelProviderLogin,
       readPreTurnInstructions: services.readPreTurnInstructions,
       setHubGuideSection: services.setHubGuideSection,
+      readQuestionAnswers: services.readQuestionAnswers,
       readContextRules: async params => {
         const result = await services.readContextRules(params);
         if (params.ruleId != null || params.scopeType != null) return result;

@@ -8439,7 +8439,7 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
   syncMessageUploadActions(head, message);
   if (!transcriptEntry) MessageView.syncTurnStatus(head, message);
   const authorNode = head?.querySelector(".msg-author");
-  if (authorNode) authorNode.textContent = author;
+  if (authorNode) authorNode.textContent = article.dataset.answerKind || author;
   let time = head?.querySelector(".msg-time");
   if (message.time) {
     if (!time) {
@@ -10335,6 +10335,32 @@ function syncAnswerEnd(article, message) {
   else if (!isFinal) end?.remove();
 }
 
+function showQuestionAnswer(article, actions, message, task) {
+  const { provider, threadId, clientUserMessageId } = message;
+  if (!provider || !threadId || !/^question-answer:[a-f0-9]{64}$/.test(clientUserMessageId)) return;
+  const identity = { provider, threadId, clientUserMessageId, streamId: message.streamId || task?.streamId };
+  const edit = actions?.querySelector("[data-message-edit]");
+  if (edit) edit.disabled = true;
+  emitIntent("history:question-answer", { identity, resolve(answer) {
+    // A cached Stream can be detached while its read completes. Update the
+    // original article only, never a lookalike in the newly selected chat.
+    if (!answer || article.dataset.threadId !== threadId || article.dataset.provider !== provider) {
+      if (edit) edit.disabled = false;
+      return;
+    }
+    const bubble = article.querySelector(":scope > .msg-user-bubble");
+    if (!bubble) return;
+    const card = window.AgentHubApprovalForm.answeredCard(el, answer,
+      (target, source) => renderMarkdown(target, source, currentFileLinkContext(task)));
+    article.dataset.answerKind = answer.dialog ? "Диалог" : "Вопрос";
+    article.querySelector(":scope > .msg-head .msg-author").textContent = article.dataset.answerKind;
+    edit?.remove();
+    const attachments = bubble.querySelector(":scope > .attachment-strip");
+    bubble.replaceWith(card);
+    if (attachments) card.after(attachments);
+  } });
+}
+
 function renderMessage(message, { readOnly = false, task = currentTask(), transcriptEntry = false, retainedTranscript = null } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
@@ -10471,6 +10497,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
     if (attachmentStrip) article.append(attachmentStrip);
   }
   const actions = readOnly || message.traceOnly || retainedTranscript ? null : renderMessageActions(message, role, task);
+  if (role === "user") showQuestionAnswer(article, actions, message, task);
   if (subagent) {
     if (actions) article.append(actions);
     return article;
@@ -11431,6 +11458,7 @@ function renderApprovals() {
       const choices = Array.isArray(question.options) ? question.options : [];
       const decision = dialog?.decision === question;
       const frozenAnswer = frozen ? String(approval.answers?.[questionId]?.[0] ?? "") : "";
+      const selectedIndex = frozen ? window.AgentHubApprovalForm.selectedOptionIndex(question, approval.answers) : -1;
       const field = el("fieldset", {
         class: "approval-question",
         "data-approval-question": questionId,
@@ -11446,7 +11474,8 @@ function renderApprovals() {
             type: "radio",
             name: `approval-${approval.id}-${questionId}`,
             value: choice.label,
-            checked: frozen ? frozenAnswer === choice.label : !asyncQuestion && choiceIndex === 0,
+            "data-choice-index": choiceIndex,
+            checked: frozen ? selectedIndex === choiceIndex : !asyncQuestion && choiceIndex === 0,
           }),
           el("span", {}, [
             el("strong", { text: choice.label }),
@@ -11461,7 +11490,7 @@ function renderApprovals() {
           "data-approval-other": "",
           placeholder: dialog ? "Свой ответ" : choices.length ? "Другой ответ" : "Ваш ответ",
           autocomplete: question.isSecret ? "off" : "on",
-          value: frozen && !choices.some((choice) => choice.label === frozenAnswer) ? frozenAnswer : "",
+          value: frozen && selectedIndex === -1 ? frozenAnswer : "",
         });
         if (dialog) {
           other.addEventListener("input", () => {
@@ -11505,6 +11534,8 @@ function renderApprovals() {
           text: frozen ? "Повторить отправку" : approval.dialog ? "Отправить ответ" : dialog ? "Отправить решение" : "Ответить",
         })] : [])),
     ]);
+    if (asyncQuestion) card.dataset.asyncQuestion = "true";
+    if (frozen) card.frozenAnswers = approval.answers;
     if (approval.dialog) window.AgentHubApprovalForm.attachDialog(el, card, approval, renderMarkdown);
     return card;
   });

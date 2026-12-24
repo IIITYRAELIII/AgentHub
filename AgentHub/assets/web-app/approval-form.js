@@ -129,7 +129,7 @@
     activeSelection = { button };
   }
 
-  function attachDialog(el, card, approval, renderMarkdown) {
+  function renderDialogText(card, approval, renderMarkdown) {
     const body = card.querySelector(".approval-text");
     const titles = [...card.querySelectorAll(".dialog-question-title")];
     const sources = new Map(approval.questions.map(field => [field.id, field.question]));
@@ -147,11 +147,64 @@
         surface.replaceChildren(...paragraph.childNodes);
       }
     }
+    return surfaces;
+  }
+
+  function selectedOptionIndex(question, answers) {
+    const index = answers.optionIndexes?.[question.id];
+    if (index !== undefined) return index ?? -1;
+    // Only legacy answers lack origin. Their stored text cannot tell a
+    // typed answer apart from a button with the same label.
+    const value = answers[question.id]?.[0];
+    return (question.options ?? []).findIndex(choice => choice.label.trim() === value);
+  }
+
+  // Reuse the text and folding of the live form without attaching an editor.
+  function answeredCard(el, answer, renderMarkdown) {
+    const { dialog, text, questions, answers } = answer;
+    const card = el("section", { class: "approval-dialog answered-card" });
+    function appendComments(part) {
+      for (const note of answers.comments ?? []) {
+        if (note.part !== part) continue;
+        card.append(el("div", { class: "answered-comment" }, [
+          el("blockquote", { text: note.quote }), el("div", { text: note.comment }),
+        ]));
+      }
+    }
+    if (dialog) card.append(el("strong", { text: dialog.title }));
+    if (text) card.append(el("div", { class: "approval-text" }));
+    appendComments("body");
+    for (const question of questions) {
+      const field = el("fieldset", { class: "approval-question", "data-approval-question": question.id }, [
+        el("legend", { text: question.question }),
+      ]);
+      foldQuestionTitle(el, field);
+      const value = answers[question.id]?.[0];
+      const selectedIndex = selectedOptionIndex(question, answers);
+      for (const [index, choice] of question.options.entries()) {
+        const selected = index === selectedIndex;
+        field.append(el("span", { class: "approval-choice" + (selected ? " answered-selected" : "") }, [
+          selected ? el("strong", { text: "✓", "aria-label": "Выбрано" }) : null,
+          el("span", { text: choice.label }),
+        ]));
+      }
+      if (selectedIndex === -1) field.append(el("span", {
+        class: value ? "approval-choice answered-selected" : "answered-skip",
+        text: value ? "Ответ: " + value : "Без ответа",
+      }));
+      card.append(field);
+      appendComments(question.id);
+    }
+    renderDialogText(card, answer, renderMarkdown);
+    return card;
+  }
+
+  function attachDialog(el, card, approval, renderMarkdown) {
+    const surfaces = renderDialogText(card, approval, renderMarkdown);
     const actions = card.querySelector(".approval-actions");
     const list = el("div", { class: "dialog-comments" });
     actions.before(list);
     if (approval.state === "dispatching") {
-      card.frozenComments = approval.answers?.comments;
       for (const { quote, comment } of approval.answers?.comments ?? []) {
         list.append(el("blockquote", { text: quote }), el("div", { text: comment }));
       }
@@ -256,14 +309,14 @@
 
   function submission(trigger) {
     const card = approvalContainer(trigger);
+    if (card.frozenAnswers) {
+      const frozen = card.frozenAnswers;
+      return frozen.comments ? { ...frozen, dialogId: card.dataset.approvalId } : frozen;
+    }
     const answers = collectAnswers(trigger);
     const entries = dialogs.get(card)?.entries.filter(entry => entry.input.value.trim()) ?? [];
-    if (!entries.length && !card.frozenComments) return answers;
+    if (!entries.length) return answers;
     answers.dialogId = card.dataset.approvalId;
-    if (card.frozenComments) {
-      answers.comments = card.frozenComments;
-      return answers;
-    }
     answers.commentSurfaces = {};
     answers.comments = entries.map(({ surface, start, end, quote, original, range, input }) => {
       const part = surface.dataset.dialogPart;
@@ -282,9 +335,14 @@
     for (const field of approval?.querySelectorAll?.("[data-approval-question]") ?? []) {
       const id = String(field?.dataset?.approvalQuestion ?? "").trim();
       if (!id) continue;
-      const selected = field.querySelector?.("input[type='radio']:checked")?.value ?? "";
+      const selected = field.querySelector?.("input[type='radio']:checked");
       const other = field.querySelector?.("[data-approval-other]")?.value?.trim() ?? "";
-      answers[id] = [field.closest?.(".approval-dialog") ? selected || other : other || selected].filter(Boolean);
+      const useChoice = selected && (!other || field.closest?.(".approval-dialog"));
+      answers[id] = [useChoice ? selected.value : other].filter(Boolean);
+      if (approval.dataset?.asyncQuestion && answers[id].length) {
+        answers.optionIndexes ??= {};
+        answers.optionIndexes[id] = useChoice ? Number(selected.dataset.choiceIndex) : null;
+      }
     }
     return answers;
   }
@@ -357,6 +415,6 @@
 
   window.AgentHubApprovalForm = Object.freeze({
     dialogView, questionHeader, foldQuestionTitle, approvalContainer, approvalOptions, collectAnswers, approvalsForTask, reconcileApprovals,
-    attachDialog, submission,
+    attachDialog, answeredCard, selectedOptionIndex, submission,
   });
 })();
