@@ -144,7 +144,7 @@
     function renderLibrary() {
       library.replaceChildren(...(catalog?.rules ?? []).map(rule => {
         const item = button(rule.name, () => void openShared(rule.id));
-        if (rule.scope === "link") item.append(node("small", "Только по ссылке"));
+        if (rule.scope === "link") item.append(translated("small", "context.rules.linkOnly"));
         if (shared?.id === rule.id) item.setAttribute("aria-current", "true");
         return item;
       }));
@@ -223,8 +223,7 @@
       if (shared) {
         copy.hidden = !shared.revision;
         note.hidden = shared.scope !== "link";
-        note.textContent = copy.hidden ? "Сохрани правило, чтобы получить ссылку."
-          : "Агент читает сохранённый текст по ссылке через MCP hub_rule_read. В контекст он автоматически не добавляется.";
+        ui().bind(note, copy.hidden ? "context.rules.savedLinkNeeded" : "context.rules.linkOnlyHelp");
       }
       for (const input of links.querySelectorAll("input")) input.disabled = saving || input.dataset.locked === "true";
     }

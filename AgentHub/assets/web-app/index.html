@@ -1019,23 +1019,23 @@
           </label>
         </div>
         <div class="task-agreed-text">
-          <strong id="task-requirements-label">Требования</strong>
+          <strong id="task-requirements-label" data-i18n="board.task.requirements">Требования</strong>
           <div id="task-card-requirements-preview" data-task-preview-requirements role="region" aria-labelledby="task-requirements-label" tabindex="0"></div>
           <button type="button" class="board-task-quiet" data-task-card-requirements-toggle
             aria-expanded="false" aria-controls="task-card-requirements-preview">Раскрыть</button>
         </div>
         <label class="task-card-edit-field">
-          <span>Требования</span>
+          <span data-i18n="board.task.requirements">Требования</span>
           <textarea rows="4" data-task-card-requirements></textarea>
         </label>
         <div class="task-agreed-text">
-          <strong id="task-specification-label">Спецификация</strong>
+          <strong id="task-specification-label" data-i18n="board.task.specification">Спецификация</strong>
           <div id="task-card-specification-preview" data-task-preview-specification role="region" aria-labelledby="task-specification-label" tabindex="0"></div>
           <button type="button" class="board-task-quiet" data-task-card-specification-toggle
             aria-expanded="false" aria-controls="task-card-specification-preview">Раскрыть</button>
         </div>
         <label class="task-card-edit-field">
-          <span>Спецификация</span>
+          <span data-i18n="board.task.specification">Спецификация</span>
           <textarea rows="4" data-task-card-specification></textarea>
         </label>
         <div class="task-card-preview-description">
@@ -2075,7 +2075,7 @@
               aria-labelledby="context-shared-title" data-context-shared-help></div>
             <form data-context-shared>
               <div class="context-shared-head">
-                <label>Название
+                <label><span data-i18n="context.rules.editorName">Название</span>
                   <input name="name" required maxlength="160">
                 </label>
                 <div class="context-shared-actions">
@@ -2097,12 +2097,12 @@
                 </label>
                 <label class="setting-switch" hidden>
                   <input type="checkbox" role="switch" name="linkOnly">
-                  <span class="switch-text">Только по ссылке</span>
+                  <span class="switch-text" data-i18n="context.rules.linkOnly">Только по ссылке</span>
                   <span class="switch-track" aria-hidden="true"></span>
                 </label>
               </div>
               <p class="root-agents-note" data-context-link-note hidden></p>
-              <label>Текст правила
+              <label><span data-i18n="context.rules.editorText">Текст правила</span>
                 <textarea class="root-agents-input" name="content" required spellcheck="false"></textarea>
               </label>
             </form>
@@ -2311,11 +2311,11 @@
       </section>
       <section class="settings-section">
         <h3 class="settings-section-title" data-i18n="settings.appearance">Интерфейс</h3>
-        <div class="settings-card">
+        <div class="settings-card appearance-settings-card">
           <label class="setting-row setting-field">
-            <span class="setting-name" data-i18n="settings.interfaceLanguage">Язык интерфейса</span>
+            <span class="setting-name" data-i18n="settings.interfaceLanguage">Язык</span>
             <select data-interface-language data-i18n-aria-label="settings.interfaceLanguage"
-              aria-label="Язык интерфейса" disabled></select>
+              aria-label="Язык" disabled></select>
           </label>
           <label class="setting-row setting-field">
             <span class="setting-name" data-i18n="settings.theme">Тема</span>

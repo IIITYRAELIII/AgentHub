@@ -11052,6 +11052,10 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   grid-template-columns: minmax(0, auto) minmax(0, 1fr);
 }
 
+.appearance-settings-card > .setting-field {
+  grid-template-columns: minmax(0, 1fr) min(65%, 11rem);
+}
+
 .setting-row.stream-preference-row:has(> .stream-preference-segment) {
   grid-template-columns: minmax(0, 1fr) auto;
 }

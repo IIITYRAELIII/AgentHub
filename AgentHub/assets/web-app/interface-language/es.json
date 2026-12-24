@@ -1,5 +1,5 @@
 {
-  "settings.interfaceLanguage": "Idioma de la interfaz",
+  "settings.interfaceLanguage": "Idioma",
   "settings.interfaceLanguageSystem": "Como en el sistema",
   "settings.interfaceLanguageUnknown": "Idioma de interfaz desconocido",
   "settings.interfaceLanguageUnconfirmed": "Hub no ha confirmado el idioma de la interfaz.",
@@ -2174,5 +2174,21 @@
   "chat.inputs.downloadAttachment": "Descargar {name}",
   "chat.inputs.unavailableAttachment": "{name} no está disponible",
   "chat.inputs.unnamedFile": "archivo",
-  "chat.inputs.unnamedAttachment": "adjunto"
+  "chat.inputs.unnamedAttachment": "adjunto",
+  "context.rules.editorName": "Nombre",
+  "context.rules.editorText": "Texto de la regla",
+  "context.rules.linkOnly": "Solo mediante enlace",
+  "context.rules.savedLinkNeeded": "Guarda la regla para obtener un enlace.",
+  "context.rules.linkOnlyHelp": "El agente lee el texto guardado desde el enlace mediante MCP hub_rule_read. El texto no se añade automáticamente al contexto.",
+  "chat.inputs.quoteComment": "Comenta esta cita…",
+  "chat.inputs.quoteCommentAria": "Comentario sobre la cita {index}",
+  "settings.streamPin": "Fijar flujo",
+  "settings.streamUnpin": "Desfijar flujo",
+  "settings.streamPinTitle": "Mostrar este flujo primero en las pestañas de este espacio de trabajo",
+  "settings.streamUnpinTitle": "Devolver este flujo al orden habitual de las pestañas",
+  "board.task.requirements": "Requisitos",
+  "board.task.specification": "Especificación",
+  "chat.activity.toolCalls": "Llamadas a herramientas",
+  "chat.activity.codexWaiting": "Esperando una actualización de Codex…",
+  "chat.activity.codexAccepted": "Codex aceptó el turno. Esperando una actualización…"
 }

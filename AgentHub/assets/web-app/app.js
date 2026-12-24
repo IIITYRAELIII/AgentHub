@@ -9683,10 +9683,25 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
   } else if (liveScope) liveMarkdownPrefixes.delete(target);
 }
 
+const activityCopyKeys = new Map([
+  ["Выполненные действия", "chat.streamList.completedActions"],
+  ["Вызовы инструментов", "chat.activity.toolCalls"],
+  ["Ожидаем обновления от Codex…", "chat.activity.codexWaiting"],
+  ["Codex принял ход. Ожидаем обновления…", "chat.activity.codexAccepted"],
+]);
+
+function localizedActivityCopy(value) {
+  const key = activityCopyKeys.get(value);
+  return key ? window.AgentHubInterfaceLanguage.text(key) : value;
+}
+
 function activityDisclosureSummary({ label = "Выполненные действия", count = 0, stage = "" } = {}) {
+  const heading = el("span", { class: "activity-disclosure-label" });
+  window.AgentHubInterfaceLanguage.bind(heading, () => [localizedActivityCopy(label), localizedActivityCopy(stage)]
+    .filter(Boolean).join(" · "));
   const summary = el("summary", {}, [
     window.AgentHubStreamTabs.createPhosphorIcon(document, "caret-right", "activity-disclosure-icon"),
-    el("span", { class: "activity-disclosure-label", text: stage ? `${label} · ${stage}` : label }),
+    heading,
     el("span", { class: "activity-disclosure-count", text: `(${Math.max(0, Number(count) || 0)})` }),
   ]);
   return summary;
@@ -11397,7 +11412,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const connection = live.providerConnection;
   stageNode.textContent = connection?.label || (liveStage.status === "Ход выполняется"
     ? window.AgentHubStreamTabs.dialogListPresentation(task, { live }).status || "Готовит ответ"
-    : liveStage.status);
+    : localizedActivityCopy(liveStage.status));
   stageNode.hidden = !stageNode.textContent;
   if (connection?.revision) {
     stageNode.dataset.providerConnectionRevision = String(connection.revision);
@@ -11426,7 +11441,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     ? liveStage.detail || [activeActivity?.label, String(activeActivity?.detail ?? "").split(/\r?\n/u, 1)[0]]
       .filter(Boolean).join(" · ")
     : standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
-  stageDetail.textContent = currentAction;
+  stageDetail.textContent = localizedActivityCopy(currentAction);
   stageDetail.hidden = !currentAction;
   const reasoning = node.querySelector("[data-live-reasoning]");
   const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
@@ -13241,17 +13256,23 @@ function renderAnnotations() {
 
 function appendAnnotation(annotation, index) {
   const pending = index == null;
+  const language = window.AgentHubInterfaceLanguage;
+  const comment = pending
+    ? el("small", { role: "status", text: language.text("chat.inputs.checkingQuote") })
+    : el("textarea", {
+      class: "annotation-comment",
+      "data-annotation-comment-index": index,
+      rows: 1,
+      text: annotation.annotation ?? "",
+    });
+  if (!pending) {
+    language.bind(comment, "chat.inputs.quoteComment", undefined, ["placeholder"]);
+    language.bind(comment, "chat.inputs.quoteCommentAria", { index: index + 1 }, ["aria-label"]);
+  }
   const card = el("div", { class: "annotation" }, [
     el("div", { class: "annotation-content" }, [
       el("span", { class: "annotation-quote", tabindex: "0", text: annotation.quote }),
-      pending ? el("small", { role: "status", text: window.AgentHubInterfaceLanguage.text("chat.inputs.checkingQuote") }) : el("textarea", {
-        class: "annotation-comment",
-        "data-annotation-comment-index": index,
-        rows: 1,
-        placeholder: "Комментарий к этой цитате…",
-        "aria-label": `Комментарий к цитате ${index + 1}`,
-        text: annotation.annotation ?? "",
-      }),
+      comment,
     ]),
     el("button", {
       type: "button", class: "annotation-remove", "data-annotation-index": index,

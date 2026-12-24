@@ -1,5 +1,5 @@
 {
-  "settings.interfaceLanguage": "Langue de l’interface",
+  "settings.interfaceLanguage": "Langue",
   "settings.interfaceLanguageSystem": "Comme le système",
   "settings.interfaceLanguageUnknown": "Langue d’interface inconnue",
   "settings.interfaceLanguageUnconfirmed": "Hub n’a pas confirmé la langue de l’interface.",
@@ -2174,5 +2174,21 @@
   "chat.inputs.downloadAttachment": "Télécharger {name}",
   "chat.inputs.unavailableAttachment": "{name} est indisponible",
   "chat.inputs.unnamedFile": "fichier",
-  "chat.inputs.unnamedAttachment": "pièce jointe"
+  "chat.inputs.unnamedAttachment": "pièce jointe",
+  "context.rules.editorName": "Nom",
+  "context.rules.editorText": "Texte de la règle",
+  "context.rules.linkOnly": "Par lien uniquement",
+  "context.rules.savedLinkNeeded": "Enregistre la règle pour obtenir un lien.",
+  "context.rules.linkOnlyHelp": "L’agent lit le texte enregistré depuis le lien via MCP hub_rule_read. Le texte n’est pas ajouté automatiquement au contexte.",
+  "chat.inputs.quoteComment": "Commenter cette citation…",
+  "chat.inputs.quoteCommentAria": "Commentaire sur la citation {index}",
+  "settings.streamPin": "Épingler le flux",
+  "settings.streamUnpin": "Désépingler le flux",
+  "settings.streamPinTitle": "Afficher ce flux en premier dans les onglets de cet espace de travail",
+  "settings.streamUnpinTitle": "Rétablir l’ordre normal des onglets pour ce flux",
+  "board.task.requirements": "Exigences",
+  "board.task.specification": "Spécification",
+  "chat.activity.toolCalls": "Appels d’outils",
+  "chat.activity.codexWaiting": "En attente d’une mise à jour de Codex…",
+  "chat.activity.codexAccepted": "Codex a accepté le tour. En attente d’une mise à jour…"
 }

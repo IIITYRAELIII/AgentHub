@@ -1,5 +1,5 @@
 {
-  "settings.interfaceLanguage": "Язык интерфейса",
+  "settings.interfaceLanguage": "Язык",
   "settings.interfaceLanguageSystem": "Как в системе",
   "settings.interfaceLanguageUnknown": "Неизвестный язык интерфейса",
   "settings.interfaceLanguageUnconfirmed": "Hub не подтвердил язык интерфейса.",
@@ -2188,5 +2188,21 @@
   "chat.inputs.downloadAttachment": "Скачать {name}",
   "chat.inputs.unavailableAttachment": "{name} недоступен",
   "chat.inputs.unnamedFile": "файл",
-  "chat.inputs.unnamedAttachment": "вложение"
+  "chat.inputs.unnamedAttachment": "вложение",
+  "context.rules.editorName": "Название",
+  "context.rules.editorText": "Текст правила",
+  "context.rules.linkOnly": "Только по ссылке",
+  "context.rules.savedLinkNeeded": "Сохрани правило, чтобы получить ссылку.",
+  "context.rules.linkOnlyHelp": "Агент читает сохранённый текст по ссылке через MCP hub_rule_read. В контекст он автоматически не добавляется.",
+  "chat.inputs.quoteComment": "Комментарий к этой цитате…",
+  "chat.inputs.quoteCommentAria": "Комментарий к цитате {index}",
+  "settings.streamPin": "Закрепить поток",
+  "settings.streamUnpin": "Открепить поток",
+  "settings.streamPinTitle": "Показывать поток первым во вкладках этого Workspace",
+  "settings.streamUnpinTitle": "Вернуть поток в обычный порядок вкладок",
+  "board.task.requirements": "Требования",
+  "board.task.specification": "Спецификация",
+  "chat.activity.toolCalls": "Вызовы инструментов",
+  "chat.activity.codexWaiting": "Ожидаем обновления от Codex…",
+  "chat.activity.codexAccepted": "Codex принял ход. Ожидаем обновления…"
 }

@@ -1,5 +1,5 @@
 {
-  "settings.interfaceLanguage": "Interface language",
+  "settings.interfaceLanguage": "Language",
   "settings.interfaceLanguageSystem": "Use system language",
   "settings.interfaceLanguageUnknown": "Unknown interface language",
   "settings.interfaceLanguageUnconfirmed": "Hub did not confirm the interface language.",
@@ -2160,5 +2160,21 @@
   "chat.inputs.downloadAttachment": "Download {name}",
   "chat.inputs.unavailableAttachment": "{name} is unavailable",
   "chat.inputs.unnamedFile": "file",
-  "chat.inputs.unnamedAttachment": "attachment"
+  "chat.inputs.unnamedAttachment": "attachment",
+  "context.rules.editorName": "Name",
+  "context.rules.editorText": "Rule text",
+  "context.rules.linkOnly": "Link only",
+  "context.rules.savedLinkNeeded": "Save the rule to get a link.",
+  "context.rules.linkOnlyHelp": "The agent reads the saved text from the link via MCP hub_rule_read. The text is not added to the context automatically.",
+  "chat.inputs.quoteComment": "Comment on this quote…",
+  "chat.inputs.quoteCommentAria": "Comment on quote {index}",
+  "settings.streamPin": "Pin stream",
+  "settings.streamUnpin": "Unpin stream",
+  "settings.streamPinTitle": "Show this stream first in this Workspace’s tabs",
+  "settings.streamUnpinTitle": "Return this stream to the regular tab order",
+  "board.task.requirements": "Requirements",
+  "board.task.specification": "Specification",
+  "chat.activity.toolCalls": "Tool calls",
+  "chat.activity.codexWaiting": "Waiting for an update from Codex…",
+  "chat.activity.codexAccepted": "Codex accepted the turn. Waiting for an update…"
 }
