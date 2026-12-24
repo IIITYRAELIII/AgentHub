@@ -9133,6 +9133,10 @@ legend:not(.measuring) .dialog-passage[aria-expanded="false"] .dialog-question-t
   border-radius: var(--radius-sm);
   background: var(--surface-1);
 }
+.approval-dialog .dialog-comment-action.chip-button,
+.approval-dialog .dialog-note:not([hidden]) {
+  background-color: var(--bg);
+}
 .dialog-note { width: min(28rem, calc(100% - 12px)); border: 1px solid var(--accent); }
 .dialog-note textarea, .dialog-note-preview {
   min-width: 0;

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createRequire } from "node:module";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -7,7 +8,12 @@ import { AsyncUserQuestionService } from "../../src/application/async-user-quest
 import { AsyncUserQuestionStore } from "../../src/infrastructure/persistence/async-user-question-store.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
-for (const width of [1280, 390]) test("dialog Markdown, comments and immutable retry at " + width, { timeout: 45000 }, async t => {
+const { loadThemeRegistry } = createRequire(import.meta.url)("../../theme-registry.cjs");
+const registry = loadThemeRegistry(process.env.AGENT_HUB_TEST_WEB_APP_ROOT
+  ?? path.resolve(import.meta.dirname, "../../assets/web-app"));
+
+for (const theme of ["nexus", "nexus-sky"]) for (const width of [1280, 390])
+test("dialog Markdown, comments and immutable retry at " + width + " in " + theme, { timeout: 45000 }, async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "dialog-comments-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   const store = new AsyncUserQuestionStore({ dataDir });
@@ -28,6 +34,7 @@ for (const width of [1280, 390]) test("dialog Markdown, comments and immutable r
   const initial = snapshot();
   initial.pendingApprovals = service.snapshot();
   const errors = await openFixture(page, { fixtureSnapshot: initial, surface: "web", localWeb: !mobile,
+    themeRegistry: { ...registry, themes: registry.themes.filter(item => item.id === theme) },
     beforeNavigation: () => page.route("**/api/control*", async route => {
       const { action, params } = route.request().postDataJSON();
       if (action !== "resolve-approval") return route.fallback();
@@ -45,6 +52,12 @@ for (const width of [1280, 390]) test("dialog Markdown, comments and immutable r
   assert.equal(await body.locator("li code").innerText(), "пример");
   assert.equal(await body.getByRole("link").getAttribute("href"), "#/context/rule/builtin-task-requirements");
   const click = node => mobile ? node.tap() : node.click();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+  const checkBackdrop = async locator => {
+    await locator.waitFor();
+    const color = await locator.evaluate(node => getComputedStyle(node).backgroundColor);
+    assert.match(color, /^rgb\(/u, "expected an opaque background, got " + color);
+  };
   const annotate = async (target, comment, drag = false) => {
     await target.scrollIntoViewIfNeeded();
     if (drag) {
@@ -55,9 +68,11 @@ for (const width of [1280, 390]) test("dialog Markdown, comments and immutable r
       await page.mouse.up();
     } else await target.evaluate(node => document.getSelection().selectAllChildren(node));
     const action = card.getByRole("button", { name: "Комментировать" });
+    await checkBackdrop(action);
     await click(action);
     const input = card.getByPlaceholder("Твоя правка");
     await input.fill(comment);
+    await checkBackdrop(card.locator(".dialog-note"));
     const distance = await card.evaluate(node => {
       const range = [...CSS.highlights.get("dialog-comments")].at(-1);
       return node.querySelector(".dialog-note").getBoundingClientRect().top - Array.from(range.getClientRects()).at(-1).bottom;

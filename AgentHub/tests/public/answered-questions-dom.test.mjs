@@ -255,11 +255,28 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   assert.deepEqual(await openPanels(), { steer: true, second: false });
   await notesPanel.locator("summary").click();
   await questionPanel.locator("summary").click();
+  await live.evaluate(node => {
+    const samples = [];
+    const measure = () => {
+      samples.push(["steer", "second"].map(id =>
+        node.querySelector(`[data-item-id="${id}"]`)?.offsetHeight));
+      node.frame = requestAnimationFrame(measure);
+    };
+    node.samples = samples;
+    measure();
+  });
   holdAnswers = Promise.withResolvers();
   try {
     await advance("later", "later-client", "Продолжай");
-    assert.equal(await live.locator(".turn-input").count(), 0);
+    assert.deepEqual(await openPanels(), { steer: false, second: true });
     await advance("again", "again-client", "Продолжай");
+    const frames = await live.evaluate(async node => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      cancelAnimationFrame(node.frame);
+      return node.samples;
+    });
+    assert.ok(frames.length > 1);
+    for (const sizes of frames) assert.deepEqual(sizes, frames[0], "no intermediate full-text frame");
   } finally {
     holdAnswers.resolve();
     holdAnswers = null;
