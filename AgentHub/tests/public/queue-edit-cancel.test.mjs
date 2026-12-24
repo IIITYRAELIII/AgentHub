@@ -140,7 +140,7 @@ async function openEditFixture(page, draft = {
   // browser. Production code still owns every projection and DOM transition.
   const hooks = `window.__editQueue = { rememberOutgoing, deliveryPatch,
     optimisticDeferredClientUserMessageIds, deferredIds: () => deferredClientUserMessageIds,
-    renderTaskQueue, renderTaskMessages, applySnapshotContent, updateOutgoing,
+    renderTaskQueue, renderTaskMessages, applySnapshotContent, applyMessageReceipts, updateOutgoing,
     snapshot: () => lastSnapshot, outgoingByTask, handlers: window.__editQueueHandlers };`;
   const captureHandlers = `window.__editQueueHandlers = {};
     const queueTestOn = window.AgentHub.on;
@@ -565,6 +565,77 @@ test("cancel on an already retired local card reconciles the canonical cancellat
       .filter((entry) => entry.params.action === "cancel").length, cancellationsBefore,
       "a terminal cancellation was sent again using a local display alias");
     assert.equal((await bridgeCalls(page, "send-message")).length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("cancellation traces describe first observation and real removals, including after a report failure", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const errors = await openEditFixture(page);
+    const result = await page.evaluate(async () => {
+      const fixture = window.__editQueue;
+      const trace = window.AgentHubCommandTrace;
+      const initial = fixture.snapshot();
+      const original = { ...initial.messageReceipts[0], cancelled: true, commandState: "cancelled" };
+      const other = { ...original, provider: "codex", threadId: "thread-b", streamId: "stream-b",
+        clientUserMessageId: "cancel-in-another-thread" };
+      const apply = (...messageReceipts) => fixture.applyMessageReceipts({ ...initial, messageReceipts });
+      const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const flush = async () => {
+        for (let i = 0; i < 16 && trace.diagnostics().pending; i += 1) await trace.flush();
+      };
+      const delivered = [];
+      let rejectBatch = false;
+      trace.bindReporter(async ({ events }) => {
+        const cancellation = events.filter(event => event.metadata?.action?.startsWith("canonical-cancellation-"));
+        if (rejectBatch && cancellation.length) throw Error("isolated diagnostic transport failure");
+        delivered.push(...cancellation.map(event => [event.commandId, event.metadata.action, event.metadata.streamId]));
+      });
+      const failedBefore = trace.diagnostics().failedBatches;
+      rejectBatch = true;
+      apply(original);
+      await paint();
+      await flush();
+      rejectBatch = false;
+      apply({ ...original });
+      apply({ ...original });
+      await paint();
+      await flush();
+      const repeatsAfterFailure = delivered.splice(0);
+
+      fixture.rememberOutgoing(original.streamId, {
+        id: "local:" + original.clientUserMessageId, provider: original.provider,
+        threadId: original.threadId, streamId: original.streamId, clientUserMessageId: original.clientUserMessageId,
+        role: "user", text: "Late optimistic card",
+      });
+      const restored = fixture.outgoingByTask.get(original.streamId)?.has(original.clientUserMessageId);
+      apply(original, other);
+      apply(original, { ...other });
+      await paint();
+      await flush();
+      const afterRemoval = delivered.splice(0);
+      const removed = !fixture.outgoingByTask.get(original.streamId)?.has(original.clientUserMessageId);
+
+      apply(other);
+      apply(original, other);
+      await paint();
+      await flush();
+      return { failures: trace.diagnostics().failedBatches - failedBefore, repeatsAfterFailure,
+        restored, removed, afterRemoval, returnedToWindow: delivered, original: original.clientUserMessageId };
+    });
+    const applied = "canonical-cancellation-applied";
+    const painted = "canonical-cancellation-painted";
+    assert.equal(result.failures, 1);
+    assert.deepEqual(result.repeatsAfterFailure, []);
+    assert.equal(result.restored, true);
+    assert.equal(result.removed, true);
+    assert.deepEqual(result.afterRemoval, [
+      [result.original, applied, "stream-a"], ["cancel-in-another-thread", applied, "stream-b"],
+      [result.original, painted, "stream-a"], ["cancel-in-another-thread", painted, "stream-b"],
+    ]);
+    assert.deepEqual(result.returnedToWindow, [[result.original, applied, "stream-a"], [result.original, painted, "stream-a"]]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
