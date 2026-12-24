@@ -1442,9 +1442,13 @@ html[data-view="chat"][data-surface][data-theme] {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.turn-input-question {
+  /* Keep a readable start, capped at the actual question length.
+     Give it any space left over after fitting the answer. */
+  flex: 1 0 5em;
+  max-width: max-content;
+}
 .turn-input-pair > strong {
-  flex: none;
-  max-width: calc(100% - 6em);
   color: var(--dialog-text);
 }
 .turn-input > .answered-card, .turn-input > .msg-user-bubble {

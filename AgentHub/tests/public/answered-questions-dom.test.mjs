@@ -133,6 +133,10 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const long = await service.observe({ type: "agentMessage", id: "long-question",
     questions: [{ title: "Как исправить?" }] }, from);
   await service.resolve(long.key, "submit", { answers: { 0: [longReply] } });
+  const formatted = await service.openDialog({ ...from, requestId: "formatted", title: "Уточнения",
+    questions: [{ title: "Первый абзац.\n\n**Второй** аб**за**ц?" }, { title: "Что?" }] });
+  await service.resolve(formatted.id, "submit", { answers: { 0: [fix], 1: ["Предлагаю другой вариант."],
+    dialogId: formatted.id } });
   const readStore = new AsyncUserQuestionStore({ dataDir });
   await readStore.load();
   const reader = new AsyncUserQuestionService({ store: readStore });
@@ -354,6 +358,23 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await longForm.locator("summary").click();
   assert.equal(await longForm.locator(".answered-selected").textContent(), "Ответ: " + longReply);
 
+  await advance("formatted", sent[6].clientUserMessageId, sent[6].displayText);
+  const formattedForm = live.locator('[data-item-id="formatted"] .turn-input');
+  await formattedForm.waitFor();
+  const pairs = formattedForm.locator(".turn-input-pair");
+  assert.deepEqual(await pairs.allTextContents(),
+    ["Первый абзац. Второй абзац? · " + fix, "Что? · Предлагаю другой вариант."]);
+  const geometry = await pairs.last().evaluate(row => {
+    const [question, separator, answer] = row.children;
+    return { available: row.clientWidth, needed: question.scrollWidth + separator.scrollWidth + answer.scrollWidth,
+      questionFits: question.scrollWidth <= question.clientWidth + 1,
+      answerFits: answer.scrollWidth <= answer.clientWidth + 1 };
+  });
+  assert.ok(geometry.needed <= geometry.available && geometry.questionFits && geometry.answerFits,
+    JSON.stringify(geometry));
+  await pairs.first().click();
+  assert.equal(await formattedForm.locator(".dialog-question-title p strong").last().textContent(), "за");
+
   turns.push(answer);
   await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)), snapshot());
   await page.addInitScript(stored => {
@@ -383,6 +404,6 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const rule = catalog.contextSharedRule("builtin-task-requirements");
   await page.getByRole("heading", { name: rule.name, exact: true }).waitFor();
   assert.equal(await page.locator("[data-context-shared] textarea").inputValue(), rule.content);
-  assert.equal(sent.length, 6);
+  assert.equal(sent.length, 7);
   assert.deepEqual(errors, []);
 });

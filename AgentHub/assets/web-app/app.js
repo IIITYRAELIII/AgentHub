@@ -10427,10 +10427,19 @@ function compactTurnInput(article, preview, label) {
   else target.replaceWith(preview);
 }
 
+// A folded title has no layout for innerText. Preserve Markdown block
+// boundaries while leaving adjacent inline text (including emphasis) intact.
+function questionPreviewText(node) {
+  if (node.nodeType === Node.TEXT_NODE) return node.data;
+  const text = Array.from(node.childNodes, questionPreviewText).join("");
+  return node.matches?.("p, br, li, blockquote, pre, div, h1, h2, h3, h4, h5, h6, td, th")
+    ? " " + text + " " : text;
+}
+
 function submittedAnswerPreview(card, { questions, answers }) {
   // Use the rendered question text without copying interactive Markdown into the summary.
   const titles = new Map(Array.from(card.querySelectorAll(".dialog-question-title"),
-    node => [node.dataset.dialogPart, node.textContent]));
+    node => [node.dataset.dialogPart, questionPreviewText(node)]));
   const rows = [];
   for (const { id, question } of questions) {
     const title = (titles.get(id) || question).replace(/\s+/gu, " ").trim();
