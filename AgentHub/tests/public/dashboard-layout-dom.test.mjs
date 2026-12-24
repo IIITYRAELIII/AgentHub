@@ -1066,6 +1066,7 @@ test("Dashboard status labels can stay in English or follow the installation lan
     }, { language, revision });
     const languageChoice = value => page.locator('[data-task-status-language="' + value + '"]');
     const testing = page.locator('[data-task-board-status-filter] option[value="testing"]');
+    const backlog = page.locator('[data-board-column-id="backlog"] h2');
     const settings = page.locator("[data-task-board-settings-toggle]");
     await settings.click();
     assert.equal(await languageChoice("interface").getAttribute("aria-pressed"), "true");
@@ -1073,11 +1074,13 @@ test("Dashboard status labels can stay in English or follow the installation lan
     await useHubLanguage("fr", 1);
     assert.equal(await languageChoice("interface").textContent(), "fr");
     assert.equal(await testing.textContent(), "En cours de test");
+    assert.equal(await backlog.textContent(), "Carnet de tâches");
     await languageChoice("en").click();
     assert.equal(await testing.textContent(), "Testing");
     await useHubLanguage("de", 2);
     assert.equal(await languageChoice("interface").textContent(), "de");
     assert.equal(await testing.textContent(), "Testing");
+    assert.equal(await backlog.textContent(), "Backlog");
     await languageChoice("interface").click();
     assert.equal(await testing.textContent(), "Im Test");
     await useHubLanguage("en", 3);

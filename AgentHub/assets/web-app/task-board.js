@@ -207,7 +207,7 @@
           technical.inert = false;
           accept.textContent = confirmLabel;
           errorMessage.textContent = t("board.cleanup.actionFailed", "Не удалось выполнить действие. Отмените подтверждение и откройте его заново.");
-          preview.textContent += `\n\nОшибка сервера:\n${String(error?.message ?? error)}`;
+          preview.textContent += `\n\n${t("board.cleanup.serverError", "Ошибка сервера:")}\n${String(error?.message ?? error)}`;
           errorMessage.hidden = false;
           cancel.focus();
           // The original command has settled as an error. Keep its explanation
@@ -243,7 +243,7 @@
   async function confirmTaskCleanup({ confirmation, action, params = {}, request, confirm = showTaskCleanupConfirmation } = {}) {
     if (typeof request !== "function") throw new TypeError("Task cleanup request is required");
     if (typeof confirm !== "function") throw new TypeError("Task cleanup confirmation UI is required");
-    if (confirmation?.previewOmitted) throw new Error("Список артефактов слишком велик для подтверждения");
+    if (confirmation?.previewOmitted) throw new Error(t("board.cleanup.tooManyArtifacts", "Список артефактов слишком велик для подтверждения"));
     const text = taskCleanupConfirmationText(confirmation);
     const confirmedParams = structuredClone({
       ...params,
@@ -266,7 +266,7 @@
   async function readArchiveCleanupPreview(capsule, readPage) {
     const { cleanupToken, previewIdentity } = capsule;
     if (!capsule.archivePreview || !capsule.previewOmitted || !previewIdentity?.sha256) {
-      throw new Error("Не удалось прочитать список артефактов задачи");
+      throw new Error(t("board.cleanup.cannotReadArtifacts", "Не удалось прочитать список артефактов задачи"));
     }
     const chunks = [];
     let offset = 0;
@@ -274,7 +274,7 @@
       const page = await readPage({ cleanupToken, previewSha256: previewIdentity.sha256, offset });
       if (page?.offset !== offset || typeof page.chunk !== "string" || !page.chunk.length
           || (page.nextOffset !== null && page.nextOffset !== offset + page.chunk.length)) {
-        throw new Error("Страница списка артефактов не соответствует исходному предпросмотру");
+        throw new Error(t("board.cleanup.wrongArtifactPage", "Страница списка артефактов не соответствует исходному предпросмотру"));
       }
       chunks.push(page.chunk);
       offset = page.nextOffset;
@@ -284,10 +284,10 @@
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     const hash = Array.from(digest, value => value.toString(16).padStart(2, "0")).join("");
     if (bytes.length !== previewIdentity.bytes || hash !== previewIdentity.sha256) {
-      throw new Error("Список артефактов не соответствует исходному предпросмотру");
+      throw new Error(t("board.cleanup.wrongArtifactList", "Список артефактов не соответствует исходному предпросмотру"));
     }
     const preview = JSON.parse(raw);
-    if (preview.archive !== true) throw new Error("Ответ не является предпросмотром архивации");
+    if (preview.archive !== true) throw new Error(t("board.cleanup.notArchivePreview", "Ответ не является предпросмотром архивации"));
     return { ...capsule, preview, previewOmitted: false };
   }
 
@@ -342,7 +342,7 @@
       if (pendingTaskId == null || !dialog) return;
       opener = returnFocus;
       if (description) description.textContent = t("board.cleanup.deleteDescription",
-        `Карточка "${title}" и вся рабочая папка задачи с локальными файлами будут удалены без возможности восстановления. Чтобы сохранить карточку, отмените удаление и выберите "Закрыть в архив".`, { title });
+        `Карточка "${title}" и вся рабочая папка задачи с локальными файлами будут удалены без возможности восстановления. Чтобы сохранить карточку, отмените удаление и выберите t("board.task.archive", "Закрыть в архив").`, { title });
       if (errorMessage) { errorMessage.textContent = ""; errorMessage.hidden = true; }
       setBusy(false);
       dialog.showModal?.();
@@ -634,8 +634,8 @@
   function taskStartActionLabels(task) {
     const reassigning = taskUsesReassignment(task);
     return Object.freeze({
-      eyebrow: reassigning ? "Переназначить Task" : "Начать работу",
-      newStreamSubmit: reassigning ? "Создать Stream и переназначить" : "Создать Stream и начать",
+      eyebrow: reassigning ? t("board.task.reassign", "Переназначить Task") : t("board.task.start", "Начать работу"),
+      newStreamSubmit: reassigning ? t("board.task.createAndReassign", "Создать Stream и переназначить") : t("board.task.createAndStart", "Создать Stream и начать"),
     });
   }
 
@@ -645,7 +645,7 @@
 
   function taskAttachmentCountLabel(attachments) {
     const count = Array.isArray(attachments) ? attachments.length : 0;
-    return count ? `${count} вложений` : "";
+    return count ? t("board.task.attachments", "{count} вложений", { count }) : "";
   }
 
   function taskAttachmentFiles(files, { limit = 8, maxBytes = 20 * 1024 * 1024 } = {}) {
@@ -680,11 +680,11 @@
     const streamId = String(task?.streamId ?? "").trim();
     const workspace = (Array.isArray(workspaces) ? workspaces : [])
       .find((candidate) => String(candidate?.id ?? "") === workspaceId);
-    if (!workspace) return { label: "Не назначен", workspace: null, stream: null };
+    if (!workspace) return { label: t("board.task.notAssigned", "Не назначен"), workspace: null, stream: null };
     const workspaceName = String(workspace.name ?? workspaceId).trim() || workspaceId;
     const stream = (Array.isArray(workspace.streams) ? workspace.streams : [])
       .find((candidate) => String(candidate?.id ?? "") === streamId);
-    if (!stream) return { label: `${workspaceName} — Stream не назначен`, workspace, stream: null };
+    if (!stream) return { label: t("board.task.noAssignedStream", "{workspace} — Stream не назначен", { workspace: workspaceName }), workspace, stream: null };
     const streamName = String(stream.displayName ?? stream.name ?? "").trim()
       || `Stream ${Number(stream.ordinal) || ""}`.trim();
     return { label: `${workspaceName} — ${streamName}`, workspace, stream };
@@ -692,7 +692,7 @@
 
   function taskExecutorStreamName(task, workspaces = []) {
     const presentation = taskExecutorPresentation(task, workspaces);
-    if (!presentation.stream) return "Не назначен";
+    if (!presentation.stream) return t("board.task.notAssigned", "Не назначен");
     return String(presentation.stream.displayName ?? presentation.stream.name ?? "").trim()
       || `Stream ${Number(presentation.stream.ordinal) || ""}`.trim();
   }
@@ -727,11 +727,11 @@
 
   function taskWorkLogStatusLabel(status) {
     return ({
-      completed: "Завершён",
-      interrupted: "Прерван",
-      failed: "Ошибка",
-      running: "Выполняется",
-    })[status] ?? status ?? "Неизвестно";
+      completed: t("board.task.turnComplete", "Завершён"),
+      interrupted: t("chat.status.interrupted", "Прерван"),
+      failed: t("chat.status.failed", "Ошибка"),
+      running: t("board.task.turnRunning", "Выполняется"),
+    })[status] ?? status ?? t("board.task.turnUnknown", "Неизвестно");
   }
 
   function taskWorkLogTimeLabel(value) {
@@ -1602,13 +1602,13 @@
     for (const attachment of values) {
       const image = attachment?.isImage || String(attachment?.type ?? "").toLowerCase().startsWith("image/");
       const preview = image && attachment?.url
-        ? node("img", { src: attachment.url, alt: attachment.name || "Скриншот", loading: "lazy" })
-        : node("span", { text: image ? "Скриншот" : (attachment?.name || "Вложение") });
+        ? node("img", { src: attachment.url, alt: attachment.name || t("board.task.screenshot", "Скриншот"), loading: "lazy" })
+        : node("span", { text: image ? t("board.task.screenshot", "Скриншот") : (attachment?.name || t("board.task.attachment", "Вложение")) });
       strip.append(node("button", {
         type: "button",
         class: `board-task-attachment${image ? " is-image" : ""}`,
-        title: attachment?.name || "Открыть вложение",
-        "aria-label": `Открыть ${attachment?.name || "вложение"}`,
+        title: attachment?.name || t("board.task.openAttachment", "Открыть вложение"),
+        "aria-label": attachment?.name ? t("board.view.openItem", "Открыть {title}", { title: attachment.name }) : t("board.task.openAttachment", "Открыть вложение"),
         onclick: (event) => openAttachment(event, attachment, gallery, gallery.indexOf(attachment)),
       }, [preview]));
       const tile = strip.lastElementChild;
@@ -1643,7 +1643,7 @@
       card.removeAttribute("data-board-task-movable");
       if (!card.querySelector("[data-board-task-pending]")) card.append(node("span", {
         class: "board-task-meta", "data-board-task-pending": "", role: "status",
-        text: "Сохраняется…",
+        text: t("board.view.saving", "Сохраняется…"),
       }));
     }
   }
@@ -1654,14 +1654,17 @@
     return new Promise((resolve) => {
       const dialog = node("dialog", { class: "task-delete-modal", "data-task-move-modal": "",
         "aria-labelledby": "task-move-title" });
-      const title = node("h2", { id: "task-move-title", text: destination ? "Перенести задачу?" : "Куда перенести задачу?" });
+      const title = node("h2", { id: "task-move-title", text: destination ? t("board.task.moveConfirm", "Перенести задачу?") : t("board.task.moveDestination", "Куда перенести задачу?") });
       const section = node("section", {}, [title, node("p", { text: task.title || task.text })]);
       let select = null;
       if (destination) {
-        section.append(node("p", { text: `Из «${workspaceById(task.workspaceId)?.name || "Workspace недоступен"}» в «${workspaceById(destination.slice(10))?.name || "Workspace недоступен"}». Привязка к потоку будет снята.` }));
+        section.append(node("p", { text: t("board.task.moveDetail", "Из «{from}» в «{to}». Привязка к потоку будет снята.", {
+          from: workspaceById(task.workspaceId)?.name || t("board.view.workspaceUnavailable", "Workspace недоступен"),
+          to: workspaceById(destination.slice(10))?.name || t("board.view.workspaceUnavailable", "Workspace недоступен"),
+        }) }));
       } else {
-        select = node("select", { class: "board-task-destination", "aria-label": "Воркспейс назначения" });
-        select.append(node("option", { value: "", text: "Выберите воркспейс" }));
+        select = node("select", { class: "board-task-destination", "aria-label": t("board.task.destination", "Воркспейс назначения") });
+        select.append(node("option", { value: "", text: t("board.task.chooseWorkspace", "Выберите воркспейс") }));
         const folder = state.boardScope.startsWith("folder:") ? state.boardScope.slice(7) : null;
         for (const workspace of state.workspaces) {
           if (folder != null && workspaceFolder(workspace) !== folder) continue;
@@ -1669,9 +1672,9 @@
         }
         section.append(select);
       }
-      if (status) section.append(node("p", { text: `Статус: ${taskWorkflowPresentation({ workflowStatus: status }, state.statusLanguage).full}` }));
-      const cancel = node("button", { type: "button", class: "board-task-quiet", text: "Отмена" });
-      const accept = node("button", { type: "button", class: "board-task-primary", text: "Перенести", disabled: destination ? null : "" });
+      if (status) section.append(node("p", { text: t("board.view.statusOf", "Статус: {status}", { status: taskWorkflowPresentation({ workflowStatus: status }, state.statusLanguage).full }) }));
+      const cancel = node("button", { type: "button", class: "board-task-quiet", text: t("common.cancel", "Отмена") });
+      const accept = node("button", { type: "button", class: "board-task-primary", text: t("board.task.move", "Перенести"), disabled: destination ? null : "" });
       select?.addEventListener("change", () => { accept.disabled = !select.value; });
       dialog.append(section, node("footer", {}, [cancel, accept]));
       let settled = false;
@@ -1817,14 +1820,14 @@
   function destinationSelect(task) {
     const select = node("select", {
       class: "board-task-destination",
-      "aria-label": "Колонка задачи",
+      "aria-label": t("board.view.column", "Колонка задачи"),
       onchange: (event) => moveTask(task, event.currentTarget.value),
     });
-    select.append(node("option", { value: "backlog", text: "Бэклог" }));
+    select.append(node("option", { value: "backlog", text: t("board.view.backlog", "Бэклог") }));
     for (const workspace of state.workspaces) {
       select.append(node("option", { value: `workspace:${workspace.id}`, text: workspace.name }));
     }
-    select.append(node("option", { value: "notes", text: "Заметки" }));
+    select.append(node("option", { value: "notes", text: t("board.view.notes", "Заметки") }));
     select.value = destinationValue(task);
     return select;
   }
@@ -1899,15 +1902,15 @@
         node("strong", { text: stream.displayName || stream.name || `Stream ${stream.ordinal}` }),
         node("span", {
           text: availability.active
-            ? "Идёт активный ход"
+            ? t("board.task.activeTurn", "Идёт активный ход")
             : availability.queuedInputCount
-              ? `В очереди: ${availability.queuedInputCount}`
-              : "Свободен",
+              ? t("chat.queue.waitingCount", "В очереди: {count}", { count: availability.queuedInputCount })
+              : t("board.task.available", "Свободен"),
         }),
       ]));
     }
     if (!(workspace.streams ?? []).length) {
-      startOptions.append(node("p", { class: "task-start-empty", text: "В Workspace пока нет Streams." }));
+      startOptions.append(node("p", { class: "task-start-empty", text: t("board.task.noStreams", "В Workspace пока нет Streams.") }));
     }
     startNewName.value = (task.title || task.text).slice(0, 80);
     startProvider.value = state.provider;
@@ -2009,16 +2012,16 @@
       return null;
     }
     const choices = [
-      ["none", "Ничего не делать"],
-      ["awaiting_implementation", "Отметить Awaiting implementation"],
-      ["done", "Отметить Done"],
-      ["done_and_close", "Отметить Done и закрыть"],
+      ["none", t("board.checklist.nothing", "Ничего не делать")],
+      ["awaiting_implementation", t("board.checklist.markAwaiting", "Отметить Awaiting implementation")],
+      ["done", t("board.checklist.markDone", "Отметить Done")],
+      ["done_and_close", t("board.checklist.markDoneClose", "Отметить Done и закрыть")],
     ];
     return node("section", {
       class: "task-checklist-linked-action",
-      "aria-label": "Действие со связанной Task",
+      "aria-label": t("board.checklist.followUp", "Действие со связанной Task"),
     }, [
-      node("p", { text: "Что сделать со связанной Task?" }),
+      node("p", { text: t("board.checklist.whatToDo", "Что сделать со связанной Task?") }),
       node("div", { class: "task-checklist-linked-action-choices" }, choices.map(([action, label]) => {
         const button = checklistAction(label, label, () => emitChecklistLinkedTaskAction(prompt, action),
           action === "none" ? "board-task-quiet" : "board-task-primary");
@@ -2036,7 +2039,7 @@
     const select = node("select", {
       class: "task-checklist-link-select",
       "data-deferred-select-options": "",
-      "aria-label": item.linkedTaskId ? "Заменить связанную Task" : "Связать с Task",
+      "aria-label": item.linkedTaskId ? t("board.checklist.replaceLinked", "Заменить связанную Task") : t("board.checklist.linkTask", "Связать с Task"),
       onchange: (event) => {
         const linkedTaskId = String(event.currentTarget.value ?? "");
         if (!linkedTaskId || linkedTaskId === item.linkedTaskId) return;
@@ -2045,7 +2048,7 @@
     });
     select.append(node("option", {
       value: "",
-      text: item.linkedTaskId ? "Заменить Task…" : "Связать Task…",
+      text: item.linkedTaskId ? t("board.checklist.replace", "Заменить Task…") : t("board.checklist.link", "Связать Task…"),
     }));
     select.addEventListener("agenthub:themed-select-open", () => {
       // A release checklist may have dozens of rows against the same large
@@ -2069,7 +2072,7 @@
       type: "text",
       maxlength: "1000",
       value: item.text,
-      "aria-label": "Текст пункта чек-листа",
+      "aria-label": t("board.checklist.itemText", "Текст пункта чек-листа"),
     });
     input.value = item.text;
     const form = node("form", {
@@ -2083,8 +2086,8 @@
       },
     }, [
       input,
-      checklistAction("Сохранить", "Сохранить пункт", () => form.requestSubmit(), "board-task-primary"),
-      checklistAction("Отмена", "Отменить редактирование", () => {
+      checklistAction(t("common.save", "Сохранить"), t("board.checklist.saveItem", "Сохранить пункт"), () => form.requestSubmit(), "board-task-primary"),
+      checklistAction(t("common.cancel", "Отмена"), t("board.checklist.cancelEdit", "Отменить редактирование"), () => {
         state.editingChecklistItemId = null;
         renderOpenTaskCard();
       }),
@@ -2098,7 +2101,7 @@
     const checklist = Array.isArray(task.checklist) ? task.checklist : [];
     const progress = taskChecklistProgress(task);
     const canExtract = Boolean(workspaceById(task.workspaceId));
-    taskChecklistProgressOutput.textContent = `${progress.completed} из ${progress.total}`;
+    taskChecklistProgressOutput.textContent = t("board.checklist.progress", "{done} из {total}", { done: progress.completed, total: progress.total });
     taskChecklistItems.replaceChildren(...checklist.map((item, index) => {
       const busy = state.pendingChecklistActions.has(task.id);
       const linkedTask = item.linkedTaskId
@@ -2106,7 +2109,7 @@
         : null;
       const checkbox = node("input", {
         type: "checkbox",
-        "aria-label": `Выполнено: ${item.text}`,
+        "aria-label": t("board.checklist.done", "Выполнено: {text}", { text: item.text }),
         onchange: (event) => emitChecklist(task, "toggle", {
           itemId: item.id,
           completed: event.currentTarget.checked,
@@ -2123,25 +2126,25 @@
       const next = checklist[index + 1];
       const afterNext = checklist[index + 2];
       const actions = node("div", { class: "task-checklist-actions" }, [
-        ...(index > 0 ? [checklistAction("↑", "Переместить выше", () => emitChecklist(task, "move", {
+        ...(index > 0 ? [checklistAction("↑", t("board.checklist.moveUp", "Переместить выше"), () => emitChecklist(task, "move", {
           itemId: item.id,
           beforeItemId: checklist[index - 1].id,
         }))] : []),
-        ...(next ? [checklistAction("↓", "Переместить ниже", () => emitChecklist(task, "move", {
+        ...(next ? [checklistAction("↓", t("board.checklist.moveDown", "Переместить ниже"), () => emitChecklist(task, "move", {
           itemId: item.id,
           beforeItemId: afterNext?.id ?? null,
         }))] : []),
-        checklistAction("Изменить", "Редактировать текст пункта", () => {
+        checklistAction(t("common.edit", "Изменить"), t("board.checklist.editItem", "Редактировать текст пункта"), () => {
           state.editingChecklistItemId = item.id;
           renderOpenTaskCard();
         }),
         checklistLinkSelect(task, item),
-        ...(item.linkedTaskId ? [checklistAction("Отвязать", "Оставить Task без удаления", () => (
+        ...(item.linkedTaskId ? [checklistAction(t("board.checklist.unlink", "Отвязать"), t("board.checklist.keepTask", "Оставить Task без удаления"), () => (
           emitChecklist(task, "unlink", { itemId: item.id })
-        ))] : canExtract ? [checklistAction("Вынести", "Создать отдельную Task", () => (
+        ))] : canExtract ? [checklistAction(t("board.checklist.extract", "Вынести"), t("board.checklist.createTask", "Создать отдельную Task"), () => (
           emitChecklist(task, "extract", { itemId: item.id })
         ))] : []),
-        checklistAction("Удалить", "Удалить пункт", () => emitChecklist(task, "remove", {
+        checklistAction(t("common.delete", "Удалить"), t("board.checklist.remove", "Удалить пункт"), () => emitChecklist(task, "remove", {
           itemId: item.id,
         }), "board-task-remove"),
       ]);
@@ -2166,7 +2169,7 @@
       : null;
     taskChecklistParent.hidden = !parent;
     taskChecklistParentItem.textContent = parent
-      ? `Пункт: ${String(relationship.text ?? "").trim() || relationship.itemId}`
+      ? t("board.checklist.parentItem", "Пункт: {text}", { text: String(relationship.text ?? "").trim() || relationship.itemId })
       : "";
     taskChecklistParentCard.replaceChildren(...(parent
       ? [taskCard(parent, { compact: true, linked: true })]
@@ -2178,8 +2181,8 @@
     if (taskCardOriginalToggle) {
       taskCardOriginalToggle.setAttribute("aria-expanded", String(nextExpanded));
       taskCardOriginalToggle.textContent = nextExpanded
-        ? "Скрыть исходный текст"
-        : "Показать исходный текст";
+        ? t("board.task.originalHide", "Скрыть исходный текст")
+        : t("board.task.originalShow", "Показать исходный текст");
     }
     if (taskCardOriginalText) taskCardOriginalText.hidden = !nextExpanded;
   }
@@ -2188,7 +2191,7 @@
     if (!taskCardDescriptionToggle) return;
     taskCardModal.classList.toggle("is-description-expanded", expanded);
     taskCardDescriptionToggle.setAttribute("aria-expanded", String(expanded));
-    taskCardDescriptionToggle.textContent = expanded ? "Свернуть" : "Раскрыть";
+    taskCardDescriptionToggle.textContent = expanded ? t("chat.history.collapse", "Свернуть") : t("common.expand", "Раскрыть");
     if (!expanded) taskPreviewDescription.style.removeProperty("--task-card-description-room");
   }
 
@@ -2211,7 +2214,7 @@
     if (taskCardSaveButton) {
       taskCardSaveButton.disabled = saving || presentationPending;
       taskCardSaveButton.setAttribute("aria-busy", String(saving));
-      taskCardSaveButton.textContent = saving ? "Сохраняю…" : "Сохранить изменения";
+      taskCardSaveButton.textContent = saving ? t("board.task.savePending", "Сохраняю…") : t("common.saveChanges", "Сохранить изменения");
     }
     if (taskCardAttachmentAdd) {
       taskCardAttachmentAdd.disabled = attaching;
@@ -2219,8 +2222,8 @@
     }
     if (taskCardAttachmentHint) {
       taskCardAttachmentHint.textContent = attaching
-        ? "Добавляю вложения…"
-        : "Выбери файлы или вставь их через Ctrl+V";
+        ? t("board.task.addAttachments", "Добавляю вложения…")
+        : t("board.task.chooseAttachments", "Выбери файлы или вставь их через Ctrl+V");
     }
   }
 
@@ -2229,7 +2232,7 @@
     if (!task || state.attachingTaskId != null) return;
     const selection = taskAttachmentFiles(files);
     if (!selection.accepted.length) {
-      if (selection.oversized) window.AgentHub?.toast?.("Размер одного файла не должен превышать 20 МБ.");
+      if (selection.oversized) window.AgentHub?.toast?.(t("board.task.attachmentTooLarge", "Размер одного файла не должен превышать 20 МБ."));
       return;
     }
     state.attachingTaskId = task.id;
@@ -2244,7 +2247,7 @@
           size: file.size,
           dataUrl: String(reader.result).replace(/^data:;base64,/u, "data:application/octet-stream;base64,"),
         });
-        reader.onerror = () => reject(new Error(`Не удалось прочитать файл «${file.name}»`));
+        reader.onerror = () => reject(new Error(t("board.task.attachmentReadFailed", "Не удалось прочитать файл «{name}»", { name: file.name })));
         reader.readAsDataURL(file);
       })));
     } catch (error) {
@@ -2254,8 +2257,8 @@
       return;
     }
     emit("attachment-add", { id: task.id, attachments });
-    if (selection.truncated) window.AgentHub?.toast?.("За один раз можно приложить не больше восьми файлов.");
-    else if (selection.oversized) window.AgentHub?.toast?.("Файлы больше 20 МБ пропущены.");
+    if (selection.truncated) window.AgentHub?.toast?.(t("board.task.attachmentCountLimit", "За один раз можно приложить не больше восьми файлов."));
+    else if (selection.oversized) window.AgentHub?.toast?.(t("board.task.ignoredLargeAttachments", "Файлы больше 20 МБ пропущены."));
   }
 
   const openTaskDetails = new Map();
@@ -2303,8 +2306,8 @@
     if (previewTitle) previewTitle.textContent = task.title || task.text;
     if (taskPreviewDescription) {
       const description = task.presentationDeferred
-        ? task.descriptionPreview || "Загружаю описание…"
-        : task.description || "Описание пока не добавлено.";
+        ? task.descriptionPreview || t("board.task.descriptionLoading", "Загружаю описание…")
+        : task.description || t("board.task.noDescription", "Описание пока не добавлено.");
       if (taskPreviewDescription.textContent !== description) taskPreviewDescription.textContent = description;
     }
     taskCardStatus.closest(".task-card-status-field").hidden = task.bucket === "backlog";
@@ -2329,7 +2332,7 @@
       const executor = taskExecutorPresentation(task, state.workspaces);
       taskCardExecutor.textContent = executor.label;
       taskCardExecutor.disabled = !executor.stream;
-      taskCardExecutor.title = executor.stream ? `Открыть Stream ${executor.label}` : "Stream не назначен или недоступен";
+      taskCardExecutor.title = executor.stream ? t("board.task.executorOpen", "Открыть Stream {name}", { name: executor.label }) : t("board.task.executorUnavailable", "Stream не назначен или недоступен");
     }
     renderTaskChecklist(task);
     renderTaskChecklistParent(task);
@@ -2339,7 +2342,7 @@
       taskCardWorkLogEntries.replaceChildren(...(entries.length
         ? entries.map((entry) => node("article", {
           class: "task-card-work-log-entry",
-          title: entry.turnId ? `Ход ${entry.turnId}` : null,
+          title: entry.turnId ? t("board.task.workTurn", "Ход {turn}", { turn: entry.turnId }) : null,
         }, [
           node("div", { class: "task-card-work-log-meta" }, [
             node("strong", { text: entry.provider || "agent" }),
@@ -2350,17 +2353,17 @@
             })] : []),
           ]),
           node("p", {}, [entry.provider && entry.threadId && entry.taskThreadId && entry.turnId ? node("a", {
-            text: entry.summary || "Без итогового описания.",
+            text: entry.summary || t("board.task.noWorkSummary", "Без итогового описания."),
             href: "#/chat/" + [entry.provider, entry.taskThreadId, "turn", entry.threadId, entry.turnId]
               .map(encodeURIComponent).join("/"),
             onclick: (event) => {
-              if (state.editDirty && !window.confirm("Закрыть без сохранения изменений?")) { event.preventDefault(); return; }
+              if (state.editDirty && !window.confirm(t("board.task.unsavedClose", "Закрыть без сохранения изменений?"))) { event.preventDefault(); return; }
               closeTaskCard();
             },
-          }) : node("span", { text: entry.summary || "Без итогового описания." })]),
+          }) : node("span", { text: entry.summary || t("board.task.noWorkSummary", "Без итогового описания.") })]),
         ]))
         : [node("p", { class: "task-card-detail-empty",
-          text: task.detailsDeferred ? (detail?.error || "Загружаю историю задачи…") : "Пока нет записей о выполненной работе." })]));
+          text: task.detailsDeferred ? (detail?.error || t("board.task.workLogLoading", "Загружаю историю задачи…")) : t("board.task.noWorkLog", "Пока нет записей о выполненной работе.") })]));
     }
     const actions = [];
     const operations = [];
@@ -2374,48 +2377,50 @@
           emit("rebase", { id: task.id, action, expectedRevision: action === "start" ? task.revision : rebase.taskRevision,
             ...(action !== "start" ? { operationRequestId: rebase.operationRequestId, argumentsHash: rebase.argumentsHash } : {}) });
         } });
-      if (rebase?.status === "running") operations.push(node("li", { role: "status", text: "Перебазирую на main…" }));
+      if (rebase?.status === "running") operations.push(node("li", { role: "status", text: t("board.operation.rebasing", "Перебазирую на main…") }));
       else if (["conflict", "worktree_dirty", "prepared", "pending"].includes(rebase?.status)) {
-        const status = rebase.status === "conflict" ? "Разреши конфликт и добавь файлы в индекс выданной копии."
-          : rebase.status === "worktree_dirty" ? "Результат готов. В рабочей папке задачи есть локальные изменения."
-            : "Перебазирование ждёт продолжения.";
+        const status = rebase.status === "conflict" ? t("board.operation.rebaseConflict", "Разреши конфликт и добавь файлы в индекс выданной копии.")
+          : rebase.status === "worktree_dirty" ? t("board.operation.rebaseDirty", "Результат готов. В рабочей папке задачи есть локальные изменения.")
+            : t("board.operation.rebaseWaiting", "Перебазирование ждёт продолжения.");
         const info = [node("p", { role: "status", text: status })];
         if (rebase.blockingPath) info.push(node("code", { text: rebase.blockingPath }));
         if (rebase.conflictRoot) info.push(node("code", { text: rebase.conflictRoot }),
           node("ul", {}, rebase.conflicts.map(file => node("li", { text: file }))));
         operations.push(node("li", {}, info));
-        if (rebase.taskRevision === task.revision) actions.push(button("Продолжить ребейз", "continue"));
-        actions.push(button("Отменить ребейз", "cancel"));
+        if (rebase.taskRevision === task.revision) actions.push(button(t("board.operation.rebaseContinue", "Продолжить ребейз"), "continue"));
+        actions.push(button(t("board.operation.rebaseCancel", "Отменить ребейз"), "cancel"));
       } else {
-        actions.push(button("Перебазировать на main", "start"));
+        actions.push(button(t("board.operation.rebaseStart", "Перебазировать на main"), "start"));
         if (rebase?.status === "succeeded") operations.push(node("li", { role: "status",
-          text: `Новый HEAD ${rebase.headCommit}, база main ${rebase.baseCommit}` }));
-        if (rebase?.status === "cancelled") operations.push(node("li", { role: "status", text: "Ребейз отменён." }));
+          text: t("board.operation.rebaseDone", "Новый HEAD {head}, база main {base}", { head: rebase.headCommit, base: rebase.baseCommit }) }));
+        if (rebase?.status === "cancelled") operations.push(node("li", { role: "status", text: t("board.operation.rebaseCancelled", "Ребейз отменён.") }));
       }
     }
     for (const operation of detail?.taskOperations ?? []) {
       const stopped = operation.cancellation?.phase === "stopped";
-      const label = operation.toolName === "hub_task_claim" ? "Подготовка задачи"
+      const label = operation.toolName === "hub_task_claim" ? t("board.operation.prepare", "Подготовка задачи")
         : operation.toolName === "hub_task_status_update"
-          ? `Переход в ${taskWorkflowPresentation({ workflowStatus: operation.targetStatus }, state.statusLanguage).full}`
-          : ({ hub_task_create: "Создание задачи", hub_task_update: "Изменение задачи",
-            hub_task_complete: "Закрытие задачи", hub_task_delete: "Удаление задачи" })[operation.toolName] ?? "Операция задачи";
-      const phase = operation.cancellation ? "остановка запрошена"
-        : operation.status === "unknown" ? "результат неизвестен" : "выполняется или ожидает";
-      const stage = ({ workflow: "подготовка", "lock-native-acquire": "получение блокировки",
-        "lock-local-acquire": "ожидание ресурса", "release:await-owned": "операция с составом выпуска",
-        "native:promotion-authority": "проверка состава выпуска", "prepare-task": "рабочая копия",
-        "prepare-dev": "проверка Git", "sparse-worktree": "состав рабочей копии",
-        "dependency-project": "зависимости проекта", "dependency-inventory": "проверка файлов зависимостей",
-        "dependency-full-proof": "полная проверка установки", "dependency-installed-lock-proof": "проверка lockfile",
-        "dependency-npm": "установка зависимостей", "task-binding": "назначение исполнителя",
-        "mcp:receipt": "сохранение результата" })[operation.progress?.stage];
-      const diagnostic = stage ? `; ${operation.progress.live ? "этап" : "последний известный этап"}: ${stage}` : "";
+          ? t("board.operation.transition", "Переход в {status}", { status: taskWorkflowPresentation({ workflowStatus: operation.targetStatus }, state.statusLanguage).full })
+          : ({ hub_task_create: t("board.operation.create", "Создание задачи"), hub_task_update: t("board.operation.update", "Изменение задачи"),
+            hub_task_complete: t("board.operation.complete", "Закрытие задачи"), hub_task_delete: t("board.operation.delete", "Удаление задачи") })[operation.toolName] ?? t("board.operation.generic", "Операция задачи");
+      const phase = operation.cancellation ? t("board.operation.cancellationRequested", "остановка запрошена")
+        : operation.status === "unknown" ? t("board.operation.unknown", "результат неизвестен") : t("board.operation.runningOrWaiting", "выполняется или ожидает");
+      const stage = ({ workflow: t("board.operation.stageWorkflow", "подготовка"), "lock-native-acquire": t("board.operation.stageNativeLock", "получение блокировки"),
+        "lock-local-acquire": t("board.operation.stageLocalLock", "ожидание ресурса"), "release:await-owned": t("board.operation.stageRelease", "операция с составом выпуска"),
+        "native:promotion-authority": t("board.operation.stagePromotion", "проверка состава выпуска"), "prepare-task": t("board.operation.stageTask", "рабочая копия"),
+        "prepare-dev": t("board.operation.stageGit", "проверка Git"), "sparse-worktree": t("board.operation.stageSparse", "состав рабочей копии"),
+        "dependency-project": t("board.operation.stageDependencies", "зависимости проекта"), "dependency-inventory": t("board.operation.stageInventory", "проверка файлов зависимостей"),
+        "dependency-full-proof": t("board.operation.stageInstallProof", "полная проверка установки"), "dependency-installed-lock-proof": t("board.operation.stageLockfile", "проверка lockfile"),
+        "dependency-npm": t("board.operation.stageInstall", "установка зависимостей"), "task-binding": t("board.operation.stageAssignee", "назначение исполнителя"),
+        "mcp:receipt": t("board.operation.stageReceipt", "сохранение результата") })[operation.progress?.stage];
+      const diagnostic = stage ? `; ${operation.progress.live
+        ? t("board.operation.stage", "этап: {name}", { name: stage })
+        : t("board.operation.lastStage", "последний известный этап: {name}", { name: stage })}` : "";
       const entry = [node("span", { role: "status", text: stopped
-        ? "Операция прервана. Уже выполненные действия сохранены."
+        ? t("board.operation.interrupted", "Операция прервана. Уже выполненные действия сохранены.")
         : `${label}: ${phase}${diagnostic}` })];
       if (!stopped && operation.canCancel !== false) entry.push(node("button", { type: "button", class: "task-card-action-button",
-        text: operation.cancellation ? "Проверить остановку" : "Прервать операцию",
+        text: operation.cancellation ? t("board.operation.checkStop", "Проверить остановку") : t("board.operation.stop", "Прервать операцию"),
         onclick: () => emit("operation-cancel", { id: task.id,
           operationRequestId: operation.requestId, argumentsHash: operation.argumentsHash,
           expectedRevision: task.revision, requestId: window.AgentHubCommandTrace.newId() }),
@@ -2425,7 +2430,7 @@
     if (task.bucket === "workspace") {
       if (task.assignedStartPending && task.streamId && task.status !== "done" && task.workflowStatus !== "done") {
         actions.push(node("button", {
-          type: "button", class: "task-card-action-button", text: "Запустить в назначенном Stream",
+          type: "button", class: "task-card-action-button", text: t("board.task.startAssigned", "Запустить в назначенном Stream"),
           onclick: () => {
             closeTaskCard();
             emit("start", {
@@ -2442,7 +2447,7 @@
       actions.push(node("button", {
         type: "button",
         class: "task-card-action-button",
-        text: taskUsesReassignment(task) ? "Переназначить…" : "Начать работу",
+        text: taskUsesReassignment(task) ? t("board.task.reassignAction", "Переназначить…") : t("board.task.start", "Начать работу"),
         onclick: () => { closeTaskCard(); openStart(task); },
       }));
     }
@@ -2453,7 +2458,7 @@
         && task.gitReferences?.length) {
       actions.push(node("button", {
         type: "button", class: "task-card-action-button", text: "Defer",
-        title: "Убрать результат задачи из dev и перевести задачу в Blocked",
+        title: t("board.task.removeDevHint", "Убрать результат задачи из dev и перевести задачу в Blocked"),
         disabled: lifecycleBusy || state.savingStatusTaskId != null ? "" : null,
         onclick: () => {
           if (state.savingStatusTaskId != null) return;
@@ -2466,8 +2471,8 @@
     }
     if (task.status !== "done") actions.push(node("button", {
       type: "button", class: "task-card-action-button", "data-task-archive-trigger": "",
-      text: state.completingTaskId === task.id ? "Закрываю…" : "Закрыть в архив",
-      title: "Карточка сохранится в архиве и исчезнет с активной доски.",
+      text: state.completingTaskId === task.id ? t("board.cleanup.closing", "Закрываю…") : t("board.task.archive", "Закрыть в архив"),
+      title: t("board.task.archiveHint", "Карточка сохранится в архиве и исчезнет с активной доски."),
       disabled: lifecycleBusy ? "" : null,
       onclick: () => {
         if (state.completingTaskId || state.removingTaskId) return;
@@ -2479,14 +2484,14 @@
     }));
     actions.push(node("button", {
       type: "button", class: "task-card-action-button is-danger", "data-task-delete-trigger": "",
-      text: "Удалить задачу", title: "Карточка будет удалена без возможности восстановления.",
+      text: t("ui.deleteTask", "Удалить задачу"), title: t("board.task.deleteHint", "Карточка будет удалена без возможности восстановления."),
       disabled: lifecycleBusy ? "" : null,
       onclick: event => taskDeleteDialog.request(task.id, {
         title: task.title || task.text, returnFocus: event.currentTarget,
       }),
     }));
     taskCardActionButtons?.replaceChildren(...actions);
-    taskCardOperations?.replaceChildren(...(operations.length ? operations : [node("li", { text: "Нет операций." })]));
+    taskCardOperations?.replaceChildren(...(operations.length ? operations : [node("li", { text: t("board.operation.none", "Нет операций.") })]));
     syncTaskCardBackdrop();
     traceFirstTaskCardFrame(task);
   }
@@ -2620,7 +2625,7 @@
       draggable: attachable ? "true" : null,
       role: "button",
       tabindex: "0",
-      "aria-label": `Открыть задачу ${task.title || task.text}`,
+      "aria-label": t("board.view.openTask", "Открыть задачу {title}", { title: task.title || task.text }),
       "data-board-task-id": task.id,
       "data-board-task-movable": movableCard ? "true" : null,
       "data-board-destination": listRow && movableCard ? destinationValue(task) : null,
@@ -2649,7 +2654,7 @@
     });
     if (pending) card.append(node("span", {
       class: "board-task-meta", "data-board-task-pending": "", role: "status",
-      text: "Сохраняется…",
+      text: t("board.view.saving", "Сохраняется…"),
     }));
     const [numberSummary, executorSummary, statusSummary] = taskSummaryItems(
       task,
@@ -2668,8 +2673,8 @@
         ? node("button", {
           type: "button",
           class: "board-task-executor is-link",
-          text: linkedExecutor?.stream ? executorSummary.text : "Stream недоступен",
-          title: linkedExecutor?.stream ? `Открыть ${executorSummary.title}` : "Stream недоступен",
+          text: linkedExecutor?.stream ? executorSummary.text : t("board.view.streamUnavailable", "Stream недоступен"),
+          title: linkedExecutor?.stream ? t("board.view.openItem", "Открыть {title}", { title: executorSummary.title }) : t("board.view.streamUnavailable", "Stream недоступен"),
           disabled: !linkedExecutor?.stream,
           onclick: linkedExecutor?.stream ? (event) => openTaskExecutor(task, event) : null,
         })
@@ -2684,18 +2689,18 @@
         "data-workflow-status": statusSummary.status,
         text: statusSummary.short,
         title: statusSummary.full,
-        "aria-label": `Статус: ${statusSummary.full}`,
+        "aria-label": t("board.view.statusOf", "Статус: {status}", { status: statusSummary.full }),
       }),
     ]));
     card.append(node("h3", { class: "board-task-title", text: task.title || task.text }));
     if (taskWorkflowStatus(task) === "blocked" && task.blockedBy?.taskId) {
       card.append(node("p", { class: "board-task-blocked-reason",
-        text: `Ожидает релиза ${task.blockedBy.taskNumber || task.blockedBy.taskId}` }));
+        text: t("board.view.waitingForRelease", "Ожидает релиза {task}", { task: task.blockedBy.taskNumber || task.blockedBy.taskId }) }));
     }
     if (boardRow) {
-      const workspaceName = task.bucket === "notes" ? "Заметки"
-        : task.bucket === "backlog" ? "Бэклог"
-          : workspaceById(task.workspaceId)?.name || "Workspace недоступен";
+      const workspaceName = task.bucket === "notes" ? t("board.view.notes", "Заметки")
+        : task.bucket === "backlog" ? t("board.view.backlog", "Бэклог")
+          : workspaceById(task.workspaceId)?.name || t("board.view.workspaceUnavailable", "Workspace недоступен");
       card.querySelector(".board-task-summary").append(node("span", {
         class: "board-task-workspace", text: showsWorkspaceContext() ? workspaceName : "",
         title: showsWorkspaceContext() ? workspaceName : null,
@@ -2713,8 +2718,8 @@
   function renderCreateForm(workspace) {
     const input = node("textarea", {
       rows: "3",
-      placeholder: "Что нужно сделать?",
-      "aria-label": `Новая задача в ${workspace.name}`,
+      placeholder: t("board.view.whatToDo", "Что нужно сделать?"),
+      "aria-label": t("board.view.newIn", "Новая задача в {name}", { name: workspace.name }),
     });
     const form = node("form", {
       class: "task-board-inline-create",
@@ -2729,11 +2734,11 @@
     }, [
       input,
       node("div", { class: "task-board-inline-actions" }, [
-        node("button", { type: "submit", class: "board-task-primary", text: "Добавить" }),
+        node("button", { type: "submit", class: "board-task-primary", text: t("board.view.add", "Добавить") }),
         node("button", {
           type: "button",
           class: "board-task-quiet",
-          text: "Отмена",
+          text: t("common.cancel", "Отмена"),
           onclick: () => { state.creatingWorkspaceId = null; renderBoard(); },
         }),
       ]),
@@ -2744,7 +2749,7 @@
 
   function renderColumn({
     id, title, subtitle, tasks, accent = "", workspace = null, movable = false,
-    acceptsTaskDrops = movable, emptyText = "Нет задач", laneCell = false,
+    acceptsTaskDrops = movable, emptyText = t("board.view.none", "Нет задач"), laneCell = false,
   }) {
     const column = node("section", {
       class: `task-board-column ${accent}${workspace ? " is-workspace" : ""}${laneCell ? " task-board-lane-cell" : ""}`,
@@ -2772,7 +2777,7 @@
       ...(workspace && !state.completedOnly ? [node("button", {
         type: "button",
         class: "task-board-create-button",
-        text: "Создать",
+        text: t("board.view.create", "Создать"),
         onclick: () => { state.creatingWorkspaceId = workspace.id; renderBoard(); },
       })] : []),
       node("span", { class: "task-board-count", text: String(tasks.length) }),
@@ -2780,8 +2785,8 @@
         type: "button",
         class: "task-board-workspace-handle",
         draggable: "true",
-        title: "Перетащить колонку",
-        "aria-label": `Перетащить колонку ${title}`,
+        title: t("board.view.dragColumn", "Перетащить колонку"),
+        "aria-label": t("board.view.dragNamedColumn", "Перетащить колонку {title}", { title }),
         text: "↔",
         ondragstart: (event) => {
           state.draggingColumnId = id;
@@ -2797,7 +2802,7 @@
     if (workspace) {
       heading.append(node("span", {
         class: "task-board-stream-count",
-        text: `${(workspace.streams ?? []).length} Streams`,
+        text: t("board.task.streams", "{count} Streams", { count: (workspace.streams ?? []).length }),
       }));
     }
     column.append(node("header", { class: "task-board-column-head" }, [
@@ -2806,8 +2811,8 @@
     ]));
     column.append(node("div", { class: "task-board-row-head", "aria-hidden": "true" }, [
       node("span", { text: "ID" }),
-      node("span", { text: state.boardView === "workspaces" ? "Поток" : showsWorkspaceContext() ? "Workspace" : "" }),
-      node("span", { text: state.boardView === "workspaces" ? id !== "backlog" ? "Статус" : "" : "Поток" }),
+      node("span", { text: state.boardView === "workspaces" ? t("board.view.stream", "Поток") : showsWorkspaceContext() ? t("navigation.workspace", "Workspace") : "" }),
+      node("span", { text: state.boardView === "workspaces" ? id !== "backlog" ? t("board.view.status", "Статус") : "" : t("board.view.stream", "Поток") }),
     ]));
     const list = node("div", { class: "task-board-column-list" });
     if (workspace && state.creatingWorkspaceId === workspace.id) list.append(renderCreateForm(workspace));
@@ -2855,7 +2860,7 @@
     for (const id of order) {
       const groupTasks = groups.get(id);
       const workspace = id.startsWith('workspace:') ? workspaceById(id.slice(10)) : null;
-      const title = id === 'backlog' ? 'Бэклог' : id === 'notes' ? 'Заметки' : workspace?.name || 'Workspace недоступен';
+      const title = id === 'backlog' ? t("board.view.backlog", "Бэклог") : id === 'notes' ? t("board.view.notes", "Заметки") : workspace?.name || t("board.view.workspaceUnavailable", "Workspace недоступен");
       const lane = node('details', {
         class: 'task-board-lane', 'data-task-board-group': id,
         open: state.collapsedBoardGroups.has(id) ? null : '',
@@ -2887,8 +2892,8 @@
         });
         if (workspace && status === 'new' && !state.completedOnly && state.creatingWorkspaceId !== workspace.id) {
           cell.querySelector('.task-board-column-list').append(node('button', {
-            type: 'button', class: 'task-board-create-button task-board-lane-create', text: 'Создать',
-            'aria-label': `Создать задачу в ${title}`,
+            type: 'button', class: 'task-board-create-button task-board-lane-create', text: t("board.view.create", "Создать"),
+            'aria-label': t("board.view.createIn", "Создать задачу в {name}", { name: title }),
             onclick: () => { state.creatingWorkspaceId = workspace.id; renderBoard(); },
           }));
         }
@@ -2926,6 +2931,11 @@
     return window.AgentHubStreamTabs?.normalizeWorkspaceFolderName(workspace?.settings?.catalogFolder) || "";
   }
 
+  function boardFolderToggleLabel(expanded, name) {
+    return expanded ? t("board.view.collapseFolder", "Свернуть папку {name}", { name })
+      : t("board.view.expandFolder", "Раскрыть папку {name}", { name });
+  }
+
   const expandedBoardFolders = new Map();
 
   const boardScopes = new Map();
@@ -2936,7 +2946,7 @@
       : count % 10 === 1 ? "задача" : count % 10 >= 2 && count % 10 <= 4 ? "задачи" : "задач";
     const mode = state.completedOnly ? (ending === "задача" ? "закрытая" : ending === "задачи" ? "закрытые" : "закрытых")
       : (ending === "задача" ? "текущая" : ending === "задачи" ? "текущие" : "текущих");
-    return `${count} ${mode} ${ending}`;
+    return t(state.completedOnly ? "board.view.closedTasks" : "board.view.openTasks", `${count} ${mode} ${ending}`, { count });
   }
 
   function clearScopeTaskDrop() {
@@ -3065,9 +3075,9 @@
     const counts = new Map();
     for (const task of modeTasks) if (task.bucket === "workspace") counts.set(task.workspaceId, (counts.get(task.workspaceId) ?? 0) + 1);
     const globals = [
-      { id: "all", label: "Все задачи", count: modeTasks.length },
-      { id: "backlog", label: "Бэклог", count: modeTasks.filter(t => t.bucket === "backlog").length },
-      { id: "notes", label: "Заметки", count: modeTasks.filter(t => t.bucket === "notes").length },
+      { id: "all", label: t("board.view.all", "Все задачи"), count: modeTasks.length },
+      { id: "backlog", label: t("board.view.backlog", "Бэклог"), count: modeTasks.filter(t => t.bucket === "backlog").length },
+      { id: "notes", label: t("board.view.notes", "Заметки"), count: modeTasks.filter(t => t.bucket === "notes").length },
     ];
     const workspaceIds = new Set(state.workspaces.map(workspace => workspace.id));
     const navigation = state.workspaceNavigation.filter(task => workspaceIds.has(task.workspaceId));
@@ -3095,18 +3105,18 @@
       const expanded = window.AgentHubStreamTabs.workspaceFolderOpen({ ...entry, items: entry.items.map(group => ({ ...group, tasks: [] })) }, collapsed, selectedId);
       const listId = `board-folder-${encodeURIComponent(entry.name)}`;
       const members = node("ul", { id: listId, class: "task-workspace-folder-list", hidden: expanded ? null : "" }, memberNodes.length ? memberNodes
-        : [node("li", { class: "task-workspace-folder-empty", text: "Папка пуста" })]);
+        : [node("li", { class: "task-workspace-folder-empty", text: t("chat.streamList.emptyFolder", "Папка пуста") })]);
       const icons = window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document);
       const toggle = node("button", { type: "button", class: "task-board-folder-toggle",
         "data-board-folder-toggle": entry.key, "aria-expanded": String(expanded), "aria-controls": listId,
-        "aria-label": `${expanded ? "Свернуть" : "Раскрыть"} папку ${entry.name}`,
+        "aria-label": boardFolderToggleLabel(expanded, entry.name),
         onclick: () => {
           const open = members.hidden;
           members.hidden = !open;
           expandedBoardFolders.set(entry.key, open);
           row.dataset.expanded = String(open);
           toggle.setAttribute("aria-expanded", String(open));
-          toggle.setAttribute("aria-label", `${open ? "Свернуть" : "Раскрыть"} папку ${entry.name}`);
+          toggle.setAttribute("aria-label", boardFolderToggleLabel(open, entry.name));
         },
       }, [icons[0]]);
       const navigation = scopeButton(scope, { folder: true });
@@ -3117,13 +3127,13 @@
       ]));
     }
     scopeStrip.replaceChildren(node("ul", { class: "task-board-global-scopes" }, globals.map(scope => node("li", {}, [scopeButton(scope)]))),
-      node("ul", { class: "task-board-workspace-catalog", "aria-label": "Каталог воркспейсов" }, items));
+      node("ul", { class: "task-board-workspace-catalog", "aria-label": t("board.view.catalog", "Каталог воркспейсов") }, items));
     syncScopeTaskDropTargets();
     if (scopeTrigger) {
       const scope = boardScopes.get(state.boardScope) ?? globals[0];
       scopeTrigger.replaceChildren(node("span", { text: scope.label }), node("span", { class: "task-workspace-folder-count", "aria-hidden": "true", text: String(scope.count) }),
         window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document)[0]);
-      scopeTrigger.setAttribute("aria-label", `Раздел Dashboard: ${scope.label}, ${taskCountLabel(scope.count)}`);
+      scopeTrigger.setAttribute("aria-label", t("board.view.section", "Раздел Dashboard: {label}, {tasks}", { label: scope.label, tasks: taskCountLabel(scope.count) }));
     }
     if (focused) {
       const controls = [...scopeStrip.querySelectorAll("button")].filter(n => n.checkVisibility());
@@ -3237,7 +3247,7 @@
     pointerTaskDrag.cancelForRerender();
     const visibleTasks = tasksForMode(state.tasks, { completedOnly: state.completedOnly })
       .filter((task) => state.statusFilter === "all" || taskWorkflowStatus(task) === state.statusFilter);
-    const emptyText = state.completedOnly ? "Нет закрытых задач" : "Нет задач";
+    const emptyText = state.completedOnly ? t("board.view.noneClosed", "Нет закрытых задач") : t("board.view.none", "Нет задач");
     if ((state.boardScope.startsWith("workspace:") && !workspaceById(state.boardScope.slice(10)))
       || (state.boardScope.startsWith("folder:") && !state.folderNames.includes(state.boardScope.slice(7)) && !state.workspaces.some((workspace) => workspaceFolder(workspace) === state.boardScope.slice(7)))) {
       state.boardScope = "all";
@@ -3259,17 +3269,17 @@
     renderStatusLanguageChoices();
     if (completedToggle) {
       completedToggle.textContent = state.completedOnly
-        ? `Текущие · ${openCount}`
-        : `Закрытые · ${completedCount}`;
+        ? t("board.view.openCount", "Текущие · {count}", { count: openCount })
+        : t("board.view.closedCount", "Закрытые · {count}", { count: completedCount });
       completedToggle.setAttribute("aria-pressed", String(state.completedOnly));
       completedToggle.setAttribute(
         "aria-label",
-        state.completedOnly ? "Показать текущие задачи" : "Показать только закрытые задачи",
+        state.completedOnly ? t("board.view.showOpen", "Показать текущие задачи") : t("board.view.showClosed", "Показать только закрытые задачи"),
       );
     }
     board.classList.toggle("is-completed-only", state.completedOnly);
     if (statusFilter) {
-      statusFilter.replaceChildren(node("option", { value: "all", text: "Все статусы" }),
+      statusFilter.replaceChildren(node("option", { value: "all", text: t("board.view.allStatuses", "Все статусы") }),
         ...TASK_WORKFLOW_STATUSES.map((status) => node("option", {
           value: status, text: taskWorkflowPresentation({ workflowStatus: status }, state.statusLanguage).full,
         })));
@@ -3277,7 +3287,7 @@
     }
     renderScopeStrip();
     const rendered = singleStatusView || state.boardView === "list" ? [] : [renderColumn({
-      id: "backlog", title: "Бэклог", subtitle: "Неразобранные входящие",
+      id: "backlog", title: t("board.view.backlog", "Бэклог"), subtitle: t("board.view.untriaged", "Неразобранные входящие"),
       tasks: visibleTasks.filter((task) => task.bucket === "backlog"), accent: "is-backlog", emptyText,
       acceptsTaskDrops: !state.completedOnly,
     })];
@@ -3314,7 +3324,7 @@
         }));
       }
       if (["all", "notes"].includes(state.boardScope)) workspaceColumns.set("notes", renderColumn({
-        id: "notes", title: "Заметки", subtitle: state.notesComment,
+        id: "notes", title: t("board.view.notes", "Заметки"), subtitle: state.notesComment,
         tasks: visibleTasks.filter((task) => task.bucket === "notes"),
         accent: "is-notes", movable: !state.completedOnly, emptyText,
       }));
@@ -3324,7 +3334,7 @@
     if (state.boardView === "list") {
       const listTasks = state.boardScope === "all" ? visibleTasks : scopedTasks;
       rendered.splice(0, rendered.length, renderColumn({
-        id: "task-list", title: boardScopes.get(state.boardScope)?.label || "Задачи",
+        id: "task-list", title: boardScopes.get(state.boardScope)?.label || t("board.tasks", "Задачи"),
         tasks: listTasks, acceptsTaskDrops: false, emptyText,
         workspace: state.boardScope.startsWith("workspace:") ? workspaceById(state.boardScope.slice(10)) : null,
       }));
@@ -3354,7 +3364,7 @@
     window.AgentHubActivityRailLayout.setTaskWorkspace(workspace?.id ?? null);
     if (activityTaskHeading) {
       const total = workspaceTasksForPanel(state.tasks, workspace?.id).length;
-      const heading = window.AgentHubActivityRailLayout.countedActivityHeading("Задачи", total);
+      const heading = window.AgentHubActivityRailLayout.countedActivityHeading(t("board.tasks", "Задачи"), total);
       if (activityTaskHeading.textContent !== heading) activityTaskHeading.textContent = heading;
     }
     panelHeadingDirty = false;
@@ -3371,12 +3381,12 @@
       list.replaceChildren();
     }
     if (!sections.streamTasks.length) {
-      streamPanelList.append(node("p", { class: "workspace-task-empty", text: "Нет задач потока" }));
+      streamPanelList.append(node("p", { class: "workspace-task-empty", text: t("board.view.noStreamTasks", "Нет задач потока") }));
     } else {
       for (const task of sections.streamTasks) streamPanelList.append(taskCard(task, { compact: true, panel: true }));
     }
     if (!sections.workspaceTasks.length) {
-      workspacePanelList.append(node("p", { class: "workspace-task-empty", text: "Нет задач Workspace" }));
+      workspacePanelList.append(node("p", { class: "workspace-task-empty", text: t("board.view.noWorkspaceTasks", "Нет задач Workspace") }));
     } else {
       for (const task of sections.workspaceTasks) workspacePanelList.append(taskCard(task, { compact: true, panel: true }));
     }
@@ -3474,10 +3484,9 @@
 
   window.addEventListener("agenthub:interface-language-confirmed", () => {
     renderStatusLanguageChoices();
-    if (state.statusLanguage !== "interface") return;
     renderBoard();
     renderWorkspacePanel();
-    renderOpenTaskCard();
+    if (!state.editingChecklistItemId) renderOpenTaskCard();
   });
 
   for (const button of statusLanguageButtons) {
@@ -3575,7 +3584,7 @@
     if (!taskId || !taskCardDiff) return;
     const generation = ++diffGeneration;
     taskCardDiff.hidden = false;
-    taskCardDiff.textContent = "Читаю Git diff…";
+    taskCardDiff.textContent = t("board.task.loadingDiff", "Читаю Git diff…");
     emit("diff", { id: taskId, generation });
   });
   taskCardExecutor?.addEventListener("click", (event) => {
@@ -3698,10 +3707,10 @@
         taskCardDiff.append(node("strong", { class: "task-card-project-root",
           text: repository.branch + " · " + repository.projectRoot }));
         taskCardDiff.append(node("pre", { class: "task-diff-code", tabIndex: 0,
-          text: repository.text || "Изменений нет." }));
+          text: repository.text || t("board.task.noDiff", "Изменений нет.") }));
       }
       if (result?.truncated) taskCardDiff.append(node("p", {
-        text: "Показана часть diff: превышен размер предпросмотра.",
+        text: t("board.task.partialDiff", "Показана часть diff: превышен размер предпросмотра."),
       }));
     },
 
@@ -3824,7 +3833,7 @@
         if (succeeded) {
           closeTaskCard();
           finishLifecycleFocus(takeLifecycleFocus(id));
-          announceLifecycle("Задача удалена.");
+          announceLifecycle(t("board.task.deleted", "Задача удалена."));
         }
       }
       if (type === "complete" && state.completingTaskId === id) {
@@ -3836,7 +3845,7 @@
             closeTaskCard();
             finishLifecycleFocus(frame);
           }
-          announceLifecycle("Задача закрыта и сохранена в архиве.");
+          announceLifecycle(t("board.task.archived", "Задача закрыта и сохранена в архиве."));
         } else if (state.openTaskId === id) {
           renderOpenTaskCard();
           if (sameOpening) taskCardActions.querySelector("[data-task-archive-trigger]")?.focus();
