@@ -1415,5 +1415,11 @@
   "chat.streamList.tabMenu": "右键点击可管理对话流。",
   "chat.streamList.failed": "故障",
   "chat.streamList.morePrefix": "更多：",
-  "chat.streamList.scrollWorking": "轮次进行中"
+  "chat.streamList.scrollWorking": "轮次进行中",
+  "chat.compactTime.relativeUnderMinute": "<1 分钟",
+  "chat.compactTime.days": "{days} 天",
+  "chat.compactTime.seconds": "{seconds}秒",
+  "chat.compactTime.minutesSeconds": "{minutes}分 {seconds}秒",
+  "chat.compactTime.hoursMinutes": "{hours}小时 {minutes}分",
+  "chat.compactTime.daysHours": "{days}天 {hours}小时"
 }

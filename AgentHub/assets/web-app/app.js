@@ -1845,25 +1845,26 @@ function formatRelativeTime(input) {
   const minute = 60_000;
   const hour = 60 * minute;
   const day = 24 * hour;
-  if (diff < minute) return "<1м";
-  if (diff < hour) return `${Math.floor(diff / minute)} мин`;
-  if (diff < day) return `${Math.floor(diff / hour)} ч`;
-  if (diff < 7 * day) return `${Math.floor(diff / day)} дн`;
-  return date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
+  const { text, formatDate } = window.AgentHubInterfaceLanguage;
+  if (diff < minute) return text("chat.compactTime.relativeUnderMinute");
+  if (diff < hour) return text("chat.duration.minutes", { minutes: Math.floor(diff / minute) });
+  if (diff < day) return text("chat.duration.hours", { hours: Math.floor(diff / hour) });
+  if (diff < 7 * day) return text("chat.compactTime.days", { days: Math.floor(diff / day) });
+  return formatDate(date, { day: "2-digit", month: "2-digit" });
 }
 
 /* Живое время выполнения: секунды видны сразу, длинные ходы не распухают. */
 function formatRunningDuration(input, now = Date.now()) {
   const startedAt = input instanceof Date ? input.getTime() : Date.parse(String(input ?? ""));
   if (!Number.isFinite(startedAt)) return "";
+  const { text, formatNumber } = window.AgentHubInterfaceLanguage;
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1_000));
-  if (seconds < 60) return `${seconds}с`;
+  if (seconds < 60) return text("chat.compactTime.seconds", { seconds });
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}м ${String(seconds % 60).padStart(2, "0")}с`;
+  if (minutes < 60) return text("chat.compactTime.minutesSeconds", { minutes, seconds: formatNumber(seconds % 60).padStart(2, "0") });
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}ч ${String(minutes % 60).padStart(2, "0")}м`;
-  const days = Math.floor(hours / 24);
-  return `${days}д ${String(hours % 24).padStart(2, "0")}ч`;
+  if (hours < 24) return text("chat.compactTime.hoursMinutes", { hours, minutes: formatNumber(minutes % 60).padStart(2, "0") });
+  return text("chat.compactTime.daysHours", { days: Math.floor(hours / 24), hours: formatNumber(hours % 24).padStart(2, "0") });
 }
 
 let lastActivityRailRefreshMinute = Math.floor(Date.now() / 60_000);
@@ -15339,7 +15340,7 @@ function renderServerStatus(payload = {}) {
     serverFact(null, versionLabel, "server.panel.version"),
     serverFact("PID", processInfo.pid ? String(processInfo.pid) : "—"),
     serverFact(null, () => formatServerStartedAt(processInfo.startedAt), "server.panel.startedAt"),
-    serverFact(null, formatRunningDuration(processInfo.startedAt), "server.panel.running"),
+    serverFact(null, () => formatRunningDuration(processInfo.startedAt) || "—", "server.panel.running"),
     serverFact(null, () => formatNumber(Math.max(0, Number(processInfo.activeCount) || 0)), "server.panel.activeTurns"),
   );
   serverAutostartState = autostart;

@@ -1430,5 +1430,11 @@
   "chat.streamList.tabMenu": "ПКМ — управление потоком.",
   "chat.streamList.failed": "сбой",
   "chat.streamList.morePrefix": "ещё ",
-  "chat.streamList.scrollWorking": "Ход идёт"
+  "chat.streamList.scrollWorking": "Ход идёт",
+  "chat.compactTime.relativeUnderMinute": "<1м",
+  "chat.compactTime.days": "{days} дн",
+  "chat.compactTime.seconds": "{seconds}с",
+  "chat.compactTime.minutesSeconds": "{minutes}м {seconds}с",
+  "chat.compactTime.hoursMinutes": "{hours}ч {minutes}м",
+  "chat.compactTime.daysHours": "{days}д {hours}ч"
 }

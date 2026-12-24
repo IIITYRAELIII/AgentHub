@@ -1425,5 +1425,11 @@
   "chat.streamList.tabMenu": "Clic droit pour gérer le flux.",
   "chat.streamList.failed": "échec",
   "chat.streamList.morePrefix": "Plus : ",
-  "chat.streamList.scrollWorking": "Tour en cours"
+  "chat.streamList.scrollWorking": "Tour en cours",
+  "chat.compactTime.relativeUnderMinute": "<1 min",
+  "chat.compactTime.days": "{days} j",
+  "chat.compactTime.seconds": "{seconds}s",
+  "chat.compactTime.minutesSeconds": "{minutes} min {seconds} s",
+  "chat.compactTime.hoursMinutes": "{hours} h {minutes} min",
+  "chat.compactTime.daysHours": "{days} j {hours} h"
 }

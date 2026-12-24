@@ -1420,5 +1420,11 @@
   "chat.streamList.tabMenu": "Right-click to manage the stream.",
   "chat.streamList.failed": "failure",
   "chat.streamList.morePrefix": "More: ",
-  "chat.streamList.scrollWorking": "Turn in progress"
+  "chat.streamList.scrollWorking": "Turn in progress",
+  "chat.compactTime.relativeUnderMinute": "<1m",
+  "chat.compactTime.days": "{days} d",
+  "chat.compactTime.seconds": "{seconds}s",
+  "chat.compactTime.minutesSeconds": "{minutes}m {seconds}s",
+  "chat.compactTime.hoursMinutes": "{hours}h {minutes}m",
+  "chat.compactTime.daysHours": "{days}d {hours}h"
 }
