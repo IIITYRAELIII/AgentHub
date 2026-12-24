@@ -3307,8 +3307,6 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId, result
     agentLabel: providerLabels[task.provider] ?? "Codex",
     modelLabel: window.AgentHubStreamTabs.streamModelLabel(task, catalogStream, snapshot.settings)
       || (serverSelected ? snapshot.selected?.model : ""),
-    reasoningLabel: serverSelected ? snapshot.selected?.reasoning : task.run?.reasoning ?? "",
-    modeLabel: serverSelected ? snapshot.selected?.mode : "",
     runtimeLabel: runtimeShortLabels[executionOwner] ?? (runtimeTitle ? "EXT" : ""),
     runtimeTitle,
     project: task.projectName || "",
@@ -3400,8 +3398,6 @@ function emptyStreamModels(snapshot, effectiveSelectedId) {
         provider: settings.provider,
         agentLabel: providerLabels[settings.provider] ?? "Codex",
         modelLabel: model?.label ?? settings.model,
-        reasoningLabel: settings.reasoning,
-        modeLabel: settings.mode,
         project: projects.find((project) => project.path === settings.project)?.name ?? "",
         status: "draft",
         statusLabel: "Настройка",
