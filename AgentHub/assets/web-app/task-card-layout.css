@@ -98,11 +98,15 @@
   max-block-size: min(8rem, 24dvh);
 }
 
-.is-description-expanded .task-card-description-text {
-  max-block-size: var(--task-card-description-room, min(30rem, 50dvh));
+:is(.task-agreed-text, .task-card-preview-description) > [role="region"].is-expanded {
+  max-block-size: var(--task-card-preview-room, min(30rem, 50dvh));
 }
 
-.task-card-preview-description .board-task-quiet {
+.task-agreed-text > [data-empty] + button {
+  display: none;
+}
+
+:is(.task-agreed-text, .task-card-preview-description) .board-task-quiet {
   justify-self: end;
 }
 

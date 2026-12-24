@@ -77,7 +77,8 @@ export function workspaceSettingsWithReleaseWorkflow(settings, enabled = false) 
 
 const APPROVAL_QUESTIONS = [
   "Use the Hub MCP tool hub_dialog for every question and approval, in the user's language. If unavailable, use functions.request_user_input_async. Put the topic in title, the proposal or changes in text, and choices in questions. For requirements and specification approval, offer \"Approve\" or \"Revise\". Dismissal, silence and unsubmitted defaults are not approval.",
-  "Show the full text for initial approval. On subsequent rounds never repeat unchanged text unless the user requests it. Show only changes since the last version shown: Before → After for replacements and the exact text added or removed. Briefly explain the practical impact. Ask for approval only on changed points. Save the complete approved text in the Task.",
+  "Show the full text for initial approval. On subsequent rounds never repeat unchanged text unless the user requests it. Show only changes since the last version shown: Before → After for replacements and the exact text added or removed. Briefly explain the practical impact. Ask for approval only on changed points.",
+  "After each approval, immediately reread the Task with hub_task_get before handoff or implementation. Replace outdated clauses and keep all unaffected ones. Save the complete approved text of each affected field in one hub_task_update call, including both requirements and specification when both change. Verify the saved fields with hub_task_get. Keep drafts in chat.",
   "The user may override this rule at their discretion.",
 ].join("\n\n");
 
@@ -122,6 +123,7 @@ export const SPEC_DRIVEN_DEVELOPMENT = Object.freeze({
   id: "f07a611d-a98d-457c-8fea-75c0c407d173", name: "Spec-Driven Development", scope: "all", scopeLocked: false,
   content: [
     "When gathering or changing requirements, use hub_rule_read to read [Task Requirements](#/context/rule/builtin-task-requirements) and follow its instructions. Reuse approved requirements without asking again if they have not changed.",
+    "For every clarification, including during implementation and review, check whether the requirements or specification change. If both change, agree on the changes together.",
     "When taking on a task for implementation or receiving review findings, use hub_rule_read to read [Task Specification](#/context/rule/builtin-task-specification) and follow its instructions. Once the specification is approved, discuss only deviations and each review finding with the user before making corrections.",
   ].join("\n\n"),
 });

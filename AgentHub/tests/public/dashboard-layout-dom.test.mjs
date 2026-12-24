@@ -623,7 +623,7 @@ test("Task details keep a compact scrollable description and expand it within th
       const title = header.getByRole("heading", { name: full.title, exact: true });
       const executor = card.getByRole("button", { name: /Nova/u });
       const status = card.getByRole("button", { name: "Статус задачи", exact: true });
-      const text = card.getByRole("region", { name: "Описание" });
+      const text = card.getByRole("region", { name: "Запрос и заметки" });
       const toggle = card.locator("[data-task-card-description-toggle]");
       const editor = card.locator("[data-task-card-description]");
       const measure = () => text.evaluate(element => {
@@ -712,6 +712,59 @@ test("Task details keep a compact scrollable description and expand it within th
       await page.close();
     }
   } finally { await browser.close(); }
+});
+
+test("Task previews expand independently and reset on another card", { timeout: 35_000 }, async (t) => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  t.after(() => browser.close());
+  for (const width of [1440, 390]) {
+    const mobile = width === 390;
+    const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile });
+    page.setDefaultTimeout(5000);
+    await openFixture(page);
+    const fields = ["requirements", "specification", "description"];
+    const texts = Object.fromEntries(fields.map(key => [key, (key + " long text\n").repeat(100).trim()]));
+    const refresh = revision => page.evaluate(({ tasks, workspaces }) => {
+      document.documentElement.dataset.view = "dashboard";
+      window.AgentHubTaskBoard.setSnapshot({ tasks, workspaces });
+    }, { tasks: [task("1", { ...texts, revision }), task("2", texts)], workspaces });
+    await refresh(1);
+    const press = locator => mobile ? locator.tap() : locator.click();
+    const open = id => press(page.locator('[data-task-board-columns] [data-board-task-id="' + id + '"]'));
+    await open("1");
+    const card = page.locator("[data-task-card-modal]");
+    const toggle = key => card.locator("[data-task-card-" + key + "-toggle]");
+    const region = key => card.locator("[data-task-preview-" + key + "]");
+    const states = () => Promise.all(fields.map(key => toggle(key).getAttribute("aria-expanded")));
+    const layout = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    for (const key of fields) {
+      const field = region(key);
+      assert.equal(await toggle(key).getAttribute("aria-controls"), await field.getAttribute("id"));
+      assert.equal(await toggle(key).innerText(), "Раскрыть");
+      const compact = await field.evaluate(el => el.clientHeight);
+      await press(toggle(key));
+      await layout();
+      assert.equal(await toggle(key).innerText(), "Свернуть");
+      const height = await field.evaluate(el => el.clientHeight);
+      assert.ok(height > compact + 40, key + " at " + width + ": " + compact + " → " + height);
+      assert.ok(await toggle(key).evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === el;
+      }), key + " toggle is reachable at " + width);
+    }
+    await refresh(2);
+    await layout();
+    assert.deepEqual(await states(), ["true", "true", "true"]);
+    await press(toggle("specification"));
+    await layout();
+    assert.deepEqual(await states(), ["true", "false", "true"]);
+    assert.ok(await region("requirements").evaluate(el => el.clientHeight > 128));
+    await page.keyboard.press("Escape");
+    await open("2");
+    assert.deepEqual(await states(), ["false", "false", "false"]);
+    await page.close();
+  }
 });
 
 test("Task modal adapts to long checklist text and expanded descriptions", { timeout: 30_000 }, async (t) => {

@@ -1018,30 +1018,34 @@
         </div>
         <div class="task-agreed-text">
           <strong id="task-requirements-label">Требования</strong>
-          <div data-task-preview-requirements role="region" aria-labelledby="task-requirements-label" tabindex="0"></div>
+          <div id="task-card-requirements-preview" data-task-preview-requirements role="region" aria-labelledby="task-requirements-label" tabindex="0"></div>
+          <button type="button" class="board-task-quiet" data-task-card-requirements-toggle
+            aria-expanded="false" aria-controls="task-card-requirements-preview">Раскрыть</button>
         </div>
         <label class="task-card-edit-field">
           <span>Требования</span>
           <textarea rows="4" data-task-card-requirements></textarea>
         </label>
         <div class="task-agreed-text">
-          <strong id="task-specification-label">Постановка</strong>
-          <div data-task-preview-specification role="region" aria-labelledby="task-specification-label" tabindex="0"></div>
+          <strong id="task-specification-label">Спецификация</strong>
+          <div id="task-card-specification-preview" data-task-preview-specification role="region" aria-labelledby="task-specification-label" tabindex="0"></div>
+          <button type="button" class="board-task-quiet" data-task-card-specification-toggle
+            aria-expanded="false" aria-controls="task-card-specification-preview">Раскрыть</button>
         </div>
         <label class="task-card-edit-field">
-          <span>Постановка</span>
+          <span>Спецификация</span>
           <textarea rows="4" data-task-card-specification></textarea>
         </label>
         <div class="task-card-preview-description">
-          <strong id="task-card-description-label">Описание</strong>
+          <strong id="task-card-description-label">Запрос и заметки</strong>
           <div id="task-card-description-preview" class="task-card-description-text" data-task-preview-description tabindex="0"
             role="region" aria-labelledby="task-card-description-label"></div>
           <button type="button" class="board-task-quiet" data-task-card-description-toggle
             aria-expanded="false" aria-controls="task-card-description-preview">Раскрыть</button>
         </div>
         <label class="task-card-edit-field">
-          <span>Описание</span>
-          <textarea rows="8" placeholder="Добавьте подробности задачи" data-task-card-description></textarea>
+          <span>Запрос и заметки</span>
+          <textarea rows="8" placeholder="Добавьте исходный запрос или заметки" data-task-card-description></textarea>
         </label>
         <button type="submit" class="board-task-primary">Сохранить изменения</button>
       </form>
