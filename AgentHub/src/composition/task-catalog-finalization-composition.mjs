@@ -148,13 +148,17 @@ export function createTaskCatalogFinalizationComposition({
       titleChanged = true;
     }
     const save = span("task-catalog-durable-save", traceCommandId, { entryCount: nextCatalog.length });
+    const timing = {};
+    const onTiming = save ? ({ queueWaitMs, executionMs, contentionWaitMs }) => {
+      Object.assign(timing, { catalogQueueWaitMs: queueWaitMs, catalogExecutionMs: executionMs,
+        catalogContentionWaitMs: contentionWaitMs });
+    } : null;
     try {
-      await taskSyncStore.recordCatalog(nextCatalog);
-      await taskSyncStore.save();
+      await taskSyncStore.recordCatalog(nextCatalog, undefined, { onTiming });
       if (titleChanged) await saveState();
-      save?.finish({ outcome: "succeeded" });
+      save?.finish({ outcome: "succeeded", metadata: timing });
     } catch (error) {
-      save?.finish({ outcome: "failed" });
+      save?.finish({ outcome: "failed", metadata: timing });
       throw error;
     }
     return nextCatalog;
