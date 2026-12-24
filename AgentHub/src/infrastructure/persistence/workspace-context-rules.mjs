@@ -90,20 +90,19 @@ export function configureWorkspaceContextRules(database) {
   if (!columns.includes("link_only")) {
     database.exec("ALTER TABLE hub_context_shared_rules ADD COLUMN link_only INTEGER NOT NULL DEFAULT 0");
   }
+  if (!columns.includes("manually_modified")) {
+    // All pre-flag defaults adopt the installed version, regardless of their old revision.
+    database.exec("ALTER TABLE hub_context_shared_rules ADD COLUMN manually_modified INTEGER NOT NULL DEFAULT 0");
+  }
   const provision = database.prepare(`
-    INSERT OR IGNORE INTO hub_context_shared_rules(id, revision, name, content, scope, link_only) VALUES (?, 1, ?, ?, ?, ?)
+    INSERT INTO hub_context_shared_rules(id, revision, name, content, scope, link_only) VALUES (?, 1, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET revision=revision+1, name=excluded.name, content=excluded.content,
+      scope=excluded.scope, link_only=excluded.link_only
+    WHERE manually_modified=0 AND (name<>excluded.name OR content<>excluded.content
+      OR scope<>excluded.scope OR link_only<>excluded.link_only)
   `);
   for (const rule of PREDEFINED_CONTEXT_RULES) {
     provision.run(rule.id, rule.name, rule.content, rule.scope === "link" ? "all" : rule.scope, Number(rule.scope === "link"));
-  }
-
-  const migration = "context_role_names_v1";
-  if (!database.prepare("SELECT 1 FROM hub_workspace_catalog_meta WHERE key=?").get(migration)) {
-    const rename = database.prepare(
-      "UPDATE hub_context_shared_rules SET name=?, revision=revision+1 WHERE id=? AND name=?");
-    rename.run(policyById.get("builtin-release-manager").name, "builtin-release-manager", "Релиз-менеджер");
-    rename.run(policyById.get("builtin-team-lead").name, "builtin-team-lead", "Тим-лид");
-    database.prepare("INSERT INTO hub_workspace_catalog_meta(key,value) VALUES (?, 'completed')").run(migration);
   }
 }
 
@@ -202,13 +201,25 @@ export class WorkspaceContextRules {
         else this.setLink(link.scopeType, link.id, id, false);
       }
     }
-    if (current?.name === title && current.content === value && current.scope === nextScope) return { id, revision: current.revision };
+    if (current?.name === title && current.content === value && current.scope === nextScope) {
+      // A manual edit can match the packaged text without opting back into updates.
+      if (restore) {
+        this.database.prepare(`
+          UPDATE hub_context_shared_rules SET manually_modified=0, revision=revision+1
+          WHERE id=? AND manually_modified=1
+        `).run(id);
+        return { id, revision: this.sharedRule(id).revision };
+      }
+      return { id, revision: current.revision };
+    }
     const revision = (current?.revision ?? 0) + 1;
     this.database.prepare(`
-      INSERT INTO hub_context_shared_rules(id, name, content, revision, scope, link_only) VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO hub_context_shared_rules(id, name, content, revision, scope, link_only, manually_modified)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET name=excluded.name, content=excluded.content, revision=excluded.revision,
-        scope=excluded.scope, link_only=excluded.link_only
-    `).run(id, title, value, revision, nextScope === "link" ? "all" : nextScope, Number(nextScope === "link"));
+        scope=excluded.scope, link_only=excluded.link_only, manually_modified=excluded.manually_modified
+    `).run(id, title, value, revision, nextScope === "link" ? "all" : nextScope, Number(nextScope === "link"),
+      Number(Boolean(policy) && !restore));
     return { id, revision };
   }
 

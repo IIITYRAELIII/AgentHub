@@ -203,7 +203,11 @@ in the library. Spec-Driven Development appears immediately below the release
 workflow in rule lists. It uses ordinary shared-rule links and remains off
 until explicitly connected. See
 [ADR-HUB-805-SDD](../decisions/ADR-HUB-805-spec-driven-development.md).
-Their names and text can be edited or restored. Scope
+Their names and text can be edited or restored. Catalog startup refreshes
+changed defaults in place unless a manual name, text or scope edit protects the
+rule. Pre-flag entries start unmodified. Restore resumes updates. Association
+changes leave that choice intact. See
+[ADR-HUB-805-refresh](../decisions/ADR-HUB-805-rule-refresh.md). Scope
 restrictions apply to direct connections. Narrowing the scope and detaching
 incompatible direct connections require confirmation of the exact connection
 set and commit in one transaction. Existing inherited connections stay active.
