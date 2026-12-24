@@ -11015,7 +11015,7 @@ async function verifiedCitationSurface(surface, source, contentDigest) {
     && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash });
 }
 
-async function matchingLocalizedAnnotationRange(surface, source, contentDigest) {
+async function matchingLocalizedAnnotationRange(surface, source, contentDigest, matchSourceRange) {
   if (source.role !== "user" || source.surfaceKind !== "message-body") return null;
   const selector = ".msg-annotation-label";
   const labels = Array.from(surface.querySelectorAll(selector));
@@ -11036,9 +11036,10 @@ async function matchingLocalizedAnnotationRange(surface, source, contentDigest) 
       originalLabels[index].textContent = text;
       if (text !== label.textContent) captions.push({ label, text, binding });
     });
-    if (captions.length && await verifiedCitationSurface(original, source, contentDigest)) {
-      return { start: source.start, end: source.end, displayed, captions };
-    }
+    if (!captions.length) continue;
+    const matched = await verifiedCitationSurface(original, source, contentDigest)
+      ? source : await matchSourceRange?.(original, source, contentDigest);
+    if (matched) return { start: matched.start, end: matched.end, displayed, captions };
   }
   return null;
 }
