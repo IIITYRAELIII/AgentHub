@@ -1,5 +1,6 @@
 "use strict";
 (() => {
+  const translate = (key, fallback, parameters) => window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
   const MIME = "application/x-agent-hub-workspace";
   const FOLDER_ORDER_MIME = "application/x-agent-hub-folder-order";
   const plural = n => n % 10 === 1 && n % 100 !== 11 ? "воркспейс" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "воркспейса" : "воркспейсов";
@@ -112,18 +113,18 @@
         if (record.state === "draft") {
           const folderName = byId(record.meta.folderId)?.name || record.meta.draft?.name || record.meta.folderName;
           const index = [...operations.values()].filter(item => item.state === "draft").indexOf(record) + 1;
-          const region = node("section","",{ role: "region", "aria-label": `Изменения папки не сохранены: «${folderName}», черновик ${index}`, "data-folder-notice-id": record.input.requestId });
-          const open = node("button","Открыть черновик",{ type: "button", class: "board-task-primary" });
+          const region = node("section","",{ role: "region", "aria-label": translate("workspace.folder.draftRegion", `Изменения папки не сохранены: «${folderName}», черновик ${index}`, { folder: folderName, index }), "data-folder-notice-id": record.input.requestId });
+          const open = node("button",translate("workspace.folder.draftOpen", "Открыть черновик"),{ type: "button", class: "board-task-primary" });
           open.onclick = () => {
             if (modal) return;
             record.restoreDraftRequested = true; void rejectedEditor(record,record.terminalReceipt);
           };
-          region.append(node("strong","Изменения папки не сохранены"),node("p",`Папка «${folderName}»`),node("p","Черновик сохранён. Откройте его для проверки."),open);
+          region.append(node("strong",translate("workspace.folder.draftTitle", "Изменения папки не сохранены")),node("p",translate("workspace.folder.draftFolder", `Папка «${folderName}»`, { folder: folderName })),node("p",translate("workspace.folder.draftReview", "Черновик сохранён. Откройте его для проверки.")),open);
           notices.append(region); continue;
         }
         const unknown = record.state === "unknown" || record.state === "checking";
         if (!unknown) continue;
-        const title = unknown ? `Результат ${record.input.action === "remove" ? "удаления" : record.input.action === "move" ? "перемещения" : "операции"} пока не подтверждён` : record.input.action === "remove" ? "Удаляем папку…" : "Сохраняем каталог…";
+        const title = unknown ? `Результат ${record.input.action === "remove" ? "удаления" : record.input.action === "move" ? "перемещения" : "операции"} пока не подтверждён` : record.input.action === "remove" ? translate("workspace.folder.deleting", "Удаляем папку…") : translate("workspace.folder.saving", "Сохраняем каталог…");
         const region = node("section", "", { role: "region", "aria-label": title, "data-folder-notice-id": record.input.requestId });
         region.append(node("strong",title));
         if (unknown) {
@@ -132,7 +133,7 @@
             : record.input.action === "remove" ? "Папка могла быть удалена. Повторная команда не отправлена."
             : "Папка могла быть изменена. Повторная команда не отправлена."));
           if (record.readError) region.append(node("p",record.readError,{ role: "alert", "aria-atomic": "true", class: "folder-catalog-alert" }));
-          const button = node("button",record.state === "checking" ? "Проверяем…" : "Проверить результат",{ type: "button", class: "board-task-primary" });
+          const button = node("button",record.state === "checking" ? translate("workspace.folder.checkPending", "Проверяем…") : translate("localWindow.reconcile", "Проверить результат"),{ type: "button", class: "board-task-primary" });
           button.setAttribute("aria-disabled",String(record.state === "checking"));
           button.addEventListener("click",() => void check(record)); region.append(button);
         }
@@ -143,11 +144,11 @@
     }
     function errorNotice(text) {
       const alert = node("p",text,{ role: "alert", class: "folder-catalog-alert" });
-      const close = node("button","Закрыть",{ type: "button", class: "board-task-quiet" });
+      const close = node("button",translate("common.close", "Закрыть"),{ type: "button", class: "board-task-quiet" });
       close.addEventListener("click",() => alert.remove()); alert.append(close); notices.append(alert);
     }
     async function read(action, params) {
-      if (!transport) throw new Error("Каталог пока недоступен.");
+      if (!transport) throw new Error(translate("workspace.folder.catalogUnavailable", "Каталог пока недоступен."));
       return transport.control(action,params);
     }
     function focusAfter(detail) {
@@ -190,10 +191,10 @@
         modal.confirm.setAttribute("type","button");
       } else modal.content.replaceChildren();
       modal.error.hidden = true;
-      modal.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть"); modal.cancel.disabled = false;
+      modal.cancel.textContent = translate("common.close", "Закрыть"); modal.cancel.disabled = false;
       modal.confirm.removeAttribute("aria-disabled");
       modal.confirm.className = "board-task-primary";
-      modal.confirm.textContent = (window.AgentHubInterfaceLanguage?.text("localWindow.reconcile") ?? "Проверить результат"); modal.confirm.disabled = false;
+      modal.confirm.textContent = translate("localWindow.reconcile", "Проверить результат"); modal.confirm.disabled = false;
       modal.confirm.onclick = () => void check(record);
     }
     function unknown(record) {
@@ -242,13 +243,13 @@
           modal.busy = false; modal.dialog.setAttribute("aria-busy","false");
           if (record.input.action === "remove" && receipt.error.preview) readyRemoval(receipt.error.preview);
           else if (record.input.action === "remove" && receipt.error.code === "FOLDER_ABSENT") {
-            modal.mode = "absent"; modal.title.textContent = "Папка уже удалена в другом окне.";
+            modal.mode = "absent"; modal.title.textContent = translate("workspace.folder.alreadyDeleted", "Папка уже удалена в другом окне.");
             modal.summary.textContent = ""; modal.content.replaceChildren(); modal.confirm.hidden = true;
-            modal.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть"); modal.cancel.disabled = false;
+            modal.cancel.textContent = translate("common.close", "Закрыть"); modal.cancel.disabled = false;
             modal.error.hidden = true; modal.cancel.focus({ preventScroll: true }); return receipt;
           } else {
             modal.cancel.disabled = false; modal.confirm.disabled = false;
-            modal.confirm.textContent = record.input.action === "remove" ? "Удалить папку" : "Переместить";
+            modal.confirm.textContent = record.input.action === "remove" ? translate("workspace.folder.delete", "Удалить папку") : translate("workspace.folder.move", "Переместить");
           }
           errorInModal(message); modal.error.title = receipt.error.message;
           modal.confirm.focus({ preventScroll: true });
@@ -306,11 +307,11 @@
           modal.confirm.disabled = true;
           modal.error.hidden = true;
         }
-        modal.confirm.textContent = action === "remove" ? "Удаляем папку…" : action === "move" ? "Перемещаем…" : "Сохраняется…";
+        modal.confirm.textContent = action === "remove" ? translate("workspace.folder.deleting", "Удаляем папку…") : action === "move" ? translate("workspace.folder.moving", "Перемещаем…") : "Сохраняется…";
       }
       updateNotices();
-      announce(action === "remove" ? "Удаляем папку…" : action === "move"
-        ? `Перемещаем Workspace „${meta.workspaceName}“ ${meta.targetName ? `в папку „${meta.targetName}“` : "в «Без папки»"}…` : "Сохраняем каталог…");
+      announce(action === "remove" ? translate("workspace.folder.deleting", "Удаляем папку…") : action === "move"
+        ? `Перемещаем Workspace „${meta.workspaceName}“ ${meta.targetName ? `в папку „${meta.targetName}“` : "в «Без папки»"}…` : translate("workspace.folder.saving", "Сохраняем каталог…"));
       try {
         const alias = action === "move" ? "move-workspace-to-folder" : action === "rename" ? "rename-workspace-folder" : "mutate-workspace-folder";
         const params = alias === "mutate-workspace-folder" ? input : { requestId: input.requestId, ...payload };
@@ -331,7 +332,7 @@
       const isOrder = record.input.action === "reorder";
       record.restoreDraftRequested = false; delete record.readError;
       inFlight.add(record.input.requestId); record.state = "checking"; persistAfterAdmission(); updateNotices();
-      if (modal?.record === record) { modal.confirm.setAttribute("aria-disabled","true"); modal.confirm.textContent = "Проверяем…"; }
+      if (modal?.record === record) { modal.confirm.setAttribute("aria-disabled","true"); modal.confirm.textContent = translate("workspace.folder.checkPending", "Проверяем…"); }
       try {
         const receipt = await read("workspace-folder-result",{ ...record.input,
           ...(isOrder ? { clientTraceId: record.input.requestId } : {}),
@@ -351,7 +352,7 @@
         }
       } catch {
         unknown(record);
-        const message = "Не удалось проверить результат. Повторная команда не отправлена.";
+        const message = translate("workspace.folder.resultNotChecked", "Не удалось проверить результат. Повторная команда не отправлена.");
         if (modal?.record === record) errorInModal(message);
         else { record.readError = message; persistAfterAdmission(); updateNotices(); }
       } finally { inFlight.delete(record.input.requestId); }
@@ -366,9 +367,9 @@
       const helper = node("p","",{ id: "folder-catalog-helper" });
       const error = node("p","",{ role: "alert", class: "folder-catalog-alert" }); error.hidden = true;
       const content = node("div","",{ class: "folder-catalog-content" });
-      const cancel = node("button","Отмена",{ type: "button", class: "board-task-quiet", autofocus: "" });
+      const cancel = node("button",translate("common.cancel", "Отмена"),{ type: "button", class: "board-task-quiet", autofocus: "" });
       const confirm = node("button","",{ type: "button", class: mode === "remove" ? "task-delete-confirm" : "board-task-primary" });
-      body.append(node("p",mode === "move" ? "Workspace" : "Папка воркспейсов",{ class: "eyebrow" }),heading,summary,helper,content,error);
+      body.append(node("p",mode === "move" ? "Workspace" : translate("workspace.folder.workspacePlural", "Папка воркспейсов"),{ class: "eyebrow" }),heading,summary,helper,content,error);
       footer.append(cancel,confirm); dialog.append(body,footer); document.body.append(dialog);
       modal = { dialog, title: heading, summary, helper, content, error, cancel, confirm, mode, origin, busy: false, record: null };
       cancel.onclick = () => closeModal();
@@ -382,19 +383,19 @@
     function readyRemoval(preview) {
       if (!modal || !preview.folder) return;
       const current = modal; current.mode = "remove"; current.preview = preview;
-      current.title.textContent = `Удалить папку «${preview.folder.name}»?`;
-      current.summary.textContent = preview.members.length ? `Папка будет удалена. ${movement(preview.members.length)}` : "Папка пуста. Будет удалена только папка.";
-      current.helper.textContent = "Воркспейсы, потоки, задачи, файлы и история сохранятся.";
+      current.title.textContent = translate("workspace.folder.deleteTitle", `Удалить папку «${preview.folder.name}»?`, { folder: preview.folder.name });
+      current.summary.textContent = preview.members.length ? translate("workspace.folder.deleteSummary", `Папка будет удалена. ${movement(preview.members.length)}`, { count: preview.members.length }) : translate("workspace.folder.emptyDelete", "Папка пуста. Будет удалена только папка.");
+      current.helper.textContent = translate("workspace.folder.retained", "Воркспейсы, потоки, задачи, файлы и история сохранятся.");
       current.content.replaceChildren();
       if (preview.members.length) {
         const list = node("ul");
         for (const member of preview.members) list.append(node("li",member.name,{ title: member.name, "aria-label": member.name }));
-        current.content.append(node("p",`Будут перемещены в «Без папки» — ${preview.members.length}`),list);
+        current.content.append(node("p",translate("workspace.folder.movedCount", `Будут перемещены в «Без папки» — ${preview.members.length}`, { count: preview.members.length })),list);
       }
       current.cancel.disabled = false; current.confirm.disabled = preview.childFolders !== 0;
-      if (preview.childFolders !== 0) errorInModal("Структура папки не поддерживается. Удаление недоступно.");
+      if (preview.childFolders !== 0) errorInModal(translate("workspace.folder.unsupportedStructure", "Структура папки не поддерживается. Удаление недоступно."));
       current.confirm.removeAttribute("aria-disabled");
-      current.confirm.className = "task-delete-confirm"; current.confirm.textContent = "Удалить папку";
+      current.confirm.className = "task-delete-confirm"; current.confirm.textContent = translate("workspace.folder.delete", "Удалить папку");
       current.confirm.onclick = () => {
         if (current.busy || current.confirm.disabled) return;
         void submit("remove",{ folderId: preview.folder.id, previewToken: preview.token },{
@@ -406,10 +407,10 @@
     async function openRemove(id,origin) {
       if (blocked({ folderId: id })) return;
       const folder = byId(id); if (!folder) return;
-      const current = openShell("remove",`Удалить папку «${folder.name}»?`,origin); if (!current) return;
-      current.summary.textContent = "Проверяем содержимое папки…";
+      const current = openShell("remove",translate("workspace.folder.deleteTitle", `Удалить папку «${folder.name}»?`, { folder: folder.name }),origin); if (!current) return;
+      current.summary.textContent = translate("workspace.folder.checkingContents", "Проверяем содержимое папки…");
       current.summary.setAttribute("role","status"); current.summary.setAttribute("aria-live","polite"); current.summary.setAttribute("aria-atomic","true");
-      current.confirm.textContent = "Удалить папку"; current.confirm.disabled = true;
+      current.confirm.textContent = translate("workspace.folder.delete", "Удалить папку"); current.confirm.disabled = true;
       const preview = async () => {
         try {
           current.confirm.disabled = true;
@@ -418,14 +419,14 @@
           if (value.absent) {
             transport.applySnapshot(await read("snapshot",{}));
             if (byId(id)) throw new Error("Отсутствие папки пока не подтверждено snapshot.");
-            current.title.textContent = "Папка уже удалена в другом окне."; current.summary.textContent = "";
-            current.confirm.hidden = true; current.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть");
+            current.title.textContent = translate("workspace.folder.alreadyDeleted", "Папка уже удалена в другом окне."); current.summary.textContent = "";
+            current.confirm.hidden = true; current.cancel.textContent = translate("common.close", "Закрыть");
           } else { current.error.hidden = true; readyRemoval(value); }
         } catch {
           if (modal !== current) return;
           current.summary.textContent = "";
-          errorInModal("Не удалось проверить содержимое папки.");
-          current.confirm.className = "board-task-primary"; current.confirm.textContent = (window.AgentHubInterfaceLanguage?.text("transfer.checkAgain") ?? "Проверить снова");
+          errorInModal(translate("workspace.folder.contentsFailed", "Не удалось проверить содержимое папки."));
+          current.confirm.className = "board-task-primary"; current.confirm.textContent = translate("transfer.checkAgain", "Проверить снова");
           current.confirm.disabled = false; current.confirm.onclick = () => void preview();
         }
       };
@@ -435,15 +436,15 @@
       if (!model || blocked({ workspaceId: id })) return;
       const source = workspace(id); if (!source || source.kind === "system") return;
       const initialSource = byName(source.settings?.catalogFolder)?.id ?? null;
-      const current = openShell("move","Переместить Workspace",origin); if (!current) return;
+      const current = openShell("move",translate("workspace.folder.moveWorkspace", "Переместить Workspace"),origin); if (!current) return;
       current.summary.textContent = source.name;
-      const label = node("label","Папка",{ for: "folder-catalog-target" });
-      const select = node("select","",{ id: "folder-catalog-target", "aria-label": "Папка" });
-      select.append(node("option","Без папки",{ value: "" }));
+      const label = node("label",translate("workspace.folder.folder", "Папка"),{ for: "folder-catalog-target" });
+      const select = node("select","",{ id: "folder-catalog-target", "aria-label": translate("workspace.folder.folder", "Папка") });
+      select.append(node("option",translate("workspace.folder.unfiled", "Без папки"),{ value: "" }));
       const choices = new Map(model.folders.map(folder => [folder.id,{ ...folder }]));
       for (const folder of choices.values()) select.append(node("option",folder.name,{ value: folder.id, title: folder.name }));
       select.value = initialSource || ""; current.content.append(label,select);
-      current.confirm.textContent = "Переместить"; current.confirm.disabled = true;
+      current.confirm.textContent = translate("workspace.folder.move", "Переместить"); current.confirm.disabled = true;
       select.onchange = () => { current.confirm.disabled = select.value === (initialSource || ""); };
       current.confirm.onclick = () => {
         if (current.busy || current.confirm.disabled) return;
@@ -457,7 +458,7 @@
     }
     function editorReady(current) {
       current.busy = false; current.refreshing = false; current.mode = "edit"; current.record = null;
-      current.title.textContent = "Редактирование папки";
+      current.title.textContent = translate("workspace.folder.edit", "Редактирование папки");
       current.dialog.setAttribute("aria-busy","false");
       current.name.disabled = current.comment.disabled = current.close.disabled = current.cancel.disabled = false;
       current.rules.fields.disabled = false;
@@ -466,7 +467,7 @@
       current.confirm.setAttribute("type","submit"); current.confirm.onclick = null;
       current.summary.hidden = current.helper.hidden = true;
       for (const label of current.labels) label.hidden = false;
-      current.confirm.textContent = (window.AgentHubInterfaceLanguage?.text("common.save") ?? "Сохранить"); current.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.cancel") ?? "Отмена");
+      current.confirm.textContent = translate("common.save", "Сохранить"); current.cancel.textContent = translate("common.cancel", "Отмена");
     }
     function folderRuleDraft({ rules }) {
       if (!rules.base) return rules.restored;
@@ -483,7 +484,7 @@
       if (modal !== current || state.request !== request || current.mode !== "edit" || current.busy) return;
       const draft = preserveDraft ? folderRuleDraft(current) : null;
       if (result?.target?.id !== current.base.id || !Array.isArray(result.rules)) {
-        if (draft) throw new Error("Правила папки недоступны.");
+        if (draft) throw new Error(translate("workspace.folder.rulesUnavailable", "Правила папки недоступны."));
         return;
       }
       const { own, links, policies = [] } = result.target;
@@ -520,10 +521,10 @@
         const latest = catalog.folders.find(folder => folder.id === current.base.id);
         if (!latest) {
           current.mode = "absent";
-          current.error.hidden = false; current.error.textContent = "Папка больше не существует";
+          current.error.hidden = false; current.error.textContent = translate("workspace.folder.missing", "Папка больше не существует");
           current.name.disabled = current.comment.disabled = current.confirm.disabled = true;
           current.rules.fields.disabled = true;
-          current.cancel.textContent = (window.AgentHubInterfaceLanguage?.text("common.close") ?? "Закрыть"); current.cancel.focus({ preventScroll: true });
+          current.cancel.textContent = translate("common.close", "Закрыть"); current.cancel.focus({ preventScroll: true });
           return;
         }
         if (!Number.isSafeInteger(latest.revision) || latest.revision < 1 || typeof latest.name !== "string") throw new Error("Invalid folder identity");
@@ -535,15 +536,15 @@
         else if (!current.rules.base) await loadFolderRules(current, { preserveDraft: true }).catch(() => {});
         if (modal !== current) return;
         current.error.hidden = false;
-        current.error.textContent = rulesStale ? "Правила папки изменились. Проверьте черновик и сохраните изменения ещё раз."
+        current.error.textContent = rulesStale ? translate("workspace.folder.rulesChanged", "Правила папки изменились. Проверьте черновик и сохраните изменения ещё раз.")
           : stale ? "Папка изменилась в другом окне. Ваши значения сохранены. Проверьте их и нажмите „Сохранить изменения“ ещё раз." : rejection?.message || "Проверьте значения и сохраните изменения.";
         current.summary.hidden = !stale; current.summary.textContent = `Сейчас: „${latest.name}“`;
         current.helper.hidden = !commentChanged; current.helper.textContent = commentChanged ? "Комментарий в каталоге также изменён." : "";
-        current.confirm.textContent = stale || rulesStale ? "Сохранить изменения" : "Сохранить"; current.confirm.disabled = false;
+        current.confirm.textContent = stale || rulesStale ? translate("common.saveChanges", "Сохранить изменения") : translate("common.save", "Сохранить"); current.confirm.disabled = false;
       } catch {
         if (modal !== current) return;
         current.error.hidden = false; current.error.textContent = "Не удалось обновить сведения о папке. Ваши значения сохранены.";
-        current.retry = node("button","Проверить снова",{ type: "button", class: "board-task-quiet" });
+        current.retry = node("button",translate("transfer.checkAgain", "Проверить снова"),{ type: "button", class: "board-task-quiet" });
         current.retry.onclick = () => void refreshEditor(current,rejection); current.content.append(current.retry);
       } finally { current.refreshing = false; }
     }
@@ -559,7 +560,7 @@
         || !restored && modal.record !== record && modal.retainedRecord !== record) {
         record.state = "draft"; record.terminalReceipt = receipt;
         operations.set(record.input.requestId,record); persistAfterAdmission(); updateNotices();
-        if (!record.draftAnnounced) { record.draftAnnounced = true; announce("Изменения папки не сохранены. Черновик сохранён."); persistAfterAdmission(); }
+        if (!record.draftAnnounced) { record.draftAnnounced = true; announce(translate("workspace.folder.draftAnnounced", "Изменения папки не сохранены. Черновик сохранён.")); persistAfterAdmission(); }
         return;
       }
       const current = modal;
@@ -574,27 +575,27 @@
       if (!folder || modal || blocked({ folderId: id })) return;
       const dialog = node("dialog","",{ class: "workspace-card-modal", "data-folder-dialog": "edit", "aria-labelledby": "folder-editor-title" });
       const form = node("form"), header = node("header"), titleBlock = node("div");
-      const title = node("h2","Редактирование папки",{ id: "folder-editor-title" });
-      titleBlock.append(node("p","Папка Workspace",{ class: "eyebrow" }),title);
-      const close = node("button","",{ type: "button", class: "icon-button", "aria-label": "Закрыть", "data-folder-edit-close": "" });
+      const title = node("h2",translate("workspace.folder.edit", "Редактирование папки"),{ id: "folder-editor-title" });
+      titleBlock.append(node("p",translate("workspace.folder.workspace", "Папка Workspace"),{ class: "eyebrow" }),title);
+      const close = node("button","",{ type: "button", class: "icon-button", "aria-label": translate("common.close", "Закрыть"), "data-folder-edit-close": "" });
       close.append(window.AgentHubModalOverlays.createPhosphorXIcon(document)); header.append(titleBlock,close);
       const content = node("section","",{ class: "workspace-card-fields" });
       const nameLabel = node("label"), commentLabel = node("label");
       const name = node("input","",{ type: "text", required: "", maxlength: "80", "data-folder-edit-name": "" });
       const comment = node("textarea","",{ rows: "4", maxlength: "1000", "data-folder-edit-comment": "" });
-      nameLabel.append(node("span","Наименование"),name); commentLabel.append(node("span","Комментарий"),comment);
+      nameLabel.append(node("span",translate("workspace.folder.name", "Наименование")),name); commentLabel.append(node("span",translate("workspace.folder.comment", "Комментарий")),comment);
       const summary = node("p","",{ hidden: "" }), helper = node("p","",{ hidden: "" });
       const error = node("p","",{ role: "alert", "aria-atomic": "true", class: "folder-catalog-alert", hidden: "" });
       const fields = node("fieldset", "", { class: "settings-rule-fields", hidden: "", "data-folder-rules": "" });
       const rulesLabel = node("label");
       const rulesInput = node("textarea", "", { rows: "4", "data-folder-edit-rules": "", spellcheck: "false" });
-      rulesLabel.append(node("span", "Собственные правила"), rulesInput);
-      const links = node("div", "", { class: "settings-rule-links", role: "group", "aria-label": "Подключённые правила" });
-      const empty = node("p", "Общих правил пока нет.");
-      fields.append(node("legend", "Правила"), rulesLabel, node("p", "Подключённые правила"), links, empty);
+      rulesLabel.append(node("span", translate("workspace.folder.customRules", "Собственные правила")), rulesInput);
+      const links = node("div", "", { class: "settings-rule-links", role: "group", "aria-label": translate("workspace.folder.linkedRules", "Подключённые правила") });
+      const empty = node("p", translate("workspace.folder.noSharedRules", "Общих правил пока нет."));
+      fields.append(node("legend", translate("workspace.folder.rules", "Правила")), rulesLabel, node("p", translate("workspace.folder.linkedRules", "Подключённые правила")), links, empty);
       content.append(nameLabel,commentLabel,error,summary,helper,fields);
-      const footer = node("footer"), cancel = node("button","Отмена",{ type: "button", class: "board-task-quiet" });
-      const confirm = node("button","Сохранить",{ type: "submit", class: "board-task-primary" });
+      const footer = node("footer"), cancel = node("button",translate("common.cancel", "Отмена"),{ type: "button", class: "board-task-quiet" });
+      const confirm = node("button",translate("common.save", "Сохранить"),{ type: "submit", class: "board-task-primary" });
       footer.append(cancel,confirm); form.append(header,content,footer); dialog.append(form);
       const base = { ...(restored?.base || folder), comment: String((restored?.base || folder).comment ?? "") };
       name.value = restored?.draft?.name ?? base.name; comment.value = restored?.draft?.comment ?? base.comment;
@@ -615,8 +616,8 @@
         const rules = folderRuleDraft(current);
         const draft = { name: name.value, comment: comment.value, ...(rules ? { rules } : {}) };
         const normalizedName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(draft.name);
-        if (!normalizedName || draft.name.length > 80) { errorInModal("Введите наименование длиной не больше 80 символов."); name.focus(); return; }
-        if (draft.comment.length > 1000) { errorInModal("Комментарий должен содержать не больше 1000 символов."); comment.focus(); return; }
+        if (!normalizedName || draft.name.length > 80) { errorInModal(translate("workspace.folder.nameLength", "Введите наименование длиной не больше 80 символов.")); name.focus(); return; }
+        if (draft.comment.length > 1000) { errorInModal(translate("workspace.folder.commentLength", "Комментарий должен содержать не больше 1000 символов.")); comment.focus(); return; }
         if (!rules && normalizedName === current.base.name && draft.comment.trim() === current.base.comment) { closeEditor(); return; }
         void submit("update",{ folderId: id, expectedRevision: current.base.revision, ...draft },{
           folderId: id, folderName: current.base.name, origin,keyboard: true,base: { ...current.base },draft,
@@ -626,7 +627,7 @@
       document.body.append(dialog); dialog.showModal(); name.focus();
       if (!restored) void loadFolderRules(current).catch(error => {
         if (modal === current && !current.busy && !/доступна владельцу/u.test(error.message)) {
-          errorInModal("Не удалось загрузить правила папки.");
+          errorInModal(translate("workspace.folder.rulesFailed", "Не удалось загрузить правила папки."));
         }
       });
     }

@@ -256,3 +256,16 @@ testCase("an incomplete stale read cannot declare deletion or admit a save",asyn
 });
 
 }
+
+test("folder editor uses the shared catalog and keeps the original folder name", async t => {
+  const backend = await backendFixture(t);
+  const client = await clientFixture(backend, { width: 390, mobile: true, language: "de" });
+  client.open();
+  await drain(backend);
+  const dialog = client.modal();
+  assert.equal(dialog.querySelector("h2").textContent, "Ordner bearbeiten");
+  assert.equal(dialog.querySelector("[data-folder-edit-close]").getAttribute("aria-label"), "Schließen");
+  assert.equal(dialog.querySelector("footer button").textContent, "Abbrechen");
+  assert.equal(client.field("name").value, "Папка");
+  assert.equal(mutations(backend).length, 0);
+});
