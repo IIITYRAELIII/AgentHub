@@ -22,7 +22,7 @@ const TRACE_MEASUREMENTS = [
   "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "factsPrepareMs", "accountCatalogReadMs", "renderMs",
   "lazyBuildMs", "commitMs", "aggregateMs", "reuseCheckMs", "reuseWindowMs", "factsRevisionReadMs", "reuseReceiptFailed",
   "expectedRevision", "revision",
-  "revisionCheckMs", "renderedDayCount", "workspaceBatchCount", "workspaceReferenceCount",
+  "revisionCheckMs", "reuseRevisionCheckMs", "renderedDayCount", "workspaceBatchCount", "workspaceReferenceCount",
   "accountingPointReads",
   "sourceRecords", "eligibleRecords", "targetLookups", "recordBytes",
 ];
@@ -130,6 +130,7 @@ export class WorkLogUsageSyncWorkerStore {
             ? { sqliteErrorCode: value.code } : {}),
           ...(Number.isSafeInteger(value?.errcode) && value.errcode >= 0 ? { sqliteNativeCode: value.errcode } : {}),
           ...(source?.fullRenderReason ? { fullRenderReason: source.fullRenderReason } : {}),
+          ...(value?.reason === "stale-journal-revision" ? { reason: value.reason } : {}),
           ...Object.fromEntries(TRACE_MEASUREMENTS
             .filter((key) => Number.isFinite(source?.[key]) && source[key] >= 0)
             .map((key) => [key, source[key]])),

@@ -7,12 +7,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { pathToFileURL } from 'node:url';
 import { buildLazyJournalPayload } from '../../src/application/journal-projection-data.mjs';
+import { CommandTraceService } from '../../src/application/command-trace-service.mjs';
 import { normalizePersistedWorkLog, projectWorkLogUsage, sameProjectRoot,
   workLogAccountUsageWindow } from '../../src/application/work-log-usage-projection.mjs';
 import { WorkLogUsageSyncStore } from '../../src/infrastructure/persistence/work-log-usage-sync-store.mjs';
 import { createWorkLogUsageStore } from '../../src/application/work-log-usage-store.mjs';
 import { WorkLogUsageRepository } from '../../src/infrastructure/persistence/work-log-usage-repository.mjs';
 import { JournalDatabase } from '../../src/infrastructure/persistence/journal-database.mjs';
+import { CommandTraceWorkerStore } from '../../src/infrastructure/persistence/command-trace-worker-store.mjs';
 import { WorkLogUsageSyncWorkerStore } from '../../src/runtime/work-log-usage-sync-worker-client.mjs';
 
 test('unchanged worker projection reuses rendering but still resolves exact workspace bindings', async () => {
@@ -158,6 +160,69 @@ test('new journal revision during a warm callback refuses reuse and cannot ackno
   assert.equal((await s.project()).projectionReused, true);
 });
 
+test('a concurrent SQLite commit at reuse consumption skips the full read and retries the projection', async () => {
+  const root = await mkdtemp(path.join(process.env.AGENT_HUB_TEST_TEMP_ROOT || os.tmpdir(), 'journal-stale-reuse-'));
+  const databaseFile = path.join(root, 'journal.sqlite');
+  const journal = new JournalDatabase(databaseFile);
+  const preload = path.join(root, 'commit-during-reuse.mjs');
+  const record = { provider: 'codex', threadId: 'thread', turnId: 'turn', projectRoot: root,
+    completedAt: '2026-10-06T10:00:00Z', body: 'original answer' };
+  await writeFile(preload, `import { JournalDatabase } from ${JSON.stringify(
+    new URL('../../src/infrastructure/persistence/journal-database.mjs', import.meta.url).href)};
+    const original = JournalDatabase.prototype.projectionReuseFence;
+    let calls = 0;
+    JournalDatabase.prototype.projectionReuseFence = async function (...args) {
+      if (++calls === 3) {
+        const writer = new JournalDatabase(${JSON.stringify(databaseFile)});
+        try { await writer.upsertRecords([${JSON.stringify({ ...record, body: 'concurrent correction' })}]); }
+        finally { await writer.close(); }
+      }
+      return original.apply(this, args);
+    };`);
+  class ConcurrentWriterWorker extends Worker {
+    constructor(url, options) { super(url, { ...options, execArgv: ['--import', pathToFileURL(preload).href] }); }
+  }
+  const traceCommandId = 'journal-reuse-concurrent-commit';
+  const traceDatabaseFile = path.join(root, 'trace.sqlite');
+  const traceStore = new CommandTraceWorkerStore({ databaseFile: traceDatabaseFile });
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile, WorkerImpl: ConcurrentWriterWorker });
+  worker.setTraceService(new CommandTraceService({ store: traceStore }));
+  const usage = createWorkLogUsageStore({ databaseFile, defaultProjectRoot: root, usageSyncStore: worker,
+    ledgerFile: path.join(root, 'retired.json'), repositoryFactory: options => new WorkLogUsageRepository(options) });
+  try {
+    await journal.upsertRecords([record]);
+    assert.equal((await usage.project(null)).projected, true);
+    assert.equal((await usage.project(null)).projectionReused, true);
+    const before = await journal.currentRevision();
+    const result = await usage.project(null, { traceCommandId });
+    assert.equal(result.projected, true);
+    assert.equal(result.projectionMode, 'days');
+    assert.match(JSON.stringify((await journal.snapshot()).turns), /concurrent correction/u);
+    await traceStore.close();
+    const reopened = new CommandTraceWorkerStore({ databaseFile: traceDatabaseFile });
+    const spans = await reopened.readCommandTimeline(traceCommandId).finally(() => reopened.close());
+    const attempts = spans.filter(span => span.metadata.action === 'project-journal' && span.outcome !== 'started');
+    assert.deepEqual(attempts.map(attempt => attempt.outcome), ['failed', 'succeeded']);
+    const [stale, retried] = attempts.map(attempt => attempt.metadata);
+    assert.equal(stale.conflict, true);
+    assert.equal(stale.renderSkipped, true);
+    assert.equal(stale.reason, 'stale-journal-revision');
+    assert.equal(stale.fullRenderReason, 'reuse-fence');
+    assert.equal(stale.expectedRevision, before);
+    assert.equal(stale.revision, before + 1);
+    assert.equal(stale.recordCount, 0);
+    assert.equal(stale.fullTurnReadMs, undefined);
+    assert.ok(Number.isFinite(stale.reuseRevisionCheckMs));
+    assert.equal(result.revision, stale.revision + 1);
+    assert.equal(retried.revision, result.revision);
+  } finally {
+    await usage.close();
+    await traceStore.close();
+    await journal.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 for (const marker of ['pricing_projection_version', 'image_backfill_version']) {
   test('version drift during a warm Workspace callback rebuilds: ' + marker, async t => {
     const s = await fixture(t);
@@ -225,10 +290,14 @@ for (const marker of ['pricing_projection_version', 'image_backfill_version']) {
         if (boundary === 'consume') assert.equal((await worker.projectJournal(options)).projectionReused, true);
         else assert.equal(marker === 'pricing_projection_version'
           ? await journal.pricingProjectionVersion() : await journal.imageBackfillVersion(), 'stale-marker');
+        const before = await journal.currentRevision();
         const rebuilt = await worker.projectJournal(options);
         assert.equal(rebuilt.projectionReused, false);
         assert.equal(rebuilt.projected, true);
         assert.equal(rebuilt.projectionMode, 'full');
+        assert.equal(rebuilt.revision, before + 1);
+        assert.ok(Number.isFinite(rebuilt.fullTurnReadMs));
+        if (boundary === 'consume') assert.equal(rebuilt.fullRenderReason, 'reuse-fence');
         assert.notEqual(marker === 'pricing_projection_version'
           ? await journal.pricingProjectionVersion() : await journal.imageBackfillVersion(), 'stale-marker');
         assert.equal(JSON.parse(await readFile(fenceOutcome, 'utf8')), false);

@@ -229,6 +229,14 @@ async function projectJournal(payload, id) {
     }
   }
   phases.workspaceResolveMs = performance.now() - workspaceStartedAt;
+  const staleProjectionBeforeRender = revision => ({
+    projected: false, conflict: true, projectionDeferred: true, projectionReused: false,
+    reason: "stale-journal-revision", renderSkipped: true, revision, expectedRevision, recordCount: 0,
+    accountingRecordsRead: input.accountingRecordsRead, factsSourceRead: false,
+    accountingPointReads: input.accountingPointReads, accountingBulkRead: input.accountingBulkRead,
+    factsReadMs: 0, renderMs: 0, ...phases,
+    durationMs: performance.now() - startedAt, workerThreadId: threadId,
+  });
   // Workspace callbacks yield to other journal writers. A changed revision is
   // already known to fail the final CAS: avoid reading all usage facts and
   // rendering a journal which cannot be committed. The caller retains its
@@ -236,13 +244,7 @@ async function projectJournal(payload, id) {
   const observedRevision = await measure("revisionCheckMs", () => journal.currentRevision());
   if (observedRevision !== expectedRevision) {
     journalReuse = null;
-    return { projected: false, conflict: true, projectionDeferred: true, projectionReused: false,
-      reason: "stale-journal-revision", renderSkipped: true,
-      revision: observedRevision, expectedRevision, recordCount: 0,
-      accountingRecordsRead: input.accountingRecordsRead, factsSourceRead: false,
-      accountingPointReads: input.accountingPointReads, accountingBulkRead: input.accountingBulkRead,
-      factsReadMs: 0, renderMs: 0, ...phases,
-      durationMs: performance.now() - startedAt, workerThreadId: threadId };
+    return staleProjectionBeforeRender(observedRevision);
   }
   // Callbacks may let another SQLite owner change markers without changing the
   // journal revision. Initial observations cannot authorize the consuming path.
@@ -311,8 +313,10 @@ async function projectJournal(payload, id) {
   journalReuse = null;
   if (reuseEligible) {
     phases.fullRenderReason = "reuse-fence";
-    // A failed final snapshot can include a marker change after the callback
-    // observation. Reconstruct fully, preserving the original revision CAS.
+    // Reuse may have failed because a write invalidated this attempt, or
+    // because an input marker changed without advancing the journal revision.
+    const revision = await measure("reuseRevisionCheckMs", () => journal.currentRevision());
+    if (revision !== expectedRevision) return staleProjectionBeforeRender(revision);
     full = true;
     input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
   }
