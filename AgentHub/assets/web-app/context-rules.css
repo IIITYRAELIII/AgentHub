@@ -182,7 +182,6 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   overflow-wrap: anywhere;
 }
 .context-rules-view .context-rules-list .setting-switch { display: flex; min-height: 2rem; }
-.context-rule-policy .setting-switch { flex: 1; overflow-wrap: anywhere; }
 .context-policy-switches .switch-track { flex: 0 0 var(--switch-track-width); }
 .context-rules-view [data-context-rule-task] { max-width: 100%; white-space: normal; }
 .context-rules-view [data-context-rule-task-link]:not([hidden]) {

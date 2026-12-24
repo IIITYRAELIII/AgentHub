@@ -376,6 +376,25 @@ test("reopening Guide refreshes the switches across windows and keeps a Global d
   assert.deepEqual([...first.errors, ...second.errors], []);
 });
 
+test("mobile connected rule names open the matching editor without toggling", { timeout: 25_000 }, async t => {
+  const { open, store } = await contextFixture(t);
+  store.saveContextSharedRule({ ruleId: "custom", expectedRevision: 0, name: "Формат", content: "Один формат" });
+  const { page, view, errors } = await open(true);
+  await page.locator('[data-mobile-dialogs-tab="context"]').click();
+  await view.locator("[data-context-targets]").getByRole("button", { name: "Клиенты Папка" }).click();
+  const links = view.locator("[data-context-links]");
+  const editor = view.locator("[data-context-shared-card]");
+  for (const name of ["Релизный процесс", "Spec-Driven Development", "Авто-ревью", "Формат"]) {
+    const control = links.getByRole("switch", { name, exact: true });
+    const checked = await control.isChecked();
+    await links.getByRole("button", { name, exact: true }).click();
+    await page.waitForFunction(value => document.querySelector("[data-context-shared] [name=name]").value === value, name);
+    assert.ok(await editor.evaluate(el => el.getBoundingClientRect().top < innerHeight && el.getBoundingClientRect().bottom > 0));
+    assert.equal(await control.isChecked(), checked);
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("predefined switches inherit and narrowing a rule confirms direct disconnections", { timeout: 30_000 }, async t => {
   const { open, store, folder, stream } = await contextFixture(t);
   const spec = store.contextSharedRule("f07a611d-a98d-457c-8fea-75c0c407d173");
@@ -395,7 +414,11 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   await checks.getByRole("switch", { name: "Spec-Driven Development" }).locator("..").locator(".switch-track").click();
   await checks.getByRole("switch", { name: "Spec-Driven Development", checked: true }).waitFor();
   for (const name of ["Релизный процесс", "Авто-ревью"]) {
-    await checks.getByText(name, { exact: true }).click();
+    const control = checks.getByRole("switch", { name, exact: true });
+    await checks.getByRole("button", { name, exact: true }).click();
+    await view.locator("[data-context-shared-card]").getByRole("heading", { name, exact: true }).waitFor();
+    assert.equal(await control.isChecked(), false);
+    await control.locator("..").locator(".switch-track").click();
     await view.getByText("Сохранено.", { exact: true }).waitFor();
   }
   await tree.getByRole("button", { name: "Внедрение Воркспейс" }).click();
@@ -410,9 +433,11 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
     const control = checks.getByRole("switch", { name, checked: true, exact: true });
     await control.waitFor();
     assert.equal(await control.isDisabled(), true);
+    await checks.getByRole("button", { name, exact: true }).click();
+    await view.locator("[data-context-shared-card]").getByRole("heading", { name, exact: true }).waitFor();
+    assert.equal(await control.isChecked(), true);
   }
 
-  await view.locator("[data-context-library-section] > summary").click();
   const library = view.locator("[data-context-library]");
   assert.deepEqual(await library.getByRole("button").allTextContents(),
     ["Релизный процесс", "Spec-Driven Development", "Авто-ревью", "Роль: Релиз-менеджер", "Роль: Тим-лид",
