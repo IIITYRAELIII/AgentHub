@@ -65,6 +65,11 @@ test("provider defaults are published after commit and coexist with legacy runti
     assert.deepEqual(claude, { model: "opus", revision: 1 });
     assert.deepEqual(latestCodex, { model: "latest", revision: 2 });
     assert.deepEqual(repeatedCodex, latestCodex);
+    assert.deepEqual(store.providerModelDefaults().codex, latestCodex);
+    const exposed = store.providerModelDefaults();
+    exposed.codex.model = "not-a-save";
+    latestCodex.model = "not-a-save-either";
+    assert.deepEqual(store.providerModelDefaults().codex, { model: "latest", revision: 2 });
   } finally {
     await store.close();
   }
@@ -98,6 +103,7 @@ test("the original provider default receipt waits for its write and survives lat
     await store.saveProviderModelDefault("codex", "C");
     assert.deepEqual(await store.saveProviderModelDefault("codex", "B", { requestId }), saved);
     await assert.rejects(store.saveProviderModelDefault("codex", "D", { requestId }), /другого запроса/u);
+    assert.deepEqual(store.providerModelDefaults().codex, { model: "C", revision: 3 });
   } finally {
     await store.close();
   }
