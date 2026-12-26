@@ -791,7 +791,11 @@ eviction. It does not rewrite raw stored input or supply missing identity.
 For a canonical answer, the matching frozen form and answers may replace
 the text presentation in place with a single read-only question or dialog.
 The lookup requires the exact client message ID and claimed destination.
-Reserve a single line ("Ответ · Загрузка…") during the first lookup.
+Keep the available readable message in a folded card during the first lookup.
+Reserve a single line ("Ответ · Загрузка…") only if there is no readable
+projection. Concurrent lookups for the same exact destination and message
+join one request and update their own cards independently of chat selection.
+See [answer card hydration](../decisions/ADR-HUB-826-answer-card-hydration.md).
 Reuse loaded forms within the same active turn and preserve each panel's
 open state across live updates without flashing the delivery text.
 The submitted form starts folded. Show its type and available timestamp

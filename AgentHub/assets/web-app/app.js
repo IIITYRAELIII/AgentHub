@@ -10712,10 +10712,12 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
   const edit = actions?.querySelector("[data-message-edit]");
   if (edit) edit.disabled = true;
   function resolve(answer) {
+    const wasOpen = article.querySelector(":scope > .turn-input")?.open;
     article.querySelector(":scope > .turn-input-loading")?.remove();
     // A cached Stream can be detached while its read completes. Update the
     // original article only, never a lookalike in the newly selected chat.
-    if (!answer || article.dataset.threadId !== threadId || article.dataset.provider !== provider) {
+    if (!answer || article.dataset.threadId !== threadId || article.dataset.provider !== provider
+      || article.dataset.clientUserMessageId !== clientUserMessageId) {
       if (edit) edit.disabled = false;
       return;
     }
@@ -10730,17 +10732,27 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
     bubble.replaceWith(card);
     if (attachments) card.after(attachments);
     compactTurnInput(article, submittedAnswerPreview(card, answer), article.dataset.answerKind);
-    if (liveAnswers?.open.has(article.dataset.messageKey)) openTurnInput(article);
+    if (wasOpen || liveAnswers?.open.has(article.dataset.messageKey)) openTurnInput(article);
+    return article;
   }
   // Frozen answers belong only to this Stream, provider, Thread and turn.
   const known = liveAnswers?.forms.get(clientUserMessageId);
   if (known) resolve(known);
   else {
-    article.append(el("div", { class: "turn-input-loading", role: "status" }, [
-      el("div", { class: "msg-head" }, [
-        el("span", { class: "turn-input-preview", text: "Ответ · Загрузка…" }),
-      ]),
-    ]));
+    const preview = String(message.text ?? "").trim();
+    // Legacy raw provider input is not the readable user projection.
+    const readable = preview && !/^Ответ на (?:диалог|вопрос агента) \[[^\]\n]+\](?:\n|$)/u.test(preview);
+    if (readable) {
+      if (!article.querySelector(":scope > .turn-input")) {
+        compactTurnInput(article, preview.split(/\r?\n/u, 1)[0], "Ответ");
+      }
+    } else {
+      article.append(el("div", { class: "turn-input-loading", role: "status" }, [
+        el("div", { class: "msg-head" }, [
+          el("span", { class: "turn-input-preview", text: "Ответ · Загрузка…" }),
+        ]),
+      ]));
+    }
     emitIntent("history:question-answer", { identity, resolve });
   }
 }

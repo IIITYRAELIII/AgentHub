@@ -82,7 +82,7 @@ const localWebSecret = config.miniApp.enabled
   : "";
 const { value: {
   trustedDeviceStore, taskLifecycle, taskGitWorkspaces, releaseGitWorkspaces,
-  codexRolloutContextSanitizer,
+  codexRolloutContextSanitizer, terminalProjectionReader,
   workLogUsageStore, workLogUsageIdentityStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, taskReleasePlanner, preTurnInstructions, taskBoard, taskVoiceTranscriber, hubMcpService, hubMcpServer, mcpAdmissionCoordinator,
   miniAppServer,
   publicMiniAppServer,
@@ -309,7 +309,7 @@ async function composeAfterInfrastructure() {
       taskBoard, taskGitWorkspaces, releaseGitWorkspaces, resolveCodexLaunchDirectory,
       turnEndNotifications,
       workLogUsageStore, workLogUsageIdentityStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, hubMcpService, hubMcpServer,
-      providerTurnTelemetryStore, commandTraceService, codexRolloutContextSanitizer, runtimeStateStore,
+      providerTurnTelemetryStore, commandTraceService, codexRolloutContextSanitizer, runtimeStateStore, terminalProjectionReader,
     },
     taskServices: {
       findProject,

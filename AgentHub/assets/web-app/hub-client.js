@@ -5909,17 +5909,39 @@ agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed,
   }
 })());
 
-// Group visible answer messages from the same render into bounded SQLite reads.
+// Group visible answer messages into bounded reads and join rerenders of the
+// same exact answer until its lookup completes.
 const answerReads = [];
+const pendingAnswerReads = new Map();
 agentHub.on("history:question-answer", ({ identity, resolve }) => {
-  answerReads.push({ identity, resolve });
+  const { provider, threadId, streamId, clientUserMessageId } = identity;
+  const key = JSON.stringify([provider, threadId, streamId ?? "", clientUserMessageId]);
+  const pending = pendingAnswerReads.get(key);
+  if (pending) {
+    pending.resolvers.push(resolve);
+    return;
+  }
+  const entry = { key, identity, resolvers: [resolve] };
+  pendingAnswerReads.set(key, entry);
+  answerReads.push(entry);
   if (answerReads.length !== 1) return;
   queueMicrotask(() => {
     while (answerReads.length) {
       const batch = answerReads.splice(0, 8);
       const messages = batch.map(item => item.identity);
-      void control("read-question-answers", { messages }).catch(() => []).then(results => {
-        batch.forEach((item, index) => item.resolve(results?.[index]));
+      const clientTraceId = commandTrace.newId();
+      const started = performance.now();
+      void control("read-question-answers", { messages, clientTraceId }).catch(() => []).then(results => {
+        let painted;
+        batch.forEach((item, index) => {
+          pendingAnswerReads.delete(item.key);
+          for (const apply of item.resolvers) {
+            const node = apply(results?.[index]);
+            if (node?.isConnected) painted = node;
+          }
+        });
+        if (painted) commandTrace.afterPaint("ui-render", "question-answer-card-paint", started, clientTraceId,
+          {}, null, () => painted.isConnected && !painted.closest("[hidden]"));
       });
     }
   });

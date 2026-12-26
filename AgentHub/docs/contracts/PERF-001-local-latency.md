@@ -953,7 +953,11 @@ requesting the existing worker projection. Unrelated retained answers and diffs
 do not enter the Hub event loop for these operations.
 Canonical terminal-outbox readback confirms the exact journal record, matching
 immutable accounting fields in the deterministic usage fact and a current turn
-index. Recovery drains at most 100 projection-pending revisions per listing and
+index. Journal readback and history receipt verification read and decode their
+SQLite snapshots in a read-only worker. The history owner checks for a
+concurrent commit before using the receipt, and a reader failure returns
+delivery to its existing outbox retry path. Recovery drains at most 100
+projection-pending revisions per listing and
 projects batches of at most 16. Attempts use durable least-recently-attempted
 order, so permanent failures cannot starve a later page and a full page never
 creates a zero-delay loop. Transient contention uses one runtime-scoped

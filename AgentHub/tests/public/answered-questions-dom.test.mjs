@@ -184,6 +184,8 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   page.setDefaultTimeout(5000);
   let holdAnswers = Promise.withResolvers();
   let formReads = 0;
+  const firstFormRead = Promise.withResolvers();
+  const answerReads = new Map();
   const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history(), followSelection: true,
     surface: "web", localWeb: true, beforeNavigation: () => page.route("**/api/control*", async route => {
       const { action, params } = route.request().postDataJSON();
@@ -193,6 +195,10 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
       }
       if (action !== "read-question-answers") return route.fallback();
       formReads++;
+      firstFormRead.resolve();
+      for (const { clientUserMessageId } of params.messages) {
+        answerReads.set(clientUserMessageId, (answerReads.get(clientUserMessageId) ?? 0) + 1);
+      }
       if (holdAnswers) await holdAnswers.promise;
       await route.fulfill({ json: { ok: true, result: reader.readAnswers(params) } });
     }) });
@@ -264,14 +270,48 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
     assert.ok(await dialog.locator(".answered-card").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
   };
   if (mobile) await page.locator('[data-mobile-dialogs-tab="chat"]').click();
+  async function switchTo(id) {
+    if (mobile) await page.locator("[data-mobile-stream-switch]").tap();
+    await page.locator(mobile ? '[data-mobile-stream-id="' + id + '"]:visible'
+      : '[data-stream-task-id="' + id + '"]:visible').first().click();
+  }
   const firstAnswer = chat.locator('.live-turn-layout [data-item-id="steer"]');
-  await firstAnswer.locator(".turn-input-loading").waitFor();
+  await firstAnswer.locator(".turn-input").waitFor();
+  await firstFormRead.promise;
   const height = await firstAnswer.evaluate(node => node.offsetHeight);
-  const loadingText = await firstAnswer.innerText();
+  assert.match(await firstAnswer.locator("summary").innerText(), /Только замечания/u);
+  assert.equal(await firstAnswer.locator(".turn-input-loading").count(), 0);
+  await firstAnswer.locator("summary").click();
+  assert.match(await firstAnswer.innerText(), /Надо доработать/u);
+  await firstAnswer.locator("summary").click();
+  const composer = page.locator("[data-composer-input]");
+  await composer.fill("Draft while the saved form is loading");
+  assert.equal(await composer.inputValue(), "Draft while the saved form is loading");
+  const frames = await chat.evaluate(async node => {
+    const times = [];
+    let left = 5;
+    await new Promise(resolve => {
+      const frame = now => {
+        times.push(now);
+        node.scrollTop -= 12;
+        if (--left) requestAnimationFrame(frame);
+        else resolve();
+      };
+      requestAnimationFrame(frame);
+    });
+    return times.slice(1).map((time, index) => time - times[index]);
+  });
+  assert.equal(frames.length, 4);
+  t.diagnostic(JSON.stringify({ kind: "answer-card-held", width, frameMs: frames }));
+  await switchTo("stream-b");
+  await firstAnswer.waitFor({ state: "hidden" });
+  await switchTo("stream-a");
+  await firstAnswer.locator("summary").waitFor();
+  assert.equal(answerReads.get(steer.clientUserMessageId), 1, "same exact answer joins its pending request");
+  await composer.fill("");
   holdAnswers.resolve();
   holdAnswers = null;
-  assert.equal(loadingText.trim(), "Ответ · Загрузка…");
-  await firstAnswer.locator(".turn-input").waitFor();
+  await firstAnswer.locator(".answered-card").waitFor({ state: "attached" });
   assert.equal(await firstAnswer.evaluate(node => node.offsetHeight), height);
   const checkFolded = async () => {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -288,11 +328,6 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await page.setViewportSize({ width, height: 844 });
   await checkFolded();
   assert.equal(await dialog.locator(".dialog-passage").getAttribute("aria-pressed"), "true");
-  async function switchTo(id) {
-    if (mobile) await page.locator("[data-mobile-stream-switch]").tap();
-    await page.locator(mobile ? '[data-mobile-stream-id="' + id + '"]:visible'
-      : '[data-stream-task-id="' + id + '"]:visible').first().click();
-  }
   await switchTo("stream-b");
   await dialog.waitFor({ state: "detached" });
   await switchTo("stream-a");
@@ -357,7 +392,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
 
   await advance("fixes", sent[4].clientUserMessageId, sent[4].displayText);
   const fixesSummary = live.locator('[data-item-id="fixes"] .turn-input > summary');
-  await fixesSummary.waitFor();
+  await fixesSummary.locator(".turn-input-pair").first().waitFor();
   assert.ok(await fixesSummary.evaluate(node => {
     const author = node.querySelector(".msg-author").getBoundingClientRect();
     const time = node.querySelector(".msg-time").getBoundingClientRect();

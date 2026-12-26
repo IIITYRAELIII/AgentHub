@@ -116,7 +116,7 @@ export class ManagedRunHistoryService {
             task: Object.fromEntries(taskFields.map(key => [key, run[key]])),
           });
           historyReceipt = { ...identity, terminalRevision, inputFingerprint };
-          const saved = this.taskSyncStore.terminalHistoryReceipt?.(historyReceipt);
+          const saved = await this.taskSyncStore.terminalHistoryReceipt?.(historyReceipt);
           if (saved && saved.displayFingerprint === commandFingerprint(
             saved.clientIds.map(id => [id, readUserDisplay(id)]))) {
             historyReused = true;
@@ -124,9 +124,9 @@ export class ManagedRunHistoryService {
             return { absorbed: false, terminalRevision: resolvedTerminalRevision };
           }
         } catch (error) {
-          // The proof is optional. The existing writer can recreate it.
-          historyReceipt = null;
           if (prepareTimings) prepareTimings.historyProofErrorCode = error?.code ?? "HISTORY_PROOF_UNAVAILABLE";
+          // Outbox owns retry on a failed read. A missing proof still uses the writer.
+          throw error;
         }
       }
       advancePreparePhase?.("historyReadMs");

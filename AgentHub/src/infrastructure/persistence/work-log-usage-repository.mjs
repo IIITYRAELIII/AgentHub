@@ -16,6 +16,7 @@ export class WorkLogUsageRepository {
   #ledgerFile;
   #databaseFile;
   #database;
+  #terminalProjectionReader;
   #quarantineFile;
   #normalizePersisted;
   #loaded = false;
@@ -33,6 +34,7 @@ export class WorkLogUsageRepository {
     ledgerFile,
     databaseFile = path.join(path.dirname(path.resolve(ledgerFile)), "journal.sqlite"),
     journalDatabase = null,
+    terminalProjectionReader = null,
     normalizePersisted,
   } = {}) {
     if (typeof normalizePersisted !== "function") {
@@ -41,6 +43,7 @@ export class WorkLogUsageRepository {
     this.#ledgerFile = path.resolve(ledgerFile);
     this.#databaseFile = path.resolve(databaseFile);
     this.#database = journalDatabase ?? new JournalDatabase(this.#databaseFile);
+    this.#terminalProjectionReader = terminalProjectionReader;
     this.#quarantineFile = `${this.#ledgerFile}.invalid-records.json`;
     this.#normalizePersisted = normalizePersisted;
   }
@@ -264,6 +267,7 @@ export class WorkLogUsageRepository {
   }
 
   turnProjectionStatus(identity) {
+    if (this.#terminalProjectionReader) return this.#terminalProjectionReader.read("journal", identity);
     return this.#database.turnProjectionStatus(identity);
   }
 
@@ -420,5 +424,6 @@ export class WorkLogUsageRepository {
     // Point writes such as saveRecord are accepted outside the repository tail.
     await this.#writes.idle();
     this.#database.close();
+    await this.#terminalProjectionReader?.close();
   }
 }
