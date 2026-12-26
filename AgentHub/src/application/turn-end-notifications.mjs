@@ -219,6 +219,7 @@ export function normalizedCompletion(value) {
 export class TurnEndNotificationRegistry {
   #pendingByThread = new Map();
   #completions = new Map();
+  #legacyImportTokens = new WeakMap();
   #delivered = new Set();
   #limit;
   #pendingTtlMs;
@@ -289,6 +290,7 @@ export class TurnEndNotificationRegistry {
       if (completion) {
         completion.message = message;
         completion.taskTitle = message.taskTitle || completion.taskTitle;
+        this.#legacyImportTokens.delete(completion);
         return message;
       }
     }
@@ -369,6 +371,7 @@ export class TurnEndNotificationRegistry {
     completion.message = incoming.message ?? completion.message ?? this.#takeMessage(completion);
     completion.taskTitle = completion.message?.taskTitle || incoming.taskTitle || completion.taskTitle;
     this.#completions.set(key, completion);
+    this.#legacyImportTokens.delete(completion);
     this.#trim();
     return completion;
   }
@@ -389,6 +392,16 @@ export class TurnEndNotificationRegistry {
 
   values() {
     return [...this.#completions.values()];
+  }
+
+  legacyImportToken(completion) {
+    if (this.#completions.get(turnEndKey(completion)) !== completion) return null;
+    let token = this.#legacyImportTokens.get(completion);
+    if (!token) {
+      token = {};
+      this.#legacyImportTokens.set(completion, token);
+    }
+    return token;
   }
 
   markDelivered(value) {

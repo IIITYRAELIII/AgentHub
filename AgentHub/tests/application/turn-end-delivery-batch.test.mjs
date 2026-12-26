@@ -189,6 +189,119 @@ test("the legacy notification registry cannot bypass backoff on an idempotent te
   assert.equal((await state.terminal.get(completion)).finalAnswer, completion.finalAnswer);
 });
 
+test("legacy terminal handoff survives restart and leaves retry to the original outbox", async t => {
+  const state = await fixture(t, 0);
+  const notifications = new TurnEndNotificationRegistry();
+  const input = {
+    provider: "opencode", threadId: "retained-thread", turnId: "retained-turn",
+    projectRoot: state.root, finalAnswer: "Retained response", chatId: 0, serviceTier: "default",
+    status: "completed", completedAt: "2026-09-09T10:00:30.000Z",
+  };
+  const completion = notifications.recordCompletion(input);
+  const { outbox } = await state.terminal.commit(completion);
+  const original = await state.terminal.retry(await state.terminal.claim(outbox),
+    new Error("Cannot find journal project for a retained root"));
+  const retained = JSON.parse(JSON.stringify(notifications.snapshot()));
+  let projectAvailable = false;
+  const journal = new RunJournalService({
+    findProject: () => projectAvailable ? { path: state.root } : null,
+    usageStore: { recordAutomaticAndProject: async value => {
+      state.events.push(["record", value.turnId]);
+      return { projectionDeferred: true };
+    } },
+  });
+  const create = () => {
+    const registry = new TurnEndNotificationRegistry(retained);
+    const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: state.root }) });
+    const commit = t.mock.method(terminal, "commit");
+    const verify = t.mock.method(terminal, "confirmLegacyHandoffs");
+    const service = new TurnEndDeliveryService({
+      notifications: registry, terminalCommits: terminal, taskRuns: { forEvent: () => null },
+      persistHistory: async () => {}, projectTurn: (...args) => journal.projectTurn(...args),
+      flushTurnProjections: async () => ({ projected: true }),
+      rememberLastMessage() {}, rememberSeenTurn() {}, saveState: async () => {},
+      now: () => Date.parse(original.updatedAt) + 10_000,
+    });
+    return { registry, terminal, commit, verify, service };
+  };
+  for (let restart = 0; restart < 3; restart++) {
+    const { registry, terminal, commit, verify, service } = create();
+    assert.deepEqual(await service.retryPendingProjections(), { processed: 0 });
+    assert.deepEqual(await service.retryPendingProjections(), { processed: 0 });
+    assert.equal(verify.mock.callCount(), 1);
+    assert.equal(commit.mock.callCount(), 0);
+    assert.equal(registry.values().length, 1);
+    const [pending] = await terminal.pendingProjections();
+    assert.equal(pending.terminalRevision, original.terminalRevision);
+    assert.equal(pending.attempts, original.attempts);
+    assert.equal(pending.updatedAt, original.updatedAt);
+    if (restart === 2) {
+      projectAvailable = true;
+      service.now = () => Date.parse(original.updatedAt) + 5 * 60_000;
+      assert.deepEqual(await service.retryPendingProjections(), { processed: 1 });
+      assert.equal(commit.mock.callCount(), 0);
+      assert.equal(registry.hasDelivered(completion), true);
+      assert.equal((await terminal.get(completion)).terminalRevision, original.terminalRevision);
+      assert.deepEqual(await terminal.pendingProjections(), []);
+    }
+  }
+});
+
+test("legacy handoff uses the current notification after an unavailable or stale worker proof", async t => {
+  const state = await fixture(t, 0);
+  const registry = new TurnEndNotificationRegistry();
+  state.service.legacy.notifications = registry;
+  const input = {
+    provider: "opencode", threadId: "thread", turnId: "changing-turn",
+    projectRoot: state.root, finalAnswer: "Original response", status: "completed",
+    completedAt: "2026-09-09T10:00:30.000Z",
+  };
+  const completion = registry.recordCompletion(input);
+  const { outbox } = await state.terminal.commit(completion);
+  const original = await state.terminal.retry(await state.terminal.claim(outbox),
+    new Error("Cannot find journal project for a retained root"));
+  state.service.now = () => Date.parse(original.updatedAt) + 10_000;
+  const originalCommit = state.terminal.commit.bind(state.terminal);
+  const seen = [];
+  t.mock.method(state.terminal, "commit", (candidate, options) => {
+    seen.push({ finalAnswer: candidate.finalAnswer, projectRoot: candidate.projectRoot });
+    return originalCommit(candidate, options);
+  });
+  const prove = state.terminal.confirmLegacyHandoffs.bind(state.terminal);
+  t.mock.method(state.terminal, "confirmLegacyHandoffs", () => { throw new Error("fixture worker error"); });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  assert.equal(seen.length, 1, "successful fallback hands off the original unchanged source");
+  assert.ok(state.events.some(event => event[1] === "Cannot confirm legacy terminal handoff:"));
+
+  // Give the source a new version while a valid proof for the old version is in flight.
+  registry.recordCompletion(input);
+  const changedRoot = path.join(state.root, "late-proof");
+  const checked = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  t.mock.method(state.terminal, "confirmLegacyHandoffs", async (values, signal) => {
+    const proved = await prove(values, signal);
+    checked.resolve(proved);
+    await resume.promise;
+    return proved;
+  });
+  state.service.projectTurn = async () => { throw new Error("Cannot find journal project for late fixture"); };
+  const drain = state.service.retryPendingProjections();
+  let proved;
+  try {
+    proved = await checked.promise;
+    registry.recordCompletion({ ...input, finalAnswer: "Updated response", projectRoot: changedRoot });
+  } finally { resume.resolve(); }
+  assert.deepEqual(proved, [0]);
+  assert.deepEqual(await drain, { processed: 1 });
+  assert.deepEqual(seen.at(-1), { finalAnswer: "Updated response", projectRoot: changedRoot });
+  const updated = await state.terminal.get(completion);
+  assert.equal(updated.terminalRevision, 2);
+  assert.equal(updated.payload.completion.projectRoot, changedRoot);
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  assert.equal(seen.length, 2);
+});
+
 test("Telegram can settle during projection backoff without changing the retry time", async t => {
   const state = await fixture(t, 1);
   const [completion] = state.completions.splice(0);

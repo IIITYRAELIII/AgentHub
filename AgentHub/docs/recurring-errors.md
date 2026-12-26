@@ -417,6 +417,10 @@ Apply the same eligibility check when claiming the exact projection revision.
 A legacy notification can retain the same outbox entry after projection
 fails. Exercise its next wake and confirm Telegram can settle independently
 without changing the original retry time.
+An exact legacy notification and its already committed outbox can otherwise
+repeat the same SQLite commit before each eligible-page read. After handoff,
+count no repeat commits across wakes and restart while preserving the original
+outbox retry. Change the source during readback and prove the new input still imports.
 Carry history-only writes through the worker's input projection. Replay an
 older terminal with a newer turn active, check the exact active owner and
 metadata, then repeat the same repair without duplicating that terminal.

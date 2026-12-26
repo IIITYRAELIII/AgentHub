@@ -9,7 +9,7 @@ import { committedAnswerReferences, configureReadyAnswers, configureTerminalRead
 import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
 import { readReadyAnswerRecoveryPage } from "./ready-answer-recovery-page.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
-import { mergeTerminalResponseAttachments, providerRunTerminalStatusSupported, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
+import { mergeTerminalResponseAttachments, providerRunTerminalStatusSupported, terminalCoversLegacyCompletion, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
@@ -447,6 +447,7 @@ export class ProviderTurnTerminalStore {
       case "outbox": return store.pending(options);
       case "projections": return store.pendingProjections(options);
       case "catalog-terminals": return store.catalogTerminalRevisions(options);
+      case "legacy-handoffs": return store.confirmLegacyHandoffs(options);
       default: throw new Error("Unknown terminal recovery read");
     }
   }
@@ -1182,6 +1183,19 @@ export class ProviderTurnTerminalStore {
     return this.#read(database => {
       return selectPrecedingProjectionCompletedAt(database, key, revision, value.payload?.completion?.startedAt);
     });
+  }
+
+  confirmLegacyHandoffs(completions, signal) {
+    return this.#readRecoveryPage("legacy-handoffs", completions, database => {
+      database.exec("BEGIN");
+      try {
+        return completions.flatMap((completion, index) => {
+          const terminal = selectTerminal(database, identity(completion));
+          const outbox = terminal && selectOutbox(database, terminal);
+          return terminalCoversLegacyCompletion(completion, terminal, outbox) ? [index] : [];
+        });
+      } finally { database.exec("ROLLBACK"); }
+    }, signal);
   }
 
   committedProjectionKeys(values) {

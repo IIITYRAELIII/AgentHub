@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 const TERMINAL_STATUSES = new Set(["completed", "failed", "aborted"]);
 
 export function normalizeProviderRunTerminalStatus(value) {
@@ -6,6 +8,33 @@ export function normalizeProviderRunTerminalStatus(value) {
   if (["aborted", "cancelled", "canceled", "interrupted", "stopped"].includes(status)) return "aborted";
   if (["failed", "error", "errored", "timed_out", "timeout"].includes(status)) return "failed";
   return null;
+}
+
+export function terminalCoversLegacyCompletion(completion, terminal, outbox) {
+  if (!terminal || !outbox || !Number.isSafeInteger(terminal.terminalRevision) || terminal.terminalRevision < 1
+    || terminal.terminalRevision !== outbox.terminalRevision
+    || !["pending", "projecting", "delivered"].includes(outbox.state) || outbox.channels?.command?.state === "intent"
+    || outbox.channels?.command?.lastError
+    || [terminal, outbox].some(row => row.provider !== completion.provider
+      || row.threadId !== completion.threadId || row.turnId !== completion.turnId)) return false;
+  // Compare the source after the same JSON round trip as a terminal write.
+  // Extra durable evidence (for instance an exact run binding) remains owned by SQLite.
+  const source = JSON.parse(JSON.stringify(completion));
+  return [terminal, outbox].every(row => coversLegacyFields(source, row.payload?.completion));
+}
+
+function coversLegacyFields(source, saved) {
+  return Boolean(saved) && Object.entries(source).every(([key, value]) =>
+    Object.hasOwn(saved, key) && isDeepStrictEqual(value, saved[key]));
+}
+
+export function terminalCoversLegacyRunEvidence(evidence, terminal, outbox) {
+  const { completion } = JSON.parse(evidence);
+  if (!completion.journalProjectRoot) return true;
+  // The terminal writer preserves its first proven routing root even when a
+  // duplicate arrives with different run evidence. Both durable copies need it.
+  const root = terminal.payload?.completion?.journalProjectRoot;
+  return Boolean(root) && root === outbox.payload?.completion?.journalProjectRoot;
 }
 
 export function rememberProviderRunTerminalStatus(run, value) {
