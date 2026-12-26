@@ -184,7 +184,16 @@ async function projectJournal(payload, id) {
   // the default root changes how accountingRecord normalizes a retained row.
   const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
     selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: payload.expectedRevision };
-  const readInput = options => measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput(options)));
+  phases.accountingIdentityScans = 0;
+  phases.ledgerReadMs = 0;
+  const readInput = async options => {
+    const started = performance.now();
+    try {
+      const input = await journalOperations.run(() => journal.projectionInput(options));
+      phases.accountingIdentityScans += input.accountingIdentityScans ?? 0;
+      return input;
+    } finally { phases.ledgerReadMs += performance.now() - started; }
+  };
   let input = await readInput(inputOptions);
   const expectedRevision = payload.expectedRevision ?? input.revision;
   inputOptions.expectedRevision = expectedRevision;
