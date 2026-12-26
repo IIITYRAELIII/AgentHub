@@ -413,6 +413,16 @@ test("journal retries reuse the exact history transaction after reopening the wr
     assert.equal(writes, 2, "an unrelated Journal row does not invalidate the receipt");
     assert.deepEqual(history.historyTurn(completion), fromJournal);
 
+    const legacy = new DatabaseSync(databaseFile);
+    try {
+      legacy.exec("DROP INDEX journal_records_task_idx");
+      outbox = await retry(outbox);
+      assert.equal(writes, 2, "a legacy Journal without the index still proves the same receipt");
+      assert.deepEqual(history.historyTurn(completion), fromJournal);
+      legacy.exec(`CREATE INDEX journal_records_task_idx
+        ON journal_records(provider, task_thread_id, completed_at_ms DESC)`);
+    } finally { legacy.close(); }
+
     const updatedPrompt = "Updated prompt from the linked Journal row";
     assert.equal((await journal.upsertRecords([{ ...linkedRecord, prompt: updatedPrompt }])).upserted, 1);
     outbox = await retry(outbox);
@@ -449,7 +459,7 @@ test("journal retries reuse the exact history transaction after reopening the wr
   projectAvailable = true;
   assert.deepEqual(await delivery.deliverOutbox(outbox, { projectionOnly: true }), { projection: true, telegram: null });
   assert.equal(writes, 7);
-  assert.equal(journalAttempts, 12);
+  assert.equal(journalAttempts, 13);
   assert.equal((await terminals.get(completion)).terminalRevision, 2);
   assert.deepEqual(await terminals.pendingProjections(), []);
 });
