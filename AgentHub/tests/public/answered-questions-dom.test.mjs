@@ -309,9 +309,26 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await firstAnswer.locator("summary").waitFor();
   assert.equal(answerReads.get(steer.clientUserMessageId), 1, "same exact answer joins its pending request");
   await composer.fill("");
+  const firstPanel = firstAnswer.locator(".turn-input");
+  await firstPanel.locator("summary").click();
+  assert.ok(await firstPanel.evaluate(node => node.open));
+  const heldUpdate = structuredClone(initial);
+  heldUpdate.version = "new-message-during-answer-read";
+  heldUpdate.tasks[0].run.userMessages.push({ role: "user", itemId: "while-held", turnUserSlot: "steer",
+    clientUserMessageId: "while-held-command", text: "A new input while the saved form is loading" });
+  await page.evaluate(value => {
+    window.__agentHubFixture.snapshot = value;
+    localStorage.setItem("fixture:snapshot", JSON.stringify(value));
+    document.querySelector("[data-provider-connection-retry]").click();
+  }, heldUpdate);
+  await chat.locator('.live-turn-layout [data-item-id="while-held"]').waitFor();
+  assert.ok(await firstPanel.evaluate(node => node.open), "rerender retains the open preview during the read");
+  await firstPanel.locator("summary").click();
   holdAnswers.resolve();
   holdAnswers = null;
   await firstAnswer.locator(".answered-card").waitFor({ state: "attached" });
+  assert.equal(await firstPanel.evaluate(node => node.open), false, "hydration retains a user's newer close");
+  assert.equal(answerReads.get(steer.clientUserMessageId), 1);
   assert.equal(await firstAnswer.evaluate(node => node.offsetHeight), height);
   const checkFolded = async () => {
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -354,8 +371,16 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
     return live.locator(".turn-input").evaluateAll(panels =>
       Object.fromEntries(panels.map(panel => [panel.parentElement.dataset.itemId, panel.open])));
   };
+  holdAnswers = Promise.withResolvers();
   await advance("second", sent[3].clientUserMessageId, sent[3].displayText);
   assert.deepEqual(await openPanels(), { steer: true, second: false });
+  await questionPanel.locator("summary").click();
+  holdAnswers.resolve();
+  holdAnswers = null;
+  await questionPanel.locator(".turn-input-pair").waitFor({ state: "attached" });
+  assert.ok(await questionPanel.evaluate(node => node.open), "hydration retains an open preview");
+  assert.equal(answerReads.get(sent[3].clientUserMessageId), 1);
+  await questionPanel.locator("summary").click();
   assert.equal(await questionPanel.locator(".turn-input-pair").textContent(), "Перенести? · Позже");
   await notesPanel.locator("summary").click();
   await questionPanel.locator("summary").click();
