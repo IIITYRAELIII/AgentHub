@@ -1380,10 +1380,11 @@ scope.
 Backup original and installer evidence pages use their exact partial indexes in
 operation-ID order. Legacy read-only databases retain the same page query until
 the owning writable schema initialization creates the indexes. The background
-inventory reads the indexed pages in smaller batches and yields to the Node
-event loop between reads. It keeps the original page size on the legacy scan
-so it does not multiply scans before migration. Candidate eligibility and the
-artifact owner's deletion validation stay unchanged.
+inventory reads and decodes each page in a scoped read-only worker and awaits
+pages in order. It reads indexed pages in smaller batches and keeps the original
+page size on the legacy scan, so it does not multiply scans before migration.
+The worker closes before candidate evaluation or on read failure. Candidate
+eligibility and the artifact owner's deletion validation stay unchanged.
 
 
 The existing directory-security owner may avoid a repeated icacls invocation

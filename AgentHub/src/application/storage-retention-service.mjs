@@ -4,7 +4,7 @@ import { MAINTENANCE_OPERATION_KINDS } from "../domain/maintenance-operation.mjs
 export const STORAGE_RETENTION_VERSION = 1;
 export const STORAGE_RETENTION_POLICY_VERSION = 4;
 const KIND = MAINTENANCE_OPERATION_KINDS.STORAGE_RETENTION;
-const ROOT_ID = `storage-retention:v${STORAGE_RETENTION_VERSION}`;
+export const STORAGE_RETENTION_OPERATION_ID = `storage-retention:v${STORAGE_RETENTION_VERSION}`;
 const SCOPE = Object.freeze({ streamId: "agent-hub-runtime", threadId: "storage-retention" });
 const TIMER = "storage-retention";
 const PRODUCTIVE_CONTINUE_MS = 1_000;
@@ -140,7 +140,7 @@ export class StorageRetentionService {
       if (!phases) return;
       const end = this.clock();
       try {
-        this.trace.recordBestEffort({ commandId: ROOT_ID, stage: "storage-retention-pass", transport: "server-runtime",
+        this.trace.recordBestEffort({ commandId: STORAGE_RETENTION_OPERATION_ID, stage: "storage-retention-pass", transport: "server-runtime",
           outcome: outcome === "error" ? "failed" : "succeeded", observedAtMs: Date.now(),
           monotonicDurationMs: Math.max(0, end - startedAt), sqliteBusyWaitMs: phases.sqliteBusyMs,
           metadata: { ...wake, approved: Boolean(approved), state: outcome,
@@ -268,7 +268,7 @@ export class StorageRetentionService {
       return this.#last = { state: "deferred", reason: "active-turns", retry: true };
     }
     await lease.assertOwned();
-    let parent = this.store.get(ROOT_ID) ?? await this.#create(lease, { operationId: ROOT_ID, kind: KIND, ...SCOPE,
+    let parent = this.store.get(STORAGE_RETENTION_OPERATION_ID) ?? await this.#create(lease, { operationId: STORAGE_RETENTION_OPERATION_ID, kind: KIND, ...SCOPE,
       metadata: { version: STORAGE_RETENTION_VERSION, ownerIds: this.owners.map(o => o.id),
         pending: [], retainedHistoricalPending: [], summary: summary() } });
     const ownerIds = this.owners.map(o => o.id);
