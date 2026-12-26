@@ -1074,6 +1074,19 @@ function configure(database) {
       ON task_read_model_tasks (updated_at_ms DESC);
     CREATE INDEX IF NOT EXISTS task_read_model_tasks_activity
       ON task_read_model_tasks (last_activity_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS task_terminal_history_receipts (
+      provider TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      terminal_revision INTEGER NOT NULL,
+      input_fingerprint TEXT NOT NULL,
+      display_fingerprint TEXT NOT NULL,
+      client_ids_json TEXT NOT NULL,
+      journal_proof_json TEXT,
+      PRIMARY KEY (provider, thread_id, turn_id),
+      FOREIGN KEY (provider, thread_id)
+        REFERENCES task_read_model_tasks (provider, thread_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS task_read_model_turns (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -1196,6 +1209,10 @@ function configure(database) {
       VALUES (new.id, new.message_text, new.annotation_text, new.attachment_names);
     END;
   `);
+  const historyReceiptColumns = database.prepare("PRAGMA table_info(task_terminal_history_receipts)").all();
+  if (!historyReceiptColumns.some(column => column.name === "journal_proof_json")) {
+    database.exec("ALTER TABLE task_terminal_history_receipts ADD COLUMN journal_proof_json TEXT");
+  }
   const taskColumns = new Set(database.prepare(
     "PRAGMA table_info(task_read_model_tasks)",
   ).all().map((column) => String(column.name)));
@@ -1777,12 +1794,12 @@ export class LocalTaskSyncStore {
         port.close();
         return;
       }
-      const { task, history, snapshot, nowMs, trace, missingTurnOnly } = request;
+      const { task, history, snapshot, nowMs, trace, missingTurnOnly, historyReceipt } = request;
       const timing = trace ? { transactionMs: 0, committedAt: null } : null;
       const started = timing ? performance.now() : 0;
       const previousRevision = store.revision;
       try {
-        const changed = store.#recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly);
+        const changed = store.#recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly, historyReceipt);
         port.postMessage({ value: {
           changed, wrote: store.revision !== previousRevision,
           ...(timing ? { timing: { ...timing, workerExecutionMs: performance.now() - started } } : {}),
@@ -1989,10 +2006,11 @@ export class LocalTaskSyncStore {
     return taskFromRow(row, withHistory ? this.#readHistory(task) : []);
   }
 
-  #latestJournalModel(task, { missingJournalOkay = true } = {}) {
+  #latestJournalModel(task, { missingJournalOkay = true, journalScope } = {}) {
     const provider = cleanText(task?.provider, 20).toLowerCase();
     const threadId = cleanText(task?.threadId, 100);
     if (!provider || !threadId) return null;
+    journalScope?.modelThreads.add(threadId);
     let rows;
     try {
       rows = this.#database.prepare(`
@@ -2017,7 +2035,7 @@ export class LocalTaskSyncStore {
     return null;
   }
 
-  #withJournalSubagentModels(task, history, { missingJournalOkay = true } = {}) {
+  #withJournalSubagentModels(task, history, { missingJournalOkay = true, journalScope } = {}) {
     const provider = cleanText(task?.provider, 20).toLowerCase();
     if (!provider) return history;
     const models = new Map();
@@ -2033,7 +2051,7 @@ export class LocalTaskSyncStore {
           if (!models.has(threadId)) {
             models.set(threadId, this.#latestJournalModel(
               { provider, threadId },
-              { missingJournalOkay },
+              { missingJournalOkay, journalScope },
             ));
           }
           model = cleanText(models.get(threadId), 100);
@@ -2048,11 +2066,12 @@ export class LocalTaskSyncStore {
     return changed ? hydrated : history;
   }
 
-  #reconcileHistoryWithJournal(task, history, { missingJournalOkay = true } = {}) {
+  #reconcileHistoryWithJournal(task, history, { missingJournalOkay = true, journalScope } = {}) {
     const provider = cleanText(task?.provider, 20).toLowerCase();
     const threadId = cleanText(task?.threadId, 100);
     const turns = Array.isArray(history) ? history : [];
     const turnIds = [...new Set(turns.map((turn) => cleanText(turn?.id, 100)).filter(Boolean))];
+    if (journalScope) journalScope.turnIds = turnIds;
     if (!provider || !threadId || !turnIds.length) return turns;
     let rows;
     try {
@@ -3136,20 +3155,21 @@ export class LocalTaskSyncStore {
   }
 
   recordHistory(task, history, snapshot = null, nowMs = Date.now(), {
-    onTiming = null, historyPriority = null, missingTurnOnly = false,
+    onTiming = null, historyPriority = null, missingTurnOnly = false, historyReceipt = null,
   } = {}) {
     const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
     const capturedHistory = structuredClone(history);
+    const capturedReceipt = historyReceipt && structuredClone(historyReceipt);
     const timing = onTiming ? {
       captureMs: performance.now() - captureStartedAt,
       transactionMs: 0,
       committedAt: null,
     } : null;
     return this.#mutations.run(() => this.#writeHistoryInWorker
-      ? this.#persistHistoryInWorker(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly)
-      : this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly), {
+      ? this.#persistHistoryInWorker(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly, capturedReceipt)
+      : this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly, capturedReceipt), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
       yieldBeforeExecute: !this.#writeHistoryInWorker,
@@ -3160,7 +3180,7 @@ export class LocalTaskSyncStore {
     });
   }
 
-  async #persistHistoryInWorker(task, history, snapshot, nowMs, timing, missingTurnOnly) {
+  async #persistHistoryInWorker(task, history, snapshot, nowMs, timing, missingTurnOnly, historyReceipt) {
     if (!this.#database) throw new Error("Task history store is not open");
     if (!this.#historyWriter || this.#historyWriter.exited) {
       this.#historyWriter = new TaskSyncHistoryWriter({
@@ -3191,7 +3211,7 @@ export class LocalTaskSyncStore {
     };
     try {
       const reply = await this.#historyWriter.write({
-        task: entry, history, snapshot: projection, nowMs, trace: Boolean(timing), missingTurnOnly,
+        task: entry, history, snapshot: projection, nowMs, trace: Boolean(timing), missingTurnOnly, historyReceipt,
       });
       if (reply.wrote) this.#revision++;
       record(reply.timing);
@@ -3239,7 +3259,60 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly = false) {
+  #journalHistoryReadVersion() {
+    try { return this.#database.prepare("PRAGMA data_version").get().data_version; }
+    catch { return null; }
+  }
+
+  #journalHistoryFingerprint({ provider, threadId, turnIds, modelThreads }) {
+    // Match the history writer's direct and linked turns, and the same newest
+    // window used by its model lookups. The fast path reads only row metadata.
+    let rows;
+    try {
+      rows = this.#database.prepare(`
+        WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?))
+        SELECT 'turn' AS source, thread_id, turn_id, changed_revision, NULL AS model_rows
+        FROM journal_records WHERE provider = ? AND thread_id = ?
+          AND turn_id IN (SELECT value FROM wanted)
+        UNION ALL
+        SELECT 'turn', thread_id, turn_id, changed_revision, NULL
+        FROM journal_records WHERE provider = ? AND task_thread_id = ?
+          AND thread_id IS NOT ? AND turn_id IN (SELECT value FROM wanted)
+        UNION ALL
+        SELECT 'model', models.value, NULL, NULL, (
+          SELECT json_group_array(json_array(turn_id, changed_revision, completed_at_ms))
+          FROM (
+            SELECT turn_id, changed_revision, completed_at_ms FROM journal_records
+            WHERE provider = ? AND thread_id = models.value
+            ORDER BY completed_at_ms DESC LIMIT 100
+          )
+        )
+        FROM json_each(?) AS models
+        ORDER BY source, thread_id, turn_id
+      `).all(JSON.stringify(turnIds), provider, threadId, provider, threadId, threadId,
+        provider, JSON.stringify(modelThreads));
+    } catch (error) {
+      // A history-only database can acquire its Journal schema later.
+      if (/no such table:\s*journal_records/iu.test(String(error?.message ?? ""))) return "missing";
+      throw error;
+    }
+    return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+  }
+
+  terminalHistoryReceipt({ provider, threadId, turnId, terminalRevision, inputFingerprint }) {
+    const row = this.#database.prepare(`
+      SELECT display_fingerprint, client_ids_json, journal_proof_json
+      FROM task_terminal_history_receipts
+      WHERE provider = ? AND thread_id = ? AND turn_id = ?
+        AND terminal_revision = ? AND input_fingerprint = ?
+    `).get(provider, threadId, turnId, terminalRevision, inputFingerprint);
+    if (!row?.journal_proof_json) return null;
+    const { turnIds, modelThreads, fingerprint } = JSON.parse(row.journal_proof_json);
+    if (this.#journalHistoryFingerprint({ provider, threadId, turnIds, modelThreads }) !== fingerprint) return null;
+    return { displayFingerprint: row.display_fingerprint, clientIds: JSON.parse(row.client_ids_json) };
+  }
+
+  #recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly = false, historyReceipt = null) {
     const existing = this.#readTask(task, true) ?? {};
     if (missingTurnOnly) {
       let [turn] = history;
@@ -3275,11 +3348,13 @@ export class LocalTaskSyncStore {
     }
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
-    const journalHistory = this.#reconcileHistoryWithJournal(task, rebasedHistory);
+    const journalScope = historyReceipt ? { turnIds: [], modelThreads: new Set() } : null;
+    const journalReadVersion = journalScope ? this.#journalHistoryReadVersion() : null;
+    const journalHistory = this.#reconcileHistoryWithJournal(task, rebasedHistory, { journalScope });
     const reconciledHistory = this.#preserveTerminalHistory(task, terminals, journalHistory);
     const durableAttachments = preserveDurableAttachments(existing.history, reconciledHistory);
     const durableHistory = preserveDurableChronology(existing.history, durableAttachments);
-    const enrichedHistory = this.#withJournalSubagentModels(task, durableHistory);
+    const enrichedHistory = this.#withJournalSubagentModels(task, durableHistory, { journalScope });
     const durableMetadataHistory = preserveDurableResponseAnnotations(existing.history, enrichedHistory);
     const displayHistory = preserveUserDisplay(existing.history, durableMetadataHistory, task);
     const cleanedHistory = cleanHistory(displayHistory, this.#historyLimit, { provider: task.provider });
@@ -3290,7 +3365,7 @@ export class LocalTaskSyncStore {
         ...existing,
         ...task,
         title: task.title ?? task.taskTitle ?? existing.title,
-        model: effectiveSnapshot?.model ?? task.model ?? existing.model ?? this.#latestJournalModel(task),
+        model: effectiveSnapshot?.model ?? task.model ?? existing.model ?? this.#latestJournalModel(task, { journalScope }),
         running: effectiveSnapshot ? effectiveSnapshot.active === true : existing.running === true,
         executionOwner: effectiveSnapshot?.executionOwner ?? existing.executionOwner,
         turnId: effectiveSnapshot?.turnId ?? existing.turnId,
@@ -3305,13 +3380,43 @@ export class LocalTaskSyncStore {
     const searchFingerprint = searchHistoryFingerprint(enrichedHistory);
     const searchChanged = this.#searchHistoryFingerprint(next) !== searchFingerprint;
     if (!next) return false;
-    if (!metadataChanged && !historyChanged && !searchChanged) return false;
+    const receipt = historyReceipt && next.provider === historyReceipt.provider && next.threadId === historyReceipt.threadId
+      ? historyReceipt : null;
+    let journalProof = null;
+    if (receipt && journalReadVersion !== null) {
+      const turnIds = journalScope.turnIds;
+      const modelThreads = [...journalScope.modelThreads];
+      try {
+        const fingerprint = this.#journalHistoryFingerprint({
+          provider: receipt.provider, threadId: receipt.threadId, turnIds, modelThreads,
+        });
+        journalProof = JSON.stringify({ turnIds, modelThreads, fingerprint });
+      } catch {
+        // Legacy schemas or unavailable evidence still use the ordinary writer.
+      }
+    }
+    if (!metadataChanged && !historyChanged && !searchChanged && !journalProof) return false;
     const transactionStartedAt = timing ? performance.now() : null;
     try {
       this.#transaction(() => {
         if (metadataChanged || historyChanged) this.#writeTask(next);
         if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint, { saveResults: true });
         if (historyChanged) this.#writeHistory(next, cleanedHistory, null, { projectResultDates: !searchChanged });
+        // A commit on another connection between the history reads and the
+        // write lock can leave the ordinary merge intact without certifying it.
+        if (journalProof && this.#journalHistoryReadVersion() === journalReadVersion) {
+          this.#database.prepare(`
+            INSERT INTO task_terminal_history_receipts
+              (provider, thread_id, turn_id, terminal_revision, input_fingerprint, display_fingerprint, client_ids_json, journal_proof_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (provider, thread_id, turn_id) DO UPDATE SET
+              terminal_revision = excluded.terminal_revision, input_fingerprint = excluded.input_fingerprint,
+              display_fingerprint = excluded.display_fingerprint, client_ids_json = excluded.client_ids_json,
+              journal_proof_json = excluded.journal_proof_json
+            WHERE excluded.terminal_revision >= task_terminal_history_receipts.terminal_revision
+          `).run(receipt.provider, receipt.threadId, receipt.turnId, receipt.terminalRevision,
+            receipt.inputFingerprint, receipt.displayFingerprint, JSON.stringify(receipt.clientIds), journalProof);
+        }
         this.#prune();
       });
       if (timing) timing.committedAt = performance.now();
