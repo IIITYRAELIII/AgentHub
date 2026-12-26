@@ -356,6 +356,9 @@ async function projectJournal(payload, id) {
     input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
     if (input.conflict) return stale(input.revision);
   }
+  const publishedIndex = await journal.loadProjectionIndexHtml(expectedRevision);
+  if (publishedIndex.conflict) return staleProjectionBeforeRender(publishedIndex.revision);
+  const currentHtml = publishedIndex.html ?? "";
   // A cold accounting pass already has the bodies. A warm full rebuild only
   // needs them after workspace resolution and its revision check have passed.
   let sourceTurns = input.turns;
@@ -390,7 +393,7 @@ async function projectJournal(payload, id) {
     return records;
   });
   const rendered = await measure("renderMs", () => renderJournalAtRevision({
-    full, currentHtml: current?.html ?? "", turns, accounting, dirtyDates: input.dirtyDates,
+    full, currentHtml, turns, accounting, dirtyDates: input.dirtyDates,
     options, expectedRevision, currentRevision: () => journal.currentRevision(),
   }));
   phases.renderedDayCount = rendered.renderedDayCount;
@@ -406,7 +409,7 @@ async function projectJournal(payload, id) {
   let result;
   const projectionSource = { revision: expectedRevision, projectRoots: roots,
     incrementalVersion: 1, scope, bindings: [...bindings], openDate: input.openDate };
-  if (!full && input.dirtyDates.length === 0 && current?.html === lazyPayload.html
+  if (!full && input.dirtyDates.length === 0 && current && currentHtml === lazyPayload.html
     && accountingVersionCurrent && imageVersionCurrent
     && await journal.currentRevision() === expectedRevision
     && previousSource?.revision + 1 >= expectedRevision

@@ -229,6 +229,12 @@ account catalog and generation-fenced facts revision must still match. Workspace
 resolution and unknown-Thread assignment are never skipped. A single SQLite
 read snapshot rechecks journal/facts/dirty and pricing/image markers after
 asynchronous callbacks, both when consuming and establishing a reuse receipt.
+The projector checks published index metadata without loading HTML or summary.
+A render miss loads the prior HTML under the exact journal revision before
+rendering. The catalog reads the newest indexed limit sample per
+provider/account and preserves the existing winner across samples and events.
+The original catalog query supports older snapshot schemas until the canonical
+account index is guaranteed on every supported store.
 Marker drift requires a canonical full rebuild with the original revision CAS;
 pre-callback version observations never authorize reuse.
 Rolling-window future-record/24h boundaries and local midnight expire reuse;

@@ -200,6 +200,32 @@ function tableExists(database, name) {
   `).get(name));
 }
 
+// Seek to the next provider and the next nonempty account in each provider.
+const newestCatalogSnapshotsSql = `SELECT * FROM (
+  WITH RECURSIVE providers(provider) AS (
+    SELECT MIN(provider) FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_account_latest_idx
+    UNION ALL SELECT (
+      SELECT MIN(provider) FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_account_latest_idx
+      WHERE provider > p.provider
+    ) FROM providers p WHERE p.provider IS NOT NULL
+  ), pairs(provider, account_key) AS (
+    SELECT p.provider, (
+      SELECT MIN(account_key) FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_account_latest_idx
+      WHERE provider = p.provider AND account_key > ''
+    ) FROM providers p WHERE p.provider IS NOT NULL
+    UNION ALL SELECT p.provider, (
+      SELECT MIN(account_key) FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_account_latest_idx
+      WHERE provider = p.provider AND account_key > p.account_key
+    ) FROM pairs p WHERE p.account_key IS NOT NULL
+  )
+  SELECT snapshot.observed_ms, snapshot.account_key, 0 AS event_priority, snapshot.id AS stable_order
+  FROM pairs p CROSS JOIN rate_limit_snapshots snapshot ON snapshot.id = (
+    SELECT id FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_account_latest_idx
+    WHERE provider = p.provider AND account_key = p.account_key
+    ORDER BY observed_ms DESC, id DESC LIMIT 1
+  ) WHERE p.account_key IS NOT NULL
+)`;
+
 function publicIndex(row, revision = 0) {
   if (!row) return null;
   let summary = { version: 1, buckets: [] };
@@ -1007,7 +1033,8 @@ export class JournalDatabase {
         database.exec("COMMIT");
         return { conflict: true, revision, source };
       }
-      const current = publicIndex(database.prepare("SELECT * FROM journal_meta WHERE id = 1").get(), revision);
+      const index = database.prepare("SELECT source_version FROM journal_meta WHERE id = 1").get();
+      const current = index ? { version: String(index.source_version ?? "") } : null;
       full ||= scope !== null && (source?.incrementalVersion !== 1 || source?.scope !== scope);
       const dirtyDates = new Set();
       for (const row of database.prepare("SELECT completed_at_ms FROM journal_projection_dirty").all()) {
@@ -1724,6 +1751,22 @@ export class JournalDatabase {
     return publicIndex(row, revisionOf(database));
   }
 
+  async loadProjectionIndexHtml(expectedRevision) {
+    const database = await this.#open();
+    database.exec("BEGIN");
+    try {
+      const revision = revisionOf(database);
+      const result = revision === expectedRevision
+        ? { revision, html: database.prepare("SELECT html FROM journal_meta WHERE id = 1").get()?.html }
+        : { conflict: true, revision };
+      database.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   async indexHtml() {
     const database = await this.#open();
     const row = database.prepare(`SELECT source_version, updated_at, html FROM journal_meta WHERE id = 1`).get();
@@ -1824,12 +1867,17 @@ export class JournalDatabase {
       ["rate_limit_account_events", "observed_ms", 1],
     ]) {
       if (!tableExists(database, table)) continue;
-      const columns = new Set(database.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
+      const columns = new Map(database.prepare(`PRAGMA table_info(${table})`).all().map(column => [column.name, column]));
       // Older snapshots without account identity cannot contribute to the catalog.
       if (!columns.has("account_key")) continue;
       const fields = ["account_label", "account_type", "account_plan"]
         .map((column) => columns.has(column) ? `entry.${column}` : `NULL AS ${column}`);
-      timeline.push(`
+      const indexedSnapshots = table === "rate_limit_snapshots" && columns.get("provider")?.notnull
+        && database.prepare(`
+          SELECT 1 FROM sqlite_master WHERE type = 'index' AND tbl_name = 'rate_limit_snapshots'
+            AND name = 'rate_limit_snapshots_account_latest_idx'
+        `).get();
+      timeline.push(indexedSnapshots ? newestCatalogSnapshotsSql : `
         SELECT observed_ms, account_key, ${priority} AS event_priority, ${orderColumn} AS stable_order
         FROM ${table} WHERE account_key <> ''
       `);
@@ -1840,8 +1888,8 @@ export class JournalDatabase {
       `);
     }
     if (!timeline.length) return [];
-    // The existing observed index covers the snapshot ranking, including the rowid.
-    // Ranking without that index still needs only the account key and ordering fields.
+    // Keep the canonical winner and output order after reducing the snapshots.
+    // Legacy schemas without the canonical index retain their existing query.
     return database.prepare(`
       WITH timeline AS (${timeline.join(" UNION ALL ")}), winners AS MATERIALIZED (
         SELECT event_priority, stable_order
