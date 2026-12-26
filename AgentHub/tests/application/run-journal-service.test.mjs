@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import path from "node:path";
+import { journalProjectFromWorkingDirectory } from "../../src/domain/journal-project-routing.mjs";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 
 import { RunJournalService } from "../../src/application/run-journal-service.mjs";
 import { createInterstreamMessage } from "../../src/domain/interstream-message.mjs";
@@ -250,6 +253,27 @@ test("RunJournalService does not migrate a previous Thread message into a reborn
 
   assert.equal(service.lastMessageRecord(task), null);
   assert.deepEqual(service.lastMessageSnapshot().map(([key]) => key), [streamKey]);
+});
+
+test("journal routing uses the source project key without a Task and retains a saved directory", async () => {
+  const { service, calls } = fixture();
+  const original = path.resolve("original-workspace");
+  const managed = path.resolve("removed-checkouts");
+  const removed = path.join(managed, "retired-slot", taskRepositoryKey(original));
+  let registered = [original];
+  service.resolveJournalProject = directory => journalProjectFromWorkingDirectory(directory, {
+    managedCheckoutRoot: managed, configuredProject: () => null, registeredDirectories: () => registered,
+  });
+  const source = await service.projectForWorkingDirectory(removed);
+  assert.equal(source.path, original);
+  registered = [path.resolve("moved-workspace")];
+  const turn = { provider: "codex", threadId: "exact-thread", turnId: "exact-turn", terminalRevision: 7,
+    projectRoot: removed, completedAt: "2026-08-04T12:00:00.000Z" };
+  await assert.rejects(service.projectTurn(turn), /Cannot find journal project/u);
+  await service.projectTurn({ ...turn, journalProjectRoot: original });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].projectRoot, original);
+  assert.equal(calls[0][1].terminalRevision, 7);
 });
 
 test("RunJournalService selects automatic and explicit journal projection paths", async () => {

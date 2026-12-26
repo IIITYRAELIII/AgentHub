@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { preparedThumbnailPython } from "../runtime/required-python-dependencies.mjs";
 
 import { RunJournalService } from "../application/run-journal-service.mjs";
+import { journalProjectFromWorkingDirectory } from "../domain/journal-project-routing.mjs";
 import { createClaimCustodyRuntime } from "../infrastructure/process/claim-custody-runtime.mjs";
 import { HubMcpService } from "../application/hub-mcp-service.mjs";
 import { CodexEmbeddedBrowser } from "../providers/codex/codex-embedded-browser.mjs";
@@ -416,6 +417,7 @@ export async function createHubInfrastructure({
     usageSyncDeviceLabel: workLogUsageIdentityStore.label,
     usageSyncRuntimeHomeIds: workLogUsageRuntimeHomeIds,
     usageSyncIdentity: workLogUsageIdentityStore,
+    includeNestedProjects: true,
     workspaceCatalogStore,
   }));
   agentHubRuntimeHealth.setDiagnosticSource("usageSync", () => workLogUsageSyncStore.diagnostics());
@@ -640,10 +642,17 @@ export async function createHubInfrastructure({
     usageStore: workLogUsageStore,
     workspaceCatalogStore,
     findProject,
-    findManagedProject: async (directory) => {
-      const source = await taskGitWorkspaces.sourceDirectoryForManagedWorktree(directory,
-        taskId => taskBoard.task(taskId, { required: false }));
-      return source ? findProject(source) : null;
+    resolveJournalProject: (directory, { streamId } = {}) => {
+      const stream = streamId ? workspaceCatalogStore.stream(streamId) : null;
+      const workspace = stream ? workspaceCatalogStore.workspace(stream.workspaceId) : null;
+      return journalProjectFromWorkingDirectory(directory, {
+        managedCheckoutRoot: path.join(config.dataDir, "task-worktrees"),
+        configuredProject: findProject,
+        workspaceDirectory: workspace?.settings?.workingDirectory,
+        registeredDirectories: () => [
+          ...globalWorkLogProjectRoots, ...rawWorkspaceCatalogStore.journalWorkingDirectories(),
+        ],
+      });
     },
     defaultProjectRoot: config.projectRoot,
     projectionProjectRoots: globalWorkLogProjectRoots,

@@ -16,7 +16,7 @@ import { TerminalTurnCommitService } from "../../src/application/terminal-turn-c
 import { RunJournalService } from "../../src/application/run-journal-service.mjs";
 import { createWorkLogUsageStore } from "../../src/application/work-log-usage-store.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
-import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { journalProjectFromWorkingDirectory } from "../../src/domain/journal-project-routing.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { WorkLogUsageRepository } from "../../src/infrastructure/persistence/work-log-usage-repository.mjs";
@@ -367,7 +367,7 @@ test("startup rechecks missing-project rows across pages without retrying a new 
   assert.equal((await state.terminal.get(pending[0])).finalAnswer, "Retained answer");
 });
 
-async function completionRecoveryFixture(t) {
+async function completionRecoveryFixture(t, { includeNestedProjects = false } = {}) {
   let usage, worker, journal, telemetry;
   const state = await fixture(t, 0, async () => {
     if (usage) await usage.close();
@@ -382,7 +382,7 @@ async function completionRecoveryFixture(t) {
     worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "device-local" });
     usage = createWorkLogUsageStore({
       ledgerFile: path.join(state.root, "retired.json"), databaseFile,
-      defaultProjectRoot: state.root, usageSyncStore: worker,
+      defaultProjectRoot: state.root, usageSyncStore: worker, includeNestedProjects,
       usageSyncDeviceId: "device-local", usageSyncRuntimeHomeIds: { codex: "home-local" },
       repositoryFactory: (options) => new WorkLogUsageRepository(options),
       workspaceCatalogStore: {
@@ -430,45 +430,62 @@ const historicalCompletion = {
   startedAt: "2026-11-19T09:25:06.232Z", completedAt: "2026-11-19T10:25:10.714Z",
 };
 
-test("journal delivery settles saved and archived project bindings after worktree removal", async t => {
-  const state = await completionRecoveryFixture(t);
-  const { commits, usage, runJournal } = state.openOwner();
-  const git = new TaskGitWorkspaceService({ dataDir: state.root });
-  const archivedTaskId = "11111111-1111-4111-8111-111111111111";
-  const unknownTaskId = "22222222-2222-4222-8222-222222222222";
-  const worktree = taskId => path.join(state.root, "task-worktrees", taskId, taskRepositoryKey(state.root));
-  const archivedTask = { id: archivedTaskId, status: "done", gitReferences: [{ projectRoot: state.root }] };
-  const lookup = id => id === archivedTaskId ? archivedTask : null;
-  let legacyLookups = 0;
-  runJournal.findManagedProject = async directory => {
-    legacyLookups += 1;
-    const source = await git.sourceDirectoryForManagedWorktree(directory, lookup);
-    return source ? runJournal.findProject(source) : null;
+test("journal delivery settles saved and legacy project bindings after worktree removal", async t => {
+  const state = await completionRecoveryFixture(t, { includeNestedProjects: true });
+  const repository = state.root;
+  const original = path.join(repository, "app");
+  const managedCheckoutRoot = path.join(state.root, "task-worktrees");
+  const worktree = key => path.join(managedCheckoutRoot, "11111111-1111-4111-8111-111111111111", key);
+  const knownCheckout = worktree(taskRepositoryKey(repository));
+  let workspaceDirectory = original;
+  const setProjectResolver = runJournal => {
+    runJournal.resolveJournalProject = (directory, { streamId } = {}) =>
+      journalProjectFromWorkingDirectory(directory, {
+        managedCheckoutRoot,
+        configuredProject: runJournal.findProject,
+        workspaceDirectory: streamId ? workspaceDirectory : null,
+        registeredDirectories: () => [repository],
+      });
   };
 
-  const stable = { ...historicalCompletion, turnId: "stable", projectRoot: worktree(unknownTaskId) };
-  await commits.commit(stable, { run: { ...stable, journalProjectRoot: state.root } });
-  // A later terminal revision still belongs to the project fixed at launch.
-  await commits.commit({ ...stable, finalAnswer: "Revised final" });
-  const legacy = { ...historicalCompletion, turnId: "legacy", projectRoot: worktree(archivedTaskId) };
-  await commits.commit(legacy);
-  const unknown = { ...historicalCompletion, turnId: "unknown", projectRoot: worktree(unknownTaskId) };
-  await commits.commit(unknown);
+  const firstOwner = state.openOwner();
+  setProjectResolver(firstOwner.runJournal);
+  const launch = { streamId: "workspace-stream" };
+  const workingDirectory = path.join(knownCheckout, "app");
+  const ordinary = await firstOwner.runJournal.projectForWorkingDirectory(original, launch);
+  const isolated = await firstOwner.runJournal.projectForWorkingDirectory(workingDirectory, launch);
+  assert.equal(ordinary.path, original);
+  assert.equal(isolated.path, original);
 
+  const stable = { ...historicalCompletion, turnId: "stable", projectRoot: workingDirectory };
+  const first = await firstOwner.commits.commit(stable, { run: { ...stable, journalProjectRoot: isolated.path } });
+  assert.equal(first.terminal.terminalRevision, 1);
+  assert.equal(first.terminal.payload.completion.journalProjectRoot, original);
+  workspaceDirectory = path.join(repository, "moved");
+  const second = await firstOwner.commits.commit({ ...stable, finalAnswer: "Revised final" });
+  assert.equal(second.terminal.terminalRevision, 2);
+  assert.equal(second.terminal.payload.completion.journalProjectRoot, original);
+
+  const legacy = { ...historicalCompletion, turnId: "legacy", projectRoot: knownCheckout };
+  const unknown = { ...historicalCompletion, turnId: "unknown", projectRoot: worktree("000000000000") };
+  await firstOwner.commits.commit(legacy);
+  await firstOwner.commits.commit(unknown);
+
+  await firstOwner.usage.close();
+  const { commits, usage, runJournal } = state.openOwner();
+  setProjectResolver(runJournal);
   assert.deepEqual(await state.service.retryPendingProjections(), { processed: 3 });
-  assert.equal((await commits.get(stable)).payload.completion.journalProjectRoot, state.root);
-  assert.equal((await usage.getTurn(stable)).projectRoot, state.root);
-  assert.equal((await usage.getTurn(legacy)).projectRoot, state.root);
+  assert.equal((await commits.get(stable)).payload.completion.journalProjectRoot, original);
+  assert.equal((await usage.getTurn(stable)).projectRoot, original);
+  assert.equal((await usage.getTurn(legacy)).projectRoot, repository);
   assert.equal(await usage.getTurn(unknown), null);
   const [pending] = await commits.pendingProjections();
   assert.equal(pending.turnId, unknown.turnId);
   assert.match(pending.lastError, /^Cannot find journal project for /u);
 
   assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
-  assert.equal(legacyLookups, 2);
   assert.deepEqual(state.readIndex().map(row => row.turnId), ["legacy", "stable"]);
 });
-
 test("an identical terminal retry saves a first journal binding without repeating delivery", async t => {
   const state = await completionRecoveryFixture(t);
   const { commits, usage, runJournal } = state.openOwner();

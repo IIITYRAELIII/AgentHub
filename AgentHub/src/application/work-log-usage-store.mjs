@@ -71,6 +71,7 @@ export function createWorkLogUsageStore({
   journalDatabase = null,
   defaultProjectRoot = "",
   includeClaudeUsage = true,
+  includeNestedProjects = false,
   resolveAccount = null,
   usageSyncStore = null,
   usageSyncDeviceId = "",
@@ -97,6 +98,7 @@ export function createWorkLogUsageStore({
     repository,
     defaultProjectRoot: normalizedProjectRoot,
     includeClaudeUsage,
+    includeNestedProjects,
     resolveAccount,
     usageSyncStore,
     usageSyncDeviceId,
@@ -113,6 +115,7 @@ export class WorkLogUsageStore {
   #repository;
   #defaultProjectRoot;
   #includeClaudeUsage = true;
+  #includeNestedProjects;
   #resolveAccount;
   #usageSyncStore;
   #usageSyncDeviceId;
@@ -134,6 +137,7 @@ export class WorkLogUsageStore {
     repository,
     defaultProjectRoot = "",
     includeClaudeUsage = true,
+    includeNestedProjects = false,
     resolveAccount = null,
     usageSyncStore = null,
     usageSyncDeviceId = "",
@@ -156,6 +160,7 @@ export class WorkLogUsageStore {
     this.#defaultProjectRoot = normalizeProjectRoot(defaultProjectRoot);
     this.#repository = repository;
     this.#includeClaudeUsage = includeClaudeUsage !== false;
+    this.#includeNestedProjects = includeNestedProjects === true;
     this.#resolveAccount = typeof resolveAccount === "function" ? resolveAccount : null;
     this.#usageSyncStore = usageSyncStore && typeof usageSyncStore.events === "function"
       ? usageSyncStore
@@ -1178,6 +1183,7 @@ export class WorkLogUsageStore {
         projection = await this.#usageSyncStore.projectJournal({
           defaultProjectRoot: this.#defaultProjectRoot,
           projectRoots,
+          includeNestedProjects: this.#includeNestedProjects,
           includeClaudeUsage,
           imageBackfillVersion,
           localDeviceId: this.#usageSyncDeviceId,

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { setImmediate as yieldToWriters } from "node:timers/promises";
 import { parentPort, threadId, workerData } from "node:worker_threads";
 
@@ -170,7 +171,18 @@ async function projectJournal(payload, id) {
     try { return await operation(); }
     finally { phases[name] = performance.now() - start; }
   };
-  const roots = (payload.projectRoots ?? []).map((root) => normalizeProjectRoot(root));
+  const roots = (payload.projectRoots ?? []).map(root => normalizeProjectRoot(root));
+  const recorded = payload.includeNestedProjects && roots.some(Boolean)
+    ? await measure("recordedProjectRootsMs", () => journalOperations.run(() => journal.recordedProjectRoots())) : null;
+  const requestedRevision = payload.expectedRevision ?? recorded?.revision;
+  const configuredRoots = roots.filter(Boolean);
+  for (const root of recorded?.roots ?? []) {
+    if (roots.some(existing => sameProjectRoot(existing, root))) continue;
+    if (configuredRoots.some(configured => {
+      const relative = path.relative(configured, root);
+      return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    })) roots.push(root);
+  }
   const dashBotThreadIds = new Set(payload.dashBotThreadIds ?? []);
   const scope = JSON.stringify([roots, payload.includeClaudeUsage, Boolean(payload.resolveWorkspaces),
     payload.defaultProjectRoot, Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -183,7 +195,7 @@ async function projectJournal(payload, id) {
   // Render filters and workspace bindings change which days to publish. Only
   // the default root changes how accountingRecord normalizes a retained row.
   const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
-    selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: payload.expectedRevision };
+    selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: requestedRevision };
   phases.accountingIdentityScans = 0;
   phases.ledgerReadMs = 0;
   const readInput = async options => {
@@ -195,7 +207,7 @@ async function projectJournal(payload, id) {
     } finally { phases.ledgerReadMs += performance.now() - started; }
   };
   let input = await readInput(inputOptions);
-  const expectedRevision = payload.expectedRevision ?? input.revision;
+  const expectedRevision = requestedRevision ?? input.revision;
   inputOptions.expectedRevision = expectedRevision;
   const stale = revision => {
     journalReuse = null;

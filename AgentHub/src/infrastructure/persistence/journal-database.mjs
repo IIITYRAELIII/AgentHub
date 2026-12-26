@@ -1137,6 +1137,30 @@ export class JournalDatabase {
     }
   }
 
+  async recordedProjectRoots() {
+    const database = await this.#open();
+    database.exec("BEGIN");
+    try {
+      const revision = revisionOf(database);
+      // Seek between distinct keys without scanning or decoding turn rows.
+      const roots = database.prepare(`
+        WITH RECURSIVE roots(project_root) AS (
+          SELECT min(project_root) FROM journal_records WHERE project_root > ''
+          UNION ALL
+          SELECT (SELECT min(j.project_root) FROM journal_records j
+            WHERE j.project_root > roots.project_root)
+          FROM roots WHERE project_root IS NOT NULL
+        )
+        SELECT project_root FROM roots WHERE project_root IS NOT NULL
+      `).all().map(row => row.project_root);
+      database.exec("COMMIT");
+      return { roots, revision };
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   async turnProjectionStatus({ provider = "codex", threadId, turnId } = {}) {
     const identity = normalizedIdentity({ provider, threadId, turnId });
     if (!identity) return { record: null, recordRevision: null, indexed: false, usageFact: false, projectionSource: null };

@@ -95,11 +95,11 @@ export class ManagedRunLifecycleService {
     this.#d = dependencies;
   }
 
-  async captureJournalProjectRoot(projectRoot, trace = null) {
+  async captureJournalProjectRoot(projectRoot, trace = null, streamId = null) {
     const d = this.#d;
     if (!d.findJournalProject) return null;
     try {
-      const resolve = () => d.findJournalProject(projectRoot);
+      const resolve = () => d.findJournalProject(projectRoot, { streamId });
       const project = trace
         ? await tracedAdmissionStep(d.commandTrace, { ...trace, stage: "admission-journal-project" }, resolve)
         : await resolve();
@@ -142,7 +142,10 @@ export class ManagedRunLifecycleService {
       threadId: targetThreadId,
       taskTitle,
     })) : null;
-    const journalProjectRoot = project?.path ?? await this.captureJournalProjectRoot(projectRoot, { commandId, transport });
+    const streamId = target?.streamId ?? current.streamId ?? null;
+    const journalProjectRoot = d.findJournalProject
+      ? await this.captureJournalProjectRoot(projectRoot, { commandId, transport }, streamId)
+      : project?.path;
     if (provider === "claude" && targetThreadId) {
       d.clearClaudeCancellation?.({ provider, threadId: targetThreadId });
     }
@@ -160,7 +163,7 @@ export class ManagedRunLifecycleService {
     const messageOrigin = normalizeInterstreamOrigin(target?.messageOrigin);
     const rawPrompt = runInputPreview(input);
     const run = createManagedTaskRun({
-      streamId: target?.streamId ?? current.streamId ?? null,
+      streamId,
       provider,
       chatId: target?.chatId ?? current.chatId,
       projectRoot,

@@ -79,6 +79,21 @@ function harness({
   return { service, taskRuns, events };
 }
 
+test("managed admission captures the original journal directory before a Workspace move", async () => {
+  let directory = "D:/source";
+  const { service } = harness({
+    findJournalProject: async (cwd, { streamId }) => {
+      assert.equal(cwd, "D:/Work");
+      assert.equal(streamId, "stream-1");
+      return { path: directory };
+    },
+  });
+  const first = await service.begin("hello");
+  directory = "D:/moved";
+  assert.equal(first.journalProjectRoot, "D:/source");
+  assert.equal(serializableTaskRun(first).journalProjectRoot, "D:/source");
+});
+
 test("managed run lifecycle commits the exact prepared launch capability", async () => {
   let authorizedTarget;
   let committedRun;

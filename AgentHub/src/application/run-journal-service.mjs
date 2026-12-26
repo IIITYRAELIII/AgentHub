@@ -1,5 +1,5 @@
+import path from "node:path";
 import { createHash } from "node:crypto";
-import { sameProjectRoot } from "./work-log-usage-projection.mjs";
 import { retainedTerminalFailure, terminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
@@ -47,7 +47,7 @@ export class RunJournalService {
     usageStore,
     workspaceCatalogStore = null,
     findProject,
-    findManagedProject = null,
+    resolveJournalProject = null,
     defaultProjectRoot,
     projectionProjectRoots,
     legacyLedgerFile,
@@ -60,7 +60,7 @@ export class RunJournalService {
     this.usageStore = usageStore;
     this.workspaceCatalogStore = workspaceCatalogStore;
     this.findProject = findProject;
-    this.findManagedProject = findManagedProject;
+    this.resolveJournalProject = resolveJournalProject;
     this.defaultProjectRoot = defaultProjectRoot;
     this.projectionProjectRoots = projectionProjectRoots;
     this.legacyLedgerFile = legacyLedgerFile;
@@ -217,15 +217,17 @@ export class RunJournalService {
     return [...this.lastTaskMessages.entries()].slice(-this.messageLimit);
   }
 
-  async projectForWorkingDirectory(directory) {
-    return this.findProject(directory) ?? await this.findManagedProject?.(directory) ?? null;
+  async projectForWorkingDirectory(directory, identity = {}) {
+    return this.resolveJournalProject
+      ? await this.resolveJournalProject(directory, identity)
+      : this.findProject(directory);
   }
 
   async #journalProject({ projectRoot, journalProjectRoot }) {
-    if (journalProjectRoot) {
-      const project = this.findProject(journalProjectRoot);
-      if (project?.path && sameProjectRoot(project.path, journalProjectRoot)) return project;
-      throw new Error(`Cannot find journal project for ${journalProjectRoot}`);
+    // The exact terminal carries its launch-time project even after a Workspace
+    // moves. Journal storage is independent of the directory on disk.
+    if (typeof journalProjectRoot === "string" && path.isAbsolute(journalProjectRoot)) {
+      return { path: journalProjectRoot };
     }
     const project = await this.projectForWorkingDirectory(projectRoot);
     if (!project) throw new Error(`Cannot find journal project for ${projectRoot}`);

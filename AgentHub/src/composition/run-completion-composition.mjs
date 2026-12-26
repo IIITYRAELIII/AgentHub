@@ -71,7 +71,7 @@ export function createRunCompletionComposition({
     taskRuns,
     currentTarget,
     findProject,
-    findJournalProject: directory => runJournal.projectForWorkingDirectory(directory),
+    findJournalProject: (directory, identity) => runJournal.projectForWorkingDirectory(directory, identity),
     codexSettings: (target) => taskMetadata.codexSettings(target),
     currentPreferences: (provider) => ({
       ...agentPreferences.current(provider),

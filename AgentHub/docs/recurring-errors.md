@@ -116,11 +116,11 @@ has indexed it. The existing latest-page read carries that same final identity
 and recovers the exact text, native item and original user command from the
 committed revision. Hold the history writer and verify the visible final and
 its paint trace before the write; verify the same item after history catches up.
-Capture the registered journal project while the turn starts. A saved turn must
-keep its project when Close removes its working copy. For older turns without
-that binding, resolve a removed checkout through the exact closed Task's retained
-Git reference. Check a journal retry after Close and restart, including an old
-turn whose project cannot be established.
+Capture the original Workspace directory with the turn and reuse it for the
+journal after a Workspace move, checkout removal or restart. For a legacy
+checkout path, validate the repository key against configured directories
+without loading a Task. Exercise a pending journal retry while the original
+command stays acknowledged.
 
 ### R31. A partial durable transition is treated as complete
 Track reservation, effect and remaining persistence or cleanup separately.

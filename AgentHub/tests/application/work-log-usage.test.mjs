@@ -75,6 +75,42 @@ test("the public journal and search drop already rendered DashBot rows by Thread
   assert.deepEqual(searchWorkLogRecords(turns, "Matching", { isBackgroundThread }).map(item => item.threadId), ["user-id"]);
 });
 
+test("the global journal uses a retained project after the workspace moves and the worker restarts", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-journal-retained-project-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const global = path.join(root, "projects");
+  const original = path.join(global, "old-workspace");
+  const current = path.join(global, "new-workspace");
+  const open = () => WorkLogUsageStore({
+    ledgerFile: path.join(root, "legacy.json"),
+    databaseFile,
+    defaultProjectRoot: root,
+    includeNestedProjects: true,
+    usageSyncStore: new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "local" }),
+  });
+  let store = open();
+  t.after(async () => {
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const turn = {
+    provider: "opencode", threadId: "original-thread", turnId: "original-turn", projectRoot: original,
+    completedAt: "2026-09-20T12:00:00.000Z",
+  };
+  await store.recordAutomaticAndProject({ ...turn, text: "retained original", deferProjection: true, resolveAccount: false });
+  await store.recordAutomaticAndProject({ ...turn, threadId: "foreign-thread", turnId: "foreign-turn",
+    projectRoot: path.join(root, "external"), text: "outside scope", deferProjection: true, resolveAccount: false });
+  await store.close();
+  store = open();
+  const result = await store.project(null, { projectRoot: root, projectionProjectRoots: [global, current] });
+  assert.equal(result.projected, true);
+  const snapshot = JSON.stringify(await store.journalSnapshot());
+  assert.match(snapshot, /original-turn/u);
+  assert.doesNotMatch(snapshot, /foreign-turn/u);
+  const published = await store.turnProjectionStatus(turn);
+  assert.equal(published.current, true);
+  assert.equal(published.record.projectRoot, original);
+});
 test("the journal worker rebuilds old indexed rows when the DashBot binding appears", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-dashbot-journal-"));
   const databaseFile = path.join(root, "journal.sqlite");
