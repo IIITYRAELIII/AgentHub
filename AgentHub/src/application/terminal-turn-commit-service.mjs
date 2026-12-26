@@ -490,6 +490,22 @@ export class TerminalTurnCommitService {
     return Boolean(normalizeProviderRunTerminalStatus(row?.status));
   }
 
+  legacyHandoffRunEvidence(completion, run) {
+    const exact = terminalKey(run) === terminalKey(completion);
+    return JSON.stringify({
+      completion: {
+        runId: String(run.id ?? "").trim() || undefined,
+        journalProjectRoot: exact ? run.journalProjectRoot : undefined,
+        ...(run.providerStart && { providerAcceptedAt: exact ? providerTurnAcceptance(run).acceptedAt : null }),
+      },
+      history: historySnapshot(run, completion),
+    });
+  }
+
+  confirmLegacyHandoffs(completions, signal) {
+    return this.store.confirmLegacyHandoffs?.(completions, signal) ?? [];
+  }
+
   committedProjectionKeys(items) {
     return this.store.committedProjectionKeys(items);
   }

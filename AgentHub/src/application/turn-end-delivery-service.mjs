@@ -3,12 +3,14 @@ import { conciseTurnTitle } from "./turn-title.mjs";
 import { normalizeServiceTier } from "../domain/token-usage.mjs";
 import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
+import { terminalCoversLegacyCompletion, terminalCoversLegacyRunEvidence } from "../domain/provider-run-terminal.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { normalizedCodexResponseAnnotationReferences } from "../domain/codex-response-annotation.mjs";
 
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
 const DEFAULT_PROJECTION_RETRY_LIMIT = 6;
+const LEGACY_HANDOFF_PAGE_SIZE = 64;
 const MISSING_JOURNAL_PROJECT_RETRY_MS = 5 * 60_000;
 const ATTACHMENT_RECOVERY_RETRY_MS = 30_000;
 const ATTACHMENT_RECOVERY_MAX_QUIET_ATTEMPTS = 7;
@@ -102,12 +104,27 @@ export function fallbackTurnEndMessage(status) {
  * It must never decide terminal identity or suppress a durable outbox retry.
  */
 export class LegacyTurnEndProjectionAdapter {
+  #handedOff = new WeakMap();
+
   constructor(notifications) {
     this.notifications = notifications;
   }
 
   values() {
     return this.notifications?.values?.() ?? [];
+  }
+
+  token(completion) {
+    return this.notifications?.legacyImportToken?.(completion) ?? null;
+  }
+
+  handedOff(token, runEvidence = null) {
+    return this.#handedOff.has(token) && (!runEvidence || this.#handedOff.get(token) === runEvidence);
+  }
+
+  confirm(completion, token, runEvidence = null) {
+    if (!token || this.token(completion) !== token) return;
+    if (runEvidence || !this.#handedOff.has(token)) this.#handedOff.set(token, runEvidence);
   }
 
   completion(identity) {
@@ -276,7 +293,17 @@ export class TurnEndDeliveryService {
 
   async commit(completion, options = {}) {
     if (!this.terminalCommits) return { terminal: null, outbox: null, completion };
-    return this.terminalCommits.commit(completion, options);
+    const token = this.legacy.token(completion);
+    const runEvidence = token && options.run
+      ? this.terminalCommits.legacyHandoffRunEvidence?.(completion, options.run) : null;
+    const result = await this.terminalCommits.commit(completion, options);
+    if (token && result && this.legacy.token(completion) === token && !result.conflict && !result.absorbed
+      && terminalCoversLegacyCompletion(completion, result.terminal, result.outbox)) {
+      const { terminal, outbox } = result;
+      this.legacy.confirm(completion, token, runEvidence && terminalCoversLegacyRunEvidence(runEvidence, terminal, outbox)
+        ? runEvidence : null);
+    }
+    return result;
   }
 
   async correctFromExactProviderTerminal(identity, terminal) {
@@ -876,32 +903,55 @@ export class TurnEndDeliveryService {
 
   async #migrateLegacyProjections(completions = this.legacy.values(), { required = false, signal } = {}) {
     const migratedOutbox = [];
-    for (const completion of completions) {
+    const runFor = ({ provider, threadId, turnId }) =>
+      this.taskRuns.forEvent({ provider, threadId, turnId, allowThreadFallback: true });
+    const running = run => run && ["running", "finishing"].includes(run.status);
+    const handedOff = (completion, token, run) => {
+      if (!this.legacy.handedOff(token)) return false;
+      if (!run) return true;
+      // A late run can supply new evidence without changing the notification.
+      const evidence = this.terminalCommits.legacyHandoffRunEvidence?.(completion, run);
+      return Boolean(evidence && this.legacy.handedOff(token, evidence));
+    };
+    for (let offset = 0; offset < completions.length; offset += LEGACY_HANDOFF_PAGE_SIZE) {
       signal?.throwIfAborted();
-      const run = this.taskRuns.forEvent({
-        provider: completion.provider,
-        threadId: completion.threadId,
-        turnId: completion.turnId,
-        allowThreadFallback: true,
+      const candidates = completions.slice(offset, offset + LEGACY_HANDOFF_PAGE_SIZE).flatMap(completion => {
+        const run = runFor(completion);
+        const token = this.legacy.token(completion);
+        return running(run) || handedOff(completion, token, run) ? [] : [{ completion, token, run }];
       });
-      if (run && ["running", "finishing"].includes(run.status)) continue;
-      const delivery = this.terminalCommits
-        ? this.commit(completion, { run })
-        : this.deliver(completion, { run });
-      await delivery.then((result) => {
-        const outbox = result?.outbox;
-        // Existing revisions come from the durable eligible page. Keep new
-        // migrations even when that page is full of older work.
-        if (result?.created && outbox && (outbox.channels?.projection?.state ?? outbox.state) === "pending") {
-          migratedOutbox.push(outbox);
+      const checkable = candidates.filter(({ token, run }) => token && !run);
+      if (!required && checkable.length && this.terminalCommits?.confirmLegacyHandoffs) {
+        try {
+          const covered = await this.#measure("terminal-legacy-handoff-read", null,
+            () => this.terminalCommits.confirmLegacyHandoffs(checkable.map(({ completion }) => completion), signal),
+            { candidateCount: checkable.length });
+          for (const index of covered) {
+            const { completion, token } = checkable[index];
+            this.legacy.confirm(completion, token);
+          }
+        } catch (error) {
+          signal?.throwIfAborted();
+          this.logger.error("Cannot confirm legacy terminal handoff:", error.code ?? error.name);
         }
-      }).catch((error) => {
-        this.logger.error(
-          `Cannot deliver pending turn-end notification ${completion.turnId}:`,
-          error.message,
-        );
-        if (required) throw error;
-      });
+      }
+      for (const { completion, token } of candidates) {
+        signal?.throwIfAborted();
+        const currentToken = this.legacy.token(completion);
+        const run = runFor(completion);
+        if ((token && !currentToken) || running(run) || handedOff(completion, currentToken, run)) continue;
+        try {
+          const result = await (this.terminalCommits ? this.commit(completion, { run }) : this.deliver(completion, { run }));
+          const outbox = result?.outbox;
+          // Existing revisions come from the durable eligible page.
+          if (result?.created && outbox && (outbox.channels?.projection?.state ?? outbox.state) === "pending") {
+            migratedOutbox.push(outbox);
+          }
+        } catch (error) {
+          this.logger.error(`Cannot deliver pending turn-end notification ${completion.turnId}:`, error.message);
+          if (required) throw error;
+        }
+      }
     }
     return migratedOutbox;
   }
