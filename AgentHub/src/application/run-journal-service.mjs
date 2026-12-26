@@ -1,3 +1,4 @@
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { retainedTerminalFailure, terminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 import { normalizeProviderRunTerminalStatus } from "../domain/provider-run-terminal.mjs";
@@ -46,7 +47,7 @@ export class RunJournalService {
     usageStore,
     workspaceCatalogStore = null,
     findProject,
-    findManagedProject = null,
+    resolveJournalProject = null,
     defaultProjectRoot,
     projectionProjectRoots,
     legacyLedgerFile,
@@ -59,7 +60,7 @@ export class RunJournalService {
     this.usageStore = usageStore;
     this.workspaceCatalogStore = workspaceCatalogStore;
     this.findProject = findProject;
-    this.findManagedProject = findManagedProject;
+    this.resolveJournalProject = resolveJournalProject;
     this.defaultProjectRoot = defaultProjectRoot;
     this.projectionProjectRoots = projectionProjectRoots;
     this.legacyLedgerFile = legacyLedgerFile;
@@ -216,15 +217,26 @@ export class RunJournalService {
     return [...this.lastTaskMessages.entries()].slice(-this.messageLimit);
   }
 
-  async #journalProject(projectRoot) {
-    const project = this.findProject(projectRoot) ?? await this.findManagedProject?.(projectRoot);
+  async projectForWorkingDirectory(directory, identity = {}) {
+    return this.resolveJournalProject
+      ? await this.resolveJournalProject(directory, identity)
+      : this.findProject(directory);
+  }
+
+  async #journalProject({ projectRoot, journalProjectRoot }) {
+    // The exact terminal carries its launch-time project even after a Workspace
+    // moves. Journal storage is independent of the directory on disk.
+    if (typeof journalProjectRoot === "string" && path.isAbsolute(journalProjectRoot)) {
+      return { path: journalProjectRoot };
+    }
+    const project = await this.projectForWorkingDirectory(projectRoot);
     if (!project) throw new Error(`Cannot find journal project for ${projectRoot}`);
     return project;
   }
 
   async projectTurn(completion, { title = "", body = "", deferProjection = false } = {}) {
     const workLogId = completion?.message?.workLogId;
-    const project = await this.#journalProject(completion.projectRoot);
+    const project = await this.#journalProject(completion);
     const fields = {
       provider: completion.provider,
       threadId: completion.threadId,
@@ -300,8 +312,8 @@ export class RunJournalService {
   async flushTurnProjections(completions) {
     const projectRoots = this.projectionProjectRoots?.length
       ? this.projectionProjectRoots
-      : [...new Set(await Promise.all(completions.map(async ({ projectRoot }) =>
-        (await this.#journalProject(projectRoot)).path)))];
+      : [...new Set(await Promise.all(completions.map(async completion =>
+        (await this.#journalProject(completion)).path)))];
     return this.usageStore.project(null, {
       projectRoot: this.defaultProjectRoot,
       projectionProjectRoots: projectRoots,

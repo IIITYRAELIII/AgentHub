@@ -211,6 +211,11 @@ prove steer delivery. See ADR-HUB-676.
 - Once exact terminal history is persisted, the existing last-message projection
   advances before optional accounting and global journal-index work. A slow or
   failed journal rebuild cannot hold a readable final until another user turn.
+  The journal uses the project directory captured at admission for the exact
+  run. Checkout cleanup, Task removal and Workspace directory changes do not
+  retarget that terminal. A legacy managed checkout can be attributed by a
+  unique repository key in the configured directories. An unresolved legacy
+  turn retains its existing outbox entry.
   The current terminal revision is checked before this publication; outbox ACK
   still requires all canonical projection readbacks below.
 - A retry for a pending journal projection can reuse an exact terminal history

@@ -1834,6 +1834,14 @@ export class WorkspaceCatalogStore {
       settings: { ...workspace.settings, ...Object.fromEntries(inheritedContextPolicies.map(policy => [policy.setting, true])) } };
   }
 
+  journalWorkingDirectories() {
+    return this.#database.prepare(`
+      SELECT DISTINCT json_extract(settings_json, '$.workingDirectory') AS directory
+      FROM hub_workspaces
+      WHERE json_type(settings_json, '$.workingDirectory') = 'text'
+    `).all().map(row => row.directory);
+  }
+
   workspace(workspaceId) {
     return this.#projectWorkspace(this.#directWorkspace(workspaceId));
   }
