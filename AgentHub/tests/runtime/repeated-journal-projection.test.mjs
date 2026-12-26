@@ -140,6 +140,47 @@ test('account catalog and fact generation changes invalidate without a journal r
   await s.oracle();
 });
 
+test('indexed account catalog preserves legacy winners, order and fresh snapshots', async t => {
+  const s = await fixture(t);
+  const db = new DatabaseSync(s.databaseFile);
+  s.onCleanup(() => db.close());
+  db.exec(`
+    CREATE TABLE rate_limit_snapshots (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, account_key TEXT NOT NULL,
+      observed_ms INTEGER NOT NULL, account_label TEXT, account_type TEXT, account_plan TEXT);
+    INSERT INTO rate_limit_snapshots VALUES
+      (1, 'codex', 'chatgpt:fixture', 5, 'Old sample', 'oauth', 'basic'),
+      (2, 'codex', 'chatgpt:fixture', 9, 'Tie loses by id', 'oauth', 'plus'),
+      (3, 'codex', 'chatgpt:fixture', 9, 'Tie wins by id', 'oauth', 'pro'),
+      (4, 'other', 'chatgpt:fixture', 8, 'Other provider', 'oauth', 'pro'),
+      (5, 'claude', 'anthropic:fixture', 4, 'B Claude', 'oauth', 'max'),
+      (6, 'codex', '', 20, 'Ignore empty account', 'oauth', 'pro');
+    CREATE TABLE rate_limit_account_events (observed_ms INTEGER PRIMARY KEY, account_key TEXT,
+      account_label TEXT, account_type TEXT, account_plan TEXT);
+    INSERT INTO rate_limit_account_events VALUES
+      (7, 'event:only', 'Z Event only', 'oauth', 'plus'),
+      (4, 'anthropic:fixture', 'B Event wins at same time', 'oauth', 'max');
+  `);
+  const legacy = await s.journal.accountCatalog();
+  assert.deepEqual(legacy.map(account => account.label), [
+    'B Event wins at same time', 'Tie wins by id', 'Z Event only',
+  ]);
+  db.exec(`CREATE INDEX rate_limit_snapshots_account_latest_idx
+    ON rate_limit_snapshots(provider, account_key, observed_ms DESC, id DESC)`);
+  assert.deepEqual(await s.journal.accountCatalog(), legacy);
+  assert.equal((await s.project()).projectionReused, false);
+  assert.equal((await s.project()).projectionReused, true);
+  db.exec(`INSERT INTO rate_limit_snapshots VALUES
+    (7, 'other', 'chatgpt:fixture', 10, 'A New winner', 'oauth', 'pro')`);
+  const updated = await s.journal.accountCatalog();
+  assert.deepEqual(updated.map(account => account.label), [
+    'A New winner', 'B Event wins at same time', 'Z Event only',
+  ]);
+  assert.equal((await s.project()).projectionReused, false);
+  await s.oracle();
+  db.exec('DROP INDEX rate_limit_snapshots_account_latest_idx');
+  assert.deepEqual(await s.journal.accountCatalog(), updated);
+});
+
 test('facts insert/update/delete/rollback from a foreign SQLite owner invalidate only committed facts', async t => {
   const s = await fixture(t);
   await s.peer.importSnapshot({ events: [remote('foreign')] });
@@ -158,6 +199,10 @@ test('facts insert/update/delete/rollback from a foreign SQLite owner invalidate
 
 test('new journal revision during a warm callback refuses reuse and cannot acknowledge stale state', async t => {
   const s = await fixture(t);
+  const previous = await s.journal.snapshot();
+  assert.deepEqual(await s.journal.loadProjectionIndexHtml(previous.revision), {
+    revision: previous.revision, html: previous.html,
+  });
   let changed = false;
   const stale = await s.worker.projectJournal(s.options, { workspaceResolver: async () => {
     if (!changed) { changed = true; await s.journal.upsertRecords([{ ...s.record, body: 'late durable correction' }]); }
@@ -167,6 +212,9 @@ test('new journal revision during a warm callback refuses reuse and cannot ackno
   assert.equal(stale.projectionDeferred, true);
   assert.equal(stale.conflict, true);
   assert.equal(stale.accountingIdentityScans, 0);
+  assert.deepEqual(await s.journal.loadProjectionIndexHtml(previous.revision), {
+    conflict: true, revision: await s.journal.currentRevision(),
+  });
   const retry = await s.project();
   assert.equal(retry.projectionReused, false);
   assert.equal(retry.accountingIdentityScans, 1);
