@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { setTimeout as wait } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer,
@@ -14,7 +15,9 @@ import { consistentInterstreamRecordIdentity } from "../../domain/interstream-me
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
+import { messageCommandLedgerPath } from "./message-command-ledger-store.mjs";
 import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
+import { validLocalExecutionRetirement } from "../../domain/task-runs.mjs";
 
 const OUTBOX_STATES = new Set(["pending", "projecting", "delivered", "superseded"]);
 const TELEGRAM_STATES = new Set(["not-requested", "intent", "uncertain", "acked", "failed", "superseded", "superseded-uncertain"]);
@@ -448,14 +451,16 @@ export class ProviderTurnTerminalStore {
       case "projections": return store.pendingProjections(options);
       case "catalog-terminals": return store.catalogTerminalRevisions(options);
       case "legacy-handoffs": return store.confirmLegacyHandoffs(options);
+      case "settled-local-executions": return store.confirmSettledLocalExecutions(options);
+      case "settled-local-execution-pages": return store.confirmSettledLocalExecutionPages(options);
       default: throw new Error("Unknown terminal recovery read");
     }
   }
 
-  async #readRecoveryPage(operation, options, read, signal) {
+  async #readRecoveryPage(operation, options, read, signal, { prepare = true } = {}) {
     if (this.#readOnly) return this.#read(read);
     signal?.throwIfAborted();
-    if (!this.#configured) await this.#enqueue(() => this.#database().close());
+    if (prepare && !this.#configured) await this.#enqueue(() => this.#database().close());
     signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const worker = new Worker(new URL("./terminal-recovery-reader-worker.mjs", import.meta.url), {
@@ -1196,6 +1201,72 @@ export class ProviderTurnTerminalStore {
         });
       } finally { database.exec("ROLLBACK"); }
     }, signal);
+  }
+
+  confirmSettledLocalExecutions(candidates) {
+    if (!candidates.length) return Promise.resolve([]);
+    return this.#readRecoveryPage("settled-local-executions", candidates, database => {
+      const hasTable = database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+      if (!["provider_run_local_retirements", "provider_turn_terminals", "provider_turn_terminal_outbox"]
+        .every(table => hasTable.get(table))) return [];
+      const retirement = database.prepare(
+        "SELECT identity_json, proof_json FROM provider_run_local_retirements WHERE run_id = ?");
+      // The projection ACK belongs to one revision of the current final.
+      // Separate command/Telegram channels keep their own retry owners.
+      const delivered = database.prepare(`
+        SELECT 1
+        FROM provider_turn_terminals AS terminal
+        JOIN provider_turn_terminal_outbox AS outbox USING (provider, thread_id, turn_id, terminal_revision)
+        WHERE (terminal.provider, terminal.thread_id, terminal.turn_id, terminal.terminal_revision) = (?, ?, ?, ?)
+          AND terminal.status = 'completed' AND outbox.state = 'delivered'
+          AND json_extract(terminal.payload_json, '$.completion.runId') = ?
+          AND json_extract(terminal.payload_json, '$.completion.aggregateOnly') IS NOT 1
+      `);
+      const ledger = new DatabaseSync(messageCommandLedgerPath(this.#dataDir), { readOnly: true });
+      try {
+        const command = table => ledger.prepare(
+          "SELECT state, result_json FROM " + table + " WHERE client_user_message_id = ?");
+        const live = command("message_commands");
+        const archive = ledger.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'message_command_terminal_archive'")
+          .get() ? command("message_command_terminal_archive") : null;
+        ledger.exec("BEGIN");
+        database.exec("BEGIN");
+        return candidates.flatMap(({ identity: key, delivery }, index) => {
+          if (!key.commandId || !key.threadId || !key.streamId) return [];
+          const row = retirement.get(key.runId);
+          if (row?.identity_json !== JSON.stringify(key)) return [];
+          const proof = JSON.parse(row.proof_json);
+          if (proof.kind !== "previous-hub-local-execution" || !validLocalExecutionRetirement({ identity: key, proof })) return [];
+          const receipt = live.get(key.commandId) ?? archive?.get(key.commandId);
+          if (receipt?.state !== "completed") return [];
+          const result = JSON.parse(receipt.result_json);
+          if (result?.completed !== true || result.provider !== key.provider || result.threadId !== key.threadId
+            || result.streamId !== key.streamId || result.runId !== key.runId || !result.turnId
+            || (key.turnId && result.turnId !== key.turnId)
+            || !Number.isSafeInteger(result.terminalRevision) || result.terminalRevision < 1) return [];
+          if (delivery && (delivery.provider !== key.provider || delivery.threadId !== key.threadId
+            || delivery.turnId !== result.turnId || delivery.terminalRevision !== result.terminalRevision)) return [];
+          return delivered.get(key.provider, key.threadId, result.turnId, result.terminalRevision, key.runId) ? [index] : [];
+        });
+      } finally {
+        ledger.close();
+      }
+    }, undefined, { prepare: false });
+  }
+
+  async confirmSettledLocalExecutionPages(pages) {
+    if (!this.#readOnly) {
+      return this.#readRecoveryPage("settled-local-execution-pages", pages, null, undefined, { prepare: false });
+    }
+    const results = [];
+    for (const page of pages) {
+      try {
+        results.push({ confirmed: await this.confirmSettledLocalExecutions(page) });
+      } catch (error) {
+        results.push({ errorCode: error?.code ?? "LOCAL_SETTLEMENT_READ_FAILED" });
+      }
+    }
+    return results;
   }
 
   committedProjectionKeys(values) {

@@ -169,6 +169,7 @@ export class TurnEndDeliveryService {
     readTurnProjection = null,
     recoverTurnCompletion = null,
     finalizeRunDelivery = null,
+    releaseSettledPreviousRun = null,
     rememberLastMessage,
     rememberSeenTurn,
     saveState,
@@ -199,6 +200,7 @@ export class TurnEndDeliveryService {
     this.readTurnProjection = readTurnProjection;
     this.recoverTurnCompletion = recoverTurnCompletion;
     this.finalizeRunDelivery = finalizeRunDelivery;
+    this.releaseSettledPreviousRun = releaseSettledPreviousRun;
     this.rememberLastMessage = rememberLastMessage;
     this.rememberSeenTurn = rememberSeenTurn;
     this.saveState = saveState;
@@ -607,6 +609,10 @@ export class TurnEndDeliveryService {
           const acknowledged = await measure("terminal-outbox-ack", claimed,
             () => this.terminalCommits.acknowledge(ackIdentity));
           if ((waitForProjection || recoveredCompletedAt) && !acknowledged) return false;
+          if (acknowledged && rawCompletion.runId) {
+            const { provider, threadId, turnId } = ackIdentity;
+            await this.releaseSettledPreviousRun?.(rawCompletion.runId, { provider, threadId, turnId, terminalRevision });
+          }
           const commandId = String(history.clientUserMessageId ?? completion.clientUserMessageId ?? "").trim();
           if (!projectionOnly) {
             this.commandTrace?.recordBestEffort?.({

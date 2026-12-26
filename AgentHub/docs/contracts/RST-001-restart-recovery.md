@@ -825,6 +825,11 @@ measure local disposition and Ready/new input without message content.
   records are retained-only and create neither running/UNKNOWN occupancy nor a
   Stop target for a newly admitted input. Real provider terminal evidence remains
   distinct from local lifecycle disposition.
+  At startup a read-only Worker checks bounded pages of prior dispositions
+  against the exact completed command, completed terminal and delivered outbox
+  revision. A settled run is omitted from the restored registry and subsequent
+  runtime snapshots. Missing, mismatched and unavailable evidence retain the
+  previous recovery path (ADR-HUB-826).
   An existing current Codex run may regain its running display only after its
   ordinary observer freshly confirms that same native turn as in progress and
   its exact rollout remains nonterminal. The same fresh native Thread has its

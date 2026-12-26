@@ -105,8 +105,12 @@ prove steer delivery. See ADR-HUB-676.
   late acceptance telemetry and subsequent snapshots; mutable provider acceptance
   times do not replace it. All run/provider/Thread/turn/command/Stream/start bindings
   still match and the canonical lifecycle store verifies the complete original key.
-- Retained old records survive subsequent snapshots/cold starts and cannot
-  reacquire the active registry index. Late exact provider events may contribute
+- Retained old records cannot reacquire the active registry index. They survive
+  subsequent snapshots and cold starts while recovery may still need them. The
+  local lifecycle owner can omit the record once its durable prior disposition
+  and original completed command bind the same run to the current completed
+  terminal and its delivered outbox revision. History and durable evidence stay
+  with their owners (ADR-HUB-826). Late exact provider events may contribute
   genuine terminal evidence through the existing terminal owner; they cannot
   adopt a newer input or reserve old maintenance over it. Automatic selection
   watchers no longer adopt independently running external work. A new explicit

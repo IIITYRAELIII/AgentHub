@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { createManagedTaskRun, taskRunKey, localExecutionIdentity } from "../domain/task-runs.mjs";
+import { createManagedTaskRun, taskRunKey, localExecutionIdentity, persistedLocalExecutionIdentity } from "../domain/task-runs.mjs";
 import { TASK_EXECUTION_OWNERS, taskExecutionRuntimeLabel } from "../domain/task-execution-owner.mjs";
 import {
   interstreamDisplayText,
@@ -361,6 +361,39 @@ export class ManagedRunLifecycleService {
       return await run.admissionReleasing;
     } finally {
       delete run.admissionReleasing;
+    }
+  }
+
+  async releaseSettledPreviousRun(runId, delivery) {
+    const d = this.#d;
+    const run = d.taskRuns.retiredRun?.(runId);
+    if (run?.localExecutionRetirement?.proof?.kind !== "previous-hub-local-execution"
+      || run.provider !== delivery.provider || run.threadId !== delivery.threadId) return false;
+    const span = d.commandTrace?.startBestEffortSpan?.({
+      commandId: run.clientUserMessageId ?? run.id,
+      stage: "delivery-settled-local-execution",
+      transport: "lifecycle",
+      metadata: { terminalRevision: delivery.terminalRevision },
+    });
+    let phase = "read";
+    try {
+      const identity = persistedLocalExecutionIdentity(run);
+      const [confirmed] = identity
+        ? await d.confirmSettledLocalExecutions([{ identity, delivery }])
+        : [];
+      if (confirmed !== 0 || d.taskRuns.retiredRun(runId) !== run
+        || JSON.stringify(persistedLocalExecutionIdentity(run)) !== JSON.stringify(identity)) {
+        span?.finish({ outcome: "refused" });
+        return false;
+      }
+      d.taskRuns.remove(run);
+      phase = "save";
+      await d.saveState();
+      span?.finish({ outcome: "succeeded" });
+      return true;
+    } catch (error) {
+      span?.finish({ outcome: "failed", metadata: { phase, errorCode: error?.code ?? "LOCAL_SETTLEMENT_FAILED" } });
+      return false;
     }
   }
 

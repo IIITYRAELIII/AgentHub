@@ -5,7 +5,12 @@ import path from "node:path";
 import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { HubRuntimeStateCoordinator } from "../../src/application/hub-runtime-state-coordinator.mjs";
+import { ManagedRunLifecycleService } from "../../src/application/managed-run-lifecycle-service.mjs";
+import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
+import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
+import { TurnEndNotificationRegistry } from "../../src/application/turn-end-notifications.mjs";
 import { ProviderRunTerminalStore } from "../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskRunRegistry, persistedLocalExecutionIdentity, serializableTaskRun } from "../../src/domain/task-runs.mjs";
 import { restorePersistedTaskRun, createRuntimeStateRestorationComposition } from "../../src/composition/runtime-state-restoration-composition.mjs";
 import { CodexEventService } from "../../src/providers/codex/codex-event-service.mjs";
@@ -110,6 +115,102 @@ function restoreContext(taskRuns) {
     cancelledManagedClaudeTasks: new Map(), pendingInputs: new Map(), queuedInputs: new Map(),
     desktopMessageReceipts: owner, updateDeferredDesktopReceipt: noop, forwardBundles: new Map() };
 }
+
+test("restart omits only exact delivered runs and a later projection ACK releases its retained run", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-settled-local-runs-"));
+  let runtime = new RuntimeStateStore({ dataDir });
+  t.after(async () => { await runtime.close(); await rm(dataDir, { recursive: true, force: true }); });
+  await runtime.load();
+  const dispositions = new ProviderRunTerminalStore({ dataDir });
+  const terminalStore = new ProviderTurnTerminalStore({ dataDir });
+  const records = [];
+  for (const name of ["settled", "pending", "wrong-revision", "wrong-run", "freshly-retired"]) {
+    const saved = savedRun({ id: name, turnId: null, clientUserMessageId: "command-" + name });
+    const identity = persistedLocalExecutionIdentity(saved);
+    const disposition = name === "freshly-retired" ? null
+      : await dispositions.recordLocalExecutionRetirement({ identity, proof: proof() });
+    if (disposition) saved.localExecutionRetirement = disposition;
+    const completion = {
+      provider: saved.provider, threadId: saved.threadId, turnId: "turn-" + name,
+      runId: name === "wrong-run" ? "unrelated-run" : saved.id, status: "completed",
+      finalAnswer: "original final " + name, completedAt: "2026-11-18T10:01:00.000Z",
+    };
+    const { terminal, outbox } = await terminalStore.commit({
+      ...completion, payload: { completion, history: { ...completion, clientUserMessageId: saved.clientUserMessageId } },
+    });
+    const result = {
+      completed: true, provider: saved.provider, threadId: saved.threadId, streamId: saved.streamId,
+      turnId: completion.turnId, runId: saved.id, terminalRevision: name === "wrong-revision" ? 2 : 1,
+    };
+    const ledger = new DatabaseSync(path.join(dataDir, "message-command-ledger.sqlite"));
+    try {
+      ledger.prepare(`INSERT INTO message_commands
+        (client_user_message_id, state, result_json, accepted_at_ms, updated_at_ms)
+        VALUES (?, 'completed', ?, 1, 2)`).run(saved.clientUserMessageId, JSON.stringify(result));
+    } finally { ledger.close(); }
+    if (name !== "pending") {
+      assert.ok(await terminalStore.claim(outbox));
+      assert.ok(await terminalStore.acknowledge(outbox));
+    }
+    records.push({ saved, identity, disposition, terminal, outbox });
+  }
+  await runtime.save({ activeRuns: records.map(value => value.saved) });
+  await runtime.close();
+  runtime = new RuntimeStateStore({ dataDir });
+  let registry = new TaskRunRegistry();
+  const traces = [];
+  const commandTrace = { startBestEffortSpan: input => ({ finish: result => traces.push({ ...input, ...result }) }) };
+  const restore = () => createRuntimeStateRestorationComposition({
+    config: { dataDir, deferredInputTtlHours: 24 }, projects: [], maximumDeferredInputs: 100,
+    runtimeStateStore: runtime, canonicalizeProjectRoots: value => value,
+    restoreContext: restoreContext(registry), snapshotContext: {}, commandTrace,
+  });
+  const save = () => runtime.save({ activeRuns: registry.retainedValues().map(serializableTaskRun) });
+  const retained = () => registry.retainedValues().map(run => run.id);
+  assert.equal((await restore()).stateLoadFailed, false);
+  assert.deepEqual(retained(), ["pending", "wrong-revision", "wrong-run"]);
+  const fresh = savedRun({ id: "fresh", turnId: "new-turn", clientUserMessageId: "new-command" });
+  registry.add(fresh);
+  const unused = () => assert.fail("settled snapshot cleanup must not run admission or completion effects");
+  const lifecyclePorts = ["currentTarget", "findProject", "codexSettings", "currentPreferences",
+    "normalizeCodexModel", "modelLabel", "persistTaskDiff", "syncRun", "invalidateCatalog",
+    "scheduleProgressStart", "clearSelectedDiff", "clearApprovals", "pauseObservation", "pauseClaude",
+    "stopTyping", "prepareAdmission", "revokeAdmission", "beforeCompletion", "completionAborted", "afterCompletion"];
+  const lifecycle = new ManagedRunLifecycleService({
+    ...Object.fromEntries(lifecyclePorts.map(name => [name, unused])),
+    taskRuns: registry, commandTrace, saveState: save,
+    confirmSettledLocalExecutions: values => terminalStore.confirmSettledLocalExecutions(values),
+  });
+  const pending = records[1];
+  assert.equal(await lifecycle.releaseSettledPreviousRun(pending.saved.id, pending.outbox), false);
+  const delivery = new TurnEndDeliveryService({
+    taskRuns: registry, notifications: new TurnEndNotificationRegistry(),
+    terminalCommits: new TerminalTurnCommitService({ store: terminalStore }),
+    releaseSettledPreviousRun: (...args) => lifecycle.releaseSettledPreviousRun(...args),
+    rememberLastMessage() {}, rememberSeenTurn() {}, projectTurn: async () => ({}), saveState: save,
+  });
+  await delivery.deliverOutbox(pending.outbox, { projectionOnly: true });
+  assert.deepEqual(retained(), ["wrong-revision", "wrong-run", "fresh"]);
+  assert.equal(registry.forTask(fresh), fresh);
+  assert.deepEqual((await readRuntimeState(dataDir)).activeRuns.map(run => run.id), retained());
+
+  // An unreadable terminal payload fails the proof page, without preventing ordinary restoration.
+  const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    database.prepare("UPDATE provider_turn_terminals SET payload_json = 'broken' WHERE turn_id = ?")
+      .run(records[0].terminal.turnId);
+  } finally { database.close(); }
+  await runtime.save({ activeRuns: [records[0].saved, ...registry.retainedValues().map(serializableTaskRun)] });
+  await runtime.close();
+  runtime = new RuntimeStateStore({ dataDir });
+  registry = new TaskRunRegistry();
+  assert.equal((await restore()).stateLoadFailed, false);
+  assert.ok(retained().includes("settled"));
+  assert.ok(traces.some(span => span.stage === "startup-settled-local-executions" && span.outcome === "failed"));
+  assert.deepEqual(dispositions.getLocalExecutionRetirement(pending.identity), pending.disposition);
+  assert.equal(runtime.messageCommand(pending.saved.clientUserMessageId).result.runId, pending.saved.id);
+  assert.deepEqual(await terminalStore.get(pending.terminal), pending.terminal);
+});
 
 test("only the original item restored by the next Hub can explicitly retry an interrupted steer", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-steer-restoration-"));

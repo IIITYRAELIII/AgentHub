@@ -790,6 +790,11 @@ export class TaskRunRegistry {
     return [...this.#byId.values()];
   }
 
+  retiredRun(runId) {
+    const run = this.#byId.get(runId);
+    return run?.localAdmissionReleased === true ? run : null;
+  }
+
   get size() {
     return this.values().length;
   }
