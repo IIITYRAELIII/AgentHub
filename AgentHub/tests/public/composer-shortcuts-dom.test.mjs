@@ -114,6 +114,22 @@ test("personal shortcut modal saves atomically, confirms discard and retains fai
     const other = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
     assert.deepEqual(await open(other), []);
     assert.deepEqual(await other.locator("[data-composer-shortcut]").evaluateAll((nodes) => nodes.map((n) => n.value)), ["queue", "newline", "newline"]);
+    const shortcuts = other.locator("[data-composer-shortcut]");
+    const summary = other.locator("[data-composer-shortcuts-summary]");
+    const switchLanguage = (language, revision) => other.evaluate(({ language, revision }) => {
+      window.AgentHubInterfaceLanguage.accept({ value: language, language, revision });
+    }, { language, revision });
+    await switchLanguage("en", 1);
+    assert.equal(await summary.textContent(), "Default");
+    assert.deepEqual(await shortcuts.evaluateAll(nodes => nodes.map(select =>
+      Array.from(select.options, option => option.textContent))), Array.from({ length: 3 }, () =>
+      ["Queue", "Send to current turn", "Line break"]));
+    assert.deepEqual(await shortcuts.evaluateAll(nodes => nodes.map(select => select.value)), ["queue", "newline", "newline"]);
+    await shortcuts.nth(1).selectOption("steer");
+    await other.locator("[data-composer-shortcuts-dialog]").getByRole("button", { name: "Save", exact: true }).click();
+    assert.equal(await summary.textContent(), "Custom");
+    await switchLanguage("ru", 2);
+    assert.equal(await summary.textContent(), "Настроено");
   } finally { await browser.close(); }
 });
 

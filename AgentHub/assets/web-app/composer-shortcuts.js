@@ -53,7 +53,9 @@
     // Mobile displays the effective bare Enter action, not the stored desktop
     // preference. Saving Ctrl/Shift must not overwrite that hidden preference.
     const readDraft = () => normalize({ ...draft, ...Object.fromEntries(selects.filter((select) => !select.disabled).map((select) => [select.dataset.composerShortcut, select.value])) });
-    const renderEntry = () => { entry.querySelector("[data-composer-shortcuts-summary]").textContent = isDefault(preference.mapping) ? "Стандартные" : "Настроено"; };
+    const summary = entry.querySelector("[data-composer-shortcuts-summary]");
+    const renderEntry = () => window.AgentHubInterfaceLanguage.bind(summary,
+      isDefault(preference.mapping) ? "settings.defaults" : "shortcuts.customized");
     const updateWarning = () => {
       const mapping = readDraft();
       warning.hidden = phone() || Object.values(mapping).includes("newline");
