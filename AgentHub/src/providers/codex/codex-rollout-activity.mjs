@@ -856,7 +856,10 @@ function rawToolBindingsUntouched(tree) {
 
 function staticToolValue(node, constants, rawPrelude = false) {
   if (!node) return undefined;
-  if (node.type === "Literal") return node.value ?? undefined;
+  if (node.type === "Literal") {
+    const value = node.value;
+    return typeof value === "string" || typeof value === "boolean" || Number.isFinite(value) ? value : undefined;
+  }
   if (node.type === "Identifier") return constants?.get(node.name);
   if (node.type === "BinaryExpression" && node.operator === "+") {
     const left = staticToolValue(node.left, constants);
@@ -894,12 +897,6 @@ function isExecLoad(node) {
     && typeof node.arguments[0].value === "string";
 }
 
-function isStoredExecValue(node, loaded) {
-  if (node.type === "Identifier") return loaded.has(node.name);
-  return node.type === "MemberExpression" && !node.computed && !node.optional
-    && isStoredExecValue(node.object, loaded);
-}
-
 function isExecReport(statement) {
   const call = statement.type === "ExpressionStatement" ? statement.expression : null;
   return call?.type === "CallExpression" && !call.optional && call.callee.type === "Identifier"
@@ -916,8 +913,6 @@ function staticExecToolArguments(input, tool) {
   try { tree = parseJavaScript(input, { ecmaVersion: "latest", sourceType: "module",
     allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true }); } catch { return null; }
   const constants = new Map();
-  const loaded = new Set();
-  const unknownArgument = Symbol("unknown argument");
   const builtinBindings = rawToolBindingsUntouched(tree);
   let position = 0;
   for (; position < tree.body.length; position++) {
@@ -931,8 +926,7 @@ function staticExecToolArguments(input, tool) {
       const value = staticToolValue(init, constants, builtinBindings);
       if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
         constants.set(id.name, value);
-      } else if (builtinBindings && isExecLoad(init)) loaded.add(id.name);
-      else return null;
+      } else if (!builtinBindings || !isExecLoad(init)) return null;
     }
   }
   // Recognize a single straight-line call after immutable setup. A generic AST
@@ -950,9 +944,9 @@ function staticExecToolArguments(input, tool) {
     const key = property.key.name ?? property.key.value;
     if (key === "__proto__" || Object.hasOwn(result, key)) return null;
     const value = staticToolValue(property.value, constants);
-    if (value === undefined && !isStoredExecValue(property.value, loaded)) return null;
-    // An unknown value must not fall through to a differently named argument.
-    result[key] = value ?? unknownArgument;
+    // Computing any argument can fail before the tool receives the command.
+    if (value === undefined) return null;
+    result[key] = value;
   }
   return result;
 }
