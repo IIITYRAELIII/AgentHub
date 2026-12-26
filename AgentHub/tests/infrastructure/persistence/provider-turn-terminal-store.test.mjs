@@ -293,6 +293,33 @@ test("terminal commit is idempotent and revisions supersede pending projections"
   assert.deepEqual((await terminal.pending()).map((item) => item.terminalRevision), [2]);
 });
 
+test("an independent read can run between queued terminal commits", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-commit-yield-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const first = { provider: "codex", threadId: "independent", turnId: "readable",
+    status: "completed", finalAnswer: "Already readable" };
+  await store.commit(first);
+
+  const observed = [];
+  const turns = Array.from({ length: 12 }, (_, index) => ({
+    ...first, threadId: "series", turnId: `write-${index}`, finalAnswer: `Answer ${index}`,
+  }));
+  const commits = turns.map(turn => store.commit(turn).then(result => {
+    observed.push(result.terminal.turnId);
+    return result;
+  }));
+  try {
+    await commits[0];
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal((await store.get(first)).finalAnswer, first.finalAnswer);
+    assert.ok(observed.length < turns.length, "an independent read must run before the queue drains");
+  } finally {
+    await Promise.allSettled(commits);
+  }
+  assert.deepEqual(observed, turns.map(turn => turn.turnId));
+});
+
 test("terminal owner waits asynchronously for a transient runtime database writer", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-terminal-contention-"));
   const store = new ProviderTurnTerminalStore({ dataDir, mutationTimeoutMs: 1_000 });

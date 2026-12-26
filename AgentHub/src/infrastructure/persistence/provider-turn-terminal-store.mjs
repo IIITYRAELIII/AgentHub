@@ -396,10 +396,11 @@ export class ProviderTurnTerminalStore {
     this.#mutationTimeoutMs = Math.max(1, Number(mutationTimeoutMs) || 5_000);
   }
 
-  #enqueue(operation, requestId = null) {
+  #enqueue(operation, requestId = null, { yieldBeforeExecute = false } = {}) {
     return this.#mutations.run(operation, {
       timeoutMs: this.#mutationTimeoutMs,
       requestId,
+      yieldBeforeExecute,
     });
   }
 
@@ -977,7 +978,7 @@ export class ProviderTurnTerminalStore {
       } finally {
         database.close();
       }
-    }, `${key.provider}\0${key.threadId}\0${key.turnId}`);
+    }, `${key.provider}\0${key.threadId}\0${key.turnId}`, { yieldBeforeExecute: true });
     return commit().then((result) => result === COMPLETION_WRITER_REQUIRES_LOCK
       ? this.#withCompletionLock(key, () => commit(true)) : result);
   }
