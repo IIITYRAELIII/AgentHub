@@ -1214,9 +1214,17 @@
           childList: true,
           subtree: true,
         });
-        this.rootObserver = new this.window.MutationObserver(() => this.schedule());
+        this.rootObserver = new this.window.MutationObserver((mutations) => {
+          const themeChanged = mutations.some(({ attributeName, oldValue }) =>
+            (attributeName === "data-theme" || attributeName === "data-theme-variant")
+            && oldValue !== this.root.getAttribute(attributeName));
+          if (themeChanged) this.autoWidths.clear();
+          this.schedule();
+          if (themeChanged) this.refreshOverflow();
+        });
         this.rootObserver.observe(this.root, {
           attributes: true,
+          attributeOldValue: true,
           attributeFilter: [
             "data-activity-rail-visibility",
             "data-activity-stream-cards",
@@ -1226,6 +1234,7 @@
             "data-stream-status-style",
             "data-surface",
             "data-theme",
+            "data-theme-variant",
           ],
         });
       }
@@ -1400,6 +1409,8 @@
 
     applySettings(value) {
       const settings = normalizeStreamCardSettings(value);
+      const geometryChanged = settings.widthMode !== this.widthMode
+        || settings.fixedWidth !== this.fixedWidth || settings.gapEnabled !== this.gapEnabled;
       if (settings.widthMode === STREAM_CARD_WIDTH_MODES.AUTO
         && this.widthMode !== STREAM_CARD_WIDTH_MODES.AUTO) this.autoWidths.clear();
       this.widthMode = settings.widthMode;
@@ -1409,7 +1420,7 @@
         this.activityRecentMinutes = normalizeActivityRecentMinutes(value.activityRecentMinutes);
       }
       this.schedule();
-      this.refreshOverflow();
+      if (geometryChanged) this.refreshOverflow();
       return settings;
     }
 
