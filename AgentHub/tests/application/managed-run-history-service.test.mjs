@@ -14,6 +14,7 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { mergeActiveTaskHistory } from "../../src/application/task-history.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
+import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 
 function fixture({ terminalCommits = null } = {}) {
   const history = [];
@@ -388,21 +389,52 @@ test("journal retries reuse the exact history transaction after reopening the wr
   assert.deepEqual(history.historyTurn(completion), first);
   assert.equal(trace.filter(row => row.metadata.historyReused === true).length, 4);
 
+  const linkedRecord = {
+    ...completion, threadId: "linked-thread", taskThreadId: completion.threadId,
+    startedAt: "2026-08-05T10:59:00.000Z", prompt: "Journal supplied prompt",
+    body: "Independently recorded journal body",
+  };
+  const journal = new JournalDatabase(databaseFile);
+  try {
+    assert.equal((await journal.upsertRecords([linkedRecord])).upserted, 1);
+    assert.deepEqual(history.historyTurn(completion), first);
+    outbox = await retry(outbox);
+    assert.equal(writes, 2, "a new linked Journal input invalidates the history receipt");
+    const fromJournal = history.historyTurn(completion);
+    assert.equal(fromJournal.prompt, linkedRecord.prompt);
+    assert.equal(fromJournal.startedAt, linkedRecord.startedAt);
+    assert.equal(fromJournal.answer, completion.finalAnswer);
+    assert.equal(outbox.terminalRevision, 1);
+
+    assert.equal((await journal.upsertRecords([{
+      ...linkedRecord, threadId: "unrelated-thread", taskThreadId: "unrelated-thread",
+    }])).upserted, 1);
+    outbox = await retry(outbox);
+    assert.equal(writes, 2, "an unrelated Journal row does not invalidate the receipt");
+    assert.deepEqual(history.historyTurn(completion), fromJournal);
+
+    const updatedPrompt = "Updated prompt from the linked Journal row";
+    assert.equal((await journal.upsertRecords([{ ...linkedRecord, prompt: updatedPrompt }])).upserted, 1);
+    outbox = await retry(outbox);
+    assert.equal(writes, 3, "a changed linked Journal row also invalidates the receipt");
+    assert.equal(history.historyTurn(completion).prompt, updatedPrompt);
+  } finally { journal.close(); }
+
   displayText = "Updated receipt display";
   outbox = await retry(outbox);
-  assert.equal(writes, 2, "changed display data invalidates proof without changing the terminal revision");
+  assert.equal(writes, 4, "changed display data invalidates proof without changing the terminal revision");
   assert.ok(history.historyTurn(completion).messages.some(message => message.userDisplay?.text === displayText));
 
   const corrected = await terminals.commit({ ...completion, finalAnswer: "Second final" });
   assert.equal(corrected.terminal.terminalRevision, 2);
   outbox = await retry(corrected.outbox);
-  assert.equal(writes, 3);
+  assert.equal(writes, 5);
   assert.equal(history.historyTurn(completion).answer, "Second final");
 
   const lookup = history.terminalHistoryReceipt.bind(history);
   history.terminalHistoryReceipt = () => { throw Object.assign(new Error("proof read failed"), { code: "SQLITE_BUSY" }); };
   outbox = await retry(outbox);
-  assert.equal(writes, 4, "a failed proof read still takes the existing ordinary writer path");
+  assert.equal(writes, 6, "a failed proof read still takes the existing ordinary writer path");
   history.terminalHistoryReceipt = lookup;
 
   const database = new DatabaseSync(databaseFile);
@@ -413,11 +445,11 @@ test("journal retries reuse the exact history transaction after reopening the wr
   assert.equal(history.historyTurn(completion), null);
   const recovered = await delivery.restoreMissingHistoryTurn(completion);
   assert.equal(recovered.answer, "Second final", "independent recovery is allowed with an existing receipt");
-  assert.equal(writes, 5);
+  assert.equal(writes, 7);
   projectAvailable = true;
   assert.deepEqual(await delivery.deliverOutbox(outbox, { projectionOnly: true }), { projection: true, telegram: null });
-  assert.equal(writes, 5);
-  assert.equal(journalAttempts, 9);
+  assert.equal(writes, 7);
+  assert.equal(journalAttempts, 12);
   assert.equal((await terminals.get(completion)).terminalRevision, 2);
   assert.deepEqual(await terminals.pendingProjections(), []);
 });

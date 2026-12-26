@@ -216,8 +216,9 @@ prove steer delivery. See ADR-HUB-676.
 - A retry for a pending journal projection can reuse an exact terminal history
   receipt. The history writer commits the receipt with the history and its
   indexes. It matches the provider, Thread, turn, revision, effective history
-  input and accepted receipt display data. New or unproven input uses the full
-  history writer, and independent missing-history recovery still reads and
+  input, accepted receipt display data and the canonical Journal rows read for
+  the turn reconciliation and model lookups. New or unproven input uses the
+  full history writer, and independent missing-history recovery still reads and
   repairs the requested turn. The receipt neither advances journal retry
   eligibility nor acknowledges the outbox.
 - Terminal completion and history payloads retain the raw root prompt separately
