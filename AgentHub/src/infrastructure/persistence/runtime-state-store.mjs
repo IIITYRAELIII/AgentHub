@@ -357,6 +357,7 @@ export class RuntimeStateStore {
   #legacyBackupFile;
   #recoveredDatabase = false;
   #commandTrace;
+  #publishedProviderModelDefaults = null;
 
   constructor({
     dataDir,
@@ -381,6 +382,8 @@ export class RuntimeStateStore {
     });
     this.#commandTrace = commandTrace;
     this.#writerMutations = runtimeDatabaseMutations(this.#dataDir);
+    try { this.#publishedProviderModelDefaults = this.#readProviderModelDefaults(); }
+    catch { /* Retry through the ordinary reader if startup could not publish defaults. */ }
   }
 
   async load() {
@@ -426,6 +429,11 @@ export class RuntimeStateStore {
   }
 
   providerModelDefaults() {
+    this.#publishedProviderModelDefaults ??= this.#readProviderModelDefaults();
+    return structuredClone(this.#publishedProviderModelDefaults);
+  }
+
+  #readProviderModelDefaults() {
     const rows = this.#database.prepare(`
       SELECT key, value_json FROM runtime_state
       WHERE key BETWEEN 'provider-model-default:' AND 'provider-model-default;'
@@ -434,6 +442,11 @@ export class RuntimeStateStore {
     return Object.fromEntries(rows.map(row => [
       row.key.slice(PROVIDER_MODEL_DEFAULT_KEY_PREFIX.length), parseStateRow(row),
     ]));
+  }
+
+  #publishProviderModelDefault(provider, saved) {
+    if (this.#publishedProviderModelDefaults === null) return;
+    this.#publishedProviderModelDefaults = { ...this.#publishedProviderModelDefaults, [provider]: structuredClone(saved) };
   }
 
   saveProviderModelDefault(provider, model, options) {
@@ -453,7 +466,11 @@ export class RuntimeStateStore {
       return parseStateRow(row);
     };
     const requestId = options?.requestId;
-    if (!requestId) return this.#writerMutations.run(write, options);
+    if (!requestId) return this.#writerMutations.run(() => {
+      const saved = write();
+      this.#publishProviderModelDefault(provider, saved);
+      return saved;
+    }, options);
     if (typeof requestId !== "string" || !PROVIDER_MODEL_DEFAULT_COMMAND_ID.test(requestId)) {
       throw Object.assign(new Error("Некорректный идентификатор записи модели"), { providerModelDefaultNotApplied: true });
     }
@@ -484,10 +501,12 @@ export class RuntimeStateStore {
         }
         commitAttempted = true;
         this.#database.exec("COMMIT");
+        if (!existing) this.#publishProviderModelDefault(provider, saved);
         return saved;
       } catch (error) {
         const canRollback = this.#database.isTransaction;
         if (canRollback) this.#database.exec("ROLLBACK");
+        else if (commitAttempted) this.#publishedProviderModelDefaults = null;
         if (receiptAbsent && (canRollback || !commitAttempted)) error.providerModelDefaultNotApplied = true;
         throw error;
       }
@@ -777,6 +796,7 @@ export class RuntimeStateStore {
       await this.#writer?.close();
     } finally {
       this.#writer = null;
+      this.#publishedProviderModelDefaults = null;
       this.#database?.close();
       this.#database = null;
       this.#messageCommands?.close();
