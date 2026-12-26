@@ -273,6 +273,7 @@ test("legacy handoff uses the current notification after an unavailable or stale
   assert.ok(state.events.some(event => event[1] === "Cannot confirm legacy terminal handoff:"));
 
   // Give the source a new version while a valid proof for the old version is in flight.
+  registry.retract(input);
   registry.recordCompletion(input);
   const changedRoot = path.join(state.root, "late-proof");
   const checked = Promise.withResolvers();

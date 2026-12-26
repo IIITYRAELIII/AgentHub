@@ -1,4 +1,4 @@
-import { turnEndKey } from "./turn-end-notifications.mjs";
+import { legacyCompletionReference, turnEndKey } from "./turn-end-notifications.mjs";
 import { conciseTurnTitle } from "./turn-title.mjs";
 import { normalizeServiceTier } from "../domain/token-usage.mjs";
 import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
@@ -105,6 +105,7 @@ export function fallbackTurnEndMessage(status) {
  */
 export class LegacyTurnEndProjectionAdapter {
   #handedOff = new WeakMap();
+  #superseded = new WeakSet();
 
   constructor(notifications) {
     this.notifications = notifications;
@@ -119,12 +120,26 @@ export class LegacyTurnEndProjectionAdapter {
   }
 
   handedOff(token, runEvidence = null) {
-    return this.#handedOff.has(token) && (!runEvidence || this.#handedOff.get(token) === runEvidence);
+    return (this.#handedOff.has(token) || Boolean(this.reference(token)))
+      && (!runEvidence || this.#handedOff.get(token) === runEvidence);
   }
 
-  confirm(completion, token, runEvidence = null) {
+  reference(token) {
+    return this.notifications?.completionReference?.(token) ?? null;
+  }
+
+  superseded(token) {
+    return this.#superseded.has(token);
+  }
+
+  markSuperseded(token) {
+    if (token) this.#superseded.add(token);
+  }
+
+  confirm(completion, token, runEvidence = null, reference = null) {
     if (!token || this.token(completion) !== token) return;
     if (runEvidence || !this.#handedOff.has(token)) this.#handedOff.set(token, runEvidence);
+    this.notifications?.confirmCompletionReference?.(completion, token, reference);
   }
 
   completion(identity) {
@@ -296,14 +311,19 @@ export class TurnEndDeliveryService {
   async commit(completion, options = {}) {
     if (!this.terminalCommits) return { terminal: null, outbox: null, completion };
     const token = this.legacy.token(completion);
+    const reference = this.legacy.reference(token);
     const runEvidence = token && options.run
       ? this.terminalCommits.legacyHandoffRunEvidence?.(completion, options.run) : null;
-    const result = await this.terminalCommits.commit(completion, options);
+    const result = await this.terminalCommits.commit(completion, reference && options.expectedTerminalRevision == null
+      ? { ...options, expectedTerminalRevision: reference.terminalRevision } : options);
+    if (reference && result?.conflict && result.terminal?.terminalRevision > reference.terminalRevision) {
+      this.legacy.markSuperseded(token);
+    }
     if (token && result && this.legacy.token(completion) === token && !result.conflict && !result.absorbed
       && terminalCoversLegacyCompletion(completion, result.terminal, result.outbox)) {
       const { terminal, outbox } = result;
       this.legacy.confirm(completion, token, runEvidence && terminalCoversLegacyRunEvidence(runEvidence, terminal, outbox)
-        ? runEvidence : null);
+        ? runEvidence : null, legacyCompletionReference(completion, outbox));
     }
     return result;
   }
@@ -913,6 +933,7 @@ export class TurnEndDeliveryService {
       this.taskRuns.forEvent({ provider, threadId, turnId, allowThreadFallback: true });
     const running = run => run && ["running", "finishing"].includes(run.status);
     const handedOff = (completion, token, run) => {
+      if (this.legacy.superseded(token)) return true;
       if (!this.legacy.handedOff(token)) return false;
       if (!run) return true;
       // A late run can supply new evidence without changing the notification.
@@ -930,11 +951,13 @@ export class TurnEndDeliveryService {
       if (!required && checkable.length && this.terminalCommits?.confirmLegacyHandoffs) {
         try {
           const covered = await this.#measure("terminal-legacy-handoff-read", null,
-            () => this.terminalCommits.confirmLegacyHandoffs(checkable.map(({ completion }) => completion), signal),
+            () => this.terminalCommits.confirmLegacyHandoffs(checkable.map(({ completion }) => completion), signal,
+              { withReferences: true }),
             { candidateCount: checkable.length });
-          for (const index of covered) {
+          for (const proof of covered) {
+            const index = typeof proof === "number" ? proof : proof.index;
             const { completion, token } = checkable[index];
-            this.legacy.confirm(completion, token);
+            this.legacy.confirm(completion, token, null, typeof proof === "number" ? null : proof.reference);
           }
         } catch (error) {
           signal?.throwIfAborted();
@@ -980,6 +1003,11 @@ export class TurnEndDeliveryService {
       await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
       this.#startupProjectionRetryBefore = startupRetryBefore;
       this.recoveredOutbox = true;
+    }
+    if (this.terminalCommits?.readLegacyCompletionReferences) {
+      await this.notifications?.recoverCompletionReferences?.(
+        (references, signal) => this.terminalCommits.readLegacyCompletionReferences(references, signal),
+        this.commandTrace, { signal });
     }
     const migrate = () => this.#migrateLegacyProjections(this.legacy.values(), { signal });
     const migratedOutbox = startupTraceId && this.commandTrace?.measureBestEffort

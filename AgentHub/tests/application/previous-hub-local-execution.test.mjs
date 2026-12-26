@@ -212,6 +212,103 @@ test("restart omits only exact delivered runs and a later projection ACK release
   assert.deepEqual(await terminalStore.get(pending.terminal), pending.terminal);
 });
 
+test("legacy notification snapshot reads the exact outbox revision after restart and retries an unreadable reference", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-legacy-snapshot-reference-"));
+  let runtime = new RuntimeStateStore({ dataDir });
+  t.after(async () => { await runtime.close(); await rm(dataDir, { recursive: true, force: true }); });
+  await runtime.load();
+  const terminalStore = new ProviderTurnTerminalStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store: terminalStore });
+  let notifications = new TurnEndNotificationRegistry();
+  const service = () => new TurnEndDeliveryService({
+    terminalCommits: terminal, notifications, taskRuns: { forEvent: () => null },
+    saveState: async () => {}, rememberLastMessage() {}, rememberSeenTurn() {},
+    projectTurn: async () => assert.fail("snapshot restoration must not deliver the outbox"),
+  });
+  const input = {
+    provider: "codex", threadId: "source-thread", turnId: "source-turn", projectRoot: dataDir,
+    clientUserMessageId: "original-command", chatId: 7, status: "completed", finalAnswer: "First body",
+    completedAt: "2026-11-18T10:01:00.000Z",
+  };
+  const first = notifications.recordCompletion(input);
+  const legacyRestored = new TurnEndNotificationRegistry(JSON.parse(JSON.stringify(notifications.snapshot()))).get(input);
+  const { outbox } = await terminal.commit(first);
+  const commandResult = { completed: true, provider: input.provider, threadId: input.threadId,
+    turnId: input.turnId, terminalRevision: outbox.terminalRevision };
+  const ledger = new DatabaseSync(path.join(dataDir, "message-command-ledger.sqlite"));
+  try {
+    ledger.prepare(`INSERT INTO message_commands
+      (client_user_message_id, state, result_json, accepted_at_ms, updated_at_ms)
+      VALUES (?, 'completed', ?, 1, 2)`).run(input.clientUserMessageId, JSON.stringify(commandResult));
+  } finally { ledger.close(); }
+  await terminalStore.acknowledgeCommand(outbox);
+  const original = await terminal.retry(await terminal.claim(outbox),
+    new Error("Cannot find journal project for original source"));
+  const saved = () => notifications.snapshot({ forRuntimeStore: true });
+  assert.equal(saved().completions[0].finalAnswer, first.finalAnswer);
+  const delivery = service();
+  delivery.now = () => Date.parse(original.updatedAt) + 1_000;
+  assert.deepEqual(await delivery.retryPendingProjections(), { processed: 0 });
+  const compact = saved();
+  assert.deepEqual(compact.completions, [null]);
+  assert.equal(compact.completionReferences[0].terminalRevision, original.terminalRevision);
+  notifications.recordCompletion(input);
+  assert.deepEqual(saved(), compact, "an identical late notification keeps its confirmed reference");
+
+  const traces = [];
+  const commandTrace = { startBestEffortSpan: input => ({ finish: result => traces.push({ ...input, ...result }) }) };
+  const restart = async () => {
+    await runtime.close();
+    runtime = new RuntimeStateStore({ dataDir });
+    notifications = new TurnEndNotificationRegistry();
+    return createRuntimeStateRestorationComposition({
+      config: { dataDir, deferredInputTtlHours: 24 }, projects: [], maximumDeferredInputs: 100,
+      runtimeStateStore: runtime, canonicalizeProjectRoots: value => value, commandTrace,
+      restoreContext: { ...restoreContext(new TaskRunRegistry()), turnEndNotifications: notifications },
+      snapshotContext: {},
+    });
+  };
+  await runtime.save({ turnEndNotifications: compact });
+  const restored = await restart();
+  assert.equal(restored.stateLoadFailed, false);
+  assert.deepEqual(notifications.get(input), legacyRestored);
+  assert.ok(restored.restoredState.restoredTurnEndSnapshot.completions.includes(notifications.get(input)));
+  assert.deepEqual(saved(), compact);
+  const [pending] = await terminal.pendingProjections();
+  assert.deepEqual(pending, original, "restart must preserve the pending revision, state, retry time and original ID");
+  assert.deepEqual(runtime.messageCommand(input.clientUserMessageId).result, commandResult);
+
+  // A new durable revision must not replace the exact old body used by a late consumer.
+  const second = await terminal.commit({ ...first, finalAnswer: "Second body" });
+  assert.equal(second.terminal.terminalRevision, 2);
+  await restart();
+  assert.deepEqual(notifications.get(input), legacyRestored);
+  const stale = await service().commit(notifications.get(input));
+  assert.equal(stale.conflict, true);
+  assert.equal((await terminal.get(input)).terminalRevision, 2);
+
+  const database = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+  try {
+    const readPayload = database.prepare("SELECT payload_json FROM provider_turn_terminal_outbox WHERE turn_id = ? AND terminal_revision = 1");
+    const updatePayload = database.prepare("UPDATE provider_turn_terminal_outbox SET payload_json = ? WHERE turn_id = ? AND terminal_revision = 1");
+    const { payload_json: payload } = readPayload.get(input.turnId);
+    updatePayload.run("", input.turnId);
+    await restart();
+    assert.equal(notifications.get(input), null);
+    assert.deepEqual(saved(), compact, "an unreadable outbox revision stays in the next snapshot");
+    assert.ok(traces.some(span => span.stage === "terminal-legacy-snapshot-read" && span.outcome === "failed"));
+    notifications.recordCompletion({ ...input, finalAnswer: "Late changed notification" });
+    assert.equal(saved().completions[0].finalAnswer, "Late changed notification");
+    assert.deepEqual(saved().completionReferences, compact.completionReferences);
+    updatePayload.run(payload, input.turnId);
+    await notifications.recoverCompletionReferences(
+      (references, signal) => terminal.readLegacyCompletionReferences(references, signal), commandTrace);
+    assert.equal(notifications.get(input).finalAnswer, "Late changed notification");
+    assert.equal(saved().completionReferences, undefined, "a changed body stays full until its own handoff");
+    assert.equal((await terminal.get(input)).terminalRevision, 2);
+  } finally { database.close(); }
+});
+
 test("only the original item restored by the next Hub can explicitly retry an interrupted steer", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-steer-restoration-"));
   const previousOwner = new SingleInstanceGuard({ dataDir });

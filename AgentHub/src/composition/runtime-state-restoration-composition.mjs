@@ -188,6 +188,13 @@ export async function createRuntimeStateRestorationComposition({
           return run;
         },
       });
+      const restoredCompletions = await restoreContext.turnEndNotifications.recoverCompletionReferences?.(
+        (references, signal) => terminalStore.readLegacyCompletionReferences(references, signal), commandTrace);
+      if (restoredCompletions?.length) {
+        const snapshot = restored.restoredTurnEndSnapshot;
+        restored.restoredTurnEndSnapshot = { ...snapshot,
+          completions: [...(Array.isArray(snapshot.completions) ? snapshot.completions : []), ...restoredCompletions] };
+      }
       for (const run of await settledSavedRuns(newlyRetired, terminalStore, commandTrace)) {
         restoreContext.taskRuns.remove(run);
       }

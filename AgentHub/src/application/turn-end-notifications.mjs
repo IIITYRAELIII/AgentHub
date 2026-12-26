@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { applyTerminalFailureFields, terminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 
 import {
@@ -216,10 +217,29 @@ export function normalizedCompletion(value) {
   };
 }
 
+function normalizedCompletionReference(value) {
+  const base = validBase(value);
+  const turnId = String(value?.turnId ?? "").trim();
+  const terminalRevision = value?.terminalRevision;
+  return base && turnId && Number.isSafeInteger(terminalRevision) && terminalRevision > 0
+    ? { ...base, turnId, terminalRevision } : null;
+}
+
+export function legacyCompletionReference(source, outbox) {
+  const reference = normalizedCompletionReference(outbox);
+  const durable = normalizedCompletion(outbox?.payload?.completion);
+  // The handoff proof allows extra durable evidence. The snapshot can use
+  // that revision only if its legacy projection round-trips the same body.
+  return reference && durable && turnEndKey(durable) === turnEndKey(reference)
+    && isDeepStrictEqual(normalizedCompletion(JSON.parse(JSON.stringify(source))), durable) ? reference : null;
+}
+
 export class TurnEndNotificationRegistry {
   #pendingByThread = new Map();
   #completions = new Map();
   #legacyImportTokens = new WeakMap();
+  #completionReferences = new WeakMap();
+  #unreadReferences = new Map();
   #delivered = new Set();
   #limit;
   #pendingTtlMs;
@@ -239,6 +259,7 @@ export class TurnEndNotificationRegistry {
   restore(snapshot = {}) {
     this.#pendingByThread.clear();
     this.#completions.clear();
+    this.#unreadReferences.clear();
     this.#delivered.clear();
     let droppedLegacyPending = 0;
     let droppedStalePending = 0;
@@ -257,9 +278,23 @@ export class TurnEndNotificationRegistry {
       }
       this.#queueMessage(message);
     }
-    for (const value of Array.isArray(snapshot.completions) ? snapshot.completions : []) {
+    const referencesByPosition = new Map();
+    for (const entry of Array.isArray(snapshot.completionReferences) ? snapshot.completionReferences : []) {
+      const reference = normalizedCompletionReference(entry);
+      if (reference && Number.isSafeInteger(entry.position) && entry.position >= 0) {
+        referencesByPosition.set(entry.position, reference);
+      }
+    }
+    const completions = Array.isArray(snapshot.completions) ? snapshot.completions : [];
+    for (const [position, value] of completions.entries()) {
       const completion = normalizedCompletion(value);
+      const reference = referencesByPosition.get(position);
       if (completion) this.#completions.set(turnEndKey(completion), completion);
+      if (reference && (!completion || turnEndKey(completion) === turnEndKey(reference))) {
+        const key = turnEndKey(reference);
+        if (!this.#completions.has(key)) this.#completions.set(key, null);
+        this.#unreadReferences.set(key, reference);
+      }
     }
     for (const key of Array.isArray(snapshot.delivered) ? snapshot.delivered : []) {
       if (typeof key === "string" && key) this.#delivered.add(key);
@@ -288,9 +323,12 @@ export class TurnEndNotificationRegistry {
       const key = turnEndKey(message);
       const completion = this.#completions.get(key);
       if (completion) {
+        if (!isDeepStrictEqual(completion.message, message)
+          || (message.taskTitle && message.taskTitle !== completion.taskTitle)) {
+          this.#legacyImportTokens.delete(completion);
+        }
         completion.message = message;
         completion.taskTitle = message.taskTitle || completion.taskTitle;
-        this.#legacyImportTokens.delete(completion);
         return message;
       }
     }
@@ -316,6 +354,8 @@ export class TurnEndNotificationRegistry {
     const key = turnEndKey(incoming);
     if (this.#delivered.has(key)) return null;
     const existing = this.#completions.get(key);
+    const previous = existing && this.completionReference(this.#legacyImportTokens.get(existing))
+      ? { ...existing } : null;
     const completion = existing ?? incoming;
     completion.projectRoot = incoming.projectRoot || completion.projectRoot;
     completion.chatId = Number.isSafeInteger(incoming.chatId) ? incoming.chatId : completion.chatId;
@@ -371,7 +411,7 @@ export class TurnEndNotificationRegistry {
     completion.message = incoming.message ?? completion.message ?? this.#takeMessage(completion);
     completion.taskTitle = completion.message?.taskTitle || incoming.taskTitle || completion.taskTitle;
     this.#completions.set(key, completion);
-    this.#legacyImportTokens.delete(completion);
+    if (!previous || !isDeepStrictEqual(previous, completion)) this.#legacyImportTokens.delete(completion);
     this.#trim();
     return completion;
   }
@@ -387,11 +427,12 @@ export class TurnEndNotificationRegistry {
   retract(value) {
     const key = typeof value === "string" ? value : turnEndKey(value);
     this.#completions.delete(key);
+    this.#unreadReferences.delete(key);
     this.#delivered.delete(key);
   }
 
   values() {
-    return [...this.#completions.values()];
+    return [...this.#completions.values()].filter(Boolean);
   }
 
   legacyImportToken(completion) {
@@ -404,9 +445,62 @@ export class TurnEndNotificationRegistry {
     return token;
   }
 
+  completionReference(token) {
+    return this.#completionReferences.get(token) ?? null;
+  }
+
+  confirmCompletionReference(completion, token, reference) {
+    if (reference && token && this.legacyImportToken(completion) === token) {
+      this.#completionReferences.set(token, reference);
+    }
+  }
+
+  async recoverCompletionReferences(read, commandTrace, { signal } = {}) {
+    const references = [...this.#unreadReferences.values()];
+    if (!references.length || !read) return [];
+    const span = commandTrace?.startBestEffortSpan?.({
+      commandId: `terminal:${references[0].provider}:${references[0].threadId}:${references[0].turnId}`,
+      stage: "terminal-legacy-snapshot-read",
+      transport: "server-runtime",
+      metadata: { candidates: references.length },
+    });
+    const restored = [];
+    try {
+      const { completions, errorCode } = await read(references, signal);
+      signal?.throwIfAborted();
+      for (const [index, completion] of completions) {
+        const reference = references[index];
+        const key = turnEndKey(reference);
+        if (reference !== this.#unreadReferences.get(key) || this.#delivered.has(key)) continue;
+        const update = this.#completions.get(key);
+        this.#unreadReferences.delete(key);
+        this.#completions.set(key, completion);
+        if (update) this.recordCompletion(update);
+        else {
+          const message = this.#takeMessage(completion);
+          if (message) {
+            completion.message = message;
+            completion.taskTitle = message.taskTitle || completion.taskTitle;
+          } else {
+            this.confirmCompletionReference(completion, this.legacyImportToken(completion), reference);
+          }
+        }
+        restored.push(this.#completions.get(key));
+      }
+      const unavailable = references.length - completions.length;
+      span?.finish({ outcome: unavailable ? "failed" : "succeeded",
+        metadata: { restored: restored.length, unavailable, ...(errorCode ? { errorCode } : {}) } });
+    } catch (error) {
+      span?.finish({ outcome: "failed", metadata: { errorCode: error?.code ?? "LEGACY_SNAPSHOT_READ_FAILED" } });
+      signal?.throwIfAborted();
+    }
+    return restored;
+  }
+
   markDelivered(value) {
     const key = typeof value === "string" ? value : turnEndKey(value);
     this.#completions.delete(key);
+    this.#unreadReferences.delete(key);
     this.#delivered.delete(key);
     this.#delivered.add(key);
     this.#trim();
@@ -416,9 +510,19 @@ export class TurnEndNotificationRegistry {
     return this.#delivered.has(typeof value === "string" ? value : turnEndKey(value));
   }
 
-  snapshot() {
+  snapshot({ forRuntimeStore = false } = {}) {
+    const completions = [];
+    const completionReferences = [];
+    for (const [key, completion] of this.#completions) {
+      const confirmed = forRuntimeStore && completion
+        ? this.completionReference(this.#legacyImportTokens.get(completion)) : null;
+      const reference = this.#unreadReferences.get(key) ?? confirmed;
+      if (reference) completionReferences.push({ ...reference, position: completions.length });
+      completions.push(confirmed && !this.#unreadReferences.has(key) ? null : completion);
+    }
     return {
-      completions: [...this.#completions.values()],
+      completions,
+      ...(completionReferences.length ? { completionReferences } : {}),
       pending: [...this.#pendingByThread.values()].flat(),
       delivered: [...this.#delivered],
     };
@@ -426,7 +530,9 @@ export class TurnEndNotificationRegistry {
 
   #trim() {
     while (this.#completions.size > this.#limit) {
-      this.#completions.delete(this.#completions.keys().next().value);
+      const key = this.#completions.keys().next().value;
+      this.#completions.delete(key);
+      this.#unreadReferences.delete(key);
     }
     while (this.#delivered.size > this.#limit) {
       this.#delivered.delete(this.#delivered.values().next().value);
