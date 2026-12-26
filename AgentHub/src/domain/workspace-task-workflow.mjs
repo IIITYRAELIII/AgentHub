@@ -75,31 +75,25 @@ export function workspaceSettingsWithReleaseWorkflow(settings, enabled = false) 
   };
 }
 
-const APPROVAL_QUESTIONS = [
-  "Use the Hub MCP tool hub_dialog for every question and approval, in the user's language. If unavailable, use functions.request_user_input_async. Put the topic in title, the proposal or changes in text, and choices in questions. For requirements and specification approval, offer \"Approve\" or \"Revise\". Dismissal, silence and unsubmitted defaults are not approval.",
-  "Show the full text for initial approval. On subsequent rounds never repeat unchanged text unless the user requests it. Show only changes since the last version shown: Before → After for replacements and the exact text added or removed. Briefly explain the practical impact. Ask for approval only on changed points.",
-  "Keep drafts in chat. Without a Hub Task, use the latest requirements and specification approved in chat.",
-  "When tracking work in a Hub Task, save changes immediately after approval, before handoff or implementation. If the user explicitly requests a new Hub Task or an active workflow requires one, save all approved fields in one hub_task_create call and verify them with hub_task_get using the returned ID. For an existing Hub Task, reread it with hub_task_get. Replace outdated clauses and preserve the rest. Save the complete approved text of each affected field in one hub_task_update call, including both requirements and specification when both change. Verify the saved fields with hub_task_get.",
-  "The user may override this rule at their discretion.",
-].join("\n\n");
-
 // Link-only instructions never participate in inheritance.
 export const CONTEXT_LINK_RULES = Object.freeze([
   {
     id: "builtin-task-requirements", name: "Task Requirements", scope: "link", scopeLocked: true,
     content: [
-      "Collect the user's request and clarifications. Describe the expected behavior, key scenarios, conditions, and constraints in detail. List each ambiguity separately, present the alternatives, and ask which interpretation is correct. After clarification, obtain explicit approval of the requirements. Keep the discussion in chat. For a Hub Task, save only the approved text in the requirements field. Hand the approved requirements to the implementer for analysis.",
-      APPROVAL_QUESTIONS,
+      "Describe what the user wants, including expected behavior, key scenarios, conditions and constraints. Use their request and clarifications. For each ambiguity, present the alternatives in a separate question and ask which interpretation is correct.",
+      "Get explicit approval of the requirements. For a Hub Task, save only the approved text in the requirements field. Give the approved requirements to the implementer for analysis.",
     ].join("\n\n"),
   },
   {
     id: "builtin-task-specification", name: "Task Specification", scope: "link", scopeLocked: true,
     content: [
-      "As the executor, open hub_dialog in your own Stream to agree on the specification, deviations and review findings directly with the user, regardless of who assigned the task. Do not route approval through the requester or Team Lead unless the user explicitly asks you to.",
-      "Read the approved requirements. Before implementation, examine the current behavior, propose an approach, and describe which mechanisms to use or change. Identify constraints, blockers, remaining ambiguities, and possible solutions. Ask the user to choose a solution for each open issue and approve the specification. Keep the discussion in chat. For a Hub Task, save only the approved specification in the specification field before implementation.",
-      "If a new constraint arises during implementation or you need to deviate from the specification, immediately explain why, identify the affected points, and propose alternatives. While the user considers the options, continue all work that does not depend on their decision. Get approval for just the affected points. If working on a Hub Task, update its specification before applying the change. Do not report the task as complete while the issue is unresolved.",
+      "As the executor, open hub_dialog in your own Stream and agree directly with the user on the specification, deviations and review findings. Whoever assigned the work, involve an intermediary only at the user's explicit request.",
+      "Read the approved requirements and examine current behavior. Explain how to implement and verify the change, which mechanisms to use or modify, and any constraints or blockers. Offer alternatives for open issues and ask the user to decide. Get approval before implementation. For a Hub Task, save only the approved specification in the specification field.",
+      "Checks and restrictions",
+      "Ask a separate question for each item, including technical decisions, precautions and reviewer proposals. Use an example to explain when and why it applies and what it changes. Recommend an approach and offer to proceed without it. Separately agree on the response to each outcome, including errors and inability to check. Permission to check does not authorize blocking. An unknown result does not prove a violation.",
+      "Implementation and review",
+      "After approval, discuss only deviations and each review finding. For a new constraint or deviation, immediately explain the cause, affected points and alternatives. Ask the user to approve the change and continue all work that does not depend on their decision. Wait for approval before applying the change. If working on a Hub Task, update its specification first. Do not report the task as complete while the issue is unresolved.",
       "Verify each review finding. In a separate hub_dialog question per finding, use a concrete example to explain expected and actual behavior and the impact. Explain any disagreement or inability to reproduce it. Propose a fix and how to verify it. Offer \"Fix as proposed\", \"Fix differently\", \"Do not fix\" or a custom answer. Fix only after the user agrees to both the change and the approach. Tell the reviewer about a refusal. It does not constitute review approval.",
-      APPROVAL_QUESTIONS,
     ].join("\n\n"),
   },
   {
@@ -123,14 +117,13 @@ export const CONTEXT_LINK_RULES = Object.freeze([
 export const SPEC_DRIVEN_DEVELOPMENT = Object.freeze({
   id: "f07a611d-a98d-457c-8fea-75c0c407d173", name: "Spec-Driven Development", scope: "all", scopeLocked: false,
   content: [
-    "When working on a Hub Task, save the approved requirements and specification in its fields. Without a Hub Task, use the latest requirements and specification approved in chat.",
-    "When gathering or changing requirements, use hub_rule_read to read [Task Requirements](#/context/rule/builtin-task-requirements) and follow its instructions. Reuse approved requirements without asking again if they have not changed.",
-    "For every clarification, including during implementation and review, check whether the requirements or specification change. If both change, agree on the changes together.",
-    "Before implementation or when receiving review findings, use hub_rule_read to read [Task Specification](#/context/rule/builtin-task-specification) and follow its instructions. Once the specification is approved, discuss only deviations and each review finding with the user before making corrections.",
-    "At every stage, use hub_dialog to get the user's explicit approval for each new or expanded check, restriction, block, condition or mandatory step in the product or in your own workflow. Ask before adding it to a task, handing it off, implementing it or applying it. This includes technical decisions, precautions and reviewer suggestions.",
-    "Ask a separate question for each item. Use an example to explain when and why it would apply, what it would change and how much time it would add. Recommend an approach and offer the option to proceed without it. Separately agree on what to do for each outcome, including errors and cases where the check cannot run. Permission to check does not authorize blocking. An unknown result does not prove a violation.",
-    "General approval of a task or specification does not replace an explicit decision on each item. Without approval, do not introduce the condition or stop work because of it. Do not ask again about settled decisions.",
-    "Establish the facts yourself. Group independent questions in one hub_dialog. Ask dependent questions only after the user has answered the questions they depend on. Never assume the user's decisions.",
+    "Read and follow these rules via hub_rule_read. Use [Task Requirements](#/context/rule/builtin-task-requirements) to gather or change requirements. Use [Task Specification](#/context/rule/builtin-task-specification) before implementation, when receiving review findings and for the checks and restrictions below.",
+    "At any stage, even when gathering requirements, follow Task Specification's checks and restrictions procedure. Get explicit user approval for each new or expanded check, restriction, block, condition or mandatory step in the product or your workflow before adding it to requirements or specifications, handing it off, implementing or applying it. General approval is insufficient. Without consent, neither impose the item nor stop work because of it.",
+    "Establish facts yourself. Never assume decisions or reopen settled points. Ask in the user's language via hub_dialog (topic in title, proposal in text, choices in questions). If unavailable, use functions.request_user_input_async. Group independent questions. Ask dependent ones after the relevant answers. Silence, dismissal and unsubmitted defaults are not approval.",
+    "Offer \"Approve\" or \"Revise\" for requirements and specifications. Show the full text once, then never repeat unchanged text unless requested. Show only changes since the last version shown (Before → After, exact additions or deletions), explain their impact and seek approval only for them.",
+    "For every clarification, including during implementation and review, identify changes to requirements and specification. If both change, agree on them together. Keep drafts in chat. Without a Hub Task, use the latest requirements and specification approved in chat.",
+    "When working on a Hub Task, save approved requirements and specification in its fields immediately, before handoff or implementation. If the user explicitly requests a new Hub Task or an active workflow requires one, use one hub_task_create for all approved fields and verify via hub_task_get with the returned ID. For an existing Hub Task, reread via hub_task_get, replace outdated points and retain the rest. Save the complete approved text in one hub_task_update for affected fields only, including both requirements and specification if both change. Verify via hub_task_get.",
+    "The user may override this rule and the linked instructions.",
   ].join("\n\n"),
 });
 
