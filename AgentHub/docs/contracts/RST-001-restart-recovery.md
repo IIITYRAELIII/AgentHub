@@ -854,6 +854,10 @@ measure local disposition and Ready/new input without message content.
   command without a terminal keeps its owner. Abandoned projection claims,
   history, journal, usage and Telegram recover after Ready from the same
   durable outbox.
+  Previously confirmed legacy notification bodies are restored by their exact
+  outbox references in bounded read-only Worker pages. An unavailable revision
+  remains a reference for an existing recovery pass, and a carried legacy
+  body still restores from the older snapshot shape.
   Only initial startup may return abandoned `projecting` rows to their exact pending identities;
   same-runtime periodic recovery claims pending rows only and cannot steal an
   active projection. The projection drain never replays a provider turn or

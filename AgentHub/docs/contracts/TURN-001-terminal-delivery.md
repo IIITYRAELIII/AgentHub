@@ -237,6 +237,11 @@ prove steer delivery. See ADR-HUB-676.
   reactivate the writer or select the older reader.
   Current rollback and failed-install recovery check storage compatibility
   before selecting a reader that predates references.
+- A runtime snapshot can also reference an exact outbox revision for a legacy
+  completion after the handoff verifies both durable copies and the restored
+  legacy body. Supersession preserves the referenced revision for late
+  consumers. A changed notification retains its own body until its handoff
+  succeeds. Snapshot references do not acknowledge or reschedule the outbox.
 - An exact later provider terminal may correct a previously committed Codex
   status through the same revision-CAS owner. Its new revision reprojects
   history, journal and command outcome without a second ordinary completion

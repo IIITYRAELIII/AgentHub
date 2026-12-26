@@ -418,7 +418,7 @@ export function createHubRuntimeSnapshot(context) {
   return {
     // Keep the large completion history ahead of the fields that change on
     // routine saves so those fields do not shift its bytes to other pages.
-    turnEndNotifications: context.turnEndNotifications.snapshot(),
+    turnEndNotifications: context.turnEndNotifications.snapshot({ forRuntimeStore: true }),
     chatId: context.chatId,
     clientTaskSelections: typeof context.getClientTaskSelections === "function"
       ? context.getClientTaskSelections()

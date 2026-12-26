@@ -18,6 +18,7 @@ import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import { messageCommandLedgerPath } from "./message-command-ledger-store.mjs";
 import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
 import { validLocalExecutionRetirement } from "../../domain/task-runs.mjs";
+import { legacyCompletionFingerprint, legacyCompletionReference, normalizedCompletion, turnEndKey } from "../../application/turn-end-notifications.mjs";
 
 const OUTBOX_STATES = new Set(["pending", "projecting", "delivered", "superseded"]);
 const TELEGRAM_STATES = new Set(["not-requested", "intent", "uncertain", "acked", "failed", "superseded", "superseded-uncertain"]);
@@ -450,7 +451,9 @@ export class ProviderTurnTerminalStore {
       case "outbox": return store.pending(options);
       case "projections": return store.pendingProjections(options);
       case "catalog-terminals": return store.catalogTerminalRevisions(options);
-      case "legacy-handoffs": return store.confirmLegacyHandoffs(options);
+      case "legacy-handoffs": return Array.isArray(options) ? store.confirmLegacyHandoffs(options)
+        : store.confirmLegacyHandoffs(options.completions, undefined, { withReferences: true });
+      case "legacy-snapshot-references": return store.readLegacyCompletionReferences(options);
       case "settled-local-executions": return store.confirmSettledLocalExecutions(options);
       case "settled-local-execution-pages": return store.confirmSettledLocalExecutionPages(options);
       default: throw new Error("Unknown terminal recovery read");
@@ -1190,17 +1193,45 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  confirmLegacyHandoffs(completions, signal) {
-    return this.#readRecoveryPage("legacy-handoffs", completions, database => {
+  confirmLegacyHandoffs(completions, signal, { withReferences = false } = {}) {
+    const options = withReferences ? { completions } : completions;
+    return this.#readRecoveryPage("legacy-handoffs", options, database => {
       database.exec("BEGIN");
       try {
         return completions.flatMap((completion, index) => {
           const terminal = selectTerminal(database, identity(completion));
           const outbox = terminal && selectOutbox(database, terminal);
-          return terminalCoversLegacyCompletion(completion, terminal, outbox) ? [index] : [];
+          if (!terminalCoversLegacyCompletion(completion, terminal, outbox)) return [];
+          return withReferences ? [{ index, reference: legacyCompletionReference(completion, outbox) }] : [index];
         });
       } finally { database.exec("ROLLBACK"); }
     }, signal);
+  }
+
+  readLegacyCompletionReferences(references, signal) {
+    return this.#readRecoveryPage("legacy-snapshot-references", references, database => {
+      const completions = [];
+      let errorCode = null;
+      const pageSize = 128;
+      for (let offset = 0; offset < references.length; offset += pageSize) {
+        database.exec("BEGIN");
+        try {
+          for (const [index, reference] of references.slice(offset, offset + pageSize).entries()) {
+            try {
+              const outbox = selectOutbox(database, reference);
+              const completion = normalizedCompletion(outbox?.payload?.completion);
+              if (completion && turnEndKey(completion) === turnEndKey(reference)
+                && legacyCompletionFingerprint(completion) === reference.bodyFingerprint) {
+                completions.push([offset + index, completion]);
+              } else errorCode ??= "LEGACY_SNAPSHOT_REVISION_UNAVAILABLE";
+            } catch (error) {
+              errorCode ??= error?.code ?? "LEGACY_SNAPSHOT_READ_FAILED";
+            }
+          }
+        } finally { database.exec("ROLLBACK"); }
+      }
+      return { completions, errorCode };
+    }, signal, { prepare: false });
   }
 
   confirmSettledLocalExecutions(candidates) {

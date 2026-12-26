@@ -507,8 +507,12 @@ export class TerminalTurnCommitService {
     });
   }
 
-  confirmLegacyHandoffs(completions, signal) {
-    return this.store.confirmLegacyHandoffs?.(completions, signal) ?? [];
+  confirmLegacyHandoffs(completions, signal, options) {
+    return this.store.confirmLegacyHandoffs?.(completions, signal, options) ?? [];
+  }
+
+  readLegacyCompletionReferences(references, signal) {
+    return this.store.readLegacyCompletionReferences(references, signal);
   }
 
   committedProjectionKeys(items) {
