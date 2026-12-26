@@ -59,7 +59,7 @@ async function discoverStorageRows(readPage) {
   for (;;) {
     // The inventory always drains the cursor. A final empty page costs less
     // than fetching the next multi-megabyte receipt twice on every full page.
-    const { items, cursor, done } = readPage({ after, cooperative: true, lookahead: false });
+    const { items, cursor, done } = await readPage({ after, cooperative: true, lookahead: false });
     rows.push(...items);
     await yieldToEventLoop();
     if (done) return rows;
@@ -100,8 +100,10 @@ export class RuntimeUpdateBackupRetention {
   #last = { limit: LIMIT, state: "not-run", limitMet: false };
 
   constructor({ runtimeRoot, store, isStopping = () => false, readBusy = () => false,
-    deleteEntry = deleteVerifiedWindowsEntry, beforeDelete = null, maxEntries = 16, trace = null } = {}) {
-    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, readBusy, deleteEntry, beforeDelete, maxEntries, trace });
+    deleteEntry = deleteVerifiedWindowsEntry, beforeDelete = null, maxEntries = 16, trace = null,
+    withDiscoveryReader = discover => discover(store) } = {}) {
+    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, readBusy,
+      deleteEntry, beforeDelete, maxEntries, trace, withDiscoveryReader });
   }
 
   status() { return structuredClone(this.#last); }
@@ -160,9 +162,12 @@ export class RuntimeUpdateBackupRetention {
       throw new Error("backup-runtime-root-changed");
     }
     this.#runtimePin ??= physical;
-    const rows = await discoverStorageRows((options) => this.store.listPackageBackupOriginsReadonly(options));
-    const evidenceRows = this.store.listInstallerStorageEvidenceReadonly
-      ? await discoverStorageRows((options) => this.store.listInstallerStorageEvidenceReadonly(options)) : [];
+    const { rows, evidenceRows } = await this.withDiscoveryReader(async reader => {
+      const rows = await discoverStorageRows(options => reader.listPackageBackupOriginsReadonly(options));
+      const evidenceRows = reader.listInstallerStorageEvidenceReadonly
+        ? await discoverStorageRows(options => reader.listInstallerStorageEvidenceReadonly(options)) : [];
+      return { rows, evidenceRows };
+    });
     const entries = [], migrations = []; let unverified = 0;
     const evidenceBySource = new Map();
     for (const row of evidenceRows) {

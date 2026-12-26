@@ -121,6 +121,39 @@ test("backup inventory lets a foreground callback run between indexed pages", as
   assert.equal(await f.count(), 6);
 });
 
+test("background backup discovery matches direct reads on indexed and legacy databases", async t => {
+  const f = await fixture(t, { copies: 7 });
+  const spans = [];
+  const service = f.composition({ trace: { recordBestEffort: span => spans.push(span) } });
+  t.after(() => service.close());
+  const background = service.owners.find(owner => owner.id === "runtime-update-backup");
+  const { owner: direct } = await f.make();
+  const options = { after: "", limit: 8 };
+  const expected = await direct.list(options);
+  assert.deepEqual(expected.items.map(item => item.id), ["update-0", "update-1"]);
+  assert.deepEqual(await background.list(options), expected);
+  assert.deepEqual(background.status(), direct.status());
+  assert.equal(spans[0].stage, "storage-update-backup-discovery");
+  assert.equal(spans[0].outcome, "succeeded");
+  assert.equal(spans[0].metadata.pages, 3);
+
+  const database = new DatabaseSync(runtimeDatabasePath(f.data));
+  try {
+    database.exec("DROP INDEX maintenance_operations_backup_origin_idx; DROP INDEX maintenance_operations_installer_evidence_idx");
+    assert.deepEqual(await background.list(options), await direct.list(options));
+    assert.deepEqual(background.status(), direct.status());
+    assert.equal(spans[1].metadata.pages, 2);
+
+    database.exec("ALTER TABLE maintenance_operations RENAME TO unavailable_operations");
+    const isMissingTable = { code: "ERR_SQLITE_ERROR", message: /no such table: maintenance_operations/u };
+    await assert.rejects(() => direct.list(options), isMissingTable);
+    await assert.rejects(() => background.list(options), isMissingTable);
+    assert.equal(spans[2].outcome, "failed");
+    assert.equal(spans[2].metadata.pages, 1);
+    assert.deepEqual(background.status(), direct.status());
+  } finally { database.close(); }
+});
+
 test("backup inventory protects each original that names the same directory", async (t) => {
   const f = await fixture(t);
   const original = f.store.getReadonly("update-0");

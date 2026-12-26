@@ -1,11 +1,12 @@
 import { readHistoricalRetentionGeneration } from "../infrastructure/persistence/task-publication-history.mjs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { StorageRetentionService } from "../application/storage-retention-service.mjs";
+import { StorageRetentionService, STORAGE_RETENTION_OPERATION_ID } from "../application/storage-retention-service.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
 import { defaultRuntimeRoot } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { RuntimeReleaseRetention } from "../infrastructure/filesystem/runtime-release-retention.mjs";
 import { RuntimeUpdateBackupRetention } from "../infrastructure/persistence/runtime-update-backup-retention.mjs";
+import { withBackupDiscoveryReader } from "../infrastructure/persistence/backup-discovery-reader.mjs";
 import { withSealedRuntimeExecutor } from "../infrastructure/filesystem/sealed-runtime-executor.mjs";
 
 // Foreground finite series and background passes use the SAME real lease.
@@ -40,7 +41,9 @@ export function createStorageRetentionComposition({ config, store, taskBoard, ta
   const effectBlocked = () => isStopping() || isCutoverBlocked();
   const service = new StorageRetentionService({ store, timers, isStopping, trace,
     owners: [new RuntimeUpdateBackupRetention({ runtimeRoot, store,
-      isStopping: effectBlocked, readBusy, trace }),
+      isStopping: effectBlocked, readBusy, trace,
+      withDiscoveryReader: discover => withBackupDiscoveryReader({ dataDir: store.dataDir, trace,
+        commandId: STORAGE_RETENTION_OPERATION_ID }, discover) }),
       taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration,
         isStopping: () => effectBlocked() || readBusy() }),
       new RuntimeReleaseRetention({ runtimeRoot, pythonExe: config.pythonExe,
