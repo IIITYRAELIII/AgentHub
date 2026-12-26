@@ -18,7 +18,7 @@ import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import { messageCommandLedgerPath } from "./message-command-ledger-store.mjs";
 import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
 import { validLocalExecutionRetirement } from "../../domain/task-runs.mjs";
-import { legacyCompletionReference, normalizedCompletion, turnEndKey } from "../../application/turn-end-notifications.mjs";
+import { legacyCompletionFingerprint, legacyCompletionReference, normalizedCompletion, turnEndKey } from "../../application/turn-end-notifications.mjs";
 
 const OUTBOX_STATES = new Set(["pending", "projecting", "delivered", "superseded"]);
 const TELEGRAM_STATES = new Set(["not-requested", "intent", "uncertain", "acked", "failed", "superseded", "superseded-uncertain"]);
@@ -1191,7 +1191,8 @@ export class ProviderTurnTerminalStore {
             try {
               const outbox = selectOutbox(database, reference);
               const completion = normalizedCompletion(outbox?.payload?.completion);
-              if (completion && turnEndKey(completion) === turnEndKey(reference)) {
+              if (completion && turnEndKey(completion) === turnEndKey(reference)
+                && legacyCompletionFingerprint(completion) === reference.bodyFingerprint) {
                 completions.push([offset + index, completion]);
               } else errorCode ??= "LEGACY_SNAPSHOT_REVISION_UNAVAILABLE";
             } catch (error) {

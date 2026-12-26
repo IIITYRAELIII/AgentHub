@@ -7,7 +7,9 @@ adds its entire size to each general runtime save.
 The existing handoff proof checks the source against the current terminal and
 its exact outbox revision. A reference can replace the snapshot body once
 that revision also projects the same legacy body. The registry associates
-the reference with that source version. A changed version persists its body.
+the reference and its normalized body fingerprint with that source version.
+An identical notification can recover the same revision fence before its
+reference becomes readable. A changed version persists its body.
 
 Startup and the existing recovery path read unresolved references through the
 read-only terminal Worker. A failed read leaves the saved reference eligible

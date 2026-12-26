@@ -292,6 +292,25 @@ test("legacy notification snapshot reads the exact outbox revision after restart
     const readPayload = database.prepare("SELECT payload_json FROM provider_turn_terminal_outbox WHERE turn_id = ? AND terminal_revision = 1");
     const updatePayload = database.prepare("UPDATE provider_turn_terminal_outbox SET payload_json = ? WHERE turn_id = ? AND terminal_revision = 1");
     const { payload_json: payload } = readPayload.get(input.turnId);
+    const [currentOutbox] = await terminal.pendingProjections();
+    for (const recoverBeforeCommit of [false, true]) {
+      updatePayload.run("", input.turnId);
+      await restart();
+      assert.equal(notifications.get(input), null);
+      assert.deepEqual(notifications.recordCompletion(legacyRestored), legacyRestored);
+      assert.deepEqual(saved(), compact, "an identical repeat keeps the exact reference while unreadable");
+      if (recoverBeforeCommit) {
+        updatePayload.run(payload, input.turnId);
+        const restored = await notifications.recoverCompletionReferences(
+          (references, signal) => terminal.readLegacyCompletionReferences(references, signal), commandTrace);
+        assert.deepEqual(restored, [legacyRestored]);
+      }
+      const replay = await service().commit(notifications.get(input));
+      assert.equal(replay.conflict, true);
+      assert.equal((await terminal.get(input)).terminalRevision, 2);
+      assert.equal((await terminal.get(input)).finalAnswer, "Second body");
+      assert.deepEqual(await terminal.pendingProjections(), [currentOutbox]);
+    }
     updatePayload.run("", input.turnId);
     await restart();
     assert.equal(notifications.get(input), null);
@@ -305,7 +324,10 @@ test("legacy notification snapshot reads the exact outbox revision after restart
       (references, signal) => terminal.readLegacyCompletionReferences(references, signal), commandTrace);
     assert.equal(notifications.get(input).finalAnswer, "Late changed notification");
     assert.equal(saved().completionReferences, undefined, "a changed body stays full until its own handoff");
-    assert.equal((await terminal.get(input)).terminalRevision, 2);
+    const changed = await service().commit(notifications.get(input));
+    assert.equal(changed.created, true);
+    assert.equal(changed.terminal.terminalRevision, 3);
+    assert.equal(changed.terminal.finalAnswer, "Late changed notification");
   } finally { database.close(); }
 });
 

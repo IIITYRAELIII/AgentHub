@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { commandFingerprint } from "../domain/command-fingerprint.mjs";
 import { applyTerminalFailureFields, terminalFailureFields } from "../domain/provider-terminal-failure.mjs";
 
 import {
@@ -225,13 +226,20 @@ function normalizedCompletionReference(value) {
     ? { ...base, turnId, terminalRevision } : null;
 }
 
+export function legacyCompletionFingerprint(completion) {
+  // Compare the body as a legacy full snapshot would restore it, including
+  // normalization of missing service tiers and numeric JSON values.
+  return commandFingerprint(normalizedCompletion(JSON.parse(JSON.stringify(completion))));
+}
+
 export function legacyCompletionReference(source, outbox) {
   const reference = normalizedCompletionReference(outbox);
   const durable = normalizedCompletion(outbox?.payload?.completion);
   // The handoff proof allows extra durable evidence. The snapshot can use
   // that revision only if its legacy projection round-trips the same body.
   return reference && durable && turnEndKey(durable) === turnEndKey(reference)
-    && isDeepStrictEqual(normalizedCompletion(JSON.parse(JSON.stringify(source))), durable) ? reference : null;
+    && isDeepStrictEqual(normalizedCompletion(JSON.parse(JSON.stringify(source))), durable)
+    ? { ...reference, bodyFingerprint: legacyCompletionFingerprint(durable) } : null;
 }
 
 export class TurnEndNotificationRegistry {
@@ -281,8 +289,9 @@ export class TurnEndNotificationRegistry {
     const referencesByPosition = new Map();
     for (const entry of Array.isArray(snapshot.completionReferences) ? snapshot.completionReferences : []) {
       const reference = normalizedCompletionReference(entry);
-      if (reference && Number.isSafeInteger(entry.position) && entry.position >= 0) {
-        referencesByPosition.set(entry.position, reference);
+      if (reference && Number.isSafeInteger(entry.position) && entry.position >= 0
+        && typeof entry.bodyFingerprint === "string" && /^[a-f0-9]{64}$/u.test(entry.bodyFingerprint)) {
+        referencesByPosition.set(entry.position, { ...reference, bodyFingerprint: entry.bodyFingerprint });
       }
     }
     const completions = Array.isArray(snapshot.completions) ? snapshot.completions : [];
@@ -294,6 +303,7 @@ export class TurnEndNotificationRegistry {
         const key = turnEndKey(reference);
         if (!this.#completions.has(key)) this.#completions.set(key, null);
         this.#unreadReferences.set(key, reference);
+        if (completion) this.#matchUnreadCompletion(completion, reference);
       }
     }
     for (const key of Array.isArray(snapshot.delivered) ? snapshot.delivered : []) {
@@ -412,6 +422,7 @@ export class TurnEndNotificationRegistry {
     completion.taskTitle = completion.message?.taskTitle || incoming.taskTitle || completion.taskTitle;
     this.#completions.set(key, completion);
     if (!previous || !isDeepStrictEqual(previous, completion)) this.#legacyImportTokens.delete(completion);
+    this.#matchUnreadCompletion(completion, this.#unreadReferences.get(key));
     this.#trim();
     return completion;
   }
@@ -455,6 +466,12 @@ export class TurnEndNotificationRegistry {
     }
   }
 
+  #matchUnreadCompletion(completion, reference) {
+    if (reference && legacyCompletionFingerprint(completion) === reference.bodyFingerprint) {
+      this.confirmCompletionReference(completion, this.legacyImportToken(completion), reference);
+    }
+  }
+
   async recoverCompletionReferences(read, commandTrace, { signal } = {}) {
     const references = [...this.#unreadReferences.values()];
     if (!references.length || !read) return [];
@@ -473,18 +490,14 @@ export class TurnEndNotificationRegistry {
         const key = turnEndKey(reference);
         if (reference !== this.#unreadReferences.get(key) || this.#delivered.has(key)) continue;
         const update = this.#completions.get(key);
-        this.#unreadReferences.delete(key);
         this.#completions.set(key, completion);
+        this.confirmCompletionReference(completion, this.legacyImportToken(completion), reference);
         if (update) this.recordCompletion(update);
         else {
           const message = this.#takeMessage(completion);
-          if (message) {
-            completion.message = message;
-            completion.taskTitle = message.taskTitle || completion.taskTitle;
-          } else {
-            this.confirmCompletionReference(completion, this.legacyImportToken(completion), reference);
-          }
+          if (message) this.registerMessage(message);
         }
+        this.#unreadReferences.delete(key);
         restored.push(this.#completions.get(key));
       }
       const unavailable = references.length - completions.length;
@@ -516,9 +529,10 @@ export class TurnEndNotificationRegistry {
     for (const [key, completion] of this.#completions) {
       const confirmed = forRuntimeStore && completion
         ? this.completionReference(this.#legacyImportTokens.get(completion)) : null;
-      const reference = this.#unreadReferences.get(key) ?? confirmed;
+      const unread = this.#unreadReferences.get(key);
+      const reference = unread ?? confirmed;
       if (reference) completionReferences.push({ ...reference, position: completions.length });
-      completions.push(confirmed && !this.#unreadReferences.has(key) ? null : completion);
+      completions.push(confirmed && (!unread || confirmed === unread) ? null : completion);
     }
     return {
       completions,
