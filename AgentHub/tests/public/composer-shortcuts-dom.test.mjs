@@ -128,8 +128,11 @@ test("personal shortcut modal saves atomically, confirms discard and retains fai
     await shortcuts.nth(1).selectOption("steer");
     await other.locator("[data-composer-shortcuts-dialog]").getByRole("button", { name: "Save", exact: true }).click();
     assert.equal(await summary.textContent(), "Custom");
+    const saved = other.locator("[data-composer-shortcuts-saved]");
+    assert.equal(await saved.textContent(), "Shortcuts saved");
     await switchLanguage("ru", 2);
     assert.equal(await summary.textContent(), "Настроено");
+    assert.equal(await saved.textContent(), "Сочетания сохранены");
   } finally { await browser.close(); }
 });
 

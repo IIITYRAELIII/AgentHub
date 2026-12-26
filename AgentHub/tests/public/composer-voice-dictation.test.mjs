@@ -178,6 +178,15 @@ test("first microphone use saves a shared language before offering the package d
     await offer.waitFor();
     assert.equal(server.settings.voiceInputLanguage, "ru-RU");
     assert.equal(await first.evaluate(() => window.micRequests), 0);
+    const confirmLanguage = (language, revision) => first.evaluate(({ language, revision }) => {
+      window.AgentHubInterfaceLanguage.accept({ value: language, language, revision });
+    }, { language, revision });
+    await confirmLanguage("en", 1);
+    const translatedOffer = first.getByRole("dialog", { name: "Download the dictation package?" });
+    assert.match(await translatedOffer.innerText(), /Russian\. The package will be downloaded to the Hub server\./u);
+    assert.equal(server.settings.voiceInputLanguage, "ru-RU");
+    assert.equal(await translatedOffer.getByRole("button", { name: "Download", exact: true }).count(), 1);
+    await confirmLanguage("ru", 2);
     await offer.getByRole("button", { name: "Загрузить" }).click();
     await first.waitForFunction(() => document.querySelector("[data-composer-voice]").title === "Загружаю пакет диктовки…");
     assert.equal(await first.evaluate(() => window.micRequests), 0);
