@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import test from 'node:test';
 import { launchBrowser, openFixture, snapshot, bridgeCalls } from './composer-production.fixture.mjs';
@@ -216,6 +218,104 @@ for (const width of [1600, 390]) test(`board filters and list work at ${width}px
       await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_DIR, `dashboard-${width}.png`) });
     }
     assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
+test("status updates keep the existing Stream overflow layout during scroll", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const data = snapshot();
+    data.settings.streamOrderMode = "manual";
+    data.selected.streamOrderMode = "manual";
+    for (let index = 2; index < 28; index++) {
+      const streamId = "overflow-fixture-" + index;
+      const threadId = "overflow-thread-" + index;
+      const title = "Fixture stream " + index;
+      data.tasks.push({ ...data.tasks[1], streamId, threadId, streamName: title,
+        streamDisplayName: title, streamOrdinal: index + 1 });
+      data.workspaces[0].streams.push({
+        id: streamId, name: title, displayName: title, ordinal: index + 1, threads: [{ id: threadId }],
+      });
+    }
+    const { loadThemeRegistry } = createRequire(import.meta.url)("../../theme-registry.cjs");
+    const registry = loadThemeRegistry(fileURLToPath(new URL("../../assets/web-app/", import.meta.url)));
+    const themeRegistry = { ...registry, themes: registry.themes.filter(theme => ["orbit", "nexus"].includes(theme.id)) };
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: data, themeRegistry });
+    const tabs = page.locator("[data-stream-tabs]");
+    const overflow = tabs.locator("[data-stream-overflow-toggle]");
+    await overflow.waitFor();
+    await page.evaluate(() => {
+      const entries = Array.from({ length: 40 }, (_, index) => ({
+        id: "stream-overflow-answer-" + index, itemId: "stream-overflow-item-" + index,
+        turnId: "turn-" + index, threadId: "thread-a", provider: "codex",
+        role: "agent", phase: "final", terminalRevision: 1, time: "2026-12-26T14:00:00.000Z",
+        text: ("A paragraph with **formatting** and [a link](https://example.test/).\n\n").repeat(12),
+      }));
+      window.AgentHub.setMessages("stream-a", entries);
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.scrollTop = Math.floor(scroll.scrollHeight / 2);
+    });
+    const scroll = page.locator("[data-chat-scroll]");
+    const box = await scroll.boundingBox();
+    assert.ok(box);
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -180);
+    const result = await page.evaluate(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const bar = document.querySelector("[data-stream-tabs]");
+      const visible = () => [...bar.querySelectorAll(".stream-tab-group:not([hidden]) > .stream-tab")]
+        .map(tab => tab.dataset.streamTabId);
+      const tasks = window.__agentHubFixture.snapshot.tasks.map(task => ({ ...task,
+        id: task.streamId, lastActivity: task.lastAnswerAt,
+      }));
+      await frame();
+      await frame();
+      const before = visible();
+      let writes = 0;
+      const observer = new MutationObserver(records => { writes += records.length; });
+      observer.observe(bar.querySelector("[data-stream-tabs-track]"), {
+        subtree: true, attributes: true, attributeFilter: ["hidden"],
+      });
+
+      window.AgentHub.setTasks(tasks.map(task => task.id === "stream-a"
+        ? { ...task, running: true, modelLabel: "Updated model hint" } : task));
+      await frame();
+      await frame();
+      await frame();
+      const preserved = JSON.stringify(before) === JSON.stringify(visible());
+      const running = bar.querySelector(".stream-tab[data-stream-tab-id='stream-a']").hasAttribute("data-running");
+      const statusWrites = writes;
+
+      window.AgentHub.projectCatalogName("stream", { id: "stream-a", name: "A substantially longer Stream title" });
+      await frame();
+      await frame();
+      await frame();
+      const titleWrites = writes - statusWrites;
+      observer.disconnect();
+      return { statusWrites, preserved, running, titleWrites };
+    });
+    assert.equal(result.running, true);
+    assert.equal(result.preserved, true);
+    assert.equal(result.statusWrites, 0);
+    assert.ok(result.titleWrites > 0);
+    await tabs.locator(".stream-tab[data-stream-tab-id='stream-a'][title*='Updated model hint']").waitFor();
+
+    const count = tabs.locator("[data-stream-tabs-overflow-count]");
+    const wideCount = Number(await count.textContent());
+    await page.setViewportSize({ width: 960, height: 900 });
+    await page.waitForFunction(wide => Number(document.querySelector("[data-stream-tabs-overflow-count]").textContent) > wide,
+      wideCount);
+    await page.evaluate(() => {
+      const theme = document.querySelector("[data-theme-select]");
+      theme.value = [...theme.options].find(option => option.value !== theme.value).value;
+      theme.dispatchEvent(new Event("change"));
+      window.AgentHub.setSelection({ pinnedWorkspaceStreams: { "workspace-1": ["overflow-fixture-27"] } });
+    });
+    await tabs.locator(".stream-tab-group:not([hidden]) > .stream-tab[data-stream-tab-id='overflow-fixture-27'][data-pinned]").waitFor();
+    await overflow.click();
+    assert.ok(await tabs.locator(".stream-overflow-item:visible").count() > 0);
+    assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
 

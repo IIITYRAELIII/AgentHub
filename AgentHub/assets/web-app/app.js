@@ -5183,6 +5183,7 @@ function syncStreamTabsOverflow() {
 }
 
 let renderedStreamTabsLayout = "";
+let renderedStreamTabsGeometry = "";
 const renderedStreamTabPresentation = new WeakMap();
 
 function renderStreamTabs() {
@@ -5204,6 +5205,7 @@ function renderStreamTabs() {
     streamTabs.replaceChildren();
     delete streamTabs.dataset.workspaceId;
     renderedStreamTabsLayout = "";
+    renderedStreamTabsGeometry = "";
     return;
   }
   const overflowMenuOpen = window.AgentHubStreamTabs.preserveStreamOverflowMenuOpen(
@@ -5223,7 +5225,7 @@ function renderStreamTabs() {
   const retainLayout = layout === renderedStreamTabsLayout
     && existingTrack?.children.length === ordered.length && existingMenu?.children.length === ordered.length;
   if (!retainLayout) reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
-  let updated = false;
+  const tabGeometry = [];
   const overflowItems = [];
   const groups = ordered.map((stream, index) => {
     const task = representativeStreamTask(stream);
@@ -5265,6 +5267,11 @@ function renderStreamTabs() {
     };
     const lastActivity = task?.lastActivity;
     const answerIdentity = cardAnswerIdentity(task ? [task] : []);
+    // These values affect visible text, icons or font metrics. Status effects
+    // and assistive labels can change without invalidating the tab widths.
+    tabGeometry.push([streamName, time, pinned, Boolean(task?.openQuestion),
+      window.AgentHubStreamTabs.streamHasFailedTurn(task), statusState === "failed",
+      attributes["data-current"] !== null, open.has(stream.id)]);
     const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity,
       Boolean(task?.openQuestion), root.lang]);
     const oldGroup = retainLayout ? existingTrack.children[index] : null;
@@ -5316,7 +5323,6 @@ function renderStreamTabs() {
     if (oldGroup) {
       if (button !== oldButton) oldGroup.append(button);
       oldOverflowItem.replaceWith(overflowItem);
-      updated = true;
       return oldGroup;
     }
     overflowItems.push(overflowItem);
@@ -5325,10 +5331,14 @@ function renderStreamTabs() {
       button,
     ]);
   });
+  const geometry = JSON.stringify([root.lang, root.dataset.theme, root.dataset.themeVariant, tabGeometry]);
+  const geometryChanged = geometry !== renderedStreamTabsGeometry;
+  renderedStreamTabsGeometry = geometry;
   if (retainLayout) {
+    const wasHidden = streamTabs.hidden;
     streamTabs.hidden = false;
     resumeAdoptedCardAnimations();
-    if (updated) scheduleStreamTabsOverflow();
+    if (wasHidden || geometryChanged) scheduleStreamTabsOverflow();
     return;
   }
   const createTab = el("button", {

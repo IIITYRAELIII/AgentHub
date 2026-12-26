@@ -3269,6 +3269,13 @@ export class LocalTaskSyncStore {
     // window used by its model lookups. The fast path reads only row metadata.
     let rows;
     try {
+      const hasLinkedTurnIndex = this.#database.prepare(`
+        SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'journal_records'
+          AND name = 'journal_records_task_idx'
+      `).get();
+      // The planner can prefer the provider-only prefix of the primary key
+      // for this UNION arm, scanning unrelated histories on the main thread.
+      const linkedTurnIndex = hasLinkedTurnIndex ? "INDEXED BY journal_records_task_idx" : "";
       rows = this.#database.prepare(`
         WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?))
         SELECT 'turn' AS source, thread_id, turn_id, changed_revision, NULL AS model_rows
@@ -3276,7 +3283,8 @@ export class LocalTaskSyncStore {
           AND turn_id IN (SELECT value FROM wanted)
         UNION ALL
         SELECT 'turn', thread_id, turn_id, changed_revision, NULL
-        FROM journal_records WHERE provider = ? AND task_thread_id = ?
+        FROM journal_records ${linkedTurnIndex}
+        WHERE provider = ? AND task_thread_id = ?
           AND thread_id IS NOT ? AND turn_id IN (SELECT value FROM wanted)
         UNION ALL
         SELECT 'model', models.value, NULL, NULL, (
