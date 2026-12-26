@@ -630,6 +630,7 @@ export class JournalDatabase {
   #database = null;
   #projectionAccounting = new Map();
   #projectionAccountingScope = null;
+  #projectionAccountingRevision = null;
   #file;
   #opening = null;
   #listeners = new Set();
@@ -1023,46 +1024,41 @@ export class JournalDatabase {
         } catch { /* Invalid source bytes remain available for repair. */ }
       };
       const accounting = {};
-      if (this.#projectionAccountingScope !== accountingScope) {
-        this.#projectionAccounting.clear();
-        this.#projectionAccountingScope = accountingScope;
-      }
-      const retained = new Set();
-      const readRecord = database.prepare(`SELECT record_json FROM journal_records
-        WHERE provider = ? AND thread_id = ? AND turn_id = ?`);
+      const sameScope = this.#projectionAccountingScope === accountingScope;
+      const reuseAccounting = sameScope && this.#projectionAccountingRevision === revision;
+      const previousAccounting = sameScope ? this.#projectionAccounting : null;
+      const nextAccounting = reuseAccounting ? previousAccounting : new Map();
       let accountingRecordsRead = 0;
       let accountingPointReads = 0;
-      const accountingBulkRead = this.#projectionAccounting.size === 0;
-      // A cold worker reads each source once; later calls scan identities and
-      // revisions, reading only changed payloads. The identity set observes deletions
-      // even if another projector already cleared the durable dirty dates.
-      // Cold startup needs every accounting record. One sequential payload scan
-      // avoids an identity scan plus one point query per retained turn. Warm
-      // calls still read payloads only for changed identities.
-      for (const row of database.prepare(`SELECT provider, thread_id, turn_id, changed_revision
-          ${accountingBulkRead ? ", record_json" : ""}
-        FROM journal_records ${accountingBulkRead ? "" : "INDEXED BY journal_records_changed_idx"}
-        ORDER BY provider, thread_id, turn_id`).iterate()) {
-        const key = ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id });
-        retained.add(key);
-        let cached = this.#projectionAccounting.get(key);
-        if (!cached || cached.revision !== row.changed_revision) {
-          const parsed = {};
-          const sourceRow = accountingBulkRead ? row : {
-            ...row, ...readRecord.get(row.provider, row.thread_id, row.turn_id),
-          };
-          if (!accountingBulkRead) accountingPointReads += 1;
-          insert(sourceRow, parsed);
-          cached = { revision: row.changed_revision, record: parsed[key] ? accountingProjector(parsed[key]) : null };
-          this.#projectionAccounting.set(key, cached);
-          accountingRecordsRead += 1;
-          // On a cold full rebuild this is also the exact requested source
-          // payload. Do not fetch and parse it a second time below.
-          if (full && accountingBulkRead && parsed[key]) turns[key] = parsed[key];
+      const accountingBulkRead = !reuseAccounting && !previousAccounting?.size;
+      if (!reuseAccounting) {
+        const readRecord = accountingBulkRead ? null : database.prepare(`SELECT record_json FROM journal_records
+          WHERE provider = ? AND thread_id = ? AND turn_id = ?`);
+        // Build in ledger order. Missing identities disappear from the new map.
+        // On a cold read, load the source bodies once in the same scan.
+        for (const row of database.prepare(`SELECT provider, thread_id, turn_id, changed_revision
+            ${accountingBulkRead ? ", record_json" : ""}
+          FROM journal_records ${accountingBulkRead ? "" : "INDEXED BY journal_records_changed_idx"}
+          ORDER BY provider, thread_id, turn_id`).iterate()) {
+          const key = ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id });
+          let cached = previousAccounting?.get(key);
+          if (!cached || cached.revision !== row.changed_revision) {
+            const parsed = {};
+            const sourceRow = accountingBulkRead ? row : {
+              ...row, ...readRecord.get(row.provider, row.thread_id, row.turn_id),
+            };
+            if (!accountingBulkRead) accountingPointReads += 1;
+            insert(sourceRow, parsed);
+            cached = { revision: row.changed_revision, record: parsed[key] ? accountingProjector(parsed[key]) : null };
+            accountingRecordsRead += 1;
+            if (full && accountingBulkRead && parsed[key]) turns[key] = parsed[key];
+          }
+          nextAccounting.set(key, cached);
         }
-        if (cached.record) accounting[key] = cached.record;
       }
-      for (const key of this.#projectionAccounting.keys()) if (!retained.has(key)) this.#projectionAccounting.delete(key);
+      for (const [key, { record }] of nextAccounting) {
+        if (record) accounting[key] = record;
+      }
       const dates = [...new Set(Object.values(accounting).filter(selectRecord).map(record => {
         const value = new Date(String(record.completedAt ?? ''));
         return Number.isFinite(value.getTime()) ? value.toLocaleDateString("ru-RU") : null;
@@ -1088,8 +1084,11 @@ export class JournalDatabase {
         }
       }
       database.exec("COMMIT");
+      this.#projectionAccounting = nextAccounting;
+      this.#projectionAccountingScope = accountingScope;
+      this.#projectionAccountingRevision = revision;
       return { revision, dirtyDates: [...dirtyDates], turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
-        accountingPointReads, accountingBulkRead, source, current, full, openDate };
+        accountingPointReads, accountingBulkRead, accountingIdentityScans: Number(!reuseAccounting), source, current, full, openDate };
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
@@ -1651,6 +1650,10 @@ export class JournalDatabase {
       }
       revision = advanceRevision(database);
       database.exec("COMMIT");
+      // Publication advances the journal cursor without touching ledger rows.
+      if (this.#projectionAccountingRevision === currentRevision) {
+        this.#projectionAccountingRevision = revision;
+      }
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
@@ -1701,6 +1704,9 @@ export class JournalDatabase {
       }
       revision = advanceRevision(database);
       database.exec("COMMIT");
+      if (this.#projectionAccountingRevision === currentRevision) {
+        this.#projectionAccountingRevision = revision;
+      }
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
@@ -2007,5 +2013,6 @@ export class JournalDatabase {
     this.#database = null;
     this.#projectionAccounting.clear();
     this.#projectionAccountingScope = null;
+    this.#projectionAccountingRevision = null;
   }
 }

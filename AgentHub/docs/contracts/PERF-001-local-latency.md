@@ -903,9 +903,12 @@ revision-fenced projection transaction replaces those days, virtual rows, lazy
 turn bodies and summary buckets, then clears the dirty set. Conflicts and failures
 retain the dirty set. Deleted/moved records leave no stale body or totals.
 Initial migration, semantic-scope changes and existing Thread rebindings retain
-one canonical full rebuild. A worker's compact accounting cache reads indexed
-identities/revisions, loads only changed source records and removes deleted
-identities. It normalizes the full source before omitting content; legacy empty
+one canonical full rebuild. A worker reuses its compact accounting map only
+for a matching journal revision and normalization scope. On a miss it reads
+indexed identities in ledger order, loads changed source records and drops
+deleted identities. A projection-only commit by the same owner can carry the
+map forward from its exact input revision without reading the ledger again.
+The worker normalizes the full source before omitting content; legacy empty
 compaction filtering and image estimates cannot be inferred from stripped input.
 Restart reconstructs this disposable cache from authoritative records once.
 Rolling account totals still use the canonical full scalar/fact calculation;

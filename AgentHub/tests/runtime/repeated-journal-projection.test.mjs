@@ -29,10 +29,14 @@ test('unchanged worker projection reuses rendering but still resolves exact work
     await journal.upsertRecords([{ provider: 'codex', threadId: 'thread', turnId: 'turn', projectRoot: root,
       completedAt: '2026-10-06T10:00:00Z', body: 'retained answer', model: 'gpt-6.1-sol',
       usageReported: true, usage: { inputTokens: 1000 } }]);
-    assert.equal((await worker.projectJournal(options, { workspaceResolver })).projected, true);
+    const cold = await worker.projectJournal(options, { workspaceResolver });
+    assert.equal(cold.projected, true);
+    assert.equal(cold.accountingIdentityScans, 1);
     const before = await journal.snapshot();
     const warm = await worker.projectJournal({ ...options, now: options.now + 100 }, { workspaceResolver });
     assert.equal(warm.projectionReused, true);
+    assert.equal(warm.accountingIdentityScans, 0);
+    assert.equal(warm.accountingRecordsRead, 0);
     assert.equal(warm.renderMs, 0);
     assert.equal(resolves, 2);
     assert.deepEqual(await journal.snapshot(), before);
@@ -108,7 +112,14 @@ for (const [name, change] of [
     assert.equal(result.projectionReused, false);
     assert.ok(result.renderMs >= 0);
     assert.equal(result.conflict, undefined);
+    if (['body correction', 'date move', 'deletion', 'new late record'].includes(name)) {
+      assert.equal(result.accountingIdentityScans, 1);
+    }
+    if (name === 'workspace rebind') assert.equal(result.accountingIdentityScans, 0);
     await s.oracle();
+    const warm = await s.project();
+    assert.equal(warm.projectionReused, true);
+    assert.equal(warm.accountingIdentityScans, 0);
   });
 }
 
@@ -155,7 +166,10 @@ test('new journal revision during a warm callback refuses reuse and cannot ackno
   assert.equal(stale.projectionReused, false);
   assert.equal(stale.projectionDeferred, true);
   assert.equal(stale.conflict, true);
-  assert.equal((await s.project()).projectionReused, false);
+  assert.equal(stale.accountingIdentityScans, 0);
+  const retry = await s.project();
+  assert.equal(retry.projectionReused, false);
+  assert.equal(retry.accountingIdentityScans, 1);
   await s.oracle();
   assert.equal((await s.project()).projectionReused, true);
 });
