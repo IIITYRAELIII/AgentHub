@@ -106,6 +106,7 @@ export function createRunCompletionComposition({
     commandTrace,
     recordProviderTerminal: (terminal) => runLifecycleTerminals.record(terminal),
     readProviderTerminal: (identity) => terminalStore.get(identity),
+    confirmSettledLocalExecutions: (candidates) => terminalStore.confirmSettledLocalExecutions(candidates),
     localRetirementStore: runLifecycleTerminals,
     readSystemBootIdentity,
     afterLocalRetirement: () => wakeDeferredInputs(),
@@ -138,6 +139,7 @@ export function createRunCompletionComposition({
     readTurnProjection: (...args) => runJournal.turnProjectionStatus(...args),
     recoverTurnCompletion: (...args) => runJournal.recoverTurnCompletion(...args),
     finalizeRunDelivery,
+    releaseSettledPreviousRun: (runId, delivery) => managedRunLifecycle.releaseSettledPreviousRun(runId, delivery),
     rememberLastMessage: (...args) => runJournal.rememberLastMessage(...args),
     rememberSeenTurn: (task, turnId) => {
       setBoundedMapValue(lastSeenTaskTurnIds, taskRunKey(task), turnId, 500);
