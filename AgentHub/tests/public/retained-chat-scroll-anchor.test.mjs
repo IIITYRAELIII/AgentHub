@@ -247,3 +247,107 @@ test('inactive prepend preserves the visible message; a pinned reader still foll
   }
  }finally{await browser.close();}
 });
+
+test('append, prepend and delivery changes leave other retained cards untouched', async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1060, height: 850 } });
+    const errors = await openFixture(page, { surface: 'web', fixtureSnapshot: snapshot(),
+      fixtureHistory: history('a'), assetOverrides });
+    await page.getByText('Answer a/3', { exact: false }).first().waitFor();
+    const observed = await page.evaluate(async () => {
+      const app = window.AgentHub;
+      const scroll = document.querySelector('[data-chat-scroll]');
+      const log = document.querySelector('[data-chat-log]');
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const card = index => ({
+        id: 'preserved-card-' + index,
+        itemId: 'item-' + index,
+        turnId: 'turn-' + index,
+        provider: 'codex',
+        threadId: 'thread-a',
+        role: index === 8 ? 'user' : 'agent',
+        phase: index === 8 ? undefined : 'final',
+        terminalRevision: index === 8 ? undefined : 1,
+        time: '2026-12-26T14:00:00.000Z',
+        text: ('Paragraph ' + index + '\n\n').repeat(12),
+        ...(index === 8 ? { delivery: 'Waiting for provider', deliveryState: 'sending', projectionState: 'optimistic' } : {}),
+      });
+      let messages = Array.from({ length: 24 }, (_, index) => card(index));
+      const update = next => app.setMessagesPreservingScroll('stream-a', next);
+      app.setMessages('stream-a', messages);
+      await frame();
+      await frame();
+      const reading = log.querySelector('[data-message-id="preserved-card-12"]');
+      const delivery = log.querySelector('[data-message-id="preserved-card-8"]');
+      scroll.scrollTop += reading.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      await frame();
+      const offset = () => reading.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      const expectedOffset = offset();
+      const records = [];
+      const observing = new MutationObserver(batch => records.push(...batch));
+      observing.observe(log, { subtree: true, childList: true, attributes: true, characterData: true });
+
+      async function apply(next, changedId) {
+        const previous = Array.from(log.querySelectorAll('[data-message-id]'));
+        records.length = 0;
+        update(next);
+        await frame();
+        await frame();
+        records.push(...observing.takeRecords());
+        const unchanged = previous.filter(article => article.dataset.messageId !== changedId);
+        const retainedIds = new Set(unchanged.map(article => article.dataset.messageId));
+        const affected = new Set();
+        for (const { target, addedNodes, removedNodes } of records) {
+          const article = (target.nodeType === 1 ? target : target.parentElement)?.closest('[data-message-id]');
+          if (retainedIds.has(article?.dataset.messageId)) affected.add(article.dataset.messageId);
+          for (const child of [...addedNodes, ...removedNodes]) {
+            if (!(child instanceof Element)) continue;
+            const contained = child.matches('[data-message-id]')
+              ? [child] : child.querySelectorAll('[data-message-id]');
+            for (const item of contained) {
+              if (retainedIds.has(item.dataset.messageId)) affected.add(item.dataset.messageId);
+            }
+          }
+        }
+        return {
+          affected: [...affected],
+          retained: unchanged.every(article => log.contains(article)),
+          offset: offset(),
+        };
+      }
+
+      try {
+        messages = [...messages, card(24)];
+        const appended = await apply(messages);
+        messages = [card(-2), card(-1), ...messages];
+        const prepended = await apply(messages);
+        messages = messages.map(message => message.id === 'preserved-card-8'
+          ? { ...message, delivery: 'Provider accepted', deliveryState: 'accepted', projectionState: 'active' } : message);
+        const delivered = await apply(messages, 'preserved-card-8');
+        return { appended, prepended, delivered, expectedOffset,
+          delivery: delivery.querySelector('.msg-delivery').textContent,
+          deliveryState: delivery.dataset.deliveryState,
+          deliveryRetained: log.contains(delivery),
+          olderVisible: Boolean(log.querySelector('[data-message-id="preserved-card--2"]')),
+          newVisible: Boolean(log.querySelector('[data-message-id="preserved-card-24"]')),
+        };
+      } finally {
+        observing.disconnect();
+      }
+    });
+    for (const result of [observed.appended, observed.prepended, observed.delivered]) {
+      assert.deepEqual(result.affected, []);
+      assert.equal(result.retained, true);
+      assert.ok(Math.abs(result.offset - observed.expectedOffset) <= 2);
+    }
+    assert.equal(observed.olderVisible, true);
+    assert.equal(observed.newVisible, true);
+    assert.equal(observed.delivery, 'Provider accepted');
+    assert.equal(observed.deliveryState, 'accepted');
+    assert.equal(observed.deliveryRetained, true);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});

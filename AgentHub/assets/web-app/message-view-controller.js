@@ -786,11 +786,20 @@
     element.textContent = window.AgentHubInterfaceLanguage?.text(key) ?? fallback;
   }
 
+  const renderedTurnStatus = new WeakMap();
+
   function syncTurnStatus(head, message) {
     if (!head) return;
     const status = message?.role === "agent" && message?.kind !== "subagent"
       ? message.projectionState : null;
     const interrupted = message?.localExecutionInterrupted === true && !(message.terminalRevision > 0);
+    const presentation = interrupted ? "interrupted" : ["cancelled", "failed"].includes(status) ? status : null;
+    const failureCode = presentation === "failed" ? message.terminalFailureCode : null;
+    const failureDetail = presentation === "failed" ? message.terminalFailureDetail : null;
+    const previous = renderedTurnStatus.get(head);
+    if (previous?.presentation === presentation && previous.failureCode === failureCode
+      && previous.failureDetail === failureDetail) return;
+    renderedTurnStatus.set(head, { presentation, failureCode, failureDetail });
     let label = head.querySelector("[data-turn-status]");
     let reason = head.querySelector(".msg-turn-failure-reason");
     if (!interrupted && status !== "cancelled" && status !== "failed") {
@@ -811,13 +820,13 @@
       reason?.remove();
       return;
     }
-    const technical = message.terminalFailureDetail;
+    const technical = failureDetail;
     let detail = technical;
     let detailKey;
-    if (message.terminalFailureCode === "cyber_policy") {
+    if (failureCode === "cyber_policy") {
       detailKey = "chat.failure.policy";
       detail = "Codex отклонил запрос по правилам кибербезопасности.";
-    } else if (message.terminalFailureCode === "api_key_spend_limit_exceeded") {
+    } else if (failureCode === "api_key_spend_limit_exceeded") {
       detailKey = "chat.failure.spendLimit";
       detail = "Достигнут лимит расходов API-ключа (api_key_spend_limit_exceeded)";
     } else if (typeof technical === "string") {
@@ -964,28 +973,35 @@
       if (key && !existing.has(key)) existing.set(key, child);
     }
 
-    values.forEach((spec, index) => {
+    const children = values.map((spec, index) => {
       const key = String(spec?.key ?? "");
       const signature = String(spec?.signature ?? "");
-      let node = existing.get(key);
-      if (!node || String(node.dataset?.messageContentSignature ?? "") !== signature) {
-        const disclosureState = captureMarkdownDetailsState(node);
-        const turnHistoryWasOpen = node?.querySelector?.("details[data-turn-history]")?.open;
-        node = createNode(spec, index, node);
-        const turnHistory = node.querySelector?.("details[data-turn-history]");
-        if (turnHistory && turnHistoryWasOpen) turnHistory.open = true;
-        restoreMarkdownDetailsState(node, disclosureState);
-      } else {
-        updateNode(node, spec, index);
+      const previous = existing.get(key);
+      existing.delete(key);
+      if (previous && String(previous.dataset?.messageContentSignature ?? "") === signature) {
+        updateNode(previous, spec, index);
+        return previous;
       }
+      const disclosureState = captureMarkdownDetailsState(previous);
+      const turnHistoryWasOpen = previous?.querySelector?.("details[data-turn-history]")?.open;
+      const node = createNode(spec, index, previous);
+      const turnHistory = node.querySelector?.("details[data-turn-history]");
+      if (turnHistory && turnHistoryWasOpen) turnHistory.open = true;
+      restoreMarkdownDetailsState(node, disclosureState);
       node.dataset.messageKey = key;
       node.dataset.messageContentSignature = signature;
-      const current = container.children?.[index] ?? null;
-      if (current !== node) container.insertBefore(node, current);
+      return node;
     });
 
-    while ((container.children?.length ?? 0) > values.length) {
-      container.removeChild(container.children[container.children.length - 1]);
+    // Remove expired window entries before placing children so an append that
+    // drops the oldest entry does not move every surviving message node.
+    const retained = new Set(children);
+    for (const child of Array.from(container.children ?? [])) {
+      if (!retained.has(child)) container.removeChild(child);
+    }
+    for (const [index, node] of children.entries()) {
+      const current = container.children?.[index] ?? null;
+      if (current !== node) container.insertBefore(node, current);
     }
   }
 

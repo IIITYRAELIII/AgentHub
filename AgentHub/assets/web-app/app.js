@@ -8353,7 +8353,7 @@ function applyUserMessageDisclosure(measurement) {
   const id = messageDisclosureId(article);
   const existing = article.querySelector("[data-message-disclosure]");
   if (!overflows) {
-    body.classList.remove("is-collapsed");
+    if (body.classList.contains("is-collapsed")) body.classList.remove("is-collapsed");
     existing?.remove();
     if (id) expandedUserMessageIds.delete(id);
     return;
@@ -8380,8 +8380,10 @@ function applyUserMessageDisclosure(measurement) {
     syncDeferredUserMessageBody(body, expanded);
     body.classList.toggle("is-collapsed", !expanded);
     if (interstream) bubble.toggleAttribute("data-interstream-collapsed", !expanded);
-    renderButton(expanded);
-    button.setAttribute("aria-expanded", String(expanded));
+    if (button.getAttribute("aria-expanded") !== String(expanded)) {
+      renderButton(expanded);
+      button.setAttribute("aria-expanded", String(expanded));
+    }
   };
   setExpanded(Boolean(id && expandedUserMessageIds.has(id)));
   button.onclick = () => {
@@ -8477,16 +8479,45 @@ function syncRejectedMessageAction(head, message) {
   });
 }
 
+const messageTimestampInputs = new WeakMap();
+const messageDurationInputs = new WeakMap();
+const messageDeliveryLabels = new WeakMap();
+
+function syncMessageTimestamp(node, time) {
+  const today = new Date();
+  const day = today.toDateString();
+  const offset = today.getTimezoneOffset();
+  const previous = messageTimestampInputs.get(node);
+  if (previous?.time !== time || previous?.day !== day || previous?.offset !== offset) {
+    messageTimestampInputs.set(node, { time, day, offset });
+    window.AgentHubInterfaceLanguage.bind(node, () => MessageView.messageTimestampLabel(time));
+  }
+  return node;
+}
+
 function syncRetainedDuration(node, { turnStartedAt, turnCompletedAt }) {
-  const { bind } = window.AgentHubInterfaceLanguage;
-  bind(node, "chat.turnDuration", null, ["title", "aria-label"]);
-  return bind(node, () => MessageView.turnDurationLabel(turnStartedAt, turnCompletedAt));
+  const previous = messageDurationInputs.get(node);
+  if (!previous || previous.turnStartedAt !== turnStartedAt || previous.turnCompletedAt !== turnCompletedAt) {
+    const { bind } = window.AgentHubInterfaceLanguage;
+    if (!previous) bind(node, "chat.turnDuration", null, ["title", "aria-label"]);
+    messageDurationInputs.set(node, { turnStartedAt, turnCompletedAt });
+    bind(node, () => MessageView.turnDurationLabel(turnStartedAt, turnCompletedAt));
+  }
+  return node;
 }
 
 function syncDeliveryLabel(node, message) {
-  window.AgentHubInterfaceLanguage.bind(node, message.deliveryKey);
-  if (!message.deliveryKey) node.textContent = message.delivery ?? "";
+  const key = message.deliveryKey || null;
+  if (messageDeliveryLabels.get(node) !== key) {
+    messageDeliveryLabels.set(node, key);
+    window.AgentHubInterfaceLanguage.bind(node, key);
+  }
+  if (!key && node.textContent !== (message.delivery ?? "")) node.textContent = message.delivery ?? "";
   return node;
+}
+
+function setMessageData(element, key, value) {
+  if (element.dataset[key] !== value) element.dataset[key] = value;
 }
 
 function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard = false } = {}) {
@@ -8496,30 +8527,31 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
   if (!article) return;
   if (!turnCard) {
     bindResponseAnnotationBody(article, message, state.selectedId);
-    article.dataset.messageId = message.id ?? "";
-    article.dataset.turnId = message.turnId ?? "";
-    article.dataset.provider = message.provider ?? article.dataset.provider ?? "";
-    article.dataset.threadId = message.threadId ?? "";
-    article.dataset.terminalRevision = String(Number(message.terminalRevision) || 0);
+    setMessageData(article, "messageId", String(message.id ?? ""));
+    setMessageData(article, "turnId", String(message.turnId ?? ""));
+    setMessageData(article, "provider", String(message.provider ?? article.dataset.provider ?? ""));
+    setMessageData(article, "threadId", String(message.threadId ?? ""));
+    setMessageData(article, "terminalRevision", String(Number(message.terminalRevision) || 0));
     syncAnswerEnd(article, message);
-    article.dataset.itemId = message.itemId ?? "";
-    article.dataset.deliveryState = message.deliveryState ?? "";
+    setMessageData(article, "itemId", String(message.itemId ?? ""));
+    setMessageData(article, "deliveryState", String(message.deliveryState ?? ""));
   }
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const author = renderedMessageAuthor(message, role);
   const head = article.querySelector(":scope > .msg-head");
+  if (!head) return;
   syncMessageUploadActions(head, message);
   if (!transcriptEntry) MessageView.syncTurnStatus(head, message);
   const authorNode = head?.querySelector(".msg-author");
-  if (authorNode) authorNode.textContent = article.dataset.answerKind || author;
+  const authorText = article.dataset.answerKind || author;
+  if (authorNode && authorNode.textContent !== authorText) authorNode.textContent = authorText;
   let time = head?.querySelector(".msg-time");
   if (message.time) {
     if (!time) {
       time = el("span", { class: "msg-time" });
       head?.insertBefore(time, head.querySelector(".msg-delivery"));
     }
-    const timestamp = message.time;
-    if (time) window.AgentHubInterfaceLanguage.bind(time, () => MessageView.messageTimestampLabel(timestamp));
+    syncMessageTimestamp(time, message.time);
   } else {
     time?.remove();
   }
@@ -8829,7 +8861,8 @@ function renderMessagesContent({
       const message = retainedTurnCardMessage(spec);
       const article = node.firstElementChild;
       patchRenderedMessage(article, message, { turnCard: true });
-      article.querySelector(":scope > .msg-body").textContent = message.text;
+      const body = article.querySelector(":scope > .msg-body");
+      if (body.textContent !== message.text) body.textContent = message.text;
       patchSavedTranscript(article.querySelector(":scope > details[data-turn-history]"), spec, currentTask());
     });
   }
@@ -10221,7 +10254,9 @@ function patchSavedTranscript(details, spec, task) {
   const owner = { ...spec.owner, streamId: spec.owner.streamId || task?.streamId };
   const actionOptions = turnHistoryActionOptions(history, owner);
   const entries = interruptedTurnTimeline(spec.entries, history);
-  renderActivityDisclosureSummary(summary, savedTurnHistorySummary(entries, actionOptions));
+  const count = summary.querySelector(".activity-disclosure-count");
+  const countText = `(${savedTurnHistorySummary(entries, actionOptions).count})`;
+  if (count.textContent !== countText) count.textContent = countText;
   const omission = traceOmissionNode(history.groups, owner);
   if (omission) entries.unshift({ key: "omission", signature: JSON.stringify(history.groups), omission });
   if (actionOptions) entries.push({ key: "turn-actions", signature: actionOptions.scope, actions: true });
@@ -10539,17 +10574,20 @@ function renderMessageActions(message, role, task) {
 }
 
 function syncMessagePinActions() {
+  const pinnedKeys = new Set(pinsForTask().map(pin => pin.messageKey));
   for (const button of chatScroll.querySelectorAll("[data-message-pin]")) {
     const article = button.closest(".msg-stack")?.querySelector("[data-message-key]");
     const messageKey = String(article?.dataset.messageKey ?? "");
-    const pinned = pinsForTask().some((pin) => pin.messageKey === messageKey);
+    const pending = state.pendingMessagePinKeys.has(messageKey);
+    if (button.disabled !== pending) button.disabled = pending;
+    const pinned = pinnedKeys.has(messageKey);
+    if (button.getAttribute("aria-pressed") === String(pinned)) continue;
     const labelKey = pinned ? "chat.message.unpin" : "chat.message.pin";
     const { bind } = window.AgentHubInterfaceLanguage;
     button.setAttribute("aria-pressed", String(pinned));
     bind(button, pinned ? "chat.message.unpinAria" : "chat.message.pinAria", null, ["aria-label"]);
     bind(button, labelKey, null, ["title"]);
-    button.disabled = state.pendingMessagePinKeys.has(messageKey);
-    const caption = button.querySelector("span");
+    const caption = button.querySelector(".msg-action-caption");
     if (caption) bind(caption, labelKey);
   }
 }
@@ -10561,7 +10599,7 @@ function syncAnswerEnd(article, message) {
   const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
   if (isFinal) {
     const target = end ?? el("span", { "data-answer-end": "", "aria-hidden": "true" });
-    target.dataset.completedAt = message.turnCompletedAt ?? message.time ?? "";
+    setMessageData(target, "completedAt", String(message.turnCompletedAt ?? message.time ?? ""));
     if (!end) article.append(target);
   }
   else if (!isFinal) end?.remove();
@@ -10742,8 +10780,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
       ? el("span", { class: "msg-subagent-title", text: subagentTitle, title: subagentTitle })
       : null,
     message.time
-      ? window.AgentHubInterfaceLanguage.bind(el("span", { class: "msg-time" }),
-          () => MessageView.messageTimestampLabel(message.time))
+      ? syncMessageTimestamp(el("span", { class: "msg-time" }), message.time)
       : null,
     message.delivery
       ? syncDeliveryLabel(el("span", { class: `msg-delivery${message.failed ? " is-failed" : ""}` }), message)
