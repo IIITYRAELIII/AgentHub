@@ -10733,7 +10733,7 @@ function captureLiveAnswers(trace, owner) {
   }
   // Reads of the frozen forms can span several updates. Only a rendered
   // panel can replace the last known choice for its exact client message.
-  for (const panel of trace.querySelectorAll("[data-answer-kind] > .turn-input")) {
+  for (const panel of trace.querySelectorAll(":is([data-answer-kind], [data-answer-preview]) > .turn-input")) {
     const key = panel.parentElement.dataset.messageKey;
     if (panel.open) previous.open.add(key);
     else previous.open.delete(key);
@@ -10747,11 +10747,13 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
   const identity = { provider, threadId, clientUserMessageId, streamId: message.streamId || task?.streamId };
   const edit = actions?.querySelector("[data-message-edit]");
   if (edit) edit.disabled = true;
-  function resolve(answer) {
+  const restoreOpen = liveAnswers?.open.has(article.dataset.messageKey);
+  function resolve(answer, wasOpen = article.querySelector(":scope > .turn-input")?.open) {
     article.querySelector(":scope > .turn-input-loading")?.remove();
     // A cached Stream can be detached while its read completes. Update the
     // original article only, never a lookalike in the newly selected chat.
-    if (!answer || article.dataset.threadId !== threadId || article.dataset.provider !== provider) {
+    if (!answer || article.dataset.threadId !== threadId || article.dataset.provider !== provider
+      || article.dataset.clientUserMessageId !== clientUserMessageId) {
       if (edit) edit.disabled = false;
       return;
     }
@@ -10761,22 +10763,35 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
     const card = window.AgentHubApprovalForm.answeredCard(el, answer,
       (target, source) => renderMarkdown(target, source, currentFileLinkContext(task)));
     article.dataset.answerKind = answer.dialog ? "Диалог" : "Вопрос";
+    delete article.dataset.answerPreview;
     edit?.remove();
     const attachments = bubble.querySelector(":scope > .attachment-strip");
     bubble.replaceWith(card);
     if (attachments) card.after(attachments);
     compactTurnInput(article, submittedAnswerPreview(card, answer), article.dataset.answerKind);
-    if (liveAnswers?.open.has(article.dataset.messageKey)) openTurnInput(article);
+    if (wasOpen) openTurnInput(article);
+    return article;
   }
   // Frozen answers belong only to this Stream, provider, Thread and turn.
   const known = liveAnswers?.forms.get(clientUserMessageId);
-  if (known) resolve(known);
+  if (known) resolve(known, restoreOpen);
   else {
-    article.append(el("div", { class: "turn-input-loading", role: "status" }, [
-      el("div", { class: "msg-head" }, [
-        el("span", { class: "turn-input-preview", text: "Ответ · Загрузка…" }),
-      ]),
-    ]));
+    const preview = String(message.text ?? "").trim();
+    // Legacy raw provider input is not the readable user projection.
+    const readable = preview && !/^Ответ на (?:диалог|вопрос агента) \[[^\]\n]+\](?:\n|$)/u.test(preview);
+    if (readable) {
+      article.dataset.answerPreview = "";
+      if (!article.querySelector(":scope > .turn-input")) {
+        compactTurnInput(article, preview.split(/\r?\n/u, 1)[0], "Ответ");
+      }
+      if (restoreOpen) openTurnInput(article);
+    } else {
+      article.append(el("div", { class: "turn-input-loading", role: "status" }, [
+        el("div", { class: "msg-head" }, [
+          el("span", { class: "turn-input-preview", text: "Ответ · Загрузка…" }),
+        ]),
+      ]));
+    }
     emitIntent("history:question-answer", { identity, resolve });
   }
 }

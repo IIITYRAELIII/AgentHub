@@ -11,6 +11,7 @@ import { ManagedRunHistoryService } from "../../src/application/managed-run-hist
 import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TerminalProjectionReader } from "../../src/infrastructure/persistence/terminal-projection-reader.mjs";
 import { mergeActiveTaskHistory } from "../../src/application/task-history.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -308,13 +309,26 @@ test("concurrent terminal history writes retain both turns from the same Thread"
 test("journal retries reuse the exact history transaction after reopening the writer", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-history-receipt-"));
   const databaseFile = path.join(root, "journal.sqlite");
+  const reader = new TerminalProjectionReader(databaseFile);
+  let holdProof;
+  const terminalProjectionReader = { async read(kind, identity) {
+    const saved = await reader.read(kind, identity);
+    if (holdProof) {
+      const held = holdProof;
+      holdProof = null;
+      held.read.resolve(saved);
+      await held.release.promise;
+    }
+    return saved;
+  } };
   const openHistory = async () => {
-    const history = new LocalTaskSyncStore({ filePath: path.join(root, "legacy.json"), databaseFile, writeHistoryInWorker: true });
+    const history = new LocalTaskSyncStore({ filePath: path.join(root, "legacy.json"), databaseFile,
+      terminalProjectionReader, writeHistoryInWorker: true });
     await history.load();
     return history;
   };
   let history = await openHistory();
-  t.after(async () => { await history.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await reader.close(); await history.close(); await rm(root, { recursive: true, force: true }); });
   const terminalStore = new ProviderTurnTerminalStore({ dataDir: root });
   const terminals = new TerminalTurnCommitService({ store: terminalStore });
   let writes = 0;
@@ -357,18 +371,20 @@ test("journal retries reuse the exact history transaction after reopening the wr
     clientUserMessageId: "original-command", prompt: "Provider prompt", finalAnswer: "First final",
     status: "completed", completedAt: "2026-08-05T11:00:00.000Z",
   };
-  const retry = async pending => {
-    await assert.rejects(delivery.deliverOutbox(pending, { projectionOnly: true }),
-      /Cannot find journal project for receipt fixture/u);
+  const retry = async (pending, readerFailure = false) => {
+    const failure = readerFailure ? /proof read failed/u : /Cannot find journal project for receipt fixture/u;
+    await assert.rejects(delivery.deliverOutbox(pending, { projectionOnly: true }), failure);
     const [next] = await terminals.pendingProjections();
     assert.equal(next.terminalRevision, pending.terminalRevision);
     assert.equal(next.attempts, pending.attempts + 1);
     assert.equal(next.payload.completion.clientUserMessageId, completion.clientUserMessageId);
-    clock = Date.parse(next.updatedAt) + 1;
-    assert.deepEqual(await delivery.deliverOutbox(next, { projectionOnly: true }),
-      { projection: false, telegram: null }, "backoff remains in effect");
-    const [held] = await terminals.pendingProjections();
-    assert.deepEqual(held, next);
+    if (!readerFailure) {
+      clock = Date.parse(next.updatedAt) + 1;
+      assert.deepEqual(await delivery.deliverOutbox(next, { projectionOnly: true }),
+        { projection: false, telegram: null }, "journal project backoff remains in effect");
+      const [held] = await terminals.pendingProjections();
+      assert.deepEqual(held, next);
+    }
     clock = Date.parse(next.updatedAt) + 5 * 60_000 + 1;
     return next;
   };
@@ -396,9 +412,14 @@ test("journal retries reuse the exact history transaction after reopening the wr
   };
   const journal = new JournalDatabase(databaseFile);
   try {
-    assert.equal((await journal.upsertRecords([linkedRecord])).upserted, 1);
-    assert.deepEqual(history.historyTurn(completion), first);
-    outbox = await retry(outbox);
+    const held = holdProof = { read: Promise.withResolvers(), release: Promise.withResolvers() };
+    const pending = retry(outbox);
+    try {
+      assert.ok(await held.read.promise, "the reader found the exact proof before the journal changed");
+      assert.equal((await journal.upsertRecords([linkedRecord])).upserted, 1);
+      assert.deepEqual(history.historyTurn(completion), first);
+    } finally { held.release.resolve(); }
+    outbox = await pending;
     assert.equal(writes, 2, "a new linked Journal input invalidates the history receipt");
     const fromJournal = history.historyTurn(completion);
     assert.equal(fromJournal.prompt, linkedRecord.prompt);
@@ -442,9 +463,9 @@ test("journal retries reuse the exact history transaction after reopening the wr
   assert.equal(history.historyTurn(completion).answer, "Second final");
 
   const lookup = history.terminalHistoryReceipt.bind(history);
-  history.terminalHistoryReceipt = () => { throw Object.assign(new Error("proof read failed"), { code: "SQLITE_BUSY" }); };
-  outbox = await retry(outbox);
-  assert.equal(writes, 6, "a failed proof read still takes the existing ordinary writer path");
+  history.terminalHistoryReceipt = async () => { throw Object.assign(new Error("proof read failed"), { code: "ERR_TERMINAL_PROJECTION_READER_EXITED" }); };
+  outbox = await retry(outbox, true);
+  assert.equal(writes, 5, "a failed reader leaves the exact revision in the outbox without a fallback write");
   history.terminalHistoryReceipt = lookup;
 
   const database = new DatabaseSync(databaseFile);
@@ -455,11 +476,11 @@ test("journal retries reuse the exact history transaction after reopening the wr
   assert.equal(history.historyTurn(completion), null);
   const recovered = await delivery.restoreMissingHistoryTurn(completion);
   assert.equal(recovered.answer, "Second final", "independent recovery is allowed with an existing receipt");
-  assert.equal(writes, 7);
+  assert.equal(writes, 6);
   projectAvailable = true;
   assert.deepEqual(await delivery.deliverOutbox(outbox, { projectionOnly: true }), { projection: true, telegram: null });
-  assert.equal(writes, 7);
-  assert.equal(journalAttempts, 13);
+  assert.equal(writes, 6);
+  assert.equal(journalAttempts, 12);
   assert.equal((await terminals.get(completion)).terminalRevision, 2);
   assert.deepEqual(await terminals.pendingProjections(), []);
 });

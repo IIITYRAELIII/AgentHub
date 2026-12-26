@@ -18,6 +18,7 @@ import { integrationVariableAdvisory } from "../infrastructure/filesystem/integr
 import { McpAdmissionCoordinator } from "../application/mcp-admission-coordinator.mjs";
 import { TurnEndNotificationRegistry } from "../application/turn-end-notifications.mjs";
 import { createWorkLogUsageStore } from "../application/work-log-usage-store.mjs";
+import { TerminalProjectionReader } from "../infrastructure/persistence/terminal-projection-reader.mjs";
 import { TaskBoardService } from "../application/task-board-service.mjs";
 import { TaskCompositionPlanService } from "../application/task-composition-plan-service.mjs";
 import { TaskIntegrationService } from "../application/task-integration-service.mjs";
@@ -404,8 +405,9 @@ export async function createHubInfrastructure({
       `Adopted ${adoptedUsageSyncEvents.migrated} usage sync event(s) onto device ${workLogUsageSyncDeviceId}`,
     );
   }
+  const terminalProjectionReader = new TerminalProjectionReader(journalDatabaseFile);
   const workLogUsageStore = await startupStep("usage-store-open", () => createWorkLogUsageStore({
-    repositoryFactory: (options) => new WorkLogUsageRepository(options),
+    repositoryFactory: (options) => new WorkLogUsageRepository({ ...options, terminalProjectionReader }),
     ledgerFile: legacyWorkLogLedgerFile,
     databaseFile: journalDatabaseFile,
     defaultProjectRoot: config.projectRoot,
@@ -678,6 +680,7 @@ export async function createHubInfrastructure({
     githubAccount,
     codexRolloutContextSanitizer,
     workLogUsageStore,
+    terminalProjectionReader,
     workLogUsageIdentityStore,
     workLogUsageRemoteConfigStore,
     workspaceCatalogStore,

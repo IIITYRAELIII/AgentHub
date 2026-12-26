@@ -10,6 +10,8 @@ import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutat
 import { committedAnswerReferences } from "./ready-answer-index.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 import { TaskHistoryRecoveryReader } from "./task-history-recovery-reader.mjs";
+import { TerminalProjectionReader } from "./terminal-projection-reader.mjs";
+import { journalHistoryFingerprint } from "./terminal-history-proof.mjs";
 import {
   chatResultWriter, configureChatResultIndex, readChatResultPage, readChatResultRevision,
 } from "./chat-result-index.mjs";
@@ -1752,6 +1754,8 @@ export class LocalTaskSyncStore {
   #writeHistoryInWorker;
   #historyWriter;
   #historyRecoveryReader;
+  #terminalProjectionReader;
+  #ownsTerminalProjectionReader;
   #historyRecoveryLifetime = new AbortController();
   #closing;
   #mutationTimeoutMs;
@@ -1769,6 +1773,7 @@ export class LocalTaskSyncStore {
     mutationTimeoutMs = 2_000,
     writeHistoryInWorker = false,
     readCodexRolloutUsers = null,
+    terminalProjectionReader = null,
   }) {
     this.#filePath = path.resolve(filePath);
     this.#databaseFile = path.resolve(databaseFile);
@@ -1781,6 +1786,8 @@ export class LocalTaskSyncStore {
     this.#mutationTimeoutMs = mutationTimeoutMs;
     this.#writeHistoryInWorker = writeHistoryInWorker;
     this.#readCodexRolloutUsers = readCodexRolloutUsers;
+    this.#terminalProjectionReader = terminalProjectionReader;
+    this.#ownsTerminalProjectionReader = !terminalProjectionReader;
   }
 
   static serveHistoryWriter(port, options) {
@@ -3264,60 +3271,28 @@ export class LocalTaskSyncStore {
     catch { return null; }
   }
 
-  #journalHistoryFingerprint({ provider, threadId, turnIds, modelThreads }) {
-    // Match the history writer's direct and linked turns, and the same newest
-    // window used by its model lookups. The fast path reads only row metadata.
-    let rows;
-    try {
-      const hasLinkedTurnIndex = this.#database.prepare(`
-        SELECT 1 FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'journal_records'
-          AND name = 'journal_records_task_idx'
-      `).get();
-      // The planner can prefer the provider-only prefix of the primary key
-      // for this UNION arm, scanning unrelated histories on the main thread.
-      const linkedTurnIndex = hasLinkedTurnIndex ? "INDEXED BY journal_records_task_idx" : "";
-      rows = this.#database.prepare(`
-        WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?))
-        SELECT 'turn' AS source, thread_id, turn_id, changed_revision, NULL AS model_rows
-        FROM journal_records WHERE provider = ? AND thread_id = ?
-          AND turn_id IN (SELECT value FROM wanted)
-        UNION ALL
-        SELECT 'turn', thread_id, turn_id, changed_revision, NULL
-        FROM journal_records ${linkedTurnIndex}
-        WHERE provider = ? AND task_thread_id = ?
-          AND thread_id IS NOT ? AND turn_id IN (SELECT value FROM wanted)
-        UNION ALL
-        SELECT 'model', models.value, NULL, NULL, (
-          SELECT json_group_array(json_array(turn_id, changed_revision, completed_at_ms))
-          FROM (
-            SELECT turn_id, changed_revision, completed_at_ms FROM journal_records
-            WHERE provider = ? AND thread_id = models.value
-            ORDER BY completed_at_ms DESC LIMIT 100
-          )
-        )
-        FROM json_each(?) AS models
-        ORDER BY source, thread_id, turn_id
-      `).all(JSON.stringify(turnIds), provider, threadId, provider, threadId, threadId,
-        provider, JSON.stringify(modelThreads));
-    } catch (error) {
-      // A history-only database can acquire its Journal schema later.
-      if (/no such table:\s*journal_records/iu.test(String(error?.message ?? ""))) return "missing";
-      throw error;
+  async terminalHistoryReceipt(identity) {
+    const database = this.#database;
+    if (!database || this.#historyRecoveryLifetime.signal.aborted) {
+      throw new Error("Task history store is closed");
     }
-    return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
-  }
-
-  terminalHistoryReceipt({ provider, threadId, turnId, terminalRevision, inputFingerprint }) {
-    const row = this.#database.prepare(`
-      SELECT display_fingerprint, client_ids_json, journal_proof_json
-      FROM task_terminal_history_receipts
-      WHERE provider = ? AND thread_id = ? AND turn_id = ?
-        AND terminal_revision = ? AND input_fingerprint = ?
-    `).get(provider, threadId, turnId, terminalRevision, inputFingerprint);
-    if (!row?.journal_proof_json) return null;
-    const { turnIds, modelThreads, fingerprint } = JSON.parse(row.journal_proof_json);
-    if (this.#journalHistoryFingerprint({ provider, threadId, turnIds, modelThreads }) !== fingerprint) return null;
-    return { displayFingerprint: row.display_fingerprint, clientIds: JSON.parse(row.client_ids_json) };
+    const reader = this.#terminalProjectionReader ??= new TerminalProjectionReader(this.#databaseFile);
+    // Compare on the owning connection. Worker and owner data_version values
+    // are connection-local. A concurrent change can invalidate even a hit.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const version = this.#journalHistoryReadVersion();
+      if (version === null) throw new Error("Terminal history proof version is unavailable");
+      const revision = this.#revision;
+      const saved = await reader.read("history", identity);
+      if (database !== this.#database || this.#historyRecoveryLifetime.signal.aborted) {
+        throw new Error("Task history store is closed");
+      }
+      if (!saved) return null;
+      const currentVersion = this.#journalHistoryReadVersion();
+      if (currentVersion === null) throw new Error("Terminal history proof version is unavailable");
+      if (currentVersion === version && this.#revision === revision) return saved;
+    }
+    return null;
   }
 
   #recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly = false, historyReceipt = null) {
@@ -3395,7 +3370,7 @@ export class LocalTaskSyncStore {
       const turnIds = journalScope.turnIds;
       const modelThreads = [...journalScope.modelThreads];
       try {
-        const fingerprint = this.#journalHistoryFingerprint({
+        const fingerprint = journalHistoryFingerprint(this.#database, {
           provider: receipt.provider, threadId: receipt.threadId, turnIds, modelThreads,
         });
         journalProof = JSON.stringify({ turnIds, modelThreads, fingerprint });
@@ -4105,8 +4080,11 @@ export class LocalTaskSyncStore {
     this.#historyRecoveryReader = null;
     const readerClose = reader?.close(reason);
     const writerClose = this.#closeHistoryWriter();
-    if (readerClose || writerClose) {
-      this.#closing = Promise.all([readerClose, writerClose]).finally(() => { this.#closing = undefined; });
+    const terminalReaderClose = this.#ownsTerminalProjectionReader ? this.#terminalProjectionReader?.close() : null;
+    if (this.#ownsTerminalProjectionReader) this.#terminalProjectionReader = null;
+    if (readerClose || writerClose || terminalReaderClose) {
+      this.#closing = Promise.all([readerClose, writerClose, terminalReaderClose])
+        .finally(() => { this.#closing = undefined; });
       return this.#closing;
     }
   }

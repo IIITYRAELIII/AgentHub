@@ -23,6 +23,7 @@ export async function createRuntimeDataComposition({
   findProject,
   canonicalizeProjectRoots,
   installerAdmissionClosed,
+  terminalProjectionReader,
 }) {
   const taskRuns = new TaskRunRegistry();
   const dismissedExternalTasks = new TaskDismissalRegistry();
@@ -36,6 +37,7 @@ export async function createRuntimeDataComposition({
     filePath: taskSyncFile,
     databaseFile: path.join(config.dataDir, "journal.sqlite"),
     writeHistoryInWorker: true,
+    terminalProjectionReader,
     readCodexRolloutUsers: async ({ threadId, turnId, startedAt }) => {
       const file = await findCodexRolloutPath(threadId, startedAt);
       if (!file) return null;

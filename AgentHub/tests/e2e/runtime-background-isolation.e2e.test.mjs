@@ -12,6 +12,8 @@ import test from "node:test";
 import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { messageCommandLedgerPath } from "../../src/infrastructure/persistence/message-command-ledger-store.mjs";
+import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
+import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { runtimeDatabasePath } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { CHAT_ID, E2eChildProcessOwner, FakeTelegramApi, USER_ID, e2eTimeoutMs, waitFor } from "../../e2e/telegram-harness.mjs";
@@ -54,7 +56,7 @@ async function loopbackPort() {
   return port;
 }
 
-test("terminal projection recovery cannot hold HTTP intake or the admitted turn", { timeout: e2eTimeoutMs(25_000) }, async t => {
+async function verifyRuntime(t, { journalReadback = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-held-terminal-recovery-"));
   const dataDir = path.join(root, "data");
   const projectRoot = path.join(root, "project");
@@ -66,6 +68,7 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
   const owner = new E2eChildProcessOwner({ label: "terminal recovery HTTP Agent Hub" });
   t.after(async () => {
     await writeFile(marker("released"), "");
+    await writeFile(marker("journal-released"), "");
     await owner.stop();
     await telegram.stop();
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -103,6 +106,27 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
     threadIds: { codex: threadId, claude: null }, activeThreadTitle: "Read concurrency fixture",
   }));
   await seedReadDatabase(dataDir, projectRoot);
+  let streamId;
+  if (journalReadback) {
+    const databaseFile = path.join(dataDir, "journal.sqlite");
+    const catalog = new WorkspaceCatalogStore({ databaseFile });
+    const history = new LocalTaskSyncStore({ filePath: path.join(dataDir, "task-sync.json"), databaseFile });
+    try {
+      await catalog.load();
+      await history.load();
+      const workspace = catalog.createWorkspace({ name: "Terminal readback fixture" });
+      const stream = catalog.createStream({ workspaceId: workspace.id, name: "Already readable chat" });
+      streamId = stream.id;
+      catalog.updateStreamSettings(streamId, { project: projectRoot });
+      const target = { workspaceId: workspace.id, streamId, provider: "codex", threadId, projectRoot };
+      catalog.bindThread(target);
+      await history.recordHistory(target, [{ id: "retained-history", completed: true, status: "completed",
+        messages: [{ role: "agent", itemId: "retained-answer", text: "Available before journal readback" }] }]);
+    } finally {
+      await history.close();
+      await catalog.close();
+    }
+  }
 
   let stderr = "";
   let stdout = "";
@@ -118,8 +142,12 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
   }));
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout = (stdout + chunk).slice(-6000); });
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr = (stderr + chunk).slice(-6000); });
-  const secret = await waitFor(() => readFile(marker("local-web.secret"), "utf8").then(value => value.trim()),
-    "local web session secret", 12_000);
+  const secret = await waitFor(() => {
+    if (child.exitCode != null) throw new Error(`isolated Hub exited ${child.exitCode}: ${stderr}`);
+    return readFile(marker("local-web.secret"), "utf8").then(value => value.trim());
+  }, "local web session secret", 12_000).catch(error => {
+    throw new Error([error.message, stdout, stderr].filter(Boolean).join("\n"));
+  });
   const authorization = "webview " + createLocalWebviewSession(secret).token;
   const origin = `http://127.0.0.1:${port}`;
   async function request(route, options = {}) {
@@ -133,6 +161,45 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
     method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(1_000),
     body: JSON.stringify({ action: "runtime-health", params: {} }),
   }).then(response => response.result?.ready), "isolated HTTP Hub Ready", 12_000);
+  if (journalReadback) {
+    await writeFile(marker("journal-armed"), "");
+    await writeFile(marker("released"), "");
+    await waitFor(() => existsSync(marker("entered-journal-readback")),
+      "terminal journal SQLite read entered", 8_000);
+    try {
+      const control = (action, params) => request("/api/control", {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(5_000),
+        body: JSON.stringify({ action, params }),
+      });
+      const started = performance.now();
+      const historyId = "history-during-terminal-journal-readback";
+      const page = await control("task-history", { provider: "codex", threadId, streamId, clientTraceId: historyId });
+      assert.equal(page.ok, true, JSON.stringify(page));
+      assert.equal(page.result?.threadId, threadId, JSON.stringify(page.result));
+    assert.match(JSON.stringify(page.result), /Available before journal readback/u);
+      const pageMs = performance.now() - started;
+      const clientUserMessageId = "send-during-terminal-journal-readback";
+      const response = await control("send-message", { provider: "codex", threadId, streamId,
+        clientUserMessageId, text: "[hold] Send during the held journal worker" });
+      assert.equal(response.result?.accepted, true, JSON.stringify(response));
+      assert.equal(response.result.clientUserMessageId, clientUserMessageId);
+      const ledger = new DatabaseSync(messageCommandLedgerPath(dataDir), { readOnly: true });
+      try {
+        const row = ledger.prepare("SELECT accepted_at_ms,receipt_json FROM message_commands WHERE client_user_message_id=?")
+          .get(clientUserMessageId);
+        assert.ok(row.accepted_at_ms > 0);
+        assert.equal(JSON.parse(row.receipt_json).result.clientUserMessageId, clientUserMessageId);
+      } finally { ledger.close(); }
+      assert.equal(existsSync(marker("finished-journal-readback")), false);
+      t.diagnostic(JSON.stringify({ kind: "terminal-journal-readback", historyId, clientUserMessageId,
+        pageMs, ackMs: performance.now() - started - pageMs }));
+    } finally {
+      await writeFile(marker("journal-released"), "");
+    }
+    await waitFor(() => existsSync(marker("finished-journal-readback")),
+      "terminal journal SQLite read released", 5_000);
+    return;
+  }
   await writeFile(marker("armed"), "");
   await waitFor(() => {
     if (child.exitCode != null) throw new Error(`isolated Hub exited ${child.exitCode}: ${stderr}`);
@@ -234,5 +301,13 @@ test("terminal projection recovery cannot hold HTTP intake or the admitted turn"
   }
   await waitFor(() => ["outbox", "stale"].every(kind => existsSync(marker(`finished-${kind}`))),
     "terminal recovery reads released", 5_000);
-});
 
+}
+
+
+
+test("terminal projection recovery cannot hold HTTP intake or the admitted turn",
+  { timeout: e2eTimeoutMs(25_000) }, t => verifyRuntime(t));
+
+test("terminal journal readback cannot hold the history page or durable message intake",
+  { timeout: e2eTimeoutMs(25_000) }, t => verifyRuntime(t, { journalReadback: true }));

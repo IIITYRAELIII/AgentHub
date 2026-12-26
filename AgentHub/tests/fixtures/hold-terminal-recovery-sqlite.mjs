@@ -59,13 +59,16 @@ if (root) {
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function (sql) {
     const kind = sql.includes("AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx") ? "outbox"
-      : sql.includes("FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t") && sql.includes("AS prefix") ? "stale" : "";
+      : sql.includes("FROM stale_ready_answer s CROSS JOIN provider_turn_terminals t") && sql.includes("AS prefix") ? "stale"
+      : sql.includes("SELECT record_json, changed_revision FROM journal_records") ? "journal-readback" : "";
     const entered = path.join(root, `entered-${kind}`);
-    if (kind && existsSync(armed) && !existsSync(entered)) {
+    const journal = kind === "journal-readback";
+    const gate = journal ? path.join(root, "journal-released") : released;
+    if (kind && existsSync(journal ? path.join(root, "journal-armed") : armed) && !existsSync(entered)) {
       writeFileSync(entered, "");
       const deadline = Date.now() + 25_000;
-      while (!existsSync(released) && Date.now() < deadline) Atomics.wait(cell, 0, 0, 20);
-      if (!existsSync(released)) throw new Error("Test did not release terminal recovery");
+      while (!existsSync(gate) && Date.now() < deadline) Atomics.wait(cell, 0, 0, 20);
+      if (!existsSync(gate)) throw new Error("Test did not release terminal recovery");
       writeFileSync(path.join(root, `finished-${kind}`), "");
     }
     return prepare.call(this, sql);

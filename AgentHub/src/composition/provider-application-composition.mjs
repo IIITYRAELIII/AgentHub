@@ -192,6 +192,7 @@ export async function createProviderApplicationComposition({
     runtimeReady: () => agentHubRuntimeHealth.snapshot().ready && !hostState.stopping });
   const isRuntimeStopping = () => hostState.stopping || installerCutover.admissionClosed();
   const runtimeData = await createRuntimeDataComposition({
+    terminalProjectionReader: infrastructure.terminalProjectionReader,
     installerAdmissionClosed: isRuntimeStopping,
     config,
     measureStartup,
