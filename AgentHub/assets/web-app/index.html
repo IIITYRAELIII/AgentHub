@@ -1157,7 +1157,7 @@
 
   <dialog class="message-pins-clear-modal voice-language-dialog" data-voice-language-dialog aria-labelledby="voice-language-title">
     <section>
-      <h2 id="voice-language-title" data-voice-language-title data-i18n="settings.voiceInputLanguage">Язык голосового ввода</h2>
+      <h2 id="voice-language-title" data-voice-language-title>Язык голосового ввода</h2>
       <form method="dialog" id="voice-language-form">
         <select data-voice-language-choice data-i18n-aria-label="settings.voiceInputLanguage" aria-label="Язык голосового ввода"></select>
       </form>
@@ -1166,7 +1166,7 @@
     </section>
     <footer>
       <button type="submit" form="voice-language-form" class="chip-button" value="cancel" data-i18n="common.cancel">Отмена</button>
-      <button type="submit" form="voice-language-form" class="chip-button" value="accept" data-voice-language-accept data-i18n="common.save">Сохранить</button>
+      <button type="submit" form="voice-language-form" class="chip-button" value="accept" data-voice-language-accept>Сохранить</button>
     </footer>
   </dialog>
 
@@ -2413,7 +2413,7 @@
                   <span class="stream-preference-duration">
                     <input type="number" min="0" max="720" step="0.5" inputmode="decimal"
                       data-stream-recent-hours data-i18n-aria-label="settings.recentPeriodHours" aria-label="Часы для недавних потоков">
-                    <span>ч</span>
+                    <span data-i18n="server.config.units.hours">ч</span>
                   </span>
                 </label>
                 <label class="setting-switch">
@@ -2446,7 +2446,7 @@
           <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
             data-composer-shortcuts-open aria-haspopup="dialog">
             <span class="setting-name" data-i18n="ui.shortcuts">Сочетания клавиш</span>
-            <span class="setting-value" data-composer-shortcuts-summary data-i18n="settings.defaults">Стандартные</span>
+            <span class="setting-value" data-composer-shortcuts-summary>Стандартные</span>
           </button>
         </div>
         <p class="switch-note composer-shortcuts-saved" data-composer-shortcuts-saved role="status" aria-live="polite"></p>
@@ -2562,19 +2562,19 @@
           <label class="setting-row setting-field composer-shortcut-row" for="composer-shortcut-enter">
             <span><kbd>Enter</kbd><small class="composer-shortcuts-mobile-helper switch-note" data-i18n="shortcuts.mobileLineBreak">В мобильном режиме: перенос строки</small></span>
             <select id="composer-shortcut-enter" data-composer-shortcut="enter" data-i18n-aria-label="shortcuts.enterAction" aria-label="Действие для Enter">
-              <option value="queue">Отправить в очередь</option><option value="steer">Отправить в текущий ход</option><option value="newline">Вставить перенос строки</option>
+              <option value="queue" data-i18n="shortcuts.queueAction">Отправить в очередь</option><option value="steer" data-i18n="shortcuts.steerAction">Отправить в текущий ход</option><option value="newline" data-i18n="shortcuts.lineBreakAction">Вставить перенос строки</option>
             </select>
           </label>
           <label class="setting-row setting-field composer-shortcut-row" for="composer-shortcut-ctrl">
             <span><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
             <select id="composer-shortcut-ctrl" data-composer-shortcut="ctrlEnter" data-i18n-aria-label="shortcuts.controlEnterAction" aria-label="Действие для Control + Enter">
-              <option value="queue">Отправить в очередь</option><option value="steer">Отправить в текущий ход</option><option value="newline" selected>Вставить перенос строки</option>
+              <option value="queue" data-i18n="shortcuts.queueAction">Отправить в очередь</option><option value="steer" data-i18n="shortcuts.steerAction">Отправить в текущий ход</option><option value="newline" data-i18n="shortcuts.lineBreakAction" selected>Вставить перенос строки</option>
             </select>
           </label>
           <label class="setting-row setting-field composer-shortcut-row" for="composer-shortcut-shift">
             <span><kbd>Shift</kbd> + <kbd>Enter</kbd></span>
             <select id="composer-shortcut-shift" data-composer-shortcut="shiftEnter" data-i18n-aria-label="shortcuts.shiftEnterAction" aria-label="Действие для Shift + Enter">
-              <option value="queue">Отправить в очередь</option><option value="steer">Отправить в текущий ход</option><option value="newline" selected>Вставить перенос строки</option>
+              <option value="queue" data-i18n="shortcuts.queueAction">Отправить в очередь</option><option value="steer" data-i18n="shortcuts.steerAction">Отправить в текущий ход</option><option value="newline" data-i18n="shortcuts.lineBreakAction" selected>Вставить перенос строки</option>
             </select>
           </label>
         </div>

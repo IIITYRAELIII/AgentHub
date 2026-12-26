@@ -15,6 +15,8 @@ test("the confirmed installation language switches in place and preserves the co
     createdAt: "2026-09-04T08:01:00Z", text: "Не меняй исходное сообщение",
   }];
   current.settings.interfaceLanguage = { value: "ru", language: "ru", revision: 0 };
+  current.settings.voiceInputLanguages = ["en-US", "ru-RU"];
+  current.settings.voiceInputLanguage = "ru-RU";
   current.pendingApprovals = [{
     key: "language-question", kind: "async-user-input", streamId: "stream-a",
     threadId: "thread-a", turnId: "language-question-turn", itemId: "language-question-item",
@@ -93,6 +95,12 @@ test("the confirmed installation language switches in place and preserves the co
     await selectLanguage(locale);
     await page.waitForFunction(expected => document.documentElement.lang === expected, locale);
     assert.equal(await page.locator('[data-i18n="settings.interfaceLanguage"]').first().textContent(), label);
+    if (locale === "en") {
+      const voice = page.locator("[data-voice-input-language]");
+      assert.deepEqual(await voice.locator("option").allTextContents(), ["English", "Russian"]);
+      assert.equal(await voice.inputValue(), "ru-RU");
+      assert.equal(await page.locator("[data-stream-recent-hours] + span").textContent(), "h");
+    }
     const positions = await page.evaluate(attributes => attributes.map(attribute => {
       const button = document.querySelector(`[${attribute}]`).parentElement.querySelector(".themed-select-button");
       const { left, right, width } = button.getBoundingClientRect();

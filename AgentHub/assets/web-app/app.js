@@ -12369,15 +12369,21 @@ function voiceRecordingLabel(label, recording = false) {
 
 function voiceLanguageLabel(language) {
   const locale = language === "cmn-Hans-CN" ? "zh-Hans" : language === "cmn-Hant-TW" ? "zh-Hant" : language.split("-")[0];
-  const name = new Intl.DisplayNames(["ru"], { type: "language" }).of(locale);
-  return name[0].toLocaleUpperCase("ru") + name.slice(1);
+  const displayLocale = window.AgentHubInterfaceLanguage.language();
+  const name = new Intl.DisplayNames(displayLocale, { type: "language" }).of(locale);
+  return name[0].toLocaleUpperCase(displayLocale) + name.slice(1);
 }
 
 function renderVoiceLanguage(select, selected) {
   if (!select) return;
   const languages = state.selection.voiceInputLanguages?.length ? state.selection.voiceInputLanguages : ["en-US"];
   if (!sameData(Array.from(select.options, option => option.value), languages)) {
-    select.replaceChildren(...languages.map(language => new Option(voiceLanguageLabel(language), language)));
+    select.replaceChildren(...languages.map(language => new Option("", language)));
+  }
+  for (const option of select.options) {
+    if (!option.hasAttribute("data-i18n-bound")) {
+      window.AgentHubInterfaceLanguage.bind(option, () => voiceLanguageLabel(option.value));
+    }
   }
   select.value = selected;
   select.__themedSelect?.render();
@@ -12388,13 +12394,15 @@ function askVoiceLanguage(language, download = false) {
   const select = voiceLanguageDialog.querySelector("[data-voice-language-choice]");
   const copy = voiceLanguageDialog.querySelector("[data-voice-language-copy]");
   const accept = voiceLanguageDialog.querySelector("[data-voice-language-accept]");
-  voiceLanguageDialog.querySelector("[data-voice-language-title]").textContent =
-    download ? "Загрузить пакет диктовки?" : "Язык голосового ввода";
+  const localization = window.AgentHubInterfaceLanguage;
+  localization.bind(voiceLanguageDialog.querySelector("[data-voice-language-title]"),
+    download ? "voice.languagePackageTitle" : "settings.voiceInputLanguage");
   select.form.hidden = download;
   voiceLanguageDialog.querySelector("[data-voice-language-hint]").hidden = download;
   copy.hidden = !download;
-  copy.textContent = download ? voiceLanguageLabel(language) + ". Пакет загрузится на сервер Hub." : "";
-  accept.textContent = download ? "Загрузить" : "Сохранить";
+  localization.bind(copy, () => download
+    ? localization.text("voice.languagePackageHint", { language: voiceLanguageLabel(language) }) : "");
+  localization.bind(accept, download ? "voice.languagePackageDownload" : "common.save");
   if (!download) renderVoiceLanguage(select, language);
   voiceLanguageDialog.returnValue = "";
   voiceLanguageDialog.showModal();

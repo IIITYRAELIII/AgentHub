@@ -53,7 +53,11 @@
     // Mobile displays the effective bare Enter action, not the stored desktop
     // preference. Saving Ctrl/Shift must not overwrite that hidden preference.
     const readDraft = () => normalize({ ...draft, ...Object.fromEntries(selects.filter((select) => !select.disabled).map((select) => [select.dataset.composerShortcut, select.value])) });
-    const renderEntry = () => { entry.querySelector("[data-composer-shortcuts-summary]").textContent = isDefault(preference.mapping) ? "Стандартные" : "Настроено"; };
+    const summary = entry.querySelector("[data-composer-shortcuts-summary]");
+    const saved = doc.querySelector("[data-composer-shortcuts-saved]");
+    const language = window.AgentHubInterfaceLanguage;
+    const renderEntry = () => language.bind(summary,
+      isDefault(preference.mapping) ? "settings.defaults" : "shortcuts.customized");
     const updateWarning = () => {
       const mapping = readDraft();
       warning.hidden = phone() || Object.values(mapping).includes("newline");
@@ -71,7 +75,8 @@
     const requestClose = () => { if (dirty()) discard.showModal(); else close(); };
     entry.addEventListener("click", () => {
       draft = normalize(preference.mapping); renderDraft();
-      doc.querySelector("[data-composer-shortcuts-saved]").textContent = "";
+      language.bind(saved, null);
+      saved.textContent = "";
       modal.showModal(); selects.find((select) => !select.disabled).focus({ preventScroll: true });
     });
     for (const select of selects) select.addEventListener("change", () => { draft = readDraft(); updateWarning(); error.hidden = true; });
@@ -82,7 +87,7 @@
       const result = persist(storage, readDraft());
       if (!result.ok) { error.hidden = false; return; }
       preference = { mapping: result.mapping, configured: true }; renderEntry(); close();
-      doc.querySelector("[data-composer-shortcuts-saved]").textContent = "Сочетания сохранены";
+      language.bind(saved, "shortcuts.saved");
     });
     discard.querySelector("[data-composer-shortcuts-keep]").addEventListener("click", () => discard.close());
     discard.querySelector("[data-composer-shortcuts-discard-confirm]").addEventListener("click", () => { discard.close(); close(); });
