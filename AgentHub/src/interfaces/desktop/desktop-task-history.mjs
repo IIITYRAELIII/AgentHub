@@ -102,8 +102,8 @@ function activityListEntry(activity) {
 function activityDetailEntry(activity, nativeDetail) {
   const summary = activityListEntry(activity);
   const legacyCommand = activity.type === "command" ? String(activity.detail ?? "").split(/\r?\n/u, 1)[0] : "";
-  const value = nativeDetail?.toolCommand || nativeDetail?.toolParameters || legacyCommand
-    || (activity.type === "file" ? activity.detail : "");
+  const value = nativeDetail?.toolCommand ?? nativeDetail?.toolParameters
+    ?? (legacyCommand || (activity.type === "file" ? activity.detail : ""));
   const failure = normalizeTerminalFailureDetail(nativeDetail?.failure, activity.status);
   return { ...summary, parameters: redactSecrets(String(value ?? "")).slice(0, 4_000),
     ...(failure ? { failure: redactSecrets(failure) } : {}) };
@@ -1130,14 +1130,22 @@ export function createDesktopTaskHistoryFactory({
       const identity = { provider, threadId: selectedThreadId, streamId: selectedStreamId };
       const budget = historyResponseBytes(params.maxResponseBytes);
       if (request.activityId !== undefined && provider === "codex" && historyReader.refresh) {
+        const detailTraceId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
+          ? params.clientTraceId : context?.commandId;
+        const traceTiming = detailTraceId && commandTrace
+          ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
+            commandId: detailTraceId, transport: context?.source ?? "desktop-control",
+            stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...metadata },
+          })
+          : undefined;
         return measure("history-activity-detail", () => fitActivityPage(identity, request, activities, budget, async activity => {
           const { generation, sourceSize, sourceHash } = request.archiveSource ?? {};
           const tracePage = { turnId, activityId: activity.id, sourceProof: "turn-range-v1",
             ...(archive ? { generation, sourceSize, sourceHash } : {}) };
           let detail;
-          try { detail = await historyReader.refresh(source, { tracePage }); }
+          try { detail = await historyReader.refresh(source, { tracePage, ...(traceTiming ? { traceTiming } : {}) }); }
           catch (error) {
-            if (archive || (activity.type === "tool" && activity.toolName)) throw error;
+            if (archive || activity.type === "command" || (activity.type === "tool" && activity.toolName)) throw error;
             return null;
           }
           if (detail?.turnId !== turnId || detail.activityId !== activity.id

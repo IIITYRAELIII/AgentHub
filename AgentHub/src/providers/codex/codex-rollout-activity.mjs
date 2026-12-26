@@ -825,37 +825,128 @@ function rolloutReasoningSummary(payload) {
     .join("\n\n");
 }
 
+const MAX_TOOL_COMMAND_CHARS = 4_000;
+const MAX_STATIC_TOOL_VALUE_CHARS = 32 * 1_024;
+
+function* toolAstChildren(node) {
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) {
+      for (const child of value) if (child?.type) yield child;
+    } else if (value?.type) yield value;
+  }
+}
+
+function isRawToolTemplate(node) {
+  return node?.type === "TaggedTemplateExpression" && node.tag.type === "MemberExpression" && !node.tag.computed
+    && node.tag.object.type === "Identifier" && node.tag.object.name === "String" && node.tag.property.name === "raw";
+}
+
+function rawToolBindingsUntouched(tree) {
+  const pending = [tree];
+  while (pending.length) {
+    const node = pending.pop();
+    if (node.type === "Identifier" && ["String", "load"].includes(node.name)) return false;
+    if (isRawToolTemplate(node)) pending.push(node.quasi);
+    else if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "load") {
+      pending.push(...node.arguments);
+    } else for (const child of toolAstChildren(node)) pending.push(child);
+  }
+  return true;
+}
+
+function staticToolValue(node, constants, rawPrelude = false) {
+  if (!node) return undefined;
+  if (node.type === "Literal") {
+    const value = node.value;
+    return typeof value === "string" || typeof value === "boolean" || Number.isFinite(value) ? value : undefined;
+  }
+  if (node.type === "Identifier") return constants?.get(node.name);
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = staticToolValue(node.left, constants);
+    const right = staticToolValue(node.right, constants);
+    if (typeof left === "string" && typeof right === "string"
+      && left.length + right.length <= MAX_STATIC_TOOL_VALUE_CHARS) return left + right;
+  }
+  const raw = rawPrelude && isRawToolTemplate(node);
+  const template = raw ? node.quasi : node;
+  if (template.type !== "TemplateLiteral") return undefined;
+  const part = raw ? "raw" : "cooked";
+  let text = template.quasis[0].value[part];
+  for (const [index, expression] of template.expressions.entries()) {
+    const value = staticToolValue(expression, constants);
+    if (typeof value !== "string" && typeof value !== "number") return undefined;
+    const insertion = String(value);
+    const suffix = template.quasis[index + 1].value[part];
+    if (text.length + insertion.length + suffix.length > MAX_STATIC_TOOL_VALUE_CHARS) return undefined;
+    text += insertion + suffix;
+  }
+  return text;
+}
+
+function execDirectCall(statement) {
+  const expression = statement.type === "ExpressionStatement" ? statement.expression
+    : statement.type === "VariableDeclaration" && statement.kind === "const" && statement.declarations.length === 1
+      && statement.declarations[0].id.type === "Identifier" ? statement.declarations[0].init : null;
+  return expression?.type === "AwaitExpression" ? expression.argument : expression;
+}
+
+function isExecLoad(node) {
+  return node?.type === "CallExpression" && !node.optional
+    && node.callee.type === "Identifier" && node.callee.name === "load"
+    && node.arguments.length === 1 && node.arguments[0].type === "Literal"
+    && typeof node.arguments[0].value === "string";
+}
+
+function isExecReport(statement) {
+  const call = statement.type === "ExpressionStatement" ? statement.expression : null;
+  return call?.type === "CallExpression" && !call.optional && call.callee.type === "Identifier"
+    && call.callee.name === "text"
+    && call.arguments.every(argument => {
+      let value = argument;
+      while (value.type === "MemberExpression" && !value.computed && !value.optional) value = value.object;
+      return value.type === "Identifier" || value.type === "Literal";
+    });
+}
+
 function staticExecToolArguments(input, tool) {
   let tree;
   try { tree = parseJavaScript(input, { ecmaVersion: "latest", sourceType: "module",
     allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true }); } catch { return null; }
-  const pending = [tree];
-  const unknownArgument = Symbol("unknown argument");
-  let result = null;
-  while (pending.length) {
-    const node = pending.pop();
-    const target = node.type === "CallExpression" ? node.callee : null;
-    if (target?.type === "MemberExpression" && target.object.type === "Identifier" && target.object.name === "tools"
-      && (target.computed ? target.property.value : target.property.name) === tool) {
-      if (result || node.arguments[0]?.type !== "ObjectExpression") return null;
-      result = Object.create(null);
-      for (const property of node.arguments[0].properties) {
-        if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
-        const key = property.key.name ?? property.key.value;
-        if (key === "__proto__" || Object.hasOwn(result, key)) return null;
-        const value = property.value;
-        // An unknown value must not fall through to a differently named argument.
-        if (value.type === "Literal") result[key] = value.value;
-        else if (value.type === "TemplateLiteral" && !value.expressions.length) {
-          result[key] = value.quasis[0].value.cooked;
-        } else result[key] = unknownArgument;
-      }
+  const constants = new Map();
+  const builtinBindings = rawToolBindingsUntouched(tree);
+  let position = 0;
+  for (; position < tree.body.length; position++) {
+    const statement = tree.body[position];
+    const expression = execDirectCall(statement);
+    if (statement.type !== "VariableDeclaration"
+      || (expression?.type === "CallExpression" && !isExecLoad(expression))) break;
+    if (statement.kind !== "const") return null;
+    for (const { id, init } of statement.declarations) {
+      if (id.type !== "Identifier" || id.name === "tools") return null;
+      const value = staticToolValue(init, constants, builtinBindings);
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+        constants.set(id.name, value);
+      } else if (!builtinBindings || !isExecLoad(init)) return null;
     }
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) {
-        for (const child of value) if (child?.type) pending.push(child);
-      } else if (value?.type) pending.push(value);
-    }
+  }
+  // Recognize a single straight-line call after immutable setup. A generic AST
+  // search cannot tell which branch ran or which alias received the arguments.
+  if (position === tree.body.length || !tree.body.slice(position + 1).every(isExecReport)) return null;
+  const call = execDirectCall(tree.body[position]);
+  const target = call?.type === "CallExpression" && call.callee;
+  if (target?.type !== "MemberExpression" || call.optional || target.optional
+    || target.object.type !== "Identifier" || target.object.name !== "tools"
+    || (target.computed ? target.property.value : target.property.name) !== tool
+    || call.arguments.length !== 1 || call.arguments[0].type !== "ObjectExpression") return null;
+  const result = Object.create(null);
+  for (const property of call.arguments[0].properties) {
+    if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
+    const key = property.key.name ?? property.key.value;
+    if (key === "__proto__" || Object.hasOwn(result, key)) return null;
+    const value = staticToolValue(property.value, constants);
+    // Computing any argument can fail before the tool receives the command.
+    if (value === undefined) return null;
+    result[key] = value;
   }
   return result;
 }
@@ -875,7 +966,7 @@ function rolloutToolDetails(tool, input, wrapped = false) {
   if (!value || typeof value !== "object") return {};
   if (command) {
     const source = value.cmd ?? value.command;
-    return typeof source === "string" && source ? { toolCommand: source.slice(0, 4_000) } : {};
+    return typeof source === "string" ? { toolCommand: source.slice(0, MAX_TOOL_COMMAND_CHARS) } : {};
   }
   if (readablePath) {
     const source = value.path ?? value.filePath ?? value.file_path;
@@ -935,7 +1026,7 @@ export function codexTraceActivityDetails(entry, activityId) {
     const item = payload.item;
     if (!item?.id || activityId !== "item:" + item.id) return null;
     if (["CommandExecution", "commandExecution"].includes(item.type) && typeof item.command === "string") {
-      return { toolCommand: item.command.slice(0, 4_000) };
+      return { toolCommand: item.command.slice(0, MAX_TOOL_COMMAND_CHARS) };
     }
     if (["McpToolCall", "mcpToolCall", "DynamicToolCall", "dynamicToolCall"].includes(item.type) && item.tool) {
       const args = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {});

@@ -811,13 +811,19 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   const search = { ...first, id: "search-tool", detail: "mcp__agent_hub__hub_messages_search",
     action: "searchMessages", parameters: "mode = phrase" };
   const wrapper = { ...first, id: "code-wrapper", detail: "exec", action: "code" };
-  const calls = [first, second, search, wrapper];
+  const missing = { ...first, id: "missing-command" };
+  const calls = [first, second, search, wrapper, missing];
   const activityGroups = [{ id: "tool-series-group", activities: calls }];
   const held = Promise.withResolvers();
   const requests = [];
+  const missingReads = [];
   const errors = await openFixture(page, { fixtureSnapshot: snapshot(),
-    activityPageReader: async ({ activityPage }) => {
+    activityPageReader: async ({ activityPage, clientTraceId }) => {
       requests.push(activityPage.activityId);
+      if (activityPage.activityId === missing.id) {
+        missingReads.push(clientTraceId);
+        if (missingReads.length === 1) throw new Error("Fixture read failed");
+      }
       if (activityPage.activityId === first.id) await held.promise;
       const summarize = ({ id, type, status, action = "command", detail }) => ({ id, type, status, action, toolName: detail });
       const call = calls.find(({ id }) => id === activityPage.activityId);
@@ -826,6 +832,10 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
       }] : calls.map(summarize);
       return { ...identity, activityPage: { ...activityPage, generation: "tools-generation", entries, nextOffset: null } };
     },
+  });
+  await page.evaluate(() => {
+    window.toolTestSpans = [];
+    window.AgentHubCommandTrace.bindReporter(({ events }) => { window.toolTestSpans.push(...events); });
   });
   await page.evaluate(() => window.AgentHub.showSelectedTask());
   await page.evaluate(({ identity, turnId, preview }) => window.AgentHub.setLive("stream-a", {
@@ -860,6 +870,24 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   const wrapperRow = rows.nth(3);
   await wrapperRow.locator("summary").click();
   await wrapperRow.getByText("No details available for this call", { exact: true }).waitFor();
-  assert.deepEqual(requests, [undefined, first.id, second.id, second.id, search.id, wrapper.id]);
+  const missingRow = rows.nth(4);
+  await missingRow.locator("summary").evaluate(node => node.scrollIntoView({ block: "center" }));
+  await missingRow.locator("summary").click();
+  await missingRow.getByText("Could not load the tool call", { exact: true }).waitFor();
+  await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
+  await missingRow.getByRole("button", { name: "Retry" }).click();
+  await missingRow.getByText("The call record does not identify the command.", { exact: true }).waitFor();
+  await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
+  const spans = await page.evaluate(async () => {
+    while (window.AgentHubCommandTrace.diagnostics().pending) await window.AgentHubCommandTrace.flush();
+    return window.toolTestSpans;
+  });
+  assert.notEqual(missingReads[0], missingReads[1]);
+  for (const [id, decision, outcome] of [[missingReads[0], "read-failed", "failed"], [missingReads[1], "unavailable", "succeeded"]]) {
+    assert.ok(spans.some(span => span.commandId === id && span.stage === "ui-interaction"));
+    assert.ok(spans.some(span => span.commandId === id && span.stage === "ui-render"
+      && span.metadata.action === "tool-detail-paint" && span.metadata.decision === decision && span.outcome === outcome));
+  }
+  assert.deepEqual(requests, [undefined, first.id, second.id, second.id, search.id, wrapper.id, missing.id, missing.id]);
   assert.deepEqual(errors, []);
 });

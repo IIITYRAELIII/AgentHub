@@ -2677,6 +2677,33 @@ test("activity detail loads only by exact Stream and turn and paginates without 
   await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...activityPage, offset: 1, generation: "stale" } }), /Список действий изменился/u);
 });
 
+test("exact command detail preserves empty native evidence and returns read errors", async () => {
+  const turn = { id: "turn-addressed-command", completed: true, terminalRevision: 1,
+    messages: [{ itemId: "final-addressed-command", role: "agent", phase: "final", text: "Answer" }],
+    activities: [{ id: "item:cmd", type: "command", toolName: "exec_command", label: "Command", detail: "echo legacy" }],
+  };
+  let nativeDetail = { toolCommand: "" };
+  let readError = null;
+  const { desktopTaskHistory, state } = fixture({
+    run: null, history: [turn], fit: fitTaskHistoryPayload,
+    readTurn: async () => turn,
+    refresh: async (_source, { tracePage }) => {
+      if (readError) throw readError;
+      return { turnId: turn.id, activityId: tracePage.activityId, activityDetail: nativeDetail };
+    },
+  });
+  state.entries = [{ ...state.entries[0], streamId: "stream-addressed" }];
+  const read = () => desktopTaskHistory({ provider: "codex", threadId: "thread-1", streamId: "stream-addressed",
+    activityPage: { turnId: turn.id, scope: "turn", offset: 0, activityId: "item:cmd" } });
+  assert.equal((await read()).activityPage.entries[0].parameters, "");
+  nativeDetail = { toolCommand: "echo native" };
+  assert.equal((await read()).activityPage.entries[0].parameters, "echo native");
+  nativeDetail = null;
+  assert.equal((await read()).activityPage.entries[0].parameters, "echo legacy");
+  readError = new Error("Cannot read exact command");
+  await assert.rejects(read, readError);
+});
+
 test("a published live series address survives append while continuation remains exact", async () => {
   const { desktopTaskHistory, state } = fixture({ fit: fitTaskHistoryPayload });
   const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-addressed" };

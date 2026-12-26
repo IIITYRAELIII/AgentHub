@@ -9818,6 +9818,15 @@ function toolActivityCopy(key) {
   return (toolActivityText[locale] ?? toolActivityText.en)[toolActivityTextIndex.get(key)] ?? "";
 }
 
+const unavailableToolCommand = Object.freeze({
+  ru: "По записи этого вызова не удалось установить команду.",
+  en: "The call record does not identify the command.",
+  es: "El registro de la llamada no identifica el comando.",
+  fr: "L’enregistrement de l’appel ne permet pas d’identifier la commande.",
+  de: "Der Aufrufdatensatz enthält keinen eindeutig bestimmbaren Befehl.",
+  "zh-Hans": "无法根据此调用记录确定执行的命令。",
+});
+
 function activityToolNode(activity, readActivity) {
   const content = el("div", { class: "activity-tool-detail" });
   const details = el("details", { class: "activity-tool-call", "data-status": activity.status ?? "" }, [
@@ -9829,27 +9838,54 @@ function activityToolNode(activity, readActivity) {
     ]),
     content,
   ]);
-  async function load() {
+  const trace = window.AgentHubCommandTrace;
+  let openInteraction;
+  details.querySelector("summary").addEventListener("click", event => {
+    if (!details.open) openInteraction = trace.interactionFor(event);
+  });
+  async function load(interaction) {
+    const { commandId, started } = interaction ?? { commandId: trace.newId(), started: trace.now() };
     const loading = el("span", { role: "status", text: toolActivityCopy("loading") });
     content.replaceChildren(loading);
     const current = () => details.isConnected && details.open && content.contains(loading);
+    const paint = (outcome, decision) => {
+      const marker = content.querySelector("pre, [role='status']") ?? content.lastElementChild;
+      trace.afterPaint("ui-render", "tool-detail-paint", started, commandId, {},
+        () => {
+          const viewport = chatScroll.getBoundingClientRect();
+          const bounds = marker.getBoundingClientRect();
+          const visible = Math.min(bounds.bottom, viewport.bottom, window.innerHeight)
+            > Math.max(bounds.top, viewport.top, 0);
+          return visible ? { outcome, metadata: { decision } } : { outcome: "cancelled", metadata: { decision: "outside-viewport" } };
+        }, () => details.isConnected && details.open && content.contains(marker));
+    };
     try {
-      const call = await readActivity(activity.id);
+      const call = await readActivity(activity.id, commandId);
       if (!current()) return;
+      const empty = !call.parameters && !call.failure;
+      const emptyText = activity.action === "command"
+        ? unavailableToolCommand[document.documentElement.lang] ?? unavailableToolCommand.en
+        : toolActivityCopy("noDetails");
       content.replaceChildren(...[
         call.toolName ? el("code", { text: call.toolName }) : null,
         call.parameters ? el("pre", { text: call.parameters }) : null,
         call.failure ? el("span", { text: call.failure }) : null,
-        !call.parameters && !call.failure ? el("span", { text: toolActivityCopy("noDetails") }) : null,
+        empty ? el("span", { text: emptyText }) : null,
       ].filter(Boolean));
+      paint("succeeded", empty ? "unavailable" : "available");
     } catch {
       if (!current()) return;
       const retry = el("button", { type: "button", text: toolActivityCopy("retry") });
-      retry.addEventListener("click", load, { once: true });
+      retry.addEventListener("click", event => void load(trace.interactionFor(event)), { once: true });
       content.replaceChildren(el("span", { role: "status", text: toolActivityCopy("error") }), retry);
+      paint("failed", "read-failed");
     }
   }
-  return configureDeferredDisclosure(details, content, load);
+  return configureDeferredDisclosure(details, content, () => {
+    const interaction = openInteraction;
+    openInteraction = undefined;
+    void load(interaction);
+  });
 }
 
 function activityItemNode(activity) {
@@ -9936,17 +9972,17 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
     if (started && (inline || scope === "archive-series" || scope === "series" && requestedCount === owner.count)) return;
     void load(0);
   }
-  function readPage(offset, generation, activityId) {
+  function readPage(offset, generation, activityId, commandId) {
     return new Promise((resolve, reject) => emit("history:activity-page", {
       identity: { provider, threadId, turnId, streamId },
       activityPage: { turnId, scope, ...(groupId ? { groupId } : {}), offset, summaryOnly: true,
         ...(generation ? { generation } : {}), ...(archiveSource ? { archiveSource } : {}),
         ...(activityId !== undefined ? { activityId } : {}) },
-      resolve, reject,
+      commandId, resolve, reject,
     }));
   }
-  async function readActivity(activityId) {
-    const page = await readPage(0, null, activityId);
+  async function readActivity(activityId, commandId) {
+    const page = await readPage(0, null, activityId, commandId);
     return page.entries[0];
   }
   async function load(offset, generation) {

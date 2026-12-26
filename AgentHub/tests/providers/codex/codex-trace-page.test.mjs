@@ -356,6 +356,23 @@ test("a literal is not the exact command when a dynamic argument can replace it"
   } });
   await writeFile(file, jsonl([meta, started(turnId),
     call("literal", 'await tools.exec_command({ cmd: "echo literal" })'),
+    call("constant", 'const cmd = "echo exact"; await tools.exec_command({ cmd })'),
+    call("constant-template", 'const name = "fixture"; const cmd = `echo ${name}`; await tools.exec_command({ cmd })'),
+    call("raw-constant", 'const workspace = "."; const path = String.raw`a\\b`; const cmd = "echo " + path; await tools.exec_command({ cmd, workdir: workspace })'),
+    call("stored-argument", 'const workspace = load("fixture"); await tools.exec_command({ cmd: "echo unknown", workdir: workspace })'),
+    call("missing-property", 'const state = load("fixture"); await tools.exec_command({ cmd: "echo skipped", workdir: state.missing.path })'),
+    { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "missing-property",
+      output: "TypeError: Cannot read properties of undefined (reading 'path')" } },
+    { type: "event_msg", payload: { type: "item_completed", turn_id: turnId,
+      item: { id: "native-command", type: "CommandExecution", command: "echo recorded" } } },
+    call("raw-shadowed", 'const String = makeString(); const cmd = String.raw`echo wrong`; await tools.exec_command({ cmd })'),
+    call("raw-side-effect", 'mutateGlobal(); const cmd = String.raw`echo wrong`; await tools.exec_command({ cmd })'),
+    call("mutable", 'let cmd = "echo old"; cmd = readCommand(); await tools.exec_command({ cmd })'),
+    call("shadowed", 'const cmd = "echo wrong"; async function run(cmd) { await tools.exec_command({ cmd }); } await run(input)'),
+    call("multiple", 'const cmd = "echo first"; await tools.exec_command({ cmd }); await tools.exec_command({ cmd: "echo second" });'),
+    call("unreachable", 'const cmd = "echo skipped"; await tools["exec_" + "command"]({ cmd: "echo ran" }); if (false) await tools.exec_command({ cmd });'),
+    call("early-return", 'const cmd = "echo skipped"; if (input) return; await tools.exec_command({ cmd });'),
+    call("direct-empty", 'await tools.exec_command({ cmd: "", command: "echo legacy" });'),
     call("duplicate-key", 'const actual = "echo actual"; await tools.exec_command({ cmd: "echo stale", cmd: actual })'),
     call("spread", 'const actual = { cmd: "echo actual" }; await tools.exec_command({ cmd: "echo stale", ...actual })'),
     call("computed", 'await tools.exec_command({ cmd: "echo stale", ["cmd"]: "echo actual" })'),
@@ -366,7 +383,13 @@ test("a literal is not the exact command when a dynamic argument can replace it"
     turnId, expectedSessionId: meta.payload.id, sourceProof: "turn-range-v1", activityId: "item:" + activityId,
   });
   assert.equal((await read("literal")).activityDetail.toolCommand, "echo literal");
-  for (const id of ["duplicate-key", "spread", "computed", "accessor", "dynamic"]) {
+  assert.equal((await read("constant")).activityDetail.toolCommand, "echo exact");
+  assert.equal((await read("constant-template")).activityDetail.toolCommand, "echo fixture");
+  assert.equal((await read("raw-constant")).activityDetail.toolCommand, "echo a\\b");
+  assert.equal((await read("native-command")).activityDetail.toolCommand, "echo recorded");
+  assert.equal((await read("direct-empty")).activityDetail.toolCommand, "");
+  for (const id of ["duplicate-key", "spread", "computed", "accessor", "dynamic", "mutable", "shadowed", "multiple",
+    "raw-shadowed", "raw-side-effect", "unreachable", "early-return", "stored-argument", "missing-property"]) {
     assert.equal((await read(id)).activityDetail?.toolCommand, undefined, id);
   }
 });
