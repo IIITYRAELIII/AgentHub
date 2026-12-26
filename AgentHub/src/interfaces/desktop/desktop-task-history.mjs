@@ -1130,12 +1130,20 @@ export function createDesktopTaskHistoryFactory({
       const identity = { provider, threadId: selectedThreadId, streamId: selectedStreamId };
       const budget = historyResponseBytes(params.maxResponseBytes);
       if (request.activityId !== undefined && provider === "codex" && historyReader.refresh) {
+        const detailTraceId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
+          ? params.clientTraceId : context?.commandId;
+        const traceTiming = detailTraceId && commandTrace
+          ? (stage, outcome, monotonicDurationMs, metadata = {}) => commandTrace.recordBestEffort({
+            commandId: detailTraceId, transport: context?.source ?? "desktop-control",
+            stage, outcome, monotonicDurationMs, metadata: { action: "task-history", ...metadata },
+          })
+          : undefined;
         return measure("history-activity-detail", () => fitActivityPage(identity, request, activities, budget, async activity => {
           const { generation, sourceSize, sourceHash } = request.archiveSource ?? {};
           const tracePage = { turnId, activityId: activity.id, sourceProof: "turn-range-v1",
             ...(archive ? { generation, sourceSize, sourceHash } : {}) };
           let detail;
-          try { detail = await historyReader.refresh(source, { tracePage }); }
+          try { detail = await historyReader.refresh(source, { tracePage, ...(traceTiming ? { traceTiming } : {}) }); }
           catch (error) {
             if (archive || (activity.type === "tool" && activity.toolName)) throw error;
             return null;

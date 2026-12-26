@@ -825,36 +825,107 @@ function rolloutReasoningSummary(payload) {
     .join("\n\n");
 }
 
+const MAX_TOOL_COMMAND_CHARS = 4_000;
+const MAX_STATIC_TOOL_VALUE_CHARS = 32 * 1_024;
+
+function* toolAstChildren(node) {
+  for (const value of Object.values(node)) {
+    if (Array.isArray(value)) {
+      for (const child of value) if (child?.type) yield child;
+    } else if (value?.type) yield value;
+  }
+}
+
+function isRawToolTemplate(node) {
+  return node?.type === "TaggedTemplateExpression" && node.tag.type === "MemberExpression" && !node.tag.computed
+    && node.tag.object.type === "Identifier" && node.tag.object.name === "String" && node.tag.property.name === "raw";
+}
+
+function rawToolBindingsUntouched(tree) {
+  const pending = [tree];
+  while (pending.length) {
+    const node = pending.pop();
+    if (node.type === "Identifier" && ["String", "load"].includes(node.name)) return false;
+    if (isRawToolTemplate(node)) pending.push(node.quasi);
+    else if (node.type === "CallExpression" && node.callee.type === "Identifier" && node.callee.name === "load") {
+      pending.push(...node.arguments);
+    } else for (const child of toolAstChildren(node)) pending.push(child);
+  }
+  return true;
+}
+
+function staticToolValue(node, constants, rawPrelude = false) {
+  if (!node) return undefined;
+  if (node.type === "Literal") return node.value ?? undefined;
+  if (node.type === "Identifier") return constants?.get(node.name);
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = staticToolValue(node.left, constants);
+    const right = staticToolValue(node.right, constants);
+    if (typeof left === "string" && typeof right === "string"
+      && left.length + right.length <= MAX_STATIC_TOOL_VALUE_CHARS) return left + right;
+  }
+  const raw = rawPrelude && isRawToolTemplate(node);
+  const template = raw ? node.quasi : node;
+  if (template.type !== "TemplateLiteral") return undefined;
+  const part = raw ? "raw" : "cooked";
+  let text = template.quasis[0].value[part];
+  for (const [index, expression] of template.expressions.entries()) {
+    const value = staticToolValue(expression, constants);
+    if (typeof value !== "string" && typeof value !== "number") return undefined;
+    const insertion = String(value);
+    const suffix = template.quasis[index + 1].value[part];
+    if (text.length + insertion.length + suffix.length > MAX_STATIC_TOOL_VALUE_CHARS) return undefined;
+    text += insertion + suffix;
+  }
+  return text;
+}
+
 function staticExecToolArguments(input, tool) {
   let tree;
   try { tree = parseJavaScript(input, { ecmaVersion: "latest", sourceType: "module",
     allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true }); } catch { return null; }
-  const pending = [tree];
+  const constants = new Map();
   const unknownArgument = Symbol("unknown argument");
   let result = null;
-  while (pending.length) {
-    const node = pending.pop();
-    const target = node.type === "CallExpression" ? node.callee : null;
-    if (target?.type === "MemberExpression" && target.object.type === "Identifier" && target.object.name === "tools"
-      && (target.computed ? target.property.value : target.property.name) === tool) {
-      if (result || node.arguments[0]?.type !== "ObjectExpression") return null;
-      result = Object.create(null);
-      for (const property of node.arguments[0].properties) {
-        if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
-        const key = property.key.name ?? property.key.value;
-        if (key === "__proto__" || Object.hasOwn(result, key)) return null;
-        const value = property.value;
-        // An unknown value must not fall through to a differently named argument.
-        if (value.type === "Literal") result[key] = value.value;
-        else if (value.type === "TemplateLiteral" && !value.expressions.length) {
-          result[key] = value.quasis[0].value.cooked;
-        } else result[key] = unknownArgument;
+  let rawPrelude = rawToolBindingsUntouched(tree);
+  for (const statement of tree.body) {
+    // Use only immutable bindings from earlier top-level statements. A nested
+    // lexical scope can shadow them, so its calls retain literal-only proof.
+    const pending = [{ node: statement, bindings: constants }];
+    while (pending.length) {
+      const { node, bindings } = pending.pop();
+      const target = node.type === "CallExpression" ? node.callee : null;
+      if (target?.type === "MemberExpression" && target.object.type === "Identifier" && target.object.name === "tools"
+        && (target.computed ? target.property.value : target.property.name) === tool) {
+        if (result || node.arguments[0]?.type !== "ObjectExpression") return null;
+        result = Object.create(null);
+        for (const property of node.arguments[0].properties) {
+          if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
+          const key = property.key.name ?? property.key.value;
+          if (key === "__proto__" || Object.hasOwn(result, key)) return null;
+          // An unknown value must not fall through to a differently named argument.
+          result[key] = staticToolValue(property.value, bindings) ?? unknownArgument;
+        }
       }
+      const childBindings = /^(?:BlockStatement|.*Function(?:Declaration|Expression)|Class.*|CatchClause|SwitchStatement|For.*Statement)$/u.test(node.type)
+        ? null : bindings;
+      for (const child of toolAstChildren(node)) pending.push({ node: child, bindings: childBindings });
     }
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) {
-        for (const child of value) if (child?.type) pending.push(child);
-      } else if (value?.type) pending.push(value);
+    if (statement.type !== "VariableDeclaration" || statement.kind !== "const") {
+      rawPrelude = false;
+      continue;
+    }
+    for (const { id, init } of statement.declarations) {
+      const value = staticToolValue(init, constants, rawPrelude);
+      if (id.type === "Identifier" && (typeof value === "string" || typeof value === "number")) {
+        constants.set(id.name, value);
+      } else {
+        // exec's load reads earlier stored values. It cannot change the JS
+        // built-ins. An arbitrary initializer could change them.
+        rawPrelude &&= id.type === "Identifier" && init?.type === "CallExpression"
+          && init.callee.type === "Identifier" && init.callee.name === "load"
+          && init.arguments.length === 1 && typeof init.arguments[0].value === "string";
+      }
     }
   }
   return result;
@@ -875,7 +946,7 @@ function rolloutToolDetails(tool, input, wrapped = false) {
   if (!value || typeof value !== "object") return {};
   if (command) {
     const source = value.cmd ?? value.command;
-    return typeof source === "string" && source ? { toolCommand: source.slice(0, 4_000) } : {};
+    return typeof source === "string" && source ? { toolCommand: source.slice(0, MAX_TOOL_COMMAND_CHARS) } : {};
   }
   if (readablePath) {
     const source = value.path ?? value.filePath ?? value.file_path;
@@ -935,7 +1006,7 @@ export function codexTraceActivityDetails(entry, activityId) {
     const item = payload.item;
     if (!item?.id || activityId !== "item:" + item.id) return null;
     if (["CommandExecution", "commandExecution"].includes(item.type) && typeof item.command === "string") {
-      return { toolCommand: item.command.slice(0, 4_000) };
+      return { toolCommand: item.command.slice(0, MAX_TOOL_COMMAND_CHARS) };
     }
     if (["McpToolCall", "mcpToolCall", "DynamicToolCall", "dynamicToolCall"].includes(item.type) && item.tool) {
       const args = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {});

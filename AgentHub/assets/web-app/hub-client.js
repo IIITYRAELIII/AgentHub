@@ -2904,6 +2904,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   }
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
+  const exactActivityDetail = Boolean(historyTraceId && params.activityPage?.activityId);
   const boardMove = action === "board-task-move";
   const addressedTurn = action === "open-turn" || action === "workspace-message-open";
   const interactiveTrigger = boardMove || addressedTurn ? action
@@ -2917,7 +2918,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : ["usage-history", "rate-limit-history"].includes(action) ? action
     : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
-  if (exactTracePage) {
+  if (exactTracePage || exactActivityDetail) {
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);
   } else if (interactiveTraceId) {
     await commandTrace.measure("ui-control", "http-interactive-local-session", () => localSessionReady,
@@ -2952,6 +2953,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     const addressedAttempt = exactTracePage
       ? addressedHttpAttempt(historyTraceId, wireRequestId,
         { surface: "history", query: "historyTrace", trigger: "exact-quote", exactTracePage: true })
+      : exactActivityDetail ? addressedHttpAttempt(historyTraceId, wireRequestId,
+        { surface: "history", query: "historyTrace", trigger: "tool-detail" })
       : interactiveTraceId ? addressedHttpAttempt(interactiveTraceId, wireRequestId,
         { surface: "control", query: addressedTurn ? null : "controlTrace", trigger: interactiveTrigger }) : null;
     const transportTrace = attempt ?? addressedAttempt ?? params.clientTraceId;
@@ -5949,9 +5952,11 @@ agentHub.on("history:annotation-source", ({ source, streamId, commandId, resolve
   }).catch(reject);
 });
 
-agentHub.on("history:activity-page", ({ identity, activityPage, resolve, reject }) => {
+agentHub.on("history:activity-page", ({ identity, activityPage, commandId, resolve, reject }) => {
   const { provider, threadId, streamId } = identity;
-  void control("task-history", { provider, threadId, streamId, activityPage }).then(result => {
+  void control("task-history", { provider, threadId, streamId, activityPage,
+    ...(commandId ? { clientTraceId: commandId } : {}),
+  }).then(result => {
     const page = result?.activityPage;
     if (result?.provider !== provider || result.threadId !== threadId || result.streamId !== streamId
       || page?.turnId !== activityPage.turnId || page.scope !== activityPage.scope

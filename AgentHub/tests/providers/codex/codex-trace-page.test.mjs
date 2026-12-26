@@ -356,6 +356,14 @@ test("a literal is not the exact command when a dynamic argument can replace it"
   } });
   await writeFile(file, jsonl([meta, started(turnId),
     call("literal", 'await tools.exec_command({ cmd: "echo literal" })'),
+    call("constant", 'const cmd = "echo exact"; await tools.exec_command({ cmd })'),
+    call("constant-template", 'const name = "fixture"; const cmd = `echo ${name}`; await tools.exec_command({ cmd })'),
+    call("raw-constant", 'const workspace = load("fixture"); const path = String.raw`a\\b`; const cmd = "echo " + path; await tools.exec_command({ cmd, workdir: workspace })'),
+    call("raw-shadowed", 'const String = makeString(); const cmd = String.raw`echo wrong`; await tools.exec_command({ cmd })'),
+    call("raw-side-effect", 'mutateGlobal(); const cmd = String.raw`echo wrong`; await tools.exec_command({ cmd })'),
+    call("mutable", 'let cmd = "echo old"; cmd = readCommand(); await tools.exec_command({ cmd })'),
+    call("shadowed", 'const cmd = "echo wrong"; async function run(cmd) { await tools.exec_command({ cmd }); } await run(input)'),
+    call("multiple", 'const cmd = "echo first"; await tools.exec_command({ cmd }); await tools.exec_command({ cmd: "echo second" });'),
     call("duplicate-key", 'const actual = "echo actual"; await tools.exec_command({ cmd: "echo stale", cmd: actual })'),
     call("spread", 'const actual = { cmd: "echo actual" }; await tools.exec_command({ cmd: "echo stale", ...actual })'),
     call("computed", 'await tools.exec_command({ cmd: "echo stale", ["cmd"]: "echo actual" })'),
@@ -366,7 +374,11 @@ test("a literal is not the exact command when a dynamic argument can replace it"
     turnId, expectedSessionId: meta.payload.id, sourceProof: "turn-range-v1", activityId: "item:" + activityId,
   });
   assert.equal((await read("literal")).activityDetail.toolCommand, "echo literal");
-  for (const id of ["duplicate-key", "spread", "computed", "accessor", "dynamic"]) {
+  assert.equal((await read("constant")).activityDetail.toolCommand, "echo exact");
+  assert.equal((await read("constant-template")).activityDetail.toolCommand, "echo fixture");
+  assert.equal((await read("raw-constant")).activityDetail.toolCommand, "echo a\\b");
+  for (const id of ["duplicate-key", "spread", "computed", "accessor", "dynamic", "mutable", "shadowed", "multiple",
+    "raw-shadowed", "raw-side-effect"]) {
     assert.equal((await read(id)).activityDetail?.toolCommand, undefined, id);
   }
 });
