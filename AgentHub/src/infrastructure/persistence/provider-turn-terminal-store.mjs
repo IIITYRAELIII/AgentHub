@@ -745,6 +745,11 @@ export class ProviderTurnTerminalStore {
         }
         const currentOutbox = current ? selectOutbox(database, current) : null;
         const completion = basePayload.completion;
+        // A later observation may lack the already captured project binding.
+        const retainedJournalProject = current?.payload?.completion?.journalProjectRoot;
+        if (retainedJournalProject && completion && !Array.isArray(completion) && typeof completion === "object") {
+          completion.journalProjectRoot = retainedJournalProject;
+        }
         if (key.provider === "codex" && completion && !Array.isArray(completion)
           && typeof completion === "object") {
           const incomingTime = terminalCompletionTime(completion.completedAt, completion.startedAt);
