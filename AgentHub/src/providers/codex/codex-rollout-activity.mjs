@@ -880,53 +880,79 @@ function staticToolValue(node, constants, rawPrelude = false) {
   return text;
 }
 
+function execDirectCall(statement) {
+  const expression = statement.type === "ExpressionStatement" ? statement.expression
+    : statement.type === "VariableDeclaration" && statement.kind === "const" && statement.declarations.length === 1
+      && statement.declarations[0].id.type === "Identifier" ? statement.declarations[0].init : null;
+  return expression?.type === "AwaitExpression" ? expression.argument : expression;
+}
+
+function isExecLoad(node) {
+  return node?.type === "CallExpression" && !node.optional
+    && node.callee.type === "Identifier" && node.callee.name === "load"
+    && node.arguments.length === 1 && node.arguments[0].type === "Literal"
+    && typeof node.arguments[0].value === "string";
+}
+
+function isStoredExecValue(node, loaded) {
+  if (node.type === "Identifier") return loaded.has(node.name);
+  return node.type === "MemberExpression" && !node.computed && !node.optional
+    && isStoredExecValue(node.object, loaded);
+}
+
+function isExecReport(statement) {
+  const call = statement.type === "ExpressionStatement" ? statement.expression : null;
+  return call?.type === "CallExpression" && !call.optional && call.callee.type === "Identifier"
+    && call.callee.name === "text"
+    && call.arguments.every(argument => {
+      let value = argument;
+      while (value.type === "MemberExpression" && !value.computed && !value.optional) value = value.object;
+      return value.type === "Identifier" || value.type === "Literal";
+    });
+}
+
 function staticExecToolArguments(input, tool) {
   let tree;
   try { tree = parseJavaScript(input, { ecmaVersion: "latest", sourceType: "module",
     allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true }); } catch { return null; }
   const constants = new Map();
+  const loaded = new Set();
   const unknownArgument = Symbol("unknown argument");
-  let result = null;
-  let rawPrelude = rawToolBindingsUntouched(tree);
-  for (const statement of tree.body) {
-    // Use only immutable bindings from earlier top-level statements. A nested
-    // lexical scope can shadow them, so its calls retain literal-only proof.
-    const pending = [{ node: statement, bindings: constants }];
-    while (pending.length) {
-      const { node, bindings } = pending.pop();
-      const target = node.type === "CallExpression" ? node.callee : null;
-      if (target?.type === "MemberExpression" && target.object.type === "Identifier" && target.object.name === "tools"
-        && (target.computed ? target.property.value : target.property.name) === tool) {
-        if (result || node.arguments[0]?.type !== "ObjectExpression") return null;
-        result = Object.create(null);
-        for (const property of node.arguments[0].properties) {
-          if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
-          const key = property.key.name ?? property.key.value;
-          if (key === "__proto__" || Object.hasOwn(result, key)) return null;
-          // An unknown value must not fall through to a differently named argument.
-          result[key] = staticToolValue(property.value, bindings) ?? unknownArgument;
-        }
-      }
-      const childBindings = /^(?:BlockStatement|.*Function(?:Declaration|Expression)|Class.*|CatchClause|SwitchStatement|For.*Statement)$/u.test(node.type)
-        ? null : bindings;
-      for (const child of toolAstChildren(node)) pending.push({ node: child, bindings: childBindings });
-    }
-    if (statement.type !== "VariableDeclaration" || statement.kind !== "const") {
-      rawPrelude = false;
-      continue;
-    }
+  const builtinBindings = rawToolBindingsUntouched(tree);
+  let position = 0;
+  for (; position < tree.body.length; position++) {
+    const statement = tree.body[position];
+    const expression = execDirectCall(statement);
+    if (statement.type !== "VariableDeclaration"
+      || (expression?.type === "CallExpression" && !isExecLoad(expression))) break;
+    if (statement.kind !== "const") return null;
     for (const { id, init } of statement.declarations) {
-      const value = staticToolValue(init, constants, rawPrelude);
-      if (id.type === "Identifier" && (typeof value === "string" || typeof value === "number")) {
+      if (id.type !== "Identifier" || id.name === "tools") return null;
+      const value = staticToolValue(init, constants, builtinBindings);
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
         constants.set(id.name, value);
-      } else {
-        // exec's load reads earlier stored values. It cannot change the JS
-        // built-ins. An arbitrary initializer could change them.
-        rawPrelude &&= id.type === "Identifier" && init?.type === "CallExpression"
-          && init.callee.type === "Identifier" && init.callee.name === "load"
-          && init.arguments.length === 1 && typeof init.arguments[0].value === "string";
-      }
+      } else if (builtinBindings && isExecLoad(init)) loaded.add(id.name);
+      else return null;
     }
+  }
+  // Recognize a single straight-line call after immutable setup. A generic AST
+  // search cannot tell which branch ran or which alias received the arguments.
+  if (position === tree.body.length || !tree.body.slice(position + 1).every(isExecReport)) return null;
+  const call = execDirectCall(tree.body[position]);
+  const target = call?.type === "CallExpression" && call.callee;
+  if (target?.type !== "MemberExpression" || call.optional || target.optional
+    || target.object.type !== "Identifier" || target.object.name !== "tools"
+    || (target.computed ? target.property.value : target.property.name) !== tool
+    || call.arguments.length !== 1 || call.arguments[0].type !== "ObjectExpression") return null;
+  const result = Object.create(null);
+  for (const property of call.arguments[0].properties) {
+    if (property.type !== "Property" || property.computed || property.kind !== "init") return null;
+    const key = property.key.name ?? property.key.value;
+    if (key === "__proto__" || Object.hasOwn(result, key)) return null;
+    const value = staticToolValue(property.value, constants);
+    if (value === undefined && !isStoredExecValue(property.value, loaded)) return null;
+    // An unknown value must not fall through to a differently named argument.
+    result[key] = value ?? unknownArgument;
   }
   return result;
 }
@@ -946,7 +972,7 @@ function rolloutToolDetails(tool, input, wrapped = false) {
   if (!value || typeof value !== "object") return {};
   if (command) {
     const source = value.cmd ?? value.command;
-    return typeof source === "string" && source ? { toolCommand: source.slice(0, MAX_TOOL_COMMAND_CHARS) } : {};
+    return typeof source === "string" ? { toolCommand: source.slice(0, MAX_TOOL_COMMAND_CHARS) } : {};
   }
   if (readablePath) {
     const source = value.path ?? value.filePath ?? value.file_path;

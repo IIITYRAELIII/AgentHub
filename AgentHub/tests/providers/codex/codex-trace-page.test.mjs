@@ -364,6 +364,9 @@ test("a literal is not the exact command when a dynamic argument can replace it"
     call("mutable", 'let cmd = "echo old"; cmd = readCommand(); await tools.exec_command({ cmd })'),
     call("shadowed", 'const cmd = "echo wrong"; async function run(cmd) { await tools.exec_command({ cmd }); } await run(input)'),
     call("multiple", 'const cmd = "echo first"; await tools.exec_command({ cmd }); await tools.exec_command({ cmd: "echo second" });'),
+    call("unreachable", 'const cmd = "echo skipped"; await tools["exec_" + "command"]({ cmd: "echo ran" }); if (false) await tools.exec_command({ cmd });'),
+    call("early-return", 'const cmd = "echo skipped"; if (input) return; await tools.exec_command({ cmd });'),
+    call("direct-empty", 'await tools.exec_command({ cmd: "", command: "echo legacy" });'),
     call("duplicate-key", 'const actual = "echo actual"; await tools.exec_command({ cmd: "echo stale", cmd: actual })'),
     call("spread", 'const actual = { cmd: "echo actual" }; await tools.exec_command({ cmd: "echo stale", ...actual })'),
     call("computed", 'await tools.exec_command({ cmd: "echo stale", ["cmd"]: "echo actual" })'),
@@ -377,8 +380,9 @@ test("a literal is not the exact command when a dynamic argument can replace it"
   assert.equal((await read("constant")).activityDetail.toolCommand, "echo exact");
   assert.equal((await read("constant-template")).activityDetail.toolCommand, "echo fixture");
   assert.equal((await read("raw-constant")).activityDetail.toolCommand, "echo a\\b");
+  assert.equal((await read("direct-empty")).activityDetail.toolCommand, "");
   for (const id of ["duplicate-key", "spread", "computed", "accessor", "dynamic", "mutable", "shadowed", "multiple",
-    "raw-shadowed", "raw-side-effect"]) {
+    "raw-shadowed", "raw-side-effect", "unreachable", "early-return"]) {
     assert.equal((await read(id)).activityDetail?.toolCommand, undefined, id);
   }
 });
