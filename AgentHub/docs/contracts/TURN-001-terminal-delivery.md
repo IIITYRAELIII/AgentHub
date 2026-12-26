@@ -213,6 +213,13 @@ prove steer delivery. See ADR-HUB-676.
   failed journal rebuild cannot hold a readable final until another user turn.
   The current terminal revision is checked before this publication; outbox ACK
   still requires all canonical projection readbacks below.
+- A retry for a pending journal projection can reuse an exact terminal history
+  receipt. The history writer commits the receipt with the history and its
+  indexes. It matches the provider, Thread, turn, revision, effective history
+  input and accepted receipt display data. New or unproven input uses the full
+  history writer, and independent missing-history recovery still reads and
+  repairs the requested turn. The receipt neither advances journal retry
+  eligibility nor acknowledges the outbox.
 - Terminal completion and history payloads retain the raw root prompt separately
   from body-only live user projections. Their `clientUserMessageId` is nonempty
   and at most 200 characters; invalid or conflicting provider identity and its

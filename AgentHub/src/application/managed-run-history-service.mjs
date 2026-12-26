@@ -5,6 +5,7 @@ import { retainedReceiptUserDisplay } from "../domain/user-message-display.mjs";
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
 import { providerTurnTelemetrySnapshot } from "../domain/task-runs.mjs";
 import { providerReceiptTraceInput } from "../domain/command-trace-span.mjs";
+import { commandFingerprint } from "../domain/command-fingerprint.mjs";
 
 export class ManagedRunHistoryService {
   constructor({
@@ -44,6 +45,7 @@ export class ManagedRunHistoryService {
     historyPriority = null,
     onHistoryWriteTiming,
     missingTurnOnly = false,
+    reuseTerminalHistory = false,
   } = {}) {
     if (!run?.threadId || !turnId) return;
     // Служебная свёртка контекста Claude не является ходом разговора.
@@ -56,6 +58,7 @@ export class ManagedRunHistoryService {
     let resolvedTerminalRevision = terminalRevision;
     let prepareMs = null;
     let writeTiming = null;
+    let historyReused = false;
     const prepareTimings = traceStartedAt === null ? null : {};
     let preparePhase = "revisionLookupMs";
     let phaseStartedAt = traceStartedAt;
@@ -95,6 +98,37 @@ export class ManagedRunHistoryService {
         completedAtMs: active ? null : exactCompletion ? exactCompletionMs : activityAtMs,
       });
       const projection = codexAssistantResponseProjection(answer || run.responseText, run.responseAnnotationReferences);
+      const readUserDisplay = clientUserMessageId => {
+        const key = { provider: run.provider, threadId: run.threadId, clientUserMessageId };
+        return retainedReceiptUserDisplay(this.receiptForMessage(key), key) ?? null;
+      };
+      let historyReceipt = null;
+      if (reuseTerminalHistory && !active && !historyOnly && !missingTurnOnly && exactCompletion
+        && Number.isSafeInteger(terminalRevision) && terminalRevision > 0) {
+        advancePreparePhase?.("historyProofMs");
+        try {
+          // Volatile save timestamps are not part of the terminal projection.
+          const taskFields = ["projectRoot", "projectName", "sessionCwd", "title", "taskTitle", "model",
+            "modelLabel", "updatedAtMs", "progressStage", "startedAt", "promptPreview", "clientUserMessageId",
+            "userMessages", "responseItemId", "activities", "activityGroups", "messageAttachments", "responseAttachments"];
+          const inputFingerprint = commandFingerprint({
+            version: 1, exactCompletion, status, terminalFailureCode, terminalFailureDetail, projection, telemetry,
+            task: Object.fromEntries(taskFields.map(key => [key, run[key]])),
+          });
+          historyReceipt = { ...identity, terminalRevision, inputFingerprint };
+          const saved = this.taskSyncStore.terminalHistoryReceipt?.(historyReceipt);
+          if (saved && saved.displayFingerprint === commandFingerprint(
+            saved.clientIds.map(id => [id, readUserDisplay(id)]))) {
+            historyReused = true;
+            outcome = "succeeded";
+            return { absorbed: false, terminalRevision: resolvedTerminalRevision };
+          }
+        } catch (error) {
+          // The proof is optional. The existing writer can recreate it.
+          historyReceipt = null;
+          if (prepareTimings) prepareTimings.historyProofErrorCode = error?.code ?? "HISTORY_PROOF_UNAVAILABLE";
+        }
+      }
       advancePreparePhase?.("historyReadMs");
       // The writer reads and merges the current Thread after this exact turn
       // reaches the queue. Do not copy the whole history into the runtime.
@@ -118,15 +152,17 @@ export class ManagedRunHistoryService {
       });
       const current = history.findLast((item) => String(item?.id ?? "") === String(turnId));
       advancePreparePhase?.("receiptProjectionMs");
+      const receiptDisplays = historyReceipt && current ? new Map() : null;
       for (const message of current?.messages ?? []) {
         if (message.role !== "user" || !message.clientUserMessageId) continue;
-        const identity = {
-          provider: run.provider, threadId: run.threadId,
-          clientUserMessageId: message.clientUserMessageId,
-        };
-        const display = retainedReceiptUserDisplay(this.receiptForMessage(identity), identity);
+        const display = readUserDisplay(message.clientUserMessageId);
+        receiptDisplays?.set(message.clientUserMessageId, display);
         if (display) message.userDisplay = display;
       }
+      if (receiptDisplays) {
+        historyReceipt.clientIds = [...receiptDisplays.keys()];
+        historyReceipt.displayFingerprint = commandFingerprint([...receiptDisplays]);
+      } else historyReceipt = null;
       advancePreparePhase?.("historyFinalizeMs");
       if (current) {
         const responseAttachments = Array.isArray(run.responseAttachments)
@@ -204,8 +240,10 @@ export class ManagedRunHistoryService {
         writeTiming = timing;
         onHistoryWriteTiming?.(timing);
       } : null;
-      if (onTiming || historyPriority || missingTurnOnly) {
-        await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, { onTiming, historyPriority, missingTurnOnly });
+      if (onTiming || historyPriority || missingTurnOnly || historyReceipt) {
+        await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, {
+          onTiming, historyPriority, missingTurnOnly, ...(historyReceipt ? { historyReceipt } : {}),
+        });
       } else {
         await this.taskSyncStore.recordHistory(run, history, snapshot);
       }
@@ -268,6 +306,7 @@ export class ManagedRunHistoryService {
               terminalRevision: resolvedTerminalRevision,
               prepareMs: prepareMs ?? finishedAt - traceStartedAt,
               ...prepareTimings,
+              ...(historyReused ? { historyReused: true } : {}),
               ...(prepareFailedPhase ? { prepareFailedPhase } : {}),
               ...(writeTiming ? {
                 captureMs: writeTiming.captureMs,

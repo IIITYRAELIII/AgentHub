@@ -1074,6 +1074,18 @@ function configure(database) {
       ON task_read_model_tasks (updated_at_ms DESC);
     CREATE INDEX IF NOT EXISTS task_read_model_tasks_activity
       ON task_read_model_tasks (last_activity_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS task_terminal_history_receipts (
+      provider TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      turn_id TEXT NOT NULL,
+      terminal_revision INTEGER NOT NULL,
+      input_fingerprint TEXT NOT NULL,
+      display_fingerprint TEXT NOT NULL,
+      client_ids_json TEXT NOT NULL,
+      PRIMARY KEY (provider, thread_id, turn_id),
+      FOREIGN KEY (provider, thread_id)
+        REFERENCES task_read_model_tasks (provider, thread_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS task_read_model_turns (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -1777,12 +1789,12 @@ export class LocalTaskSyncStore {
         port.close();
         return;
       }
-      const { task, history, snapshot, nowMs, trace, missingTurnOnly } = request;
+      const { task, history, snapshot, nowMs, trace, missingTurnOnly, historyReceipt } = request;
       const timing = trace ? { transactionMs: 0, committedAt: null } : null;
       const started = timing ? performance.now() : 0;
       const previousRevision = store.revision;
       try {
-        const changed = store.#recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly);
+        const changed = store.#recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly, historyReceipt);
         port.postMessage({ value: {
           changed, wrote: store.revision !== previousRevision,
           ...(timing ? { timing: { ...timing, workerExecutionMs: performance.now() - started } } : {}),
@@ -3136,20 +3148,21 @@ export class LocalTaskSyncStore {
   }
 
   recordHistory(task, history, snapshot = null, nowMs = Date.now(), {
-    onTiming = null, historyPriority = null, missingTurnOnly = false,
+    onTiming = null, historyPriority = null, missingTurnOnly = false, historyReceipt = null,
   } = {}) {
     const captureStartedAt = onTiming ? performance.now() : null;
     const capturedTask = { ...task };
     const capturedSnapshot = snapshot ? { ...snapshot } : null;
     const capturedHistory = structuredClone(history);
+    const capturedReceipt = historyReceipt && structuredClone(historyReceipt);
     const timing = onTiming ? {
       captureMs: performance.now() - captureStartedAt,
       transactionMs: 0,
       committedAt: null,
     } : null;
     return this.#mutations.run(() => this.#writeHistoryInWorker
-      ? this.#persistHistoryInWorker(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly)
-      : this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly), {
+      ? this.#persistHistoryInWorker(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly, capturedReceipt)
+      : this.#recordHistory(capturedTask, capturedHistory, capturedSnapshot, nowMs, timing, missingTurnOnly, capturedReceipt), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:history:${catalogTaskKey(capturedTask)}`,
       yieldBeforeExecute: !this.#writeHistoryInWorker,
@@ -3160,7 +3173,7 @@ export class LocalTaskSyncStore {
     });
   }
 
-  async #persistHistoryInWorker(task, history, snapshot, nowMs, timing, missingTurnOnly) {
+  async #persistHistoryInWorker(task, history, snapshot, nowMs, timing, missingTurnOnly, historyReceipt) {
     if (!this.#database) throw new Error("Task history store is not open");
     if (!this.#historyWriter || this.#historyWriter.exited) {
       this.#historyWriter = new TaskSyncHistoryWriter({
@@ -3191,7 +3204,7 @@ export class LocalTaskSyncStore {
     };
     try {
       const reply = await this.#historyWriter.write({
-        task: entry, history, snapshot: projection, nowMs, trace: Boolean(timing), missingTurnOnly,
+        task: entry, history, snapshot: projection, nowMs, trace: Boolean(timing), missingTurnOnly, historyReceipt,
       });
       if (reply.wrote) this.#revision++;
       record(reply.timing);
@@ -3239,7 +3252,17 @@ export class LocalTaskSyncStore {
     }
   }
 
-  #recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly = false) {
+  terminalHistoryReceipt({ provider, threadId, turnId, terminalRevision, inputFingerprint }) {
+    const row = this.#database.prepare(`
+      SELECT display_fingerprint, client_ids_json
+      FROM task_terminal_history_receipts
+      WHERE provider = ? AND thread_id = ? AND turn_id = ?
+        AND terminal_revision = ? AND input_fingerprint = ?
+    `).get(provider, threadId, turnId, terminalRevision, inputFingerprint);
+    return row ? { displayFingerprint: row.display_fingerprint, clientIds: JSON.parse(row.client_ids_json) } : null;
+  }
+
+  #recordHistory(task, history, snapshot, nowMs, timing, missingTurnOnly = false, historyReceipt = null) {
     const existing = this.#readTask(task, true) ?? {};
     if (missingTurnOnly) {
       let [turn] = history;
@@ -3305,13 +3328,27 @@ export class LocalTaskSyncStore {
     const searchFingerprint = searchHistoryFingerprint(enrichedHistory);
     const searchChanged = this.#searchHistoryFingerprint(next) !== searchFingerprint;
     if (!next) return false;
-    if (!metadataChanged && !historyChanged && !searchChanged) return false;
+    const receipt = historyReceipt && next.provider === historyReceipt.provider && next.threadId === historyReceipt.threadId
+      ? historyReceipt : null;
+    if (!metadataChanged && !historyChanged && !searchChanged && !receipt) return false;
     const transactionStartedAt = timing ? performance.now() : null;
     try {
       this.#transaction(() => {
         if (metadataChanged || historyChanged) this.#writeTask(next);
         if (searchChanged) this.#writeSearchHistory(next, enrichedHistory, searchFingerprint, { saveResults: true });
         if (historyChanged) this.#writeHistory(next, cleanedHistory, null, { projectResultDates: !searchChanged });
+        if (receipt) {
+          this.#database.prepare(`
+            INSERT INTO task_terminal_history_receipts
+              (provider, thread_id, turn_id, terminal_revision, input_fingerprint, display_fingerprint, client_ids_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (provider, thread_id, turn_id) DO UPDATE SET
+              terminal_revision = excluded.terminal_revision, input_fingerprint = excluded.input_fingerprint,
+              display_fingerprint = excluded.display_fingerprint, client_ids_json = excluded.client_ids_json
+            WHERE excluded.terminal_revision >= task_terminal_history_receipts.terminal_revision
+          `).run(receipt.provider, receipt.threadId, receipt.turnId, receipt.terminalRevision,
+            receipt.inputFingerprint, receipt.displayFingerprint, JSON.stringify(receipt.clientIds));
+        }
         this.#prune();
       });
       if (timing) timing.committedAt = performance.now();

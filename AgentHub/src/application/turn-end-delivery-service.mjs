@@ -425,7 +425,7 @@ export class TurnEndDeliveryService {
   }
 
   async #persistTerminalHistory(history, completion, body, {
-    historyOnly = false, historyPriority = null, onHistoryWriteTiming, missingTurnOnly = false,
+    historyOnly = false, historyPriority = null, onHistoryWriteTiming, missingTurnOnly = false, reuseTerminalHistory = false,
   } = {}) {
     const result = await this.persistHistory(history, {
       answer: completion.status === "failed" ? completion.finalAnswer || "" : body,
@@ -435,6 +435,7 @@ export class TurnEndDeliveryService {
       turnId: completion.turnId, terminalRevision: completion.terminalRevision, completedAt: completion.completedAt,
       ...(historyOnly ? { historyOnly: true } : {}),
       ...(missingTurnOnly ? { missingTurnOnly: true } : {}),
+      ...(reuseTerminalHistory ? { reuseTerminalHistory: true } : {}),
       ...(historyPriority ? { historyPriority } : {}),
       ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
     });
@@ -538,6 +539,7 @@ export class TurnEndDeliveryService {
             await measure("terminal-history-persist", claimed,
               () => this.#persistTerminalHistory(history, completion, notificationBody, {
                 historyOnly: Boolean(historyMissing), historyPriority: backgroundRecovery ? "background" : null,
+                reuseTerminalHistory: !journalCurrent,
               }));
             // The exact final is already durable and readable by task-history.
             // Publish its existing last-message projection before accounting or
