@@ -11547,6 +11547,14 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   if (source.version === 3) return focusWholeMessageSource(source, { current, streamId, commandId });
   let projection = sourceMessageProjection(source);
   let article = renderedCitationArticle(projection, source.surfaceKind === "trace-reasoning");
+  if (!article?.isConnected && source.role === "user" && source.turnId && source.itemId) {
+    const shown = await new Promise((resolve, reject) => emit("history:open-annotation-turn", {
+      source, streamId, commandId, current, resolve, reject,
+    }));
+    if (!shown || !current()) return false;
+    projection = sourceMessageProjection(source);
+    article = renderedCitationArticle(projection);
+  }
   materializeDeferredCitationSource(article, source.surfaceKind);
   if (article && source.surfaceKind === "trace-reasoning") {
     for (const details of article.querySelectorAll("details.turn-trace")) {

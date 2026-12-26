@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -16,6 +17,106 @@ test("an addressed completed turn outside the page opens its citation and hands 
   () => checkAddressedCitationAfterPagination("final"));
 test("a paginated commentary item cannot inherit the addressed final citation", { timeout: 35_000 },
   () => checkAddressedCitationAfterPagination("commentary"));
+
+test("a range citation opens the exact user message in the previous Thread", { timeout: 35_000 }, async () => {
+  const provider = "codex";
+  const threadId = "previous-thread";
+  const turnId = "previous-turn";
+  const itemId = "original-user";
+  const clientUserMessageId = "original-command";
+  const quote = "Same fragment";
+  const text = `${quote}. Before the second ${quote}.`;
+  const hash = value => "sha256:" + createHash("sha256").update(value).digest("hex");
+  const identity = { provider, threadId, turnId, itemId, role: "user",
+    messageKey: ["client", provider, threadId, clientUserMessageId, "user"].join("\u001f"), clientUserMessageId };
+  const source = { version: 1, ...identity, surfaceKind: "message-body", surfaceIndex: 0,
+    start: text.lastIndexOf(quote), end: text.lastIndexOf(quote) + quote.length,
+    contentHash: hash(JSON.stringify({ version: 1, ...identity, turnId: "", itemId: "", text, reasoning: "", activityGroups: [] })),
+    surfaceHash: hash(text), selectionHash: hash(quote) };
+  await checkRetainedUserRange({ source, originalText: text, quote });
+});
+
+async function checkRetainedUserRange({ source, originalText, quote }) {
+  const catalog = snapshot();
+  const binding = catalog.tasks[0];
+  const { provider, streamId, threadId: headThreadId } = binding;
+  const replyItemId = "reply-final";
+  const label = "Цитата 1";
+  catalog.workspaces[0].streams[0].threads = [{ id: source.threadId }, { id: headThreadId }];
+  const completed = (id, threadId, messages) => ({ id, provider, threadId, status: "completed", completed: true,
+    terminalRevision: 1, startedAt: "2026-12-01T10:00:00Z", completedAt: "2026-12-01T10:00:05Z", messages });
+  const quoted = completed("reply-turn", headThreadId, [
+    { role: "user", itemId: "reply-user", clientUserMessageId: "reply-command", turnUserSlot: "root", text: "Check this",
+      responseAnnotations: [{ text: quote, annotation: "Check this", source }] },
+    { role: "agent", itemId: replyItemId, phase: "final", text: label,
+      responseAnnotationReferences: [{ index: 1, position: { start: 0, end: label.length },
+        target: { explicitBatch: true, batchScoped: true, clientUserMessageId: "reply-command" } }] },
+  ]);
+  const history = { provider, threadId: headThreadId, streamId, items: [quoted],
+    start: 0, end: 1, total: 1, messageTotal: 2, nextBefore: null, version: "head" };
+  const user = { role: "user", itemId: source.itemId, clientUserMessageId: source.clientUserMessageId, text: originalText };
+  const sameText = { ...user, itemId: "neighbor-user", clientUserMessageId: "neighbor-command" };
+  const browser = await launchBrowser();
+  try {
+    for (const scenario of ["exact", "neighbor-only", "changed-body"]) {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      page.setDefaultTimeout(5_000);
+      try {
+        const reads = [];
+        const taskHistory = createDesktopTaskHistoryFactory({
+          selection: { activeProvider: () => provider, threadId: () => headThreadId, chatId: () => null },
+          catalog: { entries: () => catalog.tasks, threadsForStream: () => [{ ...binding, threadId: source.threadId }, binding] },
+          historyReader: {
+            read: () => assert.fail("the citation must not scan the provider Thread"),
+            readPage: async () => ({ total: 0, messageTotal: 0, start: 0, end: 0, items: [] }),
+            readTurn: identity => {
+              reads.push(identity);
+              const messages = scenario === "neighbor-only" ? [sameText] : [
+                scenario === "changed-body" ? { ...user, text: user.text + " Changed." } : user,
+                sameText,
+              ];
+              return completed(source.turnId, source.threadId, messages);
+            },
+          },
+          runs: { forTask: () => null }, historyMerger: { mergeActive() {}, mergeCompleted() {} },
+          responseBudget: { fit: fitTaskHistoryPayload },
+        });
+        await openFixture(page, { fixtureOrigin: "http://127.0.0.1",
+          fixtureSnapshot: catalog, fixtureHistory: history, focusedHistoryReader: taskHistory });
+        const answer = page.locator(`[data-item-id="${replyItemId}"]`);
+        await answer.locator("button[data-response-citation-target]").click();
+        const original = page.locator(`[data-item-id="${source.itemId}"]`);
+        assert.equal(await original.count(), 0);
+        await page.locator(".msg-annotation-content.is-citation-target[data-response-annotation-source]").click();
+        const highlight = original.locator(".msg-source-citation-highlight");
+        const refusal = page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true });
+        await highlight.or(refusal).waitFor();
+        assert.deepEqual(reads.map(({ provider, threadId, turnId }) => ({ provider, threadId, turnId })),
+          [{ provider, threadId: source.threadId, turnId: source.turnId }]);
+        if (scenario !== "exact") {
+          assert.equal(await refusal.isVisible(), true);
+          assert.equal(await original.count(), 0);
+          assert.equal(await page.locator('[data-item-id="neighbor-user"]').count(), 0);
+          continue;
+        }
+        assert.equal(await original.count(), 1);
+        assert.equal(await highlight.textContent(), quote);
+        assert.equal(await page.locator('[data-item-id="neighbor-user"] .msg-source-citation-highlight').count(), 0);
+        assert.equal(await highlight.evaluate(node => {
+          const before = document.createRange();
+          before.selectNodeContents(node.closest(".msg-body"));
+          before.setEndBefore(node);
+          return before.toString().length;
+        }), source.start);
+        assert.equal(await answer.count(), 1);
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+}
 
 test("a cold addressed turn keeps its exact focus until the first catalog arrives", { timeout: 30_000 }, async () => {
   const catalog = snapshot();

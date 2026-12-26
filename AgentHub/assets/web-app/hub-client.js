@@ -6006,6 +6006,14 @@ agentHub.on("history:open-annotation-turn", ({ source, retainedItemId, streamId,
         || !navigationIntents.current(navigation) || id !== selectedTaskId) {
         resolve(false); return;
       }
+    } else if (source.role === "user") {
+      const { responseAnnotationSourceProjection, responseAnnotationSourceContent, responseAnnotationSha256 } =
+        window.AgentHubMessageDisclosure;
+      const projection = responseAnnotationSourceProjection(messages, source);
+      if (!projection || await responseAnnotationSha256(responseAnnotationSourceContent(projection.message, source)) !== source.contentHash
+        || !current() || !navigationIntents.current(navigation) || id !== selectedTaskId) {
+        resolve(false); return;
+      }
     }
     focusedHistoryWindowByTask.set(id, { streamId, turnId: turnTarget.turnId, turnTarget,
       citationItem: { itemId, role: source.role }, messages });
