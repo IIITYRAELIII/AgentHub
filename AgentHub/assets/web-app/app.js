@@ -4472,8 +4472,9 @@ function renderTasksContent(activity) {
       .toLowerCase().includes(filter);
     return local || state.searchResults.has(task.id);
   }) : state.tasks;
-  reusableWorkspaceCards = new Map([...taskList.querySelectorAll(".task-workspace-item")]
-    .map(node => [node.dataset.workspaceId, { node }]));
+  // Capture animation state before changing any connected row. Reading it
+  // between writes forces Chromium to lay out the catalog repeatedly.
+  reusableWorkspaceCards = indexRenderedCards(taskList, ".task-workspace-item", "data-workspace-id");
   const folders = new Map([...taskList.children].filter(row => row.hasAttribute("data-workspace-folder"))
     .map(row => [row.dataset.workspaceFolder, row]));
   const loose = new Map([...taskList.children].filter(row => row.hasAttribute("data-task-id"))
@@ -4550,10 +4551,21 @@ function reconcileStreamList(container, rows, end = null) {
     if (child !== end && !retained.has(child)) child.remove();
   }
   let next = container.firstElementChild;
+  let additions = null;
   for (const row of rows) {
+    if (row.parentElement !== container) {
+      additions ??= document.createDocumentFragment();
+      additions.append(row);
+      continue;
+    }
+    if (additions) {
+      container.insertBefore(additions, next ?? end);
+      additions = null;
+    }
     if (row === next) next = next.nextElementSibling;
     else container.insertBefore(row, next ?? end);
   }
+  if (additions) container.insertBefore(additions, next ?? end);
 }
 
 function workspaceStreams(tasks) {
@@ -4741,9 +4753,6 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId,
   const presentation = JSON.stringify([attributes, time, lastActivity, openQuestion, answerIdentity, root.lang]);
   const previous = reusableWorkspaceCards.get(id);
   if (previous && renderedWorkspacePresentation.get(previous.node) === presentation) return previous.node;
-  if (previous) Object.assign(previous, statusAnimationSnapshot(previous.node), {
-    answerIdentity: renderedCardAnswerIdentities.get(previous.node) ?? "",
-  });
   const row = adoptRenderedCard(reusableWorkspaceCards, id, el("li", attributes, [
     ...streamEffectLayers(previous),
     el("span", { class: "task-workspace-name" }, [
@@ -5050,8 +5059,7 @@ function renderActivityRail(activity) {
   }
   const selectedTask = currentTask();
   selectActivityContext(selectedTask);
-  const reusableActivityCards = new Map([...activityRail.querySelectorAll(".activity-stream-item")]
-    .map(node => [node.dataset.activityTaskId, { node }]));
+  const reusableActivityCards = indexRenderedCards(activityRail, ".activity-stream-item", "data-activity-task-id");
   const sections = activity;
   activityRailCount.textContent = (window.AgentHubInterfaceLanguage?.text("ui.active") ?? "Активно");
   if (activityStreamHeading) {
@@ -5104,9 +5112,6 @@ function renderActivityRail(activity) {
     const previous = reusableActivityCards.get(task.id);
     if (previous && renderedActivityPresentation.get(previous.node) === signature
       && previous.node.hasAttribute("data-current") === isCurrentStream) return previous.node;
-    if (previous) Object.assign(previous, statusAnimationSnapshot(previous.node), {
-      answerIdentity: renderedCardAnswerIdentities.get(previous.node) ?? "",
-    });
     const retainedContent = previous?.node.querySelector(":scope > .stream-tab-card");
     const row = adoptRenderedCard(reusableActivityCards, task.id, el("button", attributes, [
       ...(retainedContent ? [] : streamEffectLayers(previous, { activityRail: true })),
