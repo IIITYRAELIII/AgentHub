@@ -21,6 +21,71 @@ test('full and partial journal version hashes retain the original JSON byte orde
   }
 });
 
+test('cold journal accounting uses completed compact rows and preserves the published account panel', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ah-compact-accounting-'));
+  const databaseFile = path.join(root, 'journal.sqlite');
+  const journal = new JournalDatabase(databaseFile);
+  t.after(async () => { journal.close(); await rm(root, { recursive: true, force: true }); });
+  const now = Date.parse('2026-09-29T12:00:00Z');
+  const options = { projectRoots: [root], defaultProjectRoot: root, now, includeClaudeUsage: true };
+  const publish = async () => {
+    const worker = new WorkLogUsageSyncWorkerStore({ databaseFile });
+    try { return await worker.projectJournal(options); }
+    finally { await worker.close(); }
+  };
+  const scope = { projectRoot: root, provider: 'codex', threadId: 'fixture-thread',
+    accountKey: 'fixture-account', accountLabel: 'Fixture Account', accountType: 'subscription',
+    accountPlan: 'pro', accountAttribution: 'exact', model: 'gpt-5.6-sol',
+    body: 'A historical reply', usageReported: true, usage: { inputTokens: 2000, outputTokens: 50 } };
+  const dated = { ...scope, turnId: 'dated', startedAt: '2026-09-29T10:00:00Z', completedAt: '2026-09-29T11:00:00Z' };
+  const undated = { ...scope, turnId: 'undated', startedAt: '2026-09-29T09:00:00Z', completedAt: '',
+    usageReported: false, imageGenerationCount: 1, prompt: 'Create a synthetic fixture image' };
+  await journal.upsertRecords([dated, undated]);
+  assert.equal((await publish()).projectionMode, 'full');
+  const before = await journal.snapshot();
+  assert.match(before.html, /Fixture Account/);
+  journal.close();
+
+  const legacy = new DatabaseSync(databaseFile);
+  try {
+    if (legacy.prepare('PRAGMA table_info(journal_usage_history)').all()
+      .some(column => column.name === 'projection_account_json')) {
+      legacy.exec('DROP INDEX journal_usage_history_projection_pending');
+      legacy.exec('ALTER TABLE journal_usage_history DROP COLUMN projection_account_json');
+    }
+  } finally { legacy.close(); }
+
+  const fallback = await publish();
+  assert.equal(fallback.accountingCompactRows ?? 0, 0);
+  assert.equal(fallback.accountingRecordsRead, 2);
+  assert.deepEqual(await journal.snapshot(), before);
+
+  const firstBatch = await journal.migrateUsageHistoryBatch(1);
+  assert.equal(firstBatch.payloadReads, 1);
+  assert.equal(firstBatch.complete, false);
+  assert.equal((await publish()).accountingCompactRows, 0);
+  const lastBatch = await journal.migrateUsageHistoryBatch(1);
+  assert.equal(lastBatch.payloadReads, 1);
+  assert.equal(lastBatch.complete, true);
+
+  const compact = await publish();
+  assert.equal(compact.projectionMode, 'days');
+  assert.equal(compact.accountingCompactRows, 2);
+  assert.equal(compact.fullTurnRowsRead ?? 0, 0);
+  assert.deepEqual(await journal.snapshot(), before);
+  await journal.upsertRecords([{ ...dated, accountLabel: 'Renamed Account',
+    accountKey: 'renamed-account', accountAttribution: 'inferred' }]);
+  assert.equal((await publish()).accountingCompactRows, 2);
+  const after = await journal.snapshot();
+  assert.match(after.html, /Renamed Account/);
+
+  const priorWriter = new DatabaseSync(databaseFile);
+  try { priorWriter.exec('UPDATE journal_usage_history SET projection_account_json = NULL'); }
+  finally { priorWriter.close(); }
+  assert.equal((await publish()).accountingCompactRows, 0);
+  assert.deepEqual(await journal.snapshot(), after);
+});
+
 test('full and incremental journal renders stop between days when another writer advances the revision', async () => {
   const turns = {};
   for (let day = 1; day <= 3; day++) {

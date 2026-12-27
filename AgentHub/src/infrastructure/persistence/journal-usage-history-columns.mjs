@@ -17,10 +17,16 @@ const compactFields = [
   ["estimatedCredits", "estimated_credits", "REAL"], ["estimateKind", "estimate_kind", "TEXT"],
   ["imageGenerationCount", "image_generation_count", "INTEGER"], ["usageReported", "usage_reported", "INTEGER"],
 ];
-const values = [
+const historyValues = [
   "ledger_version", "event_id", "start_ms", "middle_ms", "end_ms", "measured_token_fields",
   ...compactFields.map(([, col]) => col), ...tokenColumns.map(([, col]) => col),
 ];
+const values = [...historyValues, "projection_account_json"];
+
+export function hasJournalProjectionAccounting(database) {
+  return Boolean(database.prepare(`SELECT 1 FROM pragma_table_info('journal_usage_history')
+    WHERE name = 'projection_account_json'`).get());
+}
 
 export function configureJournalUsageHistory(database) {
   database.exec(`
@@ -30,6 +36,7 @@ export function configureJournalUsageHistory(database) {
       start_ms INTEGER, middle_ms INTEGER, end_ms INTEGER, measured_token_fields TEXT,
       ${compactFields.map(([, col, type]) => `${col} ${type} NOT NULL`).join(",\n")},
       ${tokenColumns.map(([, col]) => `${col} INTEGER`).join(",\n")},
+      projection_account_json TEXT,
       PRIMARY KEY (${keys})
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS journal_usage_history_event_idx ON journal_usage_history(event_id);
@@ -65,20 +72,28 @@ export function configureJournalUsageHistory(database) {
       UPDATE journal_usage_history_state SET complete = 0, provider = '', thread_id = '', turn_id = '' WHERE id = 1;
     END;
   `);
+  if (!hasJournalProjectionAccounting(database)) {
+    database.exec("ALTER TABLE journal_usage_history ADD COLUMN projection_account_json TEXT");
+  }
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS journal_usage_history_projection_pending
+      ON journal_usage_history(${keys}) WHERE projection_account_json IS NULL;
+  `);
 }
 
 // The canonical write transaction and the resumable migration use the same
 // mapper. The columns retain pricing inputs, including measured zeros.
-export function journalUsageHistoryWriter(database, version) {
+export function journalUsageHistoryWriter(database, version, { includeProjectionAccounting = true } = {}) {
+  const columns = includeProjectionAccounting ? values : historyValues;
   const upsert = database.prepare(`
-    INSERT INTO journal_usage_history (${keys}, ${values.join(", ")})
-    VALUES (${Array(3 + values.length).fill("?").join(", ")})
-    ON CONFLICT (${keys}) DO UPDATE SET ${values.map(col => `${col} = excluded.${col}`).join(", ")}
+    INSERT INTO journal_usage_history (${keys}, ${columns.join(", ")})
+    VALUES (${Array(3 + columns.length).fill("?").join(", ")})
+    ON CONFLICT (${keys}) DO UPDATE SET ${columns.map(col => `${col} = excluded.${col}`).join(", ")}
   `);
   const remove = database.prepare(`DELETE FROM journal_usage_history WHERE (${keys}) = (?, ?, ?)`);
   const clear = database.prepare(`DELETE FROM journal_usage_history_dirty WHERE (${keys}) = (?, ?, ?)`);
-  const write = (identity, columns) => {
-    if (columns) upsert.run(...identity, ...columns);
+  const write = (identity, row) => {
+    if (row) upsert.run(...identity, ...(includeProjectionAccounting ? row : row.slice(0, -1)));
     else remove.run(...identity);
     clear.run(...identity);
   };
@@ -90,6 +105,14 @@ export function journalUsageHistoryWriter(database, version) {
 function projectHistoryColumns(record, version) {
   const scalar = record && accountingRecord(record, "", version);
   if (!scalar) return null;
+  const projectionAccount = JSON.stringify({
+    accountLabel: scalar.accountLabel,
+    accountType: scalar.accountType,
+    accountPlan: scalar.accountPlan,
+    accountAttribution: scalar.accountAttribution,
+    startedAt: scalar.startedAt,
+    ...(record.projectRoot === scalar.projectRoot ? {} : { projectRoot: record.projectRoot }),
+  });
   scalar.startedAt = String(durationStartForRecord(scalar) ?? "");
   delete scalar.durationRecovery;
   return [version, usageTurnFactId(scalar),
@@ -99,7 +122,7 @@ function projectHistoryColumns(record, version) {
     }),
     scalar.usage.measuredTokenFields ?? null,
     ...compactFields.map(([field]) => field === "usageReported" ? Number(scalar[field]) : scalar[field]),
-    ...tokenColumns.map(([field]) => scalar.usage[field] ?? null)];
+    ...tokenColumns.map(([field]) => scalar.usage[field] ?? null), projectionAccount];
 }
 
 function checkpoint(database) {
@@ -116,18 +139,37 @@ export function journalUsageHistoryReady(database) {
   return state.complete === 1 && state.dirty === 0;
 }
 
+// A NULL supplement is left by an older writer or by an upgrade before
+// backfill. The existing migration repairs it without invalidating Statistics.
+function pendingProjectionAccounting(database) {
+  return database.prepare(`SELECT ${keys} FROM journal_usage_history
+    WHERE projection_account_json IS NULL ORDER BY ${keys} LIMIT ?`);
+}
+
+export function journalProjectionAccountingRows(database) {
+  if (!journalUsageHistoryReady(database) || pendingProjectionAccounting(database).get(1)) return null;
+  return database.prepare(`SELECT ${keys}, ${values.join(", ")}
+    FROM journal_usage_history ORDER BY ${keys}`).iterate();
+}
+
 // Stage one batch from a single read snapshot. The caller verifies that this
 // connection's data_version still matches after taking the write lock.
 export function stageJournalUsageHistoryBatch(database, version, parseRecord, batchSize) {
   const state = checkpoint(database);
-  if (state.complete && !state.dirty) return null;
-  const batch = state.complete
-    ? database.prepare(`SELECT ${keys} FROM journal_usage_history_dirty ORDER BY ${keys} LIMIT ?`).all(batchSize)
-    : database.prepare(`SELECT ${keys} FROM journal_records
-        WHERE (${keys}) > (?, ?, ?) ORDER BY ${keys} LIMIT ?`).all(
-          state.provider, state.thread_id, state.turn_id, batchSize);
+  let batch;
+  if (!state.complete) {
+    batch = database.prepare(`SELECT ${keys} FROM journal_records
+      WHERE (${keys}) > (?, ?, ?) ORDER BY ${keys} LIMIT ?`).all(
+        state.provider, state.thread_id, state.turn_id, batchSize);
+  } else if (state.dirty) {
+    batch = database.prepare(`SELECT ${keys} FROM journal_usage_history_dirty ORDER BY ${keys} LIMIT ?`).all(batchSize);
+  } else {
+    batch = pendingProjectionAccounting(database).all(batchSize);
+    if (!batch.length) return null;
+  }
   const materialized = database.prepare(`
     SELECT 1 FROM journal_usage_history WHERE (${keys}) = (?, ?, ?) AND ledger_version = ?
+      AND projection_account_json IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM journal_usage_history_dirty WHERE (${keys}) = (?, ?, ?))`);
   const read = database.prepare(`SELECT record_json FROM journal_records WHERE (${keys}) = (?, ?, ?)`);
   const projected = [];
@@ -151,7 +193,7 @@ export function saveJournalUsageHistoryBatch(database, version, { state, last, s
       WHERE id = 1`).run(Number(scanComplete), last.provider, last.thread_id, last.turn_id);
   }
   const next = checkpoint(database);
-  return next.complete === 1 && next.dirty === 0;
+  return next.complete === 1 && next.dirty === 0 && !pendingProjectionAccounting(database).get(1);
 }
 
 export function journalUsageHistoryQuery({ fromMs, toMs, turnTimeMode, provider, accountKey }) {
@@ -163,7 +205,7 @@ export function journalUsageHistoryQuery({ fromMs, toMs, turnTimeMode, provider,
   if (requestedProvider) { filters.push("record_provider = ?"); args.push(requestedProvider); }
   if (requestedAccount) { filters.push("account_key = ?"); args.push(requestedAccount); }
   const order = ` ORDER BY ${keys}`;
-  const select = "SELECT * FROM journal_usage_history";
+  const select = `SELECT ${keys}, ${historyValues.join(", ")} FROM journal_usage_history`;
   if (fromMs === null) {
     if (toMs === null) return { sql: select + (filters.length ? " WHERE " + filters.join(" AND ") : "") + order, args };
     // Only the all-time range admits undated records. UNION keeps both arms
