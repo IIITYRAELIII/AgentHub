@@ -842,10 +842,16 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const traces = [];
     page.setDefaultTimeout(5000);
     const fixtureSnapshot = snapshot();
     Object.assign(fixtureSnapshot.settings, { streamCardGapEnabled: true, streamOrderMode: "manual" });
-    const errors = await openFixture(page, { surface: "web", fixtureSnapshot, fixtureHistory: history("a"), assetOverrides });
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot, fixtureHistory: history("a"), assetOverrides,
+      beforeNavigation: () => page.route("**/api/command-trace/client-events", async route => {
+        traces.push(...route.request().postDataJSON().events);
+        await route.fulfill({ json: { ok: true } });
+      }),
+    });
     await page.evaluate(settings => window.AgentHub.setSelection(settings), fixtureSnapshot.settings);
     const strip = page.locator('[data-stream-tabs][data-stream-card-gap-mode="on"]');
     await strip.waitFor();
@@ -965,6 +971,27 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     }
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
+    const warmSelectionIds = await page.evaluate(() => window.__reuse.held
+      .filter(message => message.action === "select-task").map(message => message.params.clientTraceId));
+    await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
+    for (let batch = 0; batch < 16; batch++) {
+      await page.waitForFunction(() => !window.AgentHubCommandTrace.diagnostics().flushing);
+      await page.evaluate(() => window.AgentHubCommandTrace.flush());
+      if (await page.evaluate(() => window.AgentHubCommandTrace.diagnostics().pending === 0)) break;
+    }
+    const warmTraces = warmSelectionIds.map(id => {
+      const spans = traces.filter(event => event.commandId === id && event.outcome === "succeeded");
+      return {
+        paint: spans.find(span => span.metadata?.action === "history-page-paint")?.monotonicDurationMs,
+        projections: spans.filter(span => span.metadata?.action === "message-projection").length,
+      };
+    });
+    t.diagnostic(JSON.stringify({ warmTraces }));
+    assert.equal(warmTraces.length, 2);
+    for (const trace of warmTraces) {
+      assert.equal(typeof trace.paint, "number");
+      assert.equal(trace.projections, 0, "ordinary switching must reuse an unchanged conversation projection");
+    }
     await page.evaluate(() => window.__reuse.release());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.ok((await page.locator("[data-chat-log]").textContent()).includes("Loaded answer b/11"));
