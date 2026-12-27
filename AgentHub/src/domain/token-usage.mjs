@@ -42,8 +42,12 @@ export const WORK_LOG_PRICING_PROJECTION_VERSION = "2026.12.12.1";
 
 function priceVersion(effectiveFrom, usdPerMillion) {
   return Object.freeze({
-    effectiveFrom,
+    effectiveFromMs: effectiveFrom == null ? null : Date.parse(effectiveFrom),
     usdPerMillion: Object.freeze({ ...usdPerMillion }),
+    creditsPerMillion: Object.freeze(Object.fromEntries(Object.entries(usdPerMillion).map(([category, usd]) => [
+      category,
+      Number((usd * CREDITS_PER_USD).toFixed(12)),
+    ]))),
   });
 }
 
@@ -187,29 +191,29 @@ function completedAtMilliseconds(value) {
   return Number.isFinite(time) ? time : null;
 }
 
-export function modelPriceRates(model, { completedAt } = {}) {
-  const versions = MODEL_PRICE_REGISTRY.get(canonicalPricedModel(model));
+function retainedPriceVersion(pricedModel, completedAt) {
+  const versions = MODEL_PRICE_REGISTRY.get(pricedModel);
   if (!versions?.length) return null;
   const completedAtMs = completedAtMilliseconds(completedAt);
   // Missing or malformed legacy timestamps deliberately select the oldest
   // retained version. That is the only fail-safe choice that cannot reprice
   // historical data merely because it was reopened by newer software.
-  const selected = completedAtMs == null
+  return completedAtMs == null
     ? versions[0]
     : versions.reduce((match, version) => {
-      if (version.effectiveFrom == null) return version;
-      return Date.parse(version.effectiveFrom) <= completedAtMs ? version : match;
+      if (version.effectiveFromMs == null) return version;
+      return version.effectiveFromMs <= completedAtMs ? version : match;
     }, versions[0]);
-  return { ...selected.usdPerMillion };
 }
 
-export function modelCreditRates(model, options = {}) {
-  const prices = modelPriceRates(model, options);
-  if (!prices) return null;
-  return Object.fromEntries(Object.entries(prices).map(([category, usd]) => [
-    category,
-    Number((usd * CREDITS_PER_USD).toFixed(12)),
-  ]));
+export function modelPriceRates(model, { completedAt } = {}) {
+  const version = retainedPriceVersion(canonicalPricedModel(model), completedAt);
+  return version ? { ...version.usdPerMillion } : null;
+}
+
+export function modelCreditRates(model, { completedAt } = {}) {
+  const version = retainedPriceVersion(canonicalPricedModel(model), completedAt);
+  return version ? { ...version.creditsPerMillion } : null;
 }
 
 export function fastModeCreditMultiplier(model, serviceTier) {
@@ -289,7 +293,8 @@ export function turnCreditBreakdown(usage, {
   completedAt,
 } = {}) {
   const normalized = normalizeTokenUsage(usage);
-  const rates = modelCreditRates(model, { completedAt });
+  const pricedModel = canonicalPricedModel(model);
+  const rates = retainedPriceVersion(pricedModel, completedAt)?.creditsPerMillion;
   const estimate = Math.max(0, Number(estimatedCredits) || 0);
   if (!rates) {
     const hasTokenUsage = TOKEN_USAGE_FIELDS.some((field) => normalized[field] > 0);
@@ -303,7 +308,6 @@ export function turnCreditBreakdown(usage, {
       priced: !hasTokenUsage,
     };
   }
-  const pricedModel = canonicalPricedModel(model);
   if (isGpt62UsageModel(pricedModel) && usage != null && !hasCompleteGpt62Usage(usage, normalized)) {
     return { ...emptyCreditBreakdown(), estimate, total: estimate, priced: false, missingTokenBreakdown: true };
   }
