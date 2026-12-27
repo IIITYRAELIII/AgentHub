@@ -236,6 +236,7 @@ const liveUserMessagesByTask = new Map();
 const liveCardsByTask = new Map();
 const completionOverlaysByTask = new Map();
 const completionBoundariesByTask = new Map();
+const preparedConversationInputs = new WeakMap();
 const queueActionsInFlight = new Set();
 const acknowledgedQueueRemovals = new Set();
 const answeredAsyncQuestions = new Set();
@@ -868,8 +869,29 @@ async function runNavigation(identity, load, commit) {
   }
 }
 
+// These owners update entries in place as well as replacing them. Their
+// revision lets navigation check readiness without copying any message bodies.
+class ConversationInputMap extends Map {
+  revision = 0;
+
+  set(key, value) {
+    this.revision++;
+    return super.set(key, value);
+  }
+
+  delete(key) {
+    if (!super.delete(key)) return false;
+    this.revision++;
+    return true;
+  }
+
+  touch() {
+    this.revision++;
+  }
+}
+
 function outgoingMessages(taskIdValue) {
-  if (!outgoingByTask.has(taskIdValue)) outgoingByTask.set(taskIdValue, new Map());
+  if (!outgoingByTask.has(taskIdValue)) outgoingByTask.set(taskIdValue, new ConversationInputMap());
   return outgoingByTask.get(taskIdValue);
 }
 
@@ -1009,7 +1031,8 @@ function retireAcceptedOutgoingQueue(message) {
 function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
   const resolvedTaskId = outgoingTaskId(outgoingByTask, clientUserMessageId, taskIdValue);
   if (!resolvedTaskId) return "";
-  const message = outgoingMessages(resolvedTaskId).get(clientUserMessageId);
+  const pending = outgoingMessages(resolvedTaskId);
+  const message = pending.get(clientUserMessageId);
   if (!message) return "";
   const absorbingProjection = message.providerAccepted === true
     || ["completed", "failed", "cancelled"].includes(message.projectionState);
@@ -1023,6 +1046,7 @@ function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
     ? window.AgentHubMessageProjection.reduceProjectionEntity(message, { ...message, ...patch })
     : patch);
   if (replacesRefusal) message.intakeRejected = false;
+  pending.touch();
   retireAcceptedOutgoingQueue(message);
   if (patch.projectionAuthority === "canonical" || ["accepted", "rejected"].includes(patch.deliveryState)) {
     queueMicrotask(() => window.AgentHubPruneComposerFiles?.());
@@ -1341,7 +1365,7 @@ function overlayCitationItemMatches(final, terminal) {
       && [`${terminal.turnId}:rollout-agent:final`, `${terminal.turnId}:agent:final`].includes(final.itemId));
 }
 
-function applyOverlayCitationHandoff(messages, slot, overlay, final) {
+function applyOverlayCitationHandoff(messages, slot, overlay, final, overlays) {
   const canonical = messages[slot];
   if (!canonical || !overlayCitationItemMatches(canonical, final)) return false;
   const references = canonical.responseAnnotationReferences ?? final.responseAnnotationReferences;
@@ -1363,8 +1387,12 @@ function applyOverlayCitationHandoff(messages, slot, overlay, final) {
     if (Array.isArray(row?.responseAnnotations)) {
       // If another field still needs the overlay, a later missing row must
       // use this confirmed annotation array (including an explicit clear).
-      overlay.messages[sourceIndex] = { ...source, responseAnnotations: row.responseAnnotations,
-        responseAnnotationRequest: row.responseAnnotationRequest ?? source.responseAnnotationRequest };
+      const request = row.responseAnnotationRequest ?? source.responseAnnotationRequest;
+      if (row.responseAnnotations !== source.responseAnnotations || request !== source.responseAnnotationRequest) {
+        overlay.messages[sourceIndex] = { ...source, responseAnnotations: row.responseAnnotations,
+          responseAnnotationRequest: request };
+        overlays.touch();
+      }
       continue;
     }
     if (!source.responseAnnotations?.length) continue;
@@ -1400,7 +1428,7 @@ function reconciledMessages(taskIdValue) {
       ? canonicalTerminalCitationSlot(durableMessages, final, overlay.answer, Number(final.terminalRevision)) : -1;
     // The canonical row can own the rendered final before its user rows
     // arrive. Carry metadata before the message reducer retires the overlay.
-    const retainedCitation = applyOverlayCitationHandoff(durableMessages, slot, overlay, final);
+    const retainedCitation = applyOverlayCitationHandoff(durableMessages, slot, overlay, final, overlays);
     if (!completed) {
       overlayMessages.push(...overlay.messages);
       continue;
@@ -1610,7 +1638,10 @@ function restoreImmediateIntakeMessage(deferred, messageReceipts = []) {
         : existing[key] !== value
     ));
     Object.assign(existing, patch);
-    if (changed) renderTaskMessages(stableTaskId, { preserveScroll: true });
+    if (changed) {
+      messages.touch();
+      renderTaskMessages(stableTaskId, { preserveScroll: true });
+    }
   } else {
     rememberOutgoing(stableTaskId, {
       id: `local:${projection.clientUserMessageId}`,
@@ -1968,7 +1999,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
     requireAgent: true,
     failedTerminal: completion.status === "failed" ? { ...completion, terminalRevision: completion.revision } : null,
   })) return boundaryChanged;
-  const overlays = completionOverlaysByTask.get(taskIdValue) ?? new Map();
+  const overlays = completionOverlaysByTask.get(taskIdValue) ?? new ConversationInputMap();
   const existing = overlays.get(completion.turnId);
   const existingAgent = existing?.messages.findLast(message => message.role === "agent" && message.kind !== "subagent");
   const retainedHistory = completion.status === "failed" && !completion.answer
@@ -2087,7 +2118,7 @@ function promoteLiveCompletion(taskIdValue, selected, incomingTurnId = "") {
   const answer = agentMessage.text;
   const messages = mergeLiveUserMessages([], liveUsers);
   messages.push(agentMessage);
-  const overlays = completionOverlaysByTask.get(taskIdValue) ?? new Map();
+  const overlays = completionOverlaysByTask.get(taskIdValue) ?? new ConversationInputMap();
   const citation = promotedLiveCitation(taskIdValue, previous, selected);
   const liveFinalItemId = previous.finalItemCompleted && isFinalResponsePhase(previous.responsePhase)
     && String(previous.text ?? "").trim() === answer ? previous.itemId : null;
@@ -2199,6 +2230,11 @@ function answerTarget(messages, final) {
 }
 
 function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigation }) {
+  const history = historyByTask.get(taskIdValue);
+  if (history) preparedConversationInputs.delete(history);
+  const pending = outgoingMessages(taskIdValue);
+  const inputs = history ? conversationInputs(taskIdValue) : null;
+  const deferred = inputs ? new Set(deferredClientUserMessageIds) : null;
   const messages = reconciledMessages(taskIdValue);
   if (exactNavigation?.turnTarget) {
     const final = exactNavigation.turnTarget;
@@ -2215,8 +2251,33 @@ function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigatio
     agentHub.setMessagesForExactNavigation(taskIdValue, messages, exactNavigation);
   } else if (preserveScroll) agentHub.setMessagesPreservingScroll(taskIdValue, messages);
   else agentHub.setMessages(taskIdValue, messages);
+  // A dismissed refusal is shared through localStorage and can change outside
+  // this document. Its storage still owns the visibility of the card.
+  if (inputs && ![...pending.values()].some(rejectedCardStorageKey)) {
+    preparedConversationInputs.set(history, { taskId: taskIdValue, inputs, deferred });
+  }
   considerDisplayedFinal(taskIdValue);
   return messages;
+}
+
+function conversationInputs(id) {
+  const pending = outgoingByTask.get(id);
+  const overlays = completionOverlaysByTask.get(id);
+  const probe = liveProbeByTask.get(id);
+  return [
+    liveUserMessagesByTask.get(id), probe?.provider, probe?.threadId, probe?.turnId, probe?.itemId,
+    pending, pending?.revision, overlays, overlays?.revision,
+    maintenanceEventsByTask.get(id), activeMaintenanceByTask.get(id),
+    completionBoundariesByTask.get(id), focusedHistoryWindowByTask.get(id),
+  ];
+}
+
+function reusePreparedConversation(id) {
+  const prepared = preparedConversationInputs.get(historyByTask.get(id));
+  if (prepared?.taskId !== id || batchedMessageRenders.has(id)) return false;
+  if (prepared.deferred.size !== deferredClientUserMessageIds.size
+    || [...prepared.deferred].some(clientId => !deferredClientUserMessageIds.has(clientId))) return false;
+  return conversationInputs(id).every((input, index) => input === prepared.inputs[index]);
 }
 
 function renderTaskMessages(taskIdValue, options = {}) {
@@ -5348,8 +5409,12 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
         replaceSelectionRoute();
         agentHub.selectTask(id);
         syncHistoryPagination(id);
-        renderTaskMessages(id, { preserveScroll: true, ...(priority ? { exactNavigation: {
-          turnId: priority.turnId, turnTarget: priority, streamId: id } } : {}) });
+        if (!priority && reusePreparedConversation(id)) {
+          considerDisplayedFinal(id);
+        } else {
+          renderTaskMessages(id, { preserveScroll: true, ...(priority ? { exactNavigation: {
+            turnId: priority.turnId, turnTarget: priority, streamId: id } } : {}) });
+        }
         const generation = navigationIntents.capture();
         const paint = firstHistoryPaint(started, traceId,
           { ...identity, clientAssetRevision: "hub414.history.1", trigger: "retained-page",
@@ -10077,6 +10142,7 @@ async function refresh({
       for (const message of messages.values()) {
         if (message.queueAdmission?.observedAt < readStartedAt) {
           delete message.queueAdmission;
+          messages.touch();
           settledAdmissionTasks.add(id);
         }
       }
