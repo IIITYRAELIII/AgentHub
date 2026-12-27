@@ -88,6 +88,11 @@ test("dialog Markdown, comments and immutable retry at " + width + " in " + them
   await annotate(card.locator("legend strong"), "Пять");
   await click(card.locator(".dialog-note-preview").first());
   await card.getByPlaceholder("Твоя правка").fill("Второй повтор");
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  assert.equal(await card.getByRole("textbox", { name: "Comment on the quote" }).inputValue(), "Второй повтор");
+  assert.equal(await card.getByPlaceholder("Your edit").count(), 1);
+  assert.equal(await card.getByRole("button", { name: "Done", exact: true }).count(), 1);
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
   await click(card.getByRole("button", { name: "Готово" }));
   await click(card.locator(".question-header"));
   await click(card.locator(".question-header"));
@@ -110,10 +115,12 @@ test("dialog Markdown, comments and immutable retry at " + width + " in " + them
   assert.equal(await own.evaluate(node => getComputedStyle(node).textDecorationLine), "none");
   if (mobile) await own.fill("");
   else await card.getByLabel("Утверждаю").check();
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 3 }));
   const response = page.waitForResponse(r => r.url().includes("/api/control") && r.request().postDataJSON()?.action === "resolve-approval");
-  await click(card.getByRole("button", { name: "Отправить ответ" }));
+  await click(card.getByRole("button", { name: "Send answer" }));
   const failure = await (await response).json();
   assert.match(failure.error, /Приём ответа не подтверждён/u);
+  await page.locator("[data-toast]").filter({ hasText: "Answer receipt was not confirmed. Retrying will use the same ID." }).waitFor();
   const current = store.get(id);
   const [a, b, c] = current.answers.comments;
   assert.equal(a.start, "ПроверкаПовтор и ".length);

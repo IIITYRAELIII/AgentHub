@@ -2065,9 +2065,18 @@ function hubErrorMessage(error) {
     ["remote attachment not found", t("error.remoteAttachmentMissing", "Вложение недоступно. Повторите отправку.")],
     ["remote attachment is incomplete", t("error.remoteAttachmentIncomplete", "Вложение загрузилось не полностью. Повторите отправку.")],
     ["remote attachment quota exceeded", t("error.remoteAttachmentQuota", "Хранилище вложений временно заполнено. Повторите позже.")],
+    ["проверь выделенный текст и комментарий в диалоге", t("chat.approval.invalidComments", message)],
+    ["выбранный вариант не соответствует ответу", t("chat.approval.invalidChoice", message)],
+    ["ответ вместе с вопросами превышает общий лимит сообщения", t("chat.approval.answerTooLong", message)],
+    ["вопрос не найден", t("chat.approval.questionMissing", message)],
+    ["доставка ответа ещё не готова", t("chat.approval.deliveryNotReady", message)],
+    ["не удалось определить поток для ответа", t("chat.approval.streamUnresolved", message)],
+    ["приём ответа не подтверждён. повторная отправка сохранит тот же идентификатор.", t("chat.approval.answerUnconfirmed", message)],
   ]);
   const known = translations.get(message.toLowerCase());
   if (known) return known;
+  const requiredAnswer = /^Ответьте на вопрос "([\s\S]*)"$/u.exec(message);
+  if (requiredAnswer && ui) return ui.text("chat.approval.requiredAnswer", { question: requiredAnswer[1] });
   if (!message) return t("error.unknown", "Неизвестная ошибка");
   return ui && ui.language() !== "ru" ? ui.text("error.diagnostic", { detail: message }) : message;
 }

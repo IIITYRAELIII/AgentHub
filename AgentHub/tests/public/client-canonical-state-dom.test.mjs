@@ -120,14 +120,23 @@ test("complete client keeps compaction operation identity, unknown measurement a
     assert.equal(active[0].turnId, null);
     assert.equal(active[0].role, "system");
     assert.equal(active[0].text, "Автосвёртка контекста…");
+    const markers = page.locator(".msg-maintenance");
+    await markers.filter({ hasText: "Автосвёртка контекста…" }).waitFor();
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    await markers.filter({ hasText: "Automatically compacting context…" }).waitFor();
     await observe({ status: "failed" });
+    await markers.filter({ hasText: "Automatic context compaction did not complete" }).waitFor();
     for (const status of ["unknown", "timeout"]) {
       const records = await observe({ status });
       assert.equal(records.length, 1);
       assert.equal(records[0].id, "maintenance:compaction:operation-1");
       assert.equal(records[0].maintenanceStatus, "unknown");
       assert.equal(records[0].text, "Статус свёртки неизвестен");
+      await markers.filter({ hasText: "Compaction status unknown" }).waitFor();
+      assert.equal(await markers.count(), 1);
     }
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
+    await markers.filter({ hasText: "Статус свёртки неизвестен" }).waitFor();
     const complete = { status: "completed", measurementStatus: "completed", afterPercent: 14 };
     let records = await observe(complete);
     assert.equal(records[0].maintenanceStatus, "completed");
@@ -183,6 +192,9 @@ test("an unconfirmed rotation and its successful compaction stay separate after 
       const rotation = page.locator(".msg-maintenance").filter({ hasText: "Ротация не завершена" });
       await rotation.waitFor({ state: "visible" });
       assert.match(await rotation.textContent(), /Codex не подтвердил создание Thread/u);
+      await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+      await page.locator(".msg-maintenance")
+        .filter({ hasText: "Rotation did not complete. The original Thread was kept. Codex не подтвердил создание Thread" }).waitFor();
     }
   }, value);
 });

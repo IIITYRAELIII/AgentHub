@@ -47,6 +47,10 @@ test("production selected screenshot is visible before preparation and explicit 
     const url = await previewUrl(page);
     assert.match(url, /^blob:/u);
     assert.match(await page.locator("[data-attachment-preparing]").innerText(), /Подготовка…/u);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    assert.match(await page.locator("[data-attachment-preparing]").innerText(), /Preparing…/u);
+    assert.equal(await page.locator("[data-attachment-preparation-remove]").getAttribute("title"), "Remove attachment");
+    assert.equal(await previewUrl(page), url);
     assert.equal(await page.locator("[data-attachment-index]").count(), 0);
     assert.equal(await page.locator("[data-composer-send]").isDisabled(), true);
     assert.equal(await page.evaluate(() => window.AgentHub.prepareForRuntimeReload()), false);

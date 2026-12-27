@@ -197,11 +197,11 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
       await route.fulfill({ json: { ok: true, result: reader.readAnswers(params) } });
     }) });
   const chat = page.locator("[data-chat-scroll]");
-  const dialog = chat.locator('[data-answer-kind="Диалог"]').filter({ hasText: "Сроки" });
+  const dialog = chat.locator('[data-answer-kind="dialog"]').filter({ hasText: "Сроки" });
 
-  const question = chat.locator('[data-answer-kind="Вопрос"]');
+  const question = chat.locator('[data-answer-kind="question"]');
   const verify = async (retained = false, switched = false) => {
-    const commentOnly = chat.locator((retained ? "[data-chat-log] " : ".live-turn-layout ") + '[data-answer-kind="Диалог"]')
+    const commentOnly = chat.locator((retained ? "[data-chat-log] " : ".live-turn-layout ") + '[data-answer-kind="dialog"]')
       .filter({ hasText: "Только замечания" });
     await dialog.waitFor();
     await question.waitFor();
@@ -279,6 +279,14 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   };
   await checkFolded();
   await verify();
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  assert.equal(await dialog.locator(".msg-author").textContent(), "Dialog");
+  assert.equal(await question.locator(".msg-author").textContent(), "Question");
+  assert.equal(await dialog.locator(".answered-selected strong").getAttribute("aria-label"), "Selected");
+  assert.deepEqual(await dialog.locator(".approval-choice").allTextContents(), ["✓Сегодня", "Завтра", "Answer: После обеда"]);
+  assert.deepEqual(await dialog.locator(".turn-input-pair").allTextContents(),
+    ["Когда? Есть варианты. Укажи день. · Сегодня", "Время? · После обеда"]);
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
   const heading = dialog.locator(".turn-input > summary");
   await heading.click();
   await page.setViewportSize({ width: width - 48, height: 844 });

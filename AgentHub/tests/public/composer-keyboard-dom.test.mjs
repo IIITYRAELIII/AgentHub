@@ -308,6 +308,10 @@ test("shipped slash menu ignores Ctrl+Enter and IME, then accepts ordinary Enter
     const menu = page.locator("[data-slash-menu]");
     await composer.fill("/status");
     assert.equal(await menu.isVisible(), true);
+    assert.match(await menu.innerText(), /Статус и лимиты/u);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    assert.match(await menu.innerText(), /Status and limits/u);
+    assert.equal(await composer.inputValue(), "/status");
     await composer.press("Control+Enter");
     assert.equal(await composer.inputValue(), "/status\n");
     assert.deepEqual(await sends(page), []);
