@@ -9071,10 +9071,11 @@ function renderChatResults(results) {
   chatResultsMore.hidden = !results.error && !(results.count && (results.rows.length > results.count || results.before != null));
   chatResultsMore.disabled = results.loading;
   window.AgentHubInterfaceLanguage.bind(chatResultsMore, results.error ? "common.retry" : "ui.more");
-  const status = results.loading ? "Загрузка результатов…"
-    : results.error ? "Не удалось загрузить результаты."
-      : results.rows.length ? "" : "Результатов пока нет.";
-  chatResultsStatus.textContent = status;
+  const status = results.loading ? "chat.resultsStatus.loading"
+    : results.error ? "chat.resultsStatus.failed"
+      : results.rows.length ? null : "chat.resultsStatus.empty";
+  window.AgentHubInterfaceLanguage.bind(chatResultsStatus, status);
+  if (!status) chatResultsStatus.textContent = "";
   chatResultsStatus.hidden = !status;
   if (results.renderedCount === results.count) return;
   results.renderedCount = results.count;
@@ -11639,6 +11640,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     restoreCaptions();
     if (previousTabIndex == null) surface.removeAttribute("tabindex");
     else surface.setAttribute("tabindex", previousTabIndex);
+    window.AgentHubInterfaceLanguage.bind(surface, null, undefined, ["aria-label"]);
     if (previousLabel == null) surface.removeAttribute("aria-label");
     else surface.setAttribute("aria-label", previousLabel);
     delete surface.dataset.responseCitationSourceFocus;

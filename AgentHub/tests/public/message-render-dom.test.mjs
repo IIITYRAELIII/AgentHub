@@ -1261,6 +1261,13 @@ test("citation navigation materializes a deferred source before range lookup", a
     assert.equal(await sourceArticle.locator(".msg-deferred-preview").count(), 0);
     assert.equal(await sourceArticle.locator(".msg-body").getAttribute("data-response-citation-source-focus"), "");
     assert.equal(await sourceArticle.locator(".msg-source-citation-highlight").textContent(), selectedText);
+    const sourceBody = sourceArticle.locator(".msg-body");
+    assert.equal(await sourceBody.getAttribute("aria-label"), "Цитируемый фрагмент: " + selectedText);
+    await sourceArticle.locator(".msg-source-citation-highlight").waitFor({ state: "detached" });
+    assert.equal(await sourceBody.getAttribute("aria-label"), null);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    assert.equal(await page.locator("html").getAttribute("lang"), "en");
+    assert.equal(await sourceBody.getAttribute("aria-label"), null);
   } finally {
     await page.close();
   }

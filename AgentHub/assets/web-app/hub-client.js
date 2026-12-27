@@ -8853,7 +8853,7 @@ agentHub.on("hub:restart", () => runAction(async () => {
   const result = await control("restart-server");
   if (result?.snapshot) applySnapshot(result.snapshot);
   else applySnapshot(await control("snapshot"));
-  agentHub.toast(result?.message ?? "Перезапуск Agent Hub запрошен");
+  agentHub.toast(startupRestartCopy(result) ?? clientCopy("server.panel.restartRequested", "Перезапуск Agent Hub запрошен"));
 }));
 // The browser reads the same-origin observer while the old control process is
 // gone. Authenticated control still supplies private errors and serves WebView.
@@ -8878,6 +8878,12 @@ function startupRecoveryCopy(message) {
   const key = startupRecoveryCopyKeys.get(message);
   return key ? clientCopy(key, message) : message;
 }
+function startupRestartCopy(result) {
+  if (result?.accepted !== true) return startupRecoveryCopy(result?.message);
+  return result.waiting
+    ? clientCopy("startup.restartWaiting", "Перезапуск запрошен. Hub дождётся завершения активных ходов.")
+    : clientCopy("startup.restarting", "Agent Hub перезапускается");
+}
 document.addEventListener("agenthub:startup-recovery", (event) => {
   const { action, startedAtMs } = event.detail ?? {};
   if (!["retry-startup", "restart-server"].includes(action)) return;
@@ -8887,12 +8893,9 @@ document.addEventListener("agenthub:startup-recovery", (event) => {
       const result = await control(action, action === "retry-startup" ? { startedAtMs } : {});
       if (result?.accepted === true && action === "retry-startup") {
         message = clientCopy("startup.retryStarted", "Повтор неудачных этапов запущен");
-      } else if (result?.accepted === true && action === "restart-server") {
-        message = result.waiting
-          ? clientCopy("startup.restartWaiting", "Перезапуск запрошен. Hub дождётся завершения активных ходов.")
-          : clientCopy("startup.restarting", "Agent Hub перезапускается");
       } else {
-        message = startupRecoveryCopy(result?.message) ?? clientCopy("startup.requestAccepted", "Запрос принят");
+        const copy = action === "restart-server" ? startupRestartCopy(result) : startupRecoveryCopy(result?.message);
+        message = copy ?? clientCopy("startup.requestAccepted", "Запрос принят");
       }
     } catch (error) {
       const detail = startupRecoveryCopy(error.message);
