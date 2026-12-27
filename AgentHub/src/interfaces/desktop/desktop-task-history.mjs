@@ -24,7 +24,9 @@ import {
   normalizedResponseAnnotations,
   normalizedResponseAnnotationSource,
 } from "../../domain/response-annotation-source.mjs";
-import { normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
+import {
+  codexCitationBatchMarkers, normalizedCodexResponseAnnotationReferences, restoreCodexCitationBatchReferences,
+} from "../../domain/codex-response-annotation.mjs";
 import {
   canonicalizeUserMessages,
   mergedUserMessageSnapshotAuthority,
@@ -671,6 +673,15 @@ export function createDesktopTaskHistoryFactory({
     return clientUserMessageId ? receipts.forMessage?.({ provider, threadId, clientUserMessageId }) : null;
   }
 
+  function projectedAnnotationReferences(message, messages, messageIndex, { provider, threadId }) {
+    const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
+    if (provider !== "codex" || !references.some(reference => reference.target?.explicitBatch)) return references;
+    const markers = codexCitationBatchMarkers(messages.slice(0, messageIndex));
+    return restoreCodexCitationBatchReferences(references, markers, clientUserMessageId =>
+      messages.some(candidate => candidate.role === "user" && candidate.clientUserMessageId === clientUserMessageId)
+      || historyReader.hasAnnotationCommand?.({ provider, threadId, clientUserMessageId }));
+  }
+
   function retainedAnnotationBatches(references, { provider, threadId, turnId }, messages, cache) {
     if (!historyReader.readAnnotationBatch) return [];
     return references.flatMap(({ index, target }) => {
@@ -1027,7 +1038,8 @@ export function createDesktopTaskHistoryFactory({
           });
         if (!presentation.text && !sourceAttachments.length) return result;
       }
-      const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
+      const references = projectedAnnotationReferences(message, messages, messages.indexOf(message),
+        { provider, threadId: selectedThreadId });
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))
           .filter(user => user.role === "user" && user.responseAnnotations?.length)
@@ -1930,7 +1942,8 @@ export function createDesktopTaskHistoryFactory({
                 ? message.startedAt ?? item.startedAt ?? null
                 : null;
               const references = role === "agent"
-                ? normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences) : [];
+                ? projectedAnnotationReferences(message, sourceMessages, messageIndex,
+                  { provider: itemProvider, threadId: itemThreadId }) : [];
               const retainedBatches = references.length
                 ? retainedAnnotationBatches(references, { provider: itemProvider, threadId: itemThreadId, turnId: item.id },
                   sourceMessages.slice(0, messageIndex), annotationBatches)

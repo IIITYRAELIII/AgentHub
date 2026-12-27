@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { responseAnnotationDetails } from "./response-annotation-prompt.mjs";
 
 const MARKER_HEAD = ":(?:agent|codex)-annotation";
 const MARKER_FIELDS = String.raw`index="([^"\r\n]*)"(?:[ \t]+batch="[^"\r\n]*")?`;
@@ -20,6 +21,8 @@ const DECIMAL_INDEX = /^\d+$/u;
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 const UUID_BATCH_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const COMPACT_BATCH_ID = /^~[A-Za-z0-9_-]{21}[AQgw]$/u;
+const COMPACT_BATCH_CASE_FORM = /^~[A-Za-z0-9_-]{21}[AaQqGgWw]$/u;
+const PROMPT_MARKER_HEADING = "Copy the complete reference marker for each item you answer:\n";
 const FENCE_START = /^[ \t]{0,3}(`{3,}|~{3,})/u;
 
 export const MAX_CODEX_RESPONSE_ANNOTATION_INDEX = 20;
@@ -34,12 +37,58 @@ export function codexAnnotationPromptReferences(text, clientUserMessageId, annot
   if (instructionStart < 1 || text[instructionStart - 1] !== "\n"
     || text.slice(instructionStart, annotationBlock) !== legacy) return text;
 
-  const batch = "~" + Buffer.from(clientUserMessageId.replaceAll("-", ""), "hex").toString("base64url");
+  const batch = compactAnnotationBatch(clientUserMessageId);
   const markers = Array.from({ length: annotationCount }, (_, offset) =>
-    `Item ${offset + 1}: :agent-annotation{index="${offset + 1}" batch="${batch}"}`);
+    promptAnnotationMarker(offset + 1, batch));
   return text.slice(0, instructionStart)
-    + "Copy the complete reference marker for each item you answer:\n"
+    + PROMPT_MARKER_HEADING
     + markers.join("\n") + text.slice(annotationBlock);
+}
+
+function compactAnnotationBatch(clientUserMessageId) {
+  return UUID_BATCH_ID.test(clientUserMessageId ?? "")
+    ? "~" + Buffer.from(clientUserMessageId.replaceAll("-", ""), "hex").toString("base64url") : "";
+}
+
+function promptAnnotationMarker(index, batch) {
+  return `Item ${index}: :agent-annotation{index="${index}" batch="${batch}"}`;
+}
+
+export function codexCitationBatchMarkers(messages) {
+  return (messages ?? []).flatMap(message => {
+    if (message.role !== "user" || message.intakeRejected || message.providerAccepted === false) return [];
+    const batch = compactAnnotationBatch(message.clientUserMessageId);
+    if (!batch || typeof message.text !== "string") return [];
+    const heading = message.text.indexOf(PROMPT_MARKER_HEADING);
+    const opening = heading < 0 ? -1 : message.text.indexOf("\n<response-annotations>", heading);
+    if (opening < 0) return [];
+    const markerLines = message.text.slice(heading + PROMPT_MARKER_HEADING.length, opening).split("\n");
+    const sentAnnotations = responseAnnotationDetails(message.text)?.items ?? [];
+    const annotations = Array.isArray(message.responseAnnotations) ? message.responseAnnotations : sentAnnotations;
+    return annotations.slice(0, MAX_CODEX_RESPONSE_ANNOTATION_INDEX).flatMap((annotation, offset) => {
+      const index = offset + 1;
+      return annotation && sentAnnotations[offset] && markerLines[offset] === promptAnnotationMarker(index, batch)
+        ? [{ index, batch, clientUserMessageId: message.clientUserMessageId }] : [];
+    });
+  });
+}
+
+// Retained projections stored the decoded UUID. Re-encoding it is lossless
+// for a canonical compact marker; only an actual prompt marker may replace it.
+export function restoreCodexCitationBatchReferences(references, markers, hasExact) {
+  if (!markers.length) return references;
+  return references.map(reference => {
+    const target = reference.target;
+    if (!target?.explicitBatch || target.literalBatch) return reference;
+    const id = target.clientUserMessageId;
+    const batch = target.compactBatch ?? compactAnnotationBatch(id);
+    if (!batch) return reference;
+    const matches = markers.filter(marker => marker.index === reference.index
+      && marker.batch.toLowerCase() === batch.toLowerCase());
+    if (matches.length !== 1 || matches[0].batch === batch || (id && hasExact(id))) return reference;
+    return { ...reference, target: { clientUserMessageId: matches[0].clientUserMessageId,
+      batchScoped: true, explicitBatch: true } };
+  });
 }
 
 function explicitAnnotationBatchId(batch) {
@@ -59,7 +108,10 @@ function normalizedResponseAnnotationLocator(value) {
   if (!Object.keys(target).length) return null;
   if (value.origin === "native-item") target.origin = "native-item";
   if (value.batchScoped === true) target.batchScoped = true;
-  if (value.explicitBatch === true && BATCH_ID.test(target.clientUserMessageId ?? "")) target.explicitBatch = true;
+  if (value.explicitBatch === true && BATCH_ID.test(target.clientUserMessageId ?? "")) {
+    target.explicitBatch = true;
+    if (value.literalBatch === true && UUID_BATCH_ID.test(target.clientUserMessageId)) target.literalBatch = true;
+  }
   return target;
 }
 
@@ -71,6 +123,8 @@ export function normalizedResponseAnnotationTarget(value) {
   }
   if (value?.unresolved === true) return {
     unresolved: true, ...origin, ...(value.explicitBatch === true ? { explicitBatch: true } : {}),
+    ...(value.explicitBatch === true && COMPACT_BATCH_CASE_FORM.test(value.compactBatch ?? "")
+      ? { compactBatch: value.compactBatch } : {}),
   };
   return normalizedResponseAnnotationLocator(value);
 }
@@ -238,8 +292,10 @@ export function codexAssistantResponseProjection(value, references = []) {
     const target = batch === undefined
       ? suppliedAt.get(`${index}:${start - (firstVisible ?? start)}`)
       : clientUserMessageId
-        ? { clientUserMessageId, batchScoped: true, explicitBatch: true }
-        : { unresolved: true, explicitBatch: true };
+        ? { clientUserMessageId, batchScoped: true, explicitBatch: true,
+          ...(UUID_BATCH_ID.test(batch) ? { literalBatch: true } : {}) }
+        : { unresolved: true, explicitBatch: true,
+          ...(COMPACT_BATCH_CASE_FORM.test(batch) ? { compactBatch: batch } : {}) };
     const locator = !target?.unresolved && annotationLocatorKey(target);
     const address = locator && `${index}\u001f${locator}`;
     if (address ? referencedAddresses.has(address) : referencedIndices.has(index)) return false;

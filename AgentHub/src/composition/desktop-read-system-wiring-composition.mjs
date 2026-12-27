@@ -61,6 +61,7 @@ export function createDesktopReadSystemWiring({
         nowIso: () => new Date().toISOString(),
       },
       revision: services.desktopSnapshotRevision,
+      hasHistoryAnnotationCommand: services.hasHistoryAnnotationCommand,
       context: {
         latestUsage: services.latestContextUsage,
         isCompacting: services.isCompacting,
@@ -213,6 +214,7 @@ export function createDesktopReadSystemWiring({
         readPage: services.readHistoryPage,
         refresh: services.refreshHistory,
         readAnnotationBatch: services.readHistoryAnnotationBatch,
+        hasAnnotationCommand: services.hasHistoryAnnotationCommand,
       },
       runs: {
         forTask: services.runForTask,

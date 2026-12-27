@@ -355,6 +355,7 @@ export function createDesktopShellComposition({
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
+      hasHistoryAnnotationCommand: (identity) => taskSyncStore.hasHistoryAnnotationCommand(identity),
       readLocalInterruptions: candidates => readHistoryLocalInterruptions(config.dataDir, candidates),
       ...createDesktopHistoryProjection({
         taskSyncStore, turnEndDelivery, readStateStore: taskReadStateStore, warn: (...args) => console.warn(...args),

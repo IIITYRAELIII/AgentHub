@@ -650,6 +650,14 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   captured target, after group/native-item validation. An empty answer has no
   citation surface: commentary references cannot create a detached answer card.
   Distinct native items and equal-text user commands remain distinct links.
+- For a Codex answer whose explicit compact batch has no exact target, its
+  read projection may restore the address from a single marker which Hub sent
+  in an accepted preceding user packet of the same turn. The index and every
+  non-case character must match. Exact commands keep precedence, and missing
+  proof or multiple matches keep the existing unavailable citation. For
+  retained answers, the decoded UUID may be re-encoded for this comparison.
+  The original answer, references and source annotations in storage stay
+  intact. See [ADR-HUB-835](../decisions/ADR-HUB-835-citation-case-recovery.md).
 - A new user-created annotation records its exact source user command or agent
   provider item, including an active non-final agent item. A user with a durable
   `clientUserMessageId` uses the client namespace scoped by provider and Thread,

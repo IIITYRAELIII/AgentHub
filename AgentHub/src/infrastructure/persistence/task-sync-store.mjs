@@ -3608,6 +3608,15 @@ export class LocalTaskSyncStore {
     });
   }
 
+  hasHistoryAnnotationCommand({ provider, threadId, clientUserMessageId }) {
+    return Boolean(this.#database.prepare(`
+      SELECT 1 FROM task_read_model_messages
+      WHERE provider = ? AND thread_id = ? AND role = 'user'
+        AND client_user_message_id <> '' AND client_user_message_id = ?
+      LIMIT 1
+    `).get(provider, threadId, clientUserMessageId));
+  }
+
   historyAnnotationBatch({ provider, threadId, turnId, clientUserMessageId }) {
     const quoting = this.#database.prepare(`
       SELECT position FROM task_read_model_turns WHERE provider = ? AND thread_id = ? AND id = ?
