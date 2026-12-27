@@ -4809,6 +4809,23 @@ function applyOpenedContent(result, {
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
   const latestFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
   const snapshotFinalIdentity = readMarker.finalIdentity(latestFinal);
+  const previousRange = previousPage?.ranges.at(-1);
+  const itemsVersion = !result.focusedTurn && !exactNavigation && history.transportTruncated !== true
+    ? history.itemsVersion : "";
+  if (!selectTask && skipSnapshot && previousRange && !previousPage.loading && !preparedHistory
+    && itemsVersion && itemsVersion === previousPage?.itemsVersion
+    && snapshotFinalIdentity === previousPage.snapshotFinalIdentity
+    && (history.recoveryDeferred === true) === previousPage.recoveryDeferred
+    && history.start === previousRange.start && history.end === previousRange.end
+    && !liveCardsByTask.has(id) && !liveUserMessagesByTask.has(id) && !focusedHistoryWindowByTask.has(id)) {
+    previousRange.nextBefore = history.nextBefore;
+    previousPage.nextBefore = history.nextBefore;
+    previousPage.total = history.total;
+    previousPage.messageTotal = history.messageTotal;
+    previousPage.version = history.version ?? "";
+    syncHistoryPagination(id);
+    return "metadata-only";
+  }
   const incoming = preparedHistory?.messages
     ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
   // The head can grow through a live turn while the durable exchange is still
@@ -4854,6 +4871,7 @@ function applyOpenedContent(result, {
       loading: !settleHistory && history.nextBefore != null,
       recoveryDeferred: history.recoveryDeferred === true,
       version: history.version ?? "",
+      itemsVersion,
     });
   }
   const liveBefore = liveCardsByTask.get(id) ?? null;
@@ -5235,6 +5253,13 @@ async function readStreamSelectionAnchor(identity, saved, signal) {
   return messages.some(message => message.id === saved.anchor.id) ? opened : null;
 }
 
+function firstHistoryPaint(started, traceId, metadata, isCurrent) {
+  return new Promise(resolve => {
+    if (!commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId, metadata,
+      null, isCurrent, resolve)) resolve();
+  });
+}
+
 function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat }) {
   const identity = taskIdentity(id);
   const streamRoute = `#/chat/stream/${encodeURIComponent(id)}`;
@@ -5331,16 +5356,23 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
         renderTaskMessages(id, { preserveScroll: true, ...(priority ? { exactNavigation: {
           turnId: priority.turnId, turnTarget: priority, streamId: id } } : {}) });
         const generation = navigationIntents.capture();
-        commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
+        const paint = firstHistoryPaint(started, traceId,
           { ...identity, clientAssetRevision: "hub414.history.1", trigger: "retained-page",
-            count: historyWindowByTask.get(id)?.length ?? 0 }, null,
+            count: historyWindowByTask.get(id)?.length ?? 0 },
           () => navigationIntents.current(generation) && selectedTaskId === id
             && sameIdentity(taskIdentity(id), identity) && historyPageByTask.get(id) === page
             && !document.hidden && document.documentElement.dataset.view === "chat");
         // Selection keeps its ordered mutation; the canonical, versioned
         // history refresh is independent of that mutation and the first paint.
-        void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
-        const snapshot = await selectOnServer(!vscode);
+        const selection = selectOnServer(!vscode);
+        const [snapshot] = await Promise.all([
+          selection,
+          paint.then(() => {
+            if (navigationIntents.current(generation) && selectedTaskId === id) {
+              void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
+            }
+          }),
+        ]);
         return { retainedHistory: true, snapshot };
       }
       const generation = navigationIntents.capture();
@@ -5423,13 +5455,13 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
             }
             return historyPageByTask.get(id) === paintedPage && paintedPage?.version === history.version;
           };
-          commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
+          await firstHistoryPaint(started, traceId,
             { ...identity, clientAssetRevision, trigger: restore ? "saved-anchor" : final ? "unread-final" : "cold-page",
-              count: displayedHistory(id).length }, null,
+              count: displayedHistory(id).length },
             () => stillOpening() && selectedTaskId === id
               && !document.hidden && document.documentElement.dataset.view === "chat" && firstPageVisible());
           const settle = () => {
-            if (historyPageByTask.get(id) !== paintedPage || paintedPage?.version !== history.version) return;
+            if (!paintedPage || historyPageByTask.get(id) !== paintedPage || paintedPage.version !== history.version) return;
             // Automatic older-page loading must not start during the first
             // paint just because the initial viewport is underfilled.
             if (paintedPage.loading) {
@@ -5440,8 +5472,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
               void settleOpenedTaskHistory(id, identity, { preserveScroll: true, traceId });
             }
           };
-          if (document.hidden) settle();
-          else window.requestAnimationFrame(() => window.requestAnimationFrame(settle));
+          settle();
         }
         return history;
       };
@@ -5641,7 +5672,7 @@ async function extendSettledHistoryToReadingAnchor(id, identity, history, { trac
   const anchorIndex = older.items.findIndex(isAnchorTurn);
   if (anchorIndex < 0) return history;
   const start = older.start + anchorIndex;
-  return { ...history, start, nextBefore: start || null,
+  return { ...history, start, nextBefore: start || null, itemsVersion: "",
     ...(older.transportTruncated ? { transportTruncated: true } : {}),
     items: [...older.items.slice(anchorIndex), ...history.items] };
 }
@@ -5786,18 +5817,20 @@ function enqueueTaskHistoryLoad(id, identity, {
             preparedHistory = { messages, receivedAtMs, projectionStarted };
           }
         }
-        if (applyOpened({ history }, {
+        const applied = applyOpened({ history }, {
           preserveScroll: pending.preserveScroll,
           skipSnapshot: true,
           selectTask: false,
           preparedHistory,
-        }) === false) continue;
+        });
+        if (applied === false) continue;
         agentHub.settleChatReadingPosition(id, history);
         const paintedPage = historyPageByTask.get(id);
         if (paintedPage && sameIdentity(paintedPage.identity, history)) {
           paintedPage.sourceRefreshId = history.sourceRefreshId;
           if (selectedTaskId === id && paintedPage.recoveryDeferred) void watchHistoryRecovery(id, pending);
         }
+        if (applied === "metadata-only") continue;
         commandTrace.afterPaint("ui-render", "history-page-paint", pending.queuedAt, pending.traceId,
           { ...pending.identity, clientAssetRevision: "hub333.history.1", count: history.items?.length ?? 0 },
           () => {

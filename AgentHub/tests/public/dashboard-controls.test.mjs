@@ -319,6 +319,103 @@ test("status updates keep the existing Stream overflow layout during scroll", { 
   } finally { await browser.close(); }
 });
 
+test("status updates keep unaffected catalog rows connected during chat scroll", { timeout: 30_000 }, async t => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const data = snapshot();
+    const others = Array.from({ length: 28 }, (_, index) => {
+      const suffix = String(index).padStart(2, "0");
+      return { ...data.tasks[1], streamId: `stream-${suffix}`, threadId: `thread-${suffix}`,
+        workspaceId: `workspace-${suffix}-extra`, workspaceName: `Workspace ${suffix}` };
+    });
+    data.tasks.push(...others);
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: data });
+    await page.locator('[data-task-list] [data-workspace-id="workspace-27-extra"]').waitFor({ state: "attached" });
+    const result = await page.evaluate(async () => {
+      const list = document.querySelector("[data-task-list]");
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const tasks = window.__agentHubFixture.snapshot.tasks.map(task => ({
+        ...task, id: task.streamId, lastActivity: task.lastAnswerAt,
+      }));
+      const ids = () => [...list.querySelectorAll("[data-workspace-id]")].map(row => row.dataset.workspaceId);
+      window.AgentHub.setMessages("stream-a", Array.from({ length: 40 }, (_, index) => ({
+        id: "catalog-answer-" + index, provider: "codex", threadId: "thread-a",
+        turnId: "turn-" + index, role: "agent", text: "Scroll through this answer. ".repeat(120),
+      })));
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.scrollTop = Math.floor(scroll.scrollHeight / 2);
+      await frame();
+      await frame();
+      const stationary = list.querySelector('[data-workspace-id="workspace-27-extra"]');
+      const animated = list.querySelector('[data-workspace-id="workspace-1"]');
+      let removed = 0;
+      let unchangedAttributes = 0;
+      const observer = new MutationObserver(records => {
+        removed += records.flatMap(record => [...record.removedNodes])
+          .filter(node => node === stationary || node.contains(stationary)).length;
+        unchangedAttributes += records.filter(record => record.type === "attributes" && record.target === stationary).length;
+      });
+      observer.observe(list, { attributes: true, childList: true, subtree: true });
+      const work = [];
+      const gaps = [];
+      for (let cycle = 0; cycle < 8; cycle++) {
+        const before = await frame();
+        const started = performance.now();
+        window.AgentHub.setTasks(tasks.map(task => task.id === "stream-a"
+          ? { ...task, running: cycle % 2 === 0, modelLabel: "Model " + cycle } : task));
+        work.push(performance.now() - started);
+        scroll.scrollTop -= 60;
+        gaps.push((await frame()) - before);
+      }
+      observer.disconnect();
+      const retained = stationary === list.querySelector('[data-workspace-id="workspace-27-extra"]');
+      const status = animated.hasAttribute("data-running");
+      const originalFirst = ids()[0];
+      const changed = tasks.map(task => task.id === "stream-27"
+        ? { ...task, running: true, lastActivity: new Date().toISOString() } : task);
+      changed.push({ ...tasks.at(-1), id: "new-stream", streamId: "new-stream", threadId: "new-thread",
+        workspaceId: "new-workspace", workspaceName: "Added Workspace" });
+      window.AgentHub.setTasks(changed);
+      const promotedOrder = ids();
+      const moves = new MutationObserver(() => {});
+      moves.observe(list, { childList: true });
+      window.AgentHub.setTasks([...tasks, changed.at(-1)]);
+      const moved = moves.takeRecords().flatMap(record => [...record.removedNodes])
+        .map(row => row.dataset?.workspaceId).filter(Boolean);
+      moves.disconnect();
+      const restoredOrder = ids();
+      const member = id => ({ ...tasks.at(-1), id, streamId: id, threadId: id, workspaceId: id,
+        workspaceSettings: { catalogFolder: "Fixture folder" }, workspaceName: id });
+      window.AgentHub.setTasks([...tasks, member("folder-member-a")]);
+      const memberRow = list.querySelector('[data-workspace-id="folder-member-a"]');
+      const folderChanges = new MutationObserver(() => {});
+      folderChanges.observe(list, { childList: true, subtree: true });
+      window.AgentHub.setTasks([...tasks, member("folder-member-a"), member("folder-member-b")]);
+      const folderRemoved = folderChanges.takeRecords().flatMap(record => [...record.removedNodes])
+        .some(node => node === memberRow || node.contains(memberRow));
+      folderChanges.disconnect();
+      return { removed, unchangedAttributes, retained, status, originalFirst, promotedOrder,
+        restoredOrder, moved, folderRemoved, folderAdded: ids().includes("folder-member-b"), work, gaps };
+    });
+    t.diagnostic(JSON.stringify(result));
+    assert.equal(result.removed, 0);
+    assert.equal(result.unchangedAttributes, 0);
+    assert.equal(result.retained, true);
+    assert.equal(result.status, false);
+    const promoted = "workspace-27-extra";
+    assert.equal(result.promotedOrder[0], promoted);
+    assert.equal(result.restoredOrder[0], "new-workspace");
+    assert.equal(result.restoredOrder[1], result.originalFirst);
+    const unaffected = ids => ids.filter(id => id !== promoted);
+    assert.deepEqual(unaffected(result.restoredOrder), unaffected(result.promotedOrder));
+    assert.deepEqual(result.moved, [promoted]);
+    assert.equal(result.folderRemoved, false);
+    assert.equal(result.folderAdded, true);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test('overflow Stream can be dragged into visible manual tab order', { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   try {

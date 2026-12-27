@@ -90,6 +90,11 @@
       });
     }
     function decorate() {
+      const setAttribute = (element, name, value) => {
+        if (value == null) {
+          if (element.hasAttribute(name)) element.removeAttribute(name);
+        } else if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+      };
       const workspaceRows = rail.querySelectorAll(".task-workspace-item[data-workspace-select]");
       const movable = model && !isMobile()
         ? new Set(getWorkspaces().filter(item => item.kind === "user").map(item => item.id)) : null;
@@ -98,12 +103,12 @@
         const unresolved = operation && operation.state !== "pending";
         const busy = blocked({ workspaceId: item.dataset.workspaceSelect });
         const allowed = movable?.has(item.dataset.workspaceSelect) && !busy;
-        item.draggable = Boolean(model && allowed);
+        setAttribute(item, "draggable", String(Boolean(model && allowed)));
         item.toggleAttribute("data-folder-move-busy",busy);
         item.toggleAttribute("data-folder-move-unknown",Boolean(unresolved));
-        item.setAttribute("aria-busy",String(Boolean(operation && ["pending","checking"].includes(operation.state))));
-        if (unresolved) item.setAttribute("aria-description",translate("workspace.folder.moveUnconfirmed", "Результат предыдущего перемещения пока не подтверждён."));
-        else item.removeAttribute("aria-description");
+        setAttribute(item, "aria-busy", String(Boolean(operation && ["pending", "checking"].includes(operation.state))));
+        setAttribute(item, "aria-description", unresolved
+          ? translate("workspace.folder.moveUnconfirmed", "Результат предыдущего перемещения пока не подтверждён.") : null);
       }
       for (const item of rail.querySelectorAll('[data-workspace-folder-kind="folder"]')) {
         const folder = byName(item.dataset.workspaceFolderName);
@@ -111,11 +116,11 @@
         item.toggleAttribute("data-folder-move-busy",Boolean(busy));
         const pending = folder && [...operations.values()].some(record => record.state === "pending" && record.meta.targetId === folder.id);
         item.toggleAttribute("data-folder-operation-pending",Boolean(pending));
-        item.setAttribute("aria-busy",String(Boolean(pending || busy)));
+        setAttribute(item, "aria-busy", String(Boolean(pending || busy)));
         for (const control of item.querySelectorAll(":scope > [data-folder-menu], :scope > div > [data-mobile-folder-rename]")) {
-          control.disabled = Boolean(busy || !model);
-          if (busy) control.setAttribute("aria-description",translate("workspace.folder.previousUnconfirmed", "Результат предыдущей операции пока не подтверждён."));
-          else control.removeAttribute("aria-description");
+          control.toggleAttribute("disabled", Boolean(busy || !model));
+          setAttribute(control, "aria-description", busy
+            ? translate("workspace.folder.previousUnconfirmed", "Результат предыдущей операции пока не подтверждён.") : null);
         }
       }
     }

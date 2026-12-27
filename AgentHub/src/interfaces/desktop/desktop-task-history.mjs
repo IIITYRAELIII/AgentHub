@@ -55,7 +55,7 @@ import { codexVisualizationIdentity } from "../../domain/codex-visualization-ref
 
 const MAX_CACHED_HISTORIES = 12;
 const HISTORY_VERSION_LENGTH = 22;
-const HISTORY_VERSION_BYTES = Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH;
+const HISTORY_VERSION_BYTES = Buffer.byteLength(',"version":"","itemsVersion":""') + 2 * HISTORY_VERSION_LENGTH;
 const MAX_CACHED_TURNS_PER_HISTORY = 40;
 const MIN_HISTORY_BYTES = 64 * 1_024;
 
@@ -2034,10 +2034,14 @@ export function createDesktopTaskHistoryFactory({
       });
       return { ...history, ...focusPayload };
     });
-    const version = sync("history-version", () => createHash("sha256")
-      .update(JSON.stringify(fitted))
-      .digest("base64url")
-      .slice(0, HISTORY_VERSION_LENGTH));
+    const { itemsVersion, version } = sync("history-version", () => {
+      const { items, ...metadata } = fitted;
+      const itemsVersion = createHash("sha256").update(JSON.stringify(items))
+        .digest("base64url").slice(0, HISTORY_VERSION_LENGTH);
+      const version = createHash("sha256").update(JSON.stringify({ itemsVersion, ...metadata }))
+        .digest("base64url").slice(0, HISTORY_VERSION_LENGTH);
+      return { itemsVersion, version };
+    });
     // This request's refresh outcome also matters when its page bytes match.
     const refreshOutcome = {
       ...(typeof sourceFresh === "boolean" ? { sourceFresh } : {}),
@@ -2054,6 +2058,6 @@ export function createDesktopTaskHistoryFactory({
         ...refreshOutcome,
       };
     }
-    return { ...fitted, version, ...refreshOutcome };
+    return { ...fitted, version, itemsVersion, ...refreshOutcome };
   };
 }

@@ -4474,11 +4474,19 @@ function renderTasksContent(activity) {
       .toLowerCase().includes(filter);
     return local || state.searchResults.has(task.id);
   }) : state.tasks;
+  // Capture animation state before changing any connected row. Reading it
+  // between writes forces Chromium to lay out the catalog repeatedly.
   reusableWorkspaceCards = indexRenderedCards(taskList, ".task-workspace-item", "data-workspace-id");
-  for (const row of [...taskList.children]) {
-    if (row !== workspaceArchiveRow) row.remove();
-  }
-  const rows = document.createDocumentFragment();
+  const folders = new Map([...taskList.children].filter(row => row.hasAttribute("data-workspace-folder"))
+    .map(row => [row.dataset.workspaceFolder, row]));
+  const loose = new Map([...taskList.children].filter(row => row.hasAttribute("data-task-id"))
+    .map(row => [row.dataset.taskId, row]));
+  const looseRow = task => {
+    const row = renderTaskItem(task);
+    const previous = loose.get(task.id);
+    return previous?.isEqualNode(row) ? previous : row;
+  };
+  const rows = [];
   let visibleCount = visible.length;
   const { workspaceTasks, unassignedTasks } = window.AgentHubStreamTabs.taskListSections(visible);
   const folderNames = workspaceFolderCatalogNames();
@@ -4494,7 +4502,7 @@ function renderTasksContent(activity) {
        и каталог только мешает: показываем плоский результат. */
     if (filter) {
       for (const group of window.AgentHubStreamTabs.orderWorkspaceGroups(groups)) {
-        rows.append(renderTaskWorkspaceItem(group, selectedWorkspaceId));
+        rows.push(renderTaskWorkspaceItem(group, selectedWorkspaceId));
       }
     } else {
       const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
@@ -4506,17 +4514,17 @@ function renderTasksContent(activity) {
       );
       for (const entry of entries) {
         if (entry.type === "workspace") {
-          rows.append(renderTaskWorkspaceItem(entry.group, selectedWorkspaceId));
+          rows.push(renderTaskWorkspaceItem(entry.group, selectedWorkspaceId));
           continue;
         }
-        rows.append(renderTaskWorkspaceFolder(entry, selectedWorkspaceId, activity.recentWorkspaceIds));
+        rows.push(renderTaskWorkspaceFolder(entry, selectedWorkspaceId, activity.recentWorkspaceIds, folders));
       }
     }
-    for (const task of unassignedTasks) rows.append(renderTaskItem(task));
+    for (const task of unassignedTasks) rows.push(looseRow(task));
   } else {
-    for (const task of visible) rows.append(renderTaskItem(task));
+    for (const task of visible) rows.push(looseRow(task));
   }
-  taskList.insertBefore(rows, workspaceArchiveRow);
+  reconcileStreamList(taskList, rows, workspaceArchiveRow);
   trackDurationNodes(taskList, taskList.querySelectorAll(taskDurationSelector), refreshTaskDuration);
 
   const hasCatalog = state.tasks.length > 0 || folderNames.length > 0 || visibleCount > 0;
@@ -4537,6 +4545,60 @@ function renderTasksContent(activity) {
   mobileDialogs?.sync();
   folderCatalogController?.decorate();
   folderCatalogController?.afterRender(folderRenderFocus);
+}
+
+function reconcileStreamList(container, rows, end = null) {
+  const retained = new Set(rows);
+  const positions = new Map();
+  for (const child of [...container.children]) {
+    if (child === end) continue;
+    if (retained.has(child)) positions.set(child, positions.size);
+    else child.remove();
+  }
+  const existing = rows.filter(row => positions.has(row));
+  const stationary = existing.every((row, index) => positions.get(row) === index)
+    ? new Set(existing) : orderedStreamRows(existing, positions);
+  let next = end;
+  let additions = null;
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    if (!positions.has(row)) {
+      additions ??= document.createDocumentFragment();
+      additions.prepend(row);
+      continue;
+    }
+    if (additions) {
+      const first = additions.firstElementChild;
+      container.insertBefore(additions, next);
+      next = first;
+      additions = null;
+    }
+    if (!stationary.has(row) && row.nextElementSibling !== next) container.insertBefore(row, next);
+    next = row;
+  }
+  if (additions) container.insertBefore(additions, next);
+}
+
+function orderedStreamRows(rows, positions) {
+  // Keep the longest increasing subsequence of old positions in the new
+  // order. Moving one row down leaves the intervening rows connected.
+  const tails = [];
+  const predecessors = new Map();
+  for (const row of rows) {
+    const position = positions.get(row);
+    let start = 0;
+    let end = tails.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (positions.get(tails[middle]) < position) start = middle + 1;
+      else end = middle;
+    }
+    predecessors.set(row, tails[start - 1]);
+    tails[start] = row;
+  }
+  const stationary = new Set();
+  for (let row = tails.at(-1); row; row = predecessors.get(row)) stationary.add(row);
+  return stationary;
 }
 
 function workspaceStreams(tasks) {
@@ -4601,7 +4663,10 @@ function streamMaintenanceKind(task) {
   return String(task?.context?.compaction?.status ?? "") === "running" ? "compaction" : "";
 }
 
-function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceIds) {
+const renderedFolderPresentation = new WeakMap();
+const renderedWorkspacePresentation = new WeakMap();
+
+function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceIds, previousFolders) {
   restoreCollapsedWorkspaceFolders();
   const folderKey = String(folder.key ?? folder.name ?? "").trim();
   const canonicalOpen = window.AgentHubStreamTabs.workspaceFolderOpen(
@@ -4630,7 +4695,46 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
   const listId = folderId ? `workspace-folder-members-${folderId}` : null;
   const unread = items.some((item) => (item.tasks ?? []).some((task) => task?.unread));
   const selected = items.some((item) => item.id === selectedWorkspaceId);
-  return el("li", {
+  const draggable = Boolean(folderId && folderCatalogController.canReorder && (surface !== "mobile" || vscodeMode));
+  const canExpand = Boolean(folderId && compact.length < items.length);
+  const presentation = JSON.stringify([folder.name, folderId, folder.type, draggable]);
+  const previous = previousFolders.get(folderKey);
+  const priorList = previous?.querySelector(".task-workspace-folder-list");
+  const toggleLabel = expanded ? "chat.history.collapse" : "chat.streamList.expand";
+  const newToggle = () => window.AgentHubInterfaceLanguage.bind(el("button", {
+    class: "task-workspace-folder-members-toggle",
+    type: "button", "data-folder-members-toggle": folderId,
+    "aria-controls": listId, "aria-expanded": String(expanded),
+  }), toggleLabel);
+  const members = visible.length
+    ? visible.map(item => renderTaskWorkspaceItem(item, selectedWorkspaceId, { folderMember: true }))
+    : [priorList?.querySelector(":scope > .task-workspace-folder-empty")
+      ?? window.AgentHubInterfaceLanguage.bind(el("li", {
+        class: "task-workspace-folder-empty", role: "presentation",
+      }), "chat.streamList.emptyFolder")];
+  if (previous && renderedFolderPresentation.get(previous) === presentation) {
+    previous.toggleAttribute("data-selected", selected);
+    previous.toggleAttribute("data-running", running);
+    previous.toggleAttribute("data-unread", unread);
+    const details = priorList.parentElement;
+    if (details.open !== open) details.open = open;
+    const count = details.querySelector(".task-workspace-folder-count");
+    if (count.textContent !== String(items.length)) count.textContent = String(items.length);
+    const toggle = previous.querySelector(":scope > [data-folder-members-toggle]");
+    if (!canExpand) toggle?.remove();
+    else if (!toggle) details.after(newToggle());
+    else if (toggle.getAttribute("aria-expanded") !== String(expanded)) {
+      toggle.setAttribute("aria-expanded", String(expanded));
+      window.AgentHubInterfaceLanguage.bind(toggle, toggleLabel);
+    }
+    reconcileStreamList(priorList, members);
+    return previous;
+  }
+  const list = priorList ?? el("ul", { class: "task-workspace-folder-list" });
+  if (listId) list.id = listId;
+  else list.removeAttribute("id");
+  reconcileStreamList(list, members);
+  const row = el("li", {
     class: "task-workspace-folder",
     "data-workspace-folder": folderKey,
     "data-workspace-folder-name": folder.name,
@@ -4647,24 +4751,18 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
     }, [
       window.AgentHubInterfaceLanguage.bind(el("summary", {
         class: "task-workspace-folder-summary",
-        draggable: folderId && folderCatalogController.canReorder && (surface !== "mobile" || vscodeMode) ? "true" : null,
+        draggable: draggable ? "true" : null,
       }, [
         ...window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document),
         el("span", { class: "task-workspace-folder-name", text: folder.name }),
         el("span", { class: "task-workspace-folder-count", text: String(items.length) }),
       ]), "chat.streamList.folderToggle", null, ["title"]),
-      el("ul", { class: "task-workspace-folder-list", id: listId }, visible.length
-        ? visible.map((item) => renderTaskWorkspaceItem(item, selectedWorkspaceId, { folderMember: true }))
-        : [window.AgentHubInterfaceLanguage.bind(el("li", {
-            class: "task-workspace-folder-empty", role: "presentation",
-          }), "chat.streamList.emptyFolder")]),
+      list,
     ]),
-    folderId && compact.length < items.length ? window.AgentHubInterfaceLanguage.bind(el("button", {
-      class: "task-workspace-folder-members-toggle",
-      type: "button", "data-folder-members-toggle": folderId,
-      "aria-controls": listId, "aria-expanded": String(expanded),
-    }), expanded ? "chat.history.collapse" : "chat.streamList.expand") : null,
+    canExpand ? newToggle() : null,
   ]);
+  renderedFolderPresentation.set(row, presentation);
+  return row;
 }
 
 function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId, { folderMember = false } = {}) {
@@ -4673,7 +4771,7 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId,
   const unread = tasks.some((task) => task.unread);
   const running = tasks.some((task) => task.running);
   const maintenance = tasks.map(streamMaintenanceKind).find(Boolean) ?? "";
-  return adoptRenderedCard(reusableWorkspaceCards, id, el("li", {
+  const attributes = {
     class: "task-workspace-item",
     "data-workspace-id": id,
     "data-workspace-kind": kind,
@@ -4692,18 +4790,27 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId,
     "aria-pressed": String(selected),
     "aria-label": folderMember ? name : null,
     title: window.AgentHubInterfaceLanguage.text("chat.streamList.editWorkspace"),
-  }, [
-    ...streamEffectLayers(reusableWorkspaceCards.get(id)),
+  };
+  const time = formatRelativeTime(lastActivity);
+  const openQuestion = tasks.some(task => task.openQuestion);
+  const answerIdentity = cardAnswerIdentity(tasks);
+  const presentation = JSON.stringify([attributes, time, lastActivity, openQuestion, answerIdentity, root.lang]);
+  const previous = reusableWorkspaceCards.get(id);
+  if (previous && renderedWorkspacePresentation.get(previous.node) === presentation) return previous.node;
+  const row = adoptRenderedCard(reusableWorkspaceCards, id, el("li", attributes, [
+    ...streamEffectLayers(previous),
     el("span", { class: "task-workspace-name" }, [
-      tasks.some(task => task.openQuestion) ? openQuestionIcon() : null,
+      openQuestion ? openQuestionIcon() : null,
       document.createTextNode(name),
     ]),
     el("span", {
       class: "task-workspace-time",
-      text: formatRelativeTime(lastActivity),
+      text: time,
       title: lastActivity ? new Date(lastActivity).toLocaleString("ru-RU") : "",
     }),
-  ]), cardAnswerIdentity(tasks));
+  ]), answerIdentity);
+  renderedWorkspacePresentation.set(row, presentation);
+  return row;
 }
 
 function representativeStreamTask(stream) {
@@ -4969,6 +5076,7 @@ function applyActivityRailState({ persist = false } = {}) {
 
 let lastRecentWorkspaceIds = new Set();
 let lastActivityWorkspaceOrder = [];
+const renderedActivityPresentation = new WeakMap();
 function renderActivityRail(activity) {
   if (
     !activityStreamList
@@ -5021,7 +5129,7 @@ function renderActivityRail(activity) {
       modelLabel: task?.modelLabel,
     });
     const title = `${presentation.statusLabel ? `${presentation.statusLabel}. ` : ""}${activityTitle}. ${providerModelTitle}`;
-    return adoptRenderedCard(reusableActivityCards, task.id, el("button", {
+    const attributes = {
       type: "button",
       class: "stream-tab activity-stream-item",
       "data-activity-task-id": task.id,
@@ -5040,13 +5148,24 @@ function renderActivityRail(activity) {
       "aria-label": [workspaceName, streamName, presentation.agentLabel, presentation.statusLabel]
         .filter(Boolean).join(". "),
       title,
-    }, [
-      ...streamEffectLayers(reusableActivityCards.get(task.id), { activityRail: true }),
+    };
+    const answerIdentity = cardAnswerIdentity([task]);
+    const signature = JSON.stringify([attributes, presentation.time, task.lastActivity, task.startedAt,
+      Boolean(task.activityUnknown), Boolean(task.openQuestion), window.AgentHubStreamTabs.streamHasFailedTurn(task),
+      task.runtimeLabel, task.runtimeTitle, answerIdentity, root.lang]);
+    const previous = reusableActivityCards.get(task.id);
+    if (previous && renderedActivityPresentation.get(previous.node) === signature
+      && previous.node.hasAttribute("data-current") === isCurrentStream) return previous.node;
+    const retainedContent = previous?.node.querySelector(":scope > .stream-tab-card");
+    const row = adoptRenderedCard(reusableActivityCards, task.id, el("button", attributes, [
+      ...(retainedContent ? [] : streamEffectLayers(previous, { activityRail: true })),
       renderStreamStatusCard(task, activityTitle, presentation),
-    ]), cardAnswerIdentity([task]));
+    ]), answerIdentity, retainedContent);
+    renderedActivityPresentation.set(row, signature);
+    return row;
   };
-  activityStreamList.replaceChildren(...sections.active.map(renderEntry));
-  activityRecentList.replaceChildren(...sections.recent.map(renderEntry));
+  reconcileStreamList(activityStreamList, sections.active.map(renderEntry));
+  reconcileStreamList(activityRecentList, sections.recent.map(renderEntry));
   trackDurationNodes(activityRail, activityRail.querySelectorAll(taskDurationSelector), refreshTaskDuration);
   window.AgentHubCommandTrace.countStreamCardRenders({
     activity: sections.active.length + sections.recent.length,
@@ -5100,6 +5219,8 @@ function visibleWorkspaceStreamTasks() {
 }
 
 let streamTabsOverflowFrame = 0;
+let measuredStreamTabsLayout = "";
+let observedStreamTabsWidth = 0;
 let activeStreamTabDrag = null;
 const streamDropIndicator = el("span", { class: "stream-drop-indicator", "aria-hidden": "true" });
 let canonicalStreamMoveTasks = [];
@@ -5134,8 +5255,15 @@ function scheduleStreamTabsOverflow() {
   const commandId = trace.currentId();
   window.cancelAnimationFrame(streamTabsOverflowFrame);
   streamTabsOverflowFrame = window.requestAnimationFrame(() => {
+    if (!streamTabs || streamTabs.hidden) return;
+    const { streamCardWidthMode, streamCardGapMode } = streamTabs.dataset;
+    const layout = JSON.stringify([renderedStreamTabsLayout, renderedStreamTabsGeometry,
+      observedStreamTabsWidth, window.innerWidth, window.innerHeight, root.dataset.surface,
+      streamCardWidthMode, streamCardGapMode, streamTabs.style.getPropertyValue("--stream-card-width")]);
+    if (layout === measuredStreamTabsLayout) return;
     if (commandId) trace.measure("ui-render", "stream-tabs-layout", syncStreamTabsOverflow, commandId);
     else syncStreamTabsOverflow();
+    measuredStreamTabsLayout = layout;
   });
 }
 
@@ -5208,6 +5336,7 @@ function renderStreamTabs() {
     delete streamTabs.dataset.workspaceId;
     renderedStreamTabsLayout = "";
     renderedStreamTabsGeometry = "";
+    measuredStreamTabsLayout = "";
     return;
   }
   const overflowMenuOpen = window.AgentHubStreamTabs.preserveStreamOverflowMenuOpen(
@@ -5377,6 +5506,7 @@ function renderStreamTabs() {
   }, [overflowButton, overflowMenu]);
   streamTabs.dataset.workspaceId = workspaceId;
   renderedStreamTabsLayout = layout;
+  measuredStreamTabsLayout = "";
   streamTabs.replaceChildren(leftControls, track, overflow);
   window.AgentHubCommandTrace.countStreamCardRenders({ tabs: groups.length });
   reusableStreamTabs = new Map();
@@ -6134,7 +6264,12 @@ bindTaskReferenceDrop(composer, {
 });
 
 if (streamTabs && typeof ResizeObserver === "function") {
-  new ResizeObserver(scheduleStreamTabsOverflow).observe(streamTabs);
+  new ResizeObserver(([entry]) => {
+    const width = entry.contentRect.width;
+    if (width === observedStreamTabsWidth) return;
+    observedStreamTabsWidth = width;
+    scheduleStreamTabsOverflow();
+  }).observe(streamTabs);
 }
 
 let streamContextMenu = null;

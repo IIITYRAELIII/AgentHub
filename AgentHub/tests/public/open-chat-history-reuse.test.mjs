@@ -271,6 +271,105 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
+test("a metadata-only history refresh keeps the first visible chat and reading anchor", { timeout: 30_000 }, async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const initial = { ...history("b"), version: "first-page", itemsVersion: "items-1" };
+  const refreshed = { ...initial, version: "metadata-only", messageTotal: 25 };
+  const updated = { ...history("b", 2), version: "changed-page", itemsVersion: "items-2" };
+  const selection = snapshot();
+  selection.version = "selection-with-catalog-change";
+  selection.tasks[0].selected = false;
+  selection.tasks[1].selected = true;
+  selection.tasks[1].workspaceName = "Workspace from selection";
+  selection.workspaces[0].name = "Workspace from selection";
+  Object.assign(selection.selected, { streamId: "stream-b", threadId: "thread-b" });
+  const knownVersions = [];
+  let releaseRefresh;
+  const waitForRefresh = new Promise(resolve => { releaseRefresh = resolve; });
+  let followups = 0;
+  try {
+    const errors = await openClientEventFixture(page, { surface: "web", fixtureHistory: history("a"), assetOverrides });
+    await page.route(url => url.pathname === "/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action === "select-task" && params.streamId === "stream-b" && followups === 0) {
+        return route.fulfill({ json: { ok: true, result: selection } });
+      }
+      if (action !== "task-history" || params.streamId !== "stream-b") return route.fallback();
+      let result = initial;
+      if (params.knownVersion) {
+        knownVersions.push(params.knownVersion);
+        if (++followups === 1) {
+          await waitForRefresh;
+          result = refreshed;
+        } else result = updated;
+      }
+      return route.fulfill({ json: { ok: true, result } });
+    });
+    const tab = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+    const log = page.locator("[data-chat-log]");
+    await page.evaluate(() => {
+      const setTasks = window.AgentHub.setTasks.bind(window.AgentHub);
+      window.AgentHub.setTasks = (tasks, ...rest) => {
+        if (tasks.some(task => task.workspaceName === "Workspace from selection")) {
+          window.__selectionFollowedFirstFrame ??= Number.isFinite(window.__firstHistoryVisibleMs);
+        }
+        return setTasks(tasks, ...rest);
+      };
+      document.addEventListener("click", event => {
+        if (!event.target.closest('[data-stream-tab-id="stream-b"]')) return;
+        const click = performance.now();
+        const observe = () => {
+          const viewport = document.querySelector("[data-chat-scroll]");
+          const answer = viewport?.querySelector('[data-turn-id="turn-b-11"].msg-agent');
+          const box = answer?.getBoundingClientRect();
+          const area = viewport?.getBoundingClientRect();
+          if (box && box.bottom > area.top && box.top < area.bottom) {
+            window.__firstHistoryVisibleMs = performance.now() - click;
+          } else if (performance.now() - click < 5000) requestAnimationFrame(observe);
+        };
+        requestAnimationFrame(observe);
+      }, { capture: true });
+    });
+    await tab("b").click();
+    await page.waitForFunction(() => Number.isFinite(window.__firstHistoryVisibleMs));
+    const anchor = log.locator('[data-turn-id="turn-b-5"]').first();
+    await anchor.evaluate(node => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      window.__historyBeforeMetadata = {
+        messages: window.__clientProjectionFixture.messages["stream-b"],
+        offset: node.getBoundingClientRect().top - scroll.getBoundingClientRect().top,
+      };
+    });
+    releaseRefresh();
+    await page.waitForFunction(() => window.__clientProjectionFixture.pagination["stream-b"]?.messageTotal === 25);
+    await page.waitForFunction(() => typeof window.__selectionFollowedFirstFrame === "boolean");
+    const result = await anchor.evaluate(node => ({
+      firstVisibleMs: window.__firstHistoryVisibleMs,
+      projectedAgain: window.__clientProjectionFixture.messages["stream-b"] !== window.__historyBeforeMetadata.messages,
+      selectionFollowedFirstFrame: window.__selectionFollowedFirstFrame,
+      anchorDelta: node.getBoundingClientRect().top - node.closest("[data-chat-scroll]").getBoundingClientRect().top
+        - window.__historyBeforeMetadata.offset,
+    }));
+    t.diagnostic(JSON.stringify(result));
+    await tab("a").click();
+    await log.locator('[data-turn-id="turn-a-11"]').first().waitFor();
+    await tab("b").click();
+    await log.getByText("Loaded answer b/5 revision 2", { exact: false }).first().waitFor({ state: "attached" });
+    assert.ok(knownVersions.includes("metadata-only"));
+    assert.equal(result.projectedAgain, false);
+    assert.equal(result.selectionFollowedFirstFrame, true);
+    assert.ok(Math.abs(result.anchorDelta) <= 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    releaseRefresh();
+    await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
 test("cold history replaces provisional order and cursor after terminal recovery", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });

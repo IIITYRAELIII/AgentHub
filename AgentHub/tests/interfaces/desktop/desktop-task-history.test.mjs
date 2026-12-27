@@ -1009,7 +1009,8 @@ test("desktop task history resolves selection and merges the active run", async 
     id: "client-4.png",
     type: "image/png",
   }]);
-  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, reservedBytes: 35, maxBytes: 3_500_000 });
+  const versionBytes = Buffer.byteLength(JSON.stringify({ version: result.version, itemsVersion: result.itemsVersion })) - 1;
+  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, reservedBytes: versionBytes, maxBytes: 3_500_000 });
   assert.match(result.version, /^[A-Za-z0-9_-]{22}$/u);
 });
 
@@ -2209,6 +2210,20 @@ test("desktop task history returns a compact marker for an unchanged completed p
   });
 });
 
+test("the fitted history items have a version independent of page metadata", async () => {
+  const { desktopTaskHistory, state } = fixture({ run: null });
+  const request = { limit: 2, includeActive: false };
+  const first = await desktopTaskHistory(request);
+  state.entries[0].streamName = "Renamed Stream";
+  const renamed = await desktopTaskHistory({ ...request, knownVersion: first.version });
+  assert.equal(renamed.title, "Agent HUB - Renamed Stream");
+  assert.notEqual(renamed.version, first.version);
+  assert.equal(renamed.itemsVersion, first.itemsVersion);
+  state.history.at(-1).messages[1].text = "Updated message";
+  const changed = await desktopTaskHistory({ ...request, knownVersion: renamed.version });
+  assert.notEqual(changed.itemsVersion, renamed.itemsVersion);
+});
+
 test("desktop task history overlays a saved final before provider hydration catches up", async () => {
   const { desktopTaskHistory, state } = fixture({ run: null });
   state.history[3].activityGroups = [{
@@ -2593,7 +2608,8 @@ test("desktop task history preserves pagination, field limits and response budge
   assert.equal(result.items[0].activityCount, 105);
   assert.equal(result.items[0].activities, undefined);
   assert.equal(result.items[0].messages.some((message) => message.role === "tool"), false);
-  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, reservedBytes: 35, maxBytes: 64 * 1_024 });
+  const versionBytes = Buffer.byteLength(JSON.stringify({ version: result.version, itemsVersion: result.itemsVersion })) - 1;
+  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, reservedBytes: versionBytes, maxBytes: 64 * 1_024 });
 });
 
 test("scrollback fits the full versioned payload at all transport caps", async () => {
@@ -2608,13 +2624,14 @@ test("scrollback fits the full versioned payload at all transport caps", async (
   const request = { provider: "codex", threadId: "thread-1", before: 2, limit: 2 };
   const unbounded = await desktopTaskHistory(request);
   const fullBytes = value => Buffer.byteLength(JSON.stringify(value));
-  const withoutVersion = { ...unbounded, version: undefined };
+  const withoutVersion = { ...unbounded, version: undefined, itemsVersion: undefined };
   state.fit = fitTaskHistoryPayload;
   for (const maxResponseBytes of [65_536, 850_000, 3_500_000]) {
     state.history[0].activityGroups[0].reasoning = "x".repeat(maxResponseBytes - fullBytes(withoutVersion) - 3);
     const result = await desktopTaskHistory({ ...request, maxResponseBytes });
     assert.ok(fullBytes(result) <= maxResponseBytes);
     assert.equal(result.version.length, 22);
+    assert.equal(result.itemsVersion.length, 22);
     assert.deepEqual(result.items.map(item => item.messages.at(-1).text), [final, final]);
     assert.deepEqual([result.start, result.end, result.nextBefore], [0, 2, null]);
   }
