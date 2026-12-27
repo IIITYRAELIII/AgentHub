@@ -112,9 +112,12 @@ for (const [name, change] of [
     assert.equal(result.projectionReused, false);
     assert.ok(result.renderMs >= 0);
     assert.equal(result.conflict, undefined);
-    if (['body correction', 'date move', 'deletion', 'new late record'].includes(name)) {
-      assert.equal(result.accountingIdentityScans, 1);
+    if (['body correction', 'date move', 'new late record'].includes(name)) {
+      assert.equal(result.accountingIdentityScans, 0);
+      assert.equal(result.accountingDeltaReads, 1);
+      assert.equal(result.accountingRecordsRead, 1);
     }
+    if (name === 'deletion') assert.equal(result.accountingIdentityScans, 1);
     if (name === 'workspace rebind') assert.equal(result.accountingIdentityScans, 0);
     await s.oracle();
     const warm = await s.project();
@@ -217,7 +220,8 @@ test('new journal revision during a warm callback refuses reuse and cannot ackno
   });
   const retry = await s.project();
   assert.equal(retry.projectionReused, false);
-  assert.equal(retry.accountingIdentityScans, 1);
+  assert.equal(retry.accountingIdentityScans, 0);
+  assert.equal(retry.accountingDeltaReads, 1);
   await s.oracle();
   assert.equal((await s.project()).projectionReused, true);
 });

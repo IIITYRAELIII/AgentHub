@@ -138,6 +138,73 @@ test('a warm render scope change keeps accounting and reads complete bodies only
   }
 });
 
+test('accounting reads only committed revision deltas and rebuilds after invalidating writes', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ah-accounting-delta-'));
+  const databaseFile = path.join(root, 'journal.sqlite');
+  const journal = new JournalDatabase(databaseFile);
+  const writer = new JournalDatabase(databaseFile);
+  const coldReader = new JournalDatabase(databaseFile);
+  let raw;
+  const row = (threadId, turnId, body = turnId) => ({ provider: 'codex', threadId, turnId, body,
+    completedAt: '2026-09-06T10:00:00Z', projectRoot: root });
+  const corrected = row('thread', 'turn-z', 'new text');
+  const victim = row('thread', 'turn-c');
+  const astral = row('\u{10000}', 'turn');
+  const added = row('\uE000', 'turn');
+  const read = () => journal.projectionInput();
+  const assertColdParity = async actual => {
+    coldReader.close();
+    const cold = await coldReader.projectionInput();
+    assert.deepEqual(Object.entries(actual.accounting), Object.entries(cold.accounting));
+  };
+  try {
+    await writer.upsertRecords([corrected, victim, astral]);
+    assert.equal((await read()).accountingIdentityScans, 1);
+    await writer.upsertRecords([added, { ...corrected, body: 'corrected after warming' }]);
+    // Publications advance the revision but do not invalidate accounting.
+    await writer.replaceIndexProjection('Index', { expectedRevision: await writer.currentRevision() });
+    const delta = await read();
+    assert.equal(delta.accountingIdentityScans, 0);
+    assert.equal(delta.accountingDeltaReads, 1);
+    assert.equal(delta.accountingRecordsRead, 2);
+    await assertColdParity(delta);
+    assert.deepEqual(Object.values(delta.accounting).map(record => record.threadId), ['thread', 'thread', added.threadId, astral.threadId]);
+
+    await writer.deleteRecords([victim]);
+    await writer.upsertRecords([row('thread', 'turn-b')]);
+    const deletion = await read();
+    assert.equal(deletion.accountingIdentityScans, 1);
+    assert.equal(Object.values(deletion.accounting).some(record => record.turnId === victim.turnId), false);
+    await assertColdParity(deletion);
+
+    raw = new DatabaseSync(databaseFile);
+    const updateUnversioned = raw.prepare('UPDATE journal_records SET record_json = ? WHERE provider = ? AND thread_id = ? AND turn_id = ?');
+    const before = await writer.currentRevision();
+    raw.exec('BEGIN IMMEDIATE');
+    updateUnversioned.run(JSON.stringify({ ...corrected, body: 'rolled back' }), 'codex', 'thread', 'turn-z');
+    raw.exec('ROLLBACK');
+    assert.equal((await read()).accountingIdentityScans, 0);
+    updateUnversioned.run(JSON.stringify({ ...corrected, body: 'legacy backfill' }), 'codex', 'thread', 'turn-z');
+    assert.equal(await writer.currentRevision(), before);
+    const backfill = await read();
+    assert.equal(backfill.accountingIdentityScans, 1);
+    assert.equal(Object.values(backfill.accounting).find(record => record.turnId === 'turn-z').body, 'legacy backfill');
+    await assertColdParity(backfill);
+
+    await writer.replaceLedger({ turns: { only: row('replacement', 'turn') } });
+    const replacement = await read();
+    assert.equal(replacement.accountingIdentityScans, 1);
+    assert.deepEqual(Object.values(replacement.accounting).map(record => record.threadId), ['replacement']);
+    await assertColdParity(replacement);
+  } finally {
+    raw?.close();
+    journal.close();
+    writer.close();
+    coldReader.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('scoped journal bodies and expected revision share one SQLite snapshot', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'ah-turn-snapshot-'));
   const databaseFile = path.join(root, 'journal.sqlite');

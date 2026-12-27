@@ -23,7 +23,7 @@ const TRACE_MEASUREMENTS = [
   "lazyBuildMs", "commitMs", "aggregateMs", "reuseCheckMs", "reuseWindowMs", "factsRevisionReadMs", "reuseReceiptFailed",
   "expectedRevision", "revision",
   "revisionCheckMs", "reuseRevisionCheckMs", "renderedDayCount", "workspaceBatchCount", "workspaceReferenceCount",
-  "accountingPointReads", "accountingIdentityScans",
+  "accountingPointReads", "accountingIdentityScans", "accountingDeltaReads",
   "sourceRecords", "eligibleRecords", "targetLookups", "recordBytes",
 ];
 

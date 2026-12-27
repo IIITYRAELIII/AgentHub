@@ -181,6 +181,26 @@ function configure(database) {
         INSERT INTO journal_projection_dirty VALUES (COALESCE(OLD.completed_at_ms, -9007199254740991)) ON CONFLICT DO NOTHING;
       END;
     `);
+    // A changed_revision range cannot describe deletions or writes that bypass
+    // the revision convention. Invalidate retained accounting in their transaction.
+    database.exec(`
+      INSERT OR IGNORE INTO journal_store_meta (key, value) VALUES ('journal_accounting_reset', '0');
+      CREATE TRIGGER IF NOT EXISTS journal_accounting_reset_delete AFTER DELETE ON journal_records BEGIN
+        UPDATE journal_store_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'journal_accounting_reset';
+      END;
+      CREATE TRIGGER IF NOT EXISTS journal_accounting_reset_insert AFTER INSERT ON journal_records
+      WHEN NEW.changed_revision != (SELECT CAST(value AS INTEGER) + 1 FROM journal_store_meta WHERE key = 'revision')
+      BEGIN
+        UPDATE journal_store_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'journal_accounting_reset';
+      END;
+      CREATE TRIGGER IF NOT EXISTS journal_accounting_reset_update
+      AFTER UPDATE OF record_json, changed_revision, provider, thread_id, turn_id ON journal_records
+      WHEN NEW.changed_revision != (SELECT CAST(value AS INTEGER) + 1 FROM journal_store_meta WHERE key = 'revision')
+        OR NEW.provider != OLD.provider OR NEW.thread_id != OLD.thread_id OR NEW.turn_id != OLD.turn_id
+      BEGIN
+        UPDATE journal_store_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'journal_accounting_reset';
+      END;
+    `);
     configureTaskTurnProjection(database);
     configureJournalUsageHistory(database);
     database.exec("COMMIT");
@@ -652,11 +672,31 @@ async function readStableLegacyLedger(target) {
   throw new Error(`Legacy journal changed repeatedly while importing: ${target}`);
 }
 
+// Inserts arrive in SQLite BINARY order. Find their positions in the stable
+// UTF-8 key array, then copy that array once, even for a batch of new records.
+function mergeAccountingOrder(existing, inserted) {
+  if (!inserted.length) return existing;
+  const ordered = [];
+  let copied = 0;
+  for (const key of inserted) {
+    const bytes = Buffer.from(key);
+    let low = copied;
+    let high = existing.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (Buffer.compare(Buffer.from(existing[middle]), bytes) < 0) low = middle + 1;
+      else high = middle;
+    }
+    while (copied < low) ordered.push(existing[copied++]);
+    ordered.push(key);
+  }
+  while (copied < existing.length) ordered.push(existing[copied++]);
+  return ordered;
+}
+
 export class JournalDatabase {
   #database = null;
-  #projectionAccounting = new Map();
-  #projectionAccountingScope = null;
-  #projectionAccountingRevision = null;
+  #projectionAccounting = null;
   #file;
   #opening = null;
   #listeners = new Set();
@@ -1050,40 +1090,41 @@ export class JournalDatabase {
           if (record) target[ledgerKey(record)] = record;
         } catch { /* Invalid source bytes remain available for repair. */ }
       };
-      const accounting = {};
-      const sameScope = this.#projectionAccountingScope === accountingScope;
-      const reuseAccounting = sameScope && this.#projectionAccountingRevision === revision;
-      const previousAccounting = sameScope ? this.#projectionAccounting : null;
-      const nextAccounting = reuseAccounting ? previousAccounting : new Map();
+      const reset = storeMetadataValue(database, "journal_accounting_reset");
+      const prior = this.#projectionAccounting;
+      const sameAccounting = Boolean(reset) && prior?.reset === reset && prior.scope === accountingScope
+        && prior.revision <= revision;
+      const reuseAccounting = sameAccounting && prior.revision === revision;
+      const readDelta = sameAccounting && !reuseAccounting
+        && database.prepare("PRAGMA encoding").get().encoding === "UTF-8";
+      const accountingBulkRead = !reuseAccounting && !readDelta;
+      const records = sameAccounting && !accountingBulkRead ? prior.records : new Map();
+      const updates = accountingBulkRead ? records : new Map();
+      const inserted = [];
       let accountingRecordsRead = 0;
-      let accountingPointReads = 0;
-      const accountingBulkRead = !reuseAccounting && !previousAccounting?.size;
+      const accountingPointReads = 0;
       if (!reuseAccounting) {
-        const readRecord = accountingBulkRead ? null : database.prepare(`SELECT record_json FROM journal_records
-          WHERE provider = ? AND thread_id = ? AND turn_id = ?`);
-        // Build in ledger order. Missing identities disappear from the new map.
-        // On a cold read, load the source bodies once in the same scan.
-        for (const row of database.prepare(`SELECT provider, thread_id, turn_id, changed_revision
-            ${accountingBulkRead ? ", record_json" : ""}
-          FROM journal_records ${accountingBulkRead ? "" : "INDEXED BY journal_records_changed_idx"}
-          ORDER BY provider, thread_id, turn_id`).iterate()) {
+        const rows = readDelta
+          ? database.prepare(`SELECT provider, thread_id, turn_id, record_json
+            FROM journal_records INDEXED BY journal_records_changed_idx
+            WHERE changed_revision > ? AND changed_revision <= ?
+            ORDER BY provider, thread_id, turn_id`).iterate(prior.revision, revision)
+          : database.prepare(`SELECT provider, thread_id, turn_id, record_json
+            FROM journal_records ORDER BY provider, thread_id, turn_id`).iterate();
+        for (const row of rows) {
           const key = ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id });
-          let cached = previousAccounting?.get(key);
-          if (!cached || cached.revision !== row.changed_revision) {
-            const parsed = {};
-            const sourceRow = accountingBulkRead ? row : {
-              ...row, ...readRecord.get(row.provider, row.thread_id, row.turn_id),
-            };
-            if (!accountingBulkRead) accountingPointReads += 1;
-            insert(sourceRow, parsed);
-            cached = { revision: row.changed_revision, record: parsed[key] ? accountingProjector(parsed[key]) : null };
-            accountingRecordsRead += 1;
-            if (full && accountingBulkRead && parsed[key]) turns[key] = parsed[key];
-          }
-          nextAccounting.set(key, cached);
+          const parsed = {};
+          insert(row, parsed);
+          if (!records.has(key)) inserted.push(key);
+          updates.set(key, parsed[key] ? accountingProjector(parsed[key]) : null);
+          accountingRecordsRead += 1;
+          if (full && accountingBulkRead && parsed[key]) turns[key] = parsed[key];
         }
       }
-      for (const [key, { record }] of nextAccounting) {
+      const order = accountingBulkRead ? inserted : mergeAccountingOrder(prior.order, inserted);
+      const accounting = {};
+      for (const key of order) {
+        const record = readDelta && updates.has(key) ? updates.get(key) : records.get(key);
         if (record) accounting[key] = record;
       }
       const dates = [...new Set(Object.values(accounting).filter(selectRecord).map(record => {
@@ -1111,11 +1152,13 @@ export class JournalDatabase {
         }
       }
       database.exec("COMMIT");
-      this.#projectionAccounting = nextAccounting;
-      this.#projectionAccountingScope = accountingScope;
-      this.#projectionAccountingRevision = revision;
+      if (readDelta) {
+        for (const [key, record] of updates) records.set(key, record);
+      }
+      this.#projectionAccounting = { records, order, scope: accountingScope, revision, reset };
       return { revision, dirtyDates: [...dirtyDates], turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
-        accountingPointReads, accountingBulkRead, accountingIdentityScans: Number(!reuseAccounting), source, current, full, openDate };
+        accountingPointReads, accountingBulkRead, accountingIdentityScans: Number(accountingBulkRead),
+        accountingDeltaReads: Number(readDelta), source, current, full, openDate };
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
@@ -1702,8 +1745,8 @@ export class JournalDatabase {
       revision = advanceRevision(database);
       database.exec("COMMIT");
       // Publication advances the journal cursor without touching ledger rows.
-      if (this.#projectionAccountingRevision === currentRevision) {
-        this.#projectionAccountingRevision = revision;
+      if (this.#projectionAccounting?.revision === currentRevision) {
+        this.#projectionAccounting.revision = revision;
       }
     } catch (error) {
       database.exec("ROLLBACK");
@@ -1755,8 +1798,8 @@ export class JournalDatabase {
       }
       revision = advanceRevision(database);
       database.exec("COMMIT");
-      if (this.#projectionAccountingRevision === currentRevision) {
-        this.#projectionAccountingRevision = revision;
+      if (this.#projectionAccounting?.revision === currentRevision) {
+        this.#projectionAccounting.revision = revision;
       }
     } catch (error) {
       database.exec("ROLLBACK");
@@ -2083,8 +2126,6 @@ export class JournalDatabase {
     this.#subscribers.clear();
     this.#database?.close();
     this.#database = null;
-    this.#projectionAccounting.clear();
-    this.#projectionAccountingScope = null;
-    this.#projectionAccountingRevision = null;
+    this.#projectionAccounting = null;
   }
 }

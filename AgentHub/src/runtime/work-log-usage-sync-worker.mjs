@@ -197,12 +197,14 @@ async function projectJournal(payload, id) {
   const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
     selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: requestedRevision };
   phases.accountingIdentityScans = 0;
+  phases.accountingDeltaReads = 0;
   phases.ledgerReadMs = 0;
   const readInput = async options => {
     const started = performance.now();
     try {
       const input = await journalOperations.run(() => journal.projectionInput(options));
       phases.accountingIdentityScans += input.accountingIdentityScans ?? 0;
+      phases.accountingDeltaReads += input.accountingDeltaReads ?? 0;
       return input;
     } finally { phases.ledgerReadMs += performance.now() - started; }
   };
@@ -365,7 +367,7 @@ async function projectJournal(payload, id) {
     const revision = await measure("reuseRevisionCheckMs", () => journal.currentRevision());
     if (revision !== expectedRevision) return staleProjectionBeforeRender(revision);
     full = true;
-    input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
+    input = await readFullInput();
     if (input.conflict) return stale(input.revision);
   }
   const publishedIndex = await journal.loadProjectionIndexHtml(expectedRevision);
