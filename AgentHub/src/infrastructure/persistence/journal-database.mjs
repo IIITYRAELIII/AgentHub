@@ -672,6 +672,8 @@ async function readStableLegacyLedger(target) {
   throw new Error(`Legacy journal changed repeatedly while importing: ${target}`);
 }
 
+const JOURNAL_ACCOUNTING_ORDER = "provider, thread_id, turn_id";
+
 // REPLACE may silently remove another identity with recursive triggers off.
 // Only the canonical primary key of a WITHOUT ROWID table can conflict.
 function supportsAccountingRevisionRange(database) {
@@ -684,7 +686,15 @@ function supportsAccountingRevisionRange(database) {
   const key = database.prepare(`SELECT name, coll FROM pragma_index_xinfo(?, 'main')
     WHERE key ORDER BY seqno`).all(unique[0].name);
   const identity = ["provider", "thread_id", "turn_id"];
-  return key.length === identity.length && key.every(({ name, coll }, i) => name === identity[i] && coll === "BINARY");
+  if (key.length !== identity.length || !key.every(({ name, coll }, i) => name === identity[i] && coll === "BINARY")) {
+    return false;
+  }
+  // The column can declare a different collation from the primary key. Use
+  // the existing ORDER BY and require SQLite to prove the PK scan supplies it.
+  const primary = unique[0].name.replaceAll('"', '""');
+  const plan = database.prepare(`EXPLAIN QUERY PLAN SELECT provider, thread_id, turn_id
+    FROM main.journal_records INDEXED BY "${primary}" ORDER BY ${JOURNAL_ACCOUNTING_ORDER}`).all();
+  return plan.length === 1 && plan[0].detail === "SCAN main.journal_records";
 }
 
 // Inserts arrive in SQLite BINARY order. Find their positions in the stable
@@ -1125,12 +1135,9 @@ export class JournalDatabase {
           ? database.prepare(`SELECT provider, thread_id, turn_id, record_json
             FROM journal_records INDEXED BY journal_records_changed_idx
             WHERE changed_revision > ? AND changed_revision <= ?
-            ORDER BY provider COLLATE BINARY, thread_id COLLATE BINARY, turn_id COLLATE BINARY`)
-            .iterate(prior.revision, revision)
+            ORDER BY ${JOURNAL_ACCOUNTING_ORDER}`).iterate(prior.revision, revision)
           : database.prepare(`SELECT provider, thread_id, turn_id, record_json FROM journal_records
-            ORDER BY ${supportsDelta
-              ? "provider COLLATE BINARY, thread_id COLLATE BINARY, turn_id COLLATE BINARY"
-              : "provider, thread_id, turn_id"}`).iterate();
+            ORDER BY ${JOURNAL_ACCOUNTING_ORDER}`).iterate();
         for (const row of rows) {
           const key = ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id });
           const parsed = {};

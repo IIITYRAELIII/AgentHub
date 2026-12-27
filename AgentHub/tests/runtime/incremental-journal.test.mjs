@@ -266,6 +266,41 @@ for (const schema of ['legacy rowid', 'alternate unique index', 'temporary uniqu
   });
 }
 
+test('accounting preserves column collation when its primary index uses a different order', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ah-accounting-column-order-'));
+  const databaseFile = path.join(root, 'journal.sqlite');
+  const journal = new JournalDatabase(databaseFile);
+  const writer = new JournalDatabase(databaseFile);
+  const raw = new DatabaseSync(databaseFile);
+  const record = threadId => ({ provider: 'codex', threadId, turnId: 'turn', projectRoot: root,
+    completedAt: '2026-09-06T10:00:00Z', body: threadId });
+  const sqlOrder = () => raw.prepare('SELECT thread_id FROM journal_records ORDER BY provider, thread_id, turn_id')
+    .all().map(row => row.thread_id);
+  const accountingOrder = input => Object.values(input.accounting).map(row => row.threadId);
+  try {
+    raw.exec(`CREATE TABLE journal_records (
+      provider TEXT NOT NULL, thread_id TEXT COLLATE NOCASE NOT NULL, turn_id TEXT NOT NULL,
+      project_root TEXT NOT NULL, task_thread_id TEXT NOT NULL, completed_at_ms INTEGER, record_json TEXT NOT NULL,
+      PRIMARY KEY (provider COLLATE BINARY, thread_id COLLATE BINARY, turn_id COLLATE BINARY)
+    ) WITHOUT ROWID;
+    CREATE INDEX fixture_column_order ON journal_records(provider, thread_id, turn_id);`);
+    await writer.upsertRecords([record('a'), record('Z')]);
+    assert.deepEqual(accountingOrder(await journal.projectionInput()), ['a', 'Z']);
+    await writer.upsertRecords([record('b')]);
+    const warm = await journal.projectionInput();
+    assert.equal(warm.accountingDeltaReads, 0);
+    assert.deepEqual(sqlOrder(), ['a', 'b', 'Z']);
+    assert.deepEqual(accountingOrder(warm), sqlOrder());
+    journal.close();
+    assert.deepEqual(accountingOrder(await journal.projectionInput()), sqlOrder());
+  } finally {
+    raw.close();
+    journal.close();
+    writer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('scoped journal bodies and expected revision share one SQLite snapshot', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'ah-turn-snapshot-'));
   const databaseFile = path.join(root, 'journal.sqlite');
