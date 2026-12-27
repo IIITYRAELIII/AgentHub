@@ -1312,33 +1312,13 @@ function observeCompletedLiveFinal(id, live, started, requestTraceId, incomingRe
   paint.resume();
 }
 
-function liveUserMessagesSignature(run) {
-  const messages = Array.isArray(run?.userMessages) ? run.userMessages : [];
-  return JSON.stringify([
-    String(run?.turnId ?? ""),
-    String(run?.clientUserMessageId ?? ""),
-    String(run?.prompt ?? "").length,
-    run?.promptAttachmentCaption === true,
-    String(run?.promptAuthor ?? ""),
-    run?.promptOrigin ?? null,
-    String(run?.startedAt ?? ""),
-    String(run?.submittedAt ?? ""),
-    JSON.stringify(run?.attachments ?? []),
-    ...messages.map((message) => [
-      String(message?.itemId ?? ""),
-      String(message?.clientUserMessageId ?? ""),
-      String(message?.sourceOccurrenceId ?? ""),
-      String(message?.text ?? "").length,
-      message?.attachmentCaption === true,
-      String(message?.author ?? ""),
-      String(message?.kind ?? ""),
-      message?.origin ?? null,
-      String(message?.time ?? ""),
-      String(message?.submittedAt ?? ""),
-      JSON.stringify(message?.attachments ?? []),
-      JSON.stringify(message?.responseAnnotations ?? []),
-    ]),
-  ]);
+function sameLiveConversationInput(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object"
+    || Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every(key => Object.hasOwn(right, key) && sameLiveConversationInput(left[key], right[key]));
 }
 
 function canonicalTerminalCitationSlot(messages, terminal, answer, revision) {
@@ -2366,11 +2346,10 @@ function updateLiveMessage(taskIdValue, selected, inboxSteers = []) {
     time: runTiming.submittedAt,
     attachments: attachmentViews(run.attachments),
     inboxSteers,
-    signature: JSON.stringify([liveUserMessagesSignature(run), inboxSteers]),
   };
   const previousLiveUsers = liveUserMessagesByTask.get(taskIdValue);
-  const liveUsersChanged = previousLiveUsers?.signature !== nextLiveUsers.signature;
-  liveUserMessagesByTask.set(taskIdValue, nextLiveUsers);
+  const liveUsersChanged = !sameLiveConversationInput(previousLiveUsers, nextLiveUsers);
+  if (liveUsersChanged) liveUserMessagesByTask.set(taskIdValue, nextLiveUsers);
   const response = String(run.response ?? "");
   if (run.turnId) {
     const nextProbe = {
