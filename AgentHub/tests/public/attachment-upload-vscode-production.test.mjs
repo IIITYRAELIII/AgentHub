@@ -56,6 +56,15 @@ test("VS Code composer uploads with web components disabled through the runtime 
     });
     await page.addScriptTag({ path: fileURLToPath(new URL("../../VSCodeExtension/vscode-bootstrap.js", import.meta.url)) });
     assert.equal(await page.evaluate(() => window.__agentHubDirectTransport.available()), false);
+    const invalidChunk = await page.evaluate(async () => {
+      window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 });
+      try {
+        await fetch("/api/attachment-upload", { method: "PUT", body: new Blob([]) });
+      } catch (error) {
+        return error.message;
+      }
+    });
+    assert.equal(invalidChunk, "Invalid attachment chunk. The maximum size is 1 MiB.");
     const bytes = Buffer.alloc(2 * 1024 * 1024 + 7, 137);
     await page.locator("[data-composer-input]").fill("Upload through local VS Code");
     await page.locator("[data-file-input]").setInputFiles({ name: "archive.bin", mimeType: "application/octet-stream", buffer: bytes });

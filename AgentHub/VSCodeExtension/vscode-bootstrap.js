@@ -1,6 +1,9 @@
 "use strict";
 
 const nativeVscode = window.acquireVsCodeApi();
+const vscodeCopy = (key, fallback) => (window.AgentHubInterfaceLanguage
+  ?? window.AgentHubInterfaceLocalization?.forLocale(document.documentElement.lang || "ru"))
+  ?.text("vscode." + key) ?? fallback;
 const commandAliases = new Map();
 const nativeVscodePostMessage = nativeVscode.postMessage.bind(nativeVscode);
 const vscode = Object.freeze({
@@ -119,7 +122,7 @@ window.addEventListener("message", (event) => {
     pendingHealth.delete(String(message.id));
     window.clearTimeout(request.timer);
     request.resolve(new Response(`${JSON.stringify(
-      message.ok ? message.result ?? {} : { error: String(message.error ?? "Agent Hub недоступен") },
+      message.ok ? message.result ?? {} : { error: String(message.error ?? vscodeCopy("hubUnavailable", "Agent Hub недоступен")) },
     )}\n`, {
       status: message.ok ? 200 : 503,
       headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -157,7 +160,7 @@ window.addEventListener("message", (event) => {
     if (message.chunked === true) {
       const transfer = request.transfer;
       if (!transfer || transfer.received !== transfer.chunkCount) {
-        throw new Error("Ответ Agent Hub в VS Code получен не полностью");
+        throw new Error(vscodeCopy("incompleteResponse", "Ответ Agent Hub в VS Code получен не полностью"));
       }
       request.resolve(webviewHttpResponse(transfer, transfer.chunks.join("")));
     } else {
@@ -289,7 +292,8 @@ function runtimeHealth() {
   return new Promise((resolve) => {
     const timer = window.setTimeout(() => {
       pendingHealth.delete(id);
-      resolve(new Response(`${JSON.stringify({ error: "Agent Hub недоступен" })}\n`, {
+      const error = vscodeCopy("hubUnavailable", "Agent Hub недоступен");
+      resolve(new Response(`${JSON.stringify({ error })}\n`, {
         status: 503,
         headers: { "Content-Type": "application/json; charset=utf-8" },
       }));
@@ -328,7 +332,7 @@ async function fallbackFetch(url, input, init) {
     const chunk = init.body;
     if (!chunk || !Number.isSafeInteger(chunk.size) || chunk.size < 1
       || chunk.size > 1024 * 1024 || typeof chunk.arrayBuffer !== "function") {
-      throw new Error("Некорректная часть вложения: максимум 1 МиБ");
+      throw new Error(vscodeCopy("invalidAttachmentChunk", "Некорректная часть вложения: максимум 1 МиБ"));
     }
     const bytes = new Uint8Array(await chunk.arrayBuffer());
     let binary = "";
@@ -351,8 +355,10 @@ async function fallbackFetch(url, input, init) {
     const timer = window.setTimeout(() => {
       pending.delete(id);
       cleanup();
-      reject(new Error(attachmentUpload ? "Загрузка в VS Code не ответила вовремя"
-        : attachmentPreview ? "Предпросмотр в VS Code не ответил вовремя" : "Журнал в VS Code не ответил вовремя"));
+      const message = attachmentUpload ? vscodeCopy("uploadTimedOut", "Загрузка в VS Code не ответила вовремя")
+        : attachmentPreview ? vscodeCopy("previewTimedOut", "Предпросмотр в VS Code не ответил вовремя")
+          : vscodeCopy("journalTimedOut", "Журнал в VS Code не ответил вовремя");
+      reject(new Error(message));
     }, 30_000);
     pending.set(id, { resolve, reject, timer, cleanup });
     init.signal?.addEventListener("abort", abort, { once: true });

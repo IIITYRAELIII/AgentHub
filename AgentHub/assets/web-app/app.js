@@ -220,7 +220,8 @@ const journalSyncDeviceLabelButton = document.createElement("button");
 journalSyncDeviceLabelButton.className = "journal-sync-button";
 journalSyncDeviceLabelButton.type = "button";
 journalSyncDeviceLabelButton.hidden = true;
-journalSyncDeviceLabelButton.textContent = "Ник устройства";
+journalSyncDeviceLabelButton.dataset.i18n = "journal.sync.name";
+journalSyncDeviceLabelButton.textContent = window.AgentHubInterfaceLanguage.text("journal.sync.name");
 const themeColor = document.querySelector("[data-theme-color]");
 
 const taskList = document.querySelector("[data-task-list]");
@@ -674,7 +675,8 @@ function syncTelegramFullscreenButton() {
   if (!supported) return;
   const fullscreen = telegram?.isFullscreen === true;
   telegramFullscreenButton.setAttribute("aria-pressed", fullscreen ? "true" : "false");
-  telegramFullscreenButton.title = fullscreen ? "Выйти из полного режима" : "Развернуть Mini App";
+  const key = fullscreen ? "telegram.fullscreen.exit" : "telegram.fullscreen.enter";
+  window.AgentHubInterfaceLanguage.bind(telegramFullscreenButton, key, {}, ["title"]);
   telegramFullscreenButton.setAttribute("aria-label", telegramFullscreenButton.title);
 }
 
@@ -1340,7 +1342,7 @@ function enhanceThemedSelect(select) {
   button.type = "button";
   button.setAttribute("aria-haspopup", "listbox");
   button.setAttribute("aria-expanded", "false");
-  button.setAttribute("aria-label", select.getAttribute("aria-label") || "Выбор значения");
+  button.setAttribute("aria-label", select.getAttribute("aria-label") || window.AgentHubInterfaceLanguage.text("ui.selectValue"));
   const value = document.createElement("span");
   value.className = "themed-select-value";
   const chevron = document.createElement("span");
@@ -2737,8 +2739,8 @@ function renderMessagePinShelf() {
     }),
   );
   messagePinCurrent.disabled = !pin.available;
-  messagePinCurrent.title = pin.available ? "Перейти к сообщению" : "Исходное сообщение недоступно";
-  messagePinPosition.textContent = `${index + 1} из ${pins.length}`;
+  window.AgentHubInterfaceLanguage.bind(messagePinCurrent, pin.available ? "chat.pinJump" : "ui.actions.pinUnavailable", {}, ["title"]);
+  window.AgentHubInterfaceLanguage.bind(messagePinPosition, "chat.pinPosition", { position: index + 1, total: pins.length });
   messagePinPrevious.disabled = pins.length < 2;
   messagePinNext.disabled = pins.length < 2;
   messagePinStatus.textContent = pin.available
@@ -2892,7 +2894,7 @@ messagePinsList?.addEventListener("click", (event) => {
 messagePinsClear?.addEventListener("click", () => {
   const count = pinsForTask().length;
   if (!count) return;
-  messagePinsClearCopy.textContent = `${count} закреплённых сообщений будут откреплены.`;
+  window.AgentHubInterfaceLanguage.bind(messagePinsClearCopy, "chat.pinsClearCount", { count });
   messagePinsClearModal?.showModal();
 });
 function closeMessagePinsClear() {
@@ -6141,10 +6143,16 @@ function requestSettingsClose(dirty, save, close, { newStream = false } = {}) {
   if (!dirty) return close();
   if (settingsCloseConfirm.open) return;
   const returnFocus = document.activeElement;
-  settingsCloseConfirm.querySelector("h2").textContent = newStream ? "Сохранить новый поток?" : "Сохранить изменения?";
-  settingsCloseConfirm.querySelector('[value="save"]').textContent = newStream ? "Сохранить" : "Да";
-  settingsCloseConfirm.querySelector('[value="discard"]').textContent = newStream ? "Не сохранять" : "Нет";
-  settingsCloseConfirm.querySelector('[value="cancel"]').textContent = newStream ? "Продолжить редактирование" : "Отмена";
+  for (const [selector, key] of [
+    ["h2", newStream ? "settings.saveStreamQuestion" : "ui.confirmSave"],
+    ['[value="save"]', newStream ? "common.save" : "common.yes"],
+    ['[value="discard"]', newStream ? "settings.discardChanges" : "common.no"],
+    ['[value="cancel"]', newStream ? "settings.keepEditing" : "common.cancel"],
+  ]) {
+    const element = settingsCloseConfirm.querySelector(selector);
+    element.dataset.i18n = key;
+    element.textContent = window.AgentHubInterfaceLanguage.text(key);
+  }
   settingsCloseConfirm.returnValue = "";
   settingsCloseConfirm.addEventListener("close", () => {
     if (settingsCloseConfirm.open) return;
@@ -7409,7 +7417,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     const preparing = contextMaintenancePreparing(task)
       || (task?.maintenance?.reason === "automatic-post-turn-rotation" && task.maintenance.phase === "measuring");
     stop.hidden = !task.running && !task.canStop && !preparing;
-    stop.title = preparing ? "Отменить подготовку обслуживания контекста" : "Остановить ход";
+    stop.title = window.AgentHubInterfaceLanguage.text(preparing ? "chat.context.cancelPreparation" : "ui.stopTurn");
     stop.setAttribute("aria-label", stop.title);
   }
   renderContextUsage(task);
@@ -7640,7 +7648,7 @@ function syncAttachmentViewerControls() {
   attachmentViewerPrevious.hidden = length < 2 || attachmentViewerIndex <= 0;
   attachmentViewerNext.hidden = length < 2 || attachmentViewerIndex >= length - 1;
   attachmentViewerCaption.hidden = length === 0;
-  attachmentViewerName.textContent = String(selected.name ?? "Изображение");
+  attachmentViewerName.textContent = String(selected.name ?? window.AgentHubInterfaceLanguage.text("chat.message.imageOnly"));
   attachmentViewerCounter.textContent = length > 1 ? `${attachmentViewerIndex + 1} / ${length}` : "";
   attachmentViewerOriginal.hidden = !attachmentViewerFile?.openOriginal;
   attachmentViewerSave.hidden = !attachmentViewerFile;
@@ -7687,8 +7695,9 @@ function disposeAttachmentViewerResource(generation = attachmentViewerGeneration
   }));
 }
 
-function setAttachmentViewerLoading(message = "Загрузка…", error = false) {
-  attachmentViewerLoading.textContent = String(message || "Не удалось загрузить изображение");
+function setAttachmentViewerLoading(message, error = false) {
+  delete attachmentViewerLoading.dataset.i18n;
+  attachmentViewerLoading.textContent = message || window.AgentHubInterfaceLanguage.text(error ? "chat.inputs.imageLoadFailed" : "common.loading");
   attachmentViewerLoading.classList.toggle("is-error", error);
   attachmentViewerLoading.hidden = false;
 }
@@ -7724,13 +7733,10 @@ function settleAttachmentViewerLoad({ generation, index, loaded, message = "", f
   attachmentViewerImage.hidden = true;
   attachmentViewerDocument.replaceChildren();
   attachmentViewerDocument.hidden = true;
-  const fallback = attachmentViewerFile
-    ? (loaded ? "Файл не загрузился вовремя" : "Не удалось открыть файл")
-    : (loaded ? "Изображение не загрузилось вовремя" : "Не удалось загрузить изображение");
-  setAttachmentViewerLoading(
-    message || fallback,
-    true,
-  );
+  const key = attachmentViewerFile
+    ? (loaded ? "chat.inputs.fileLoadTimedOut" : "chat.inputs.fileOpenFailed")
+    : (loaded ? "chat.inputs.imageLoadTimedOut" : "chat.inputs.imageLoadFailed");
+  setAttachmentViewerLoading(message || window.AgentHubInterfaceLanguage.text(key), true);
   return true;
 }
 
@@ -7779,7 +7785,9 @@ function openAttachmentViewer({
   attachmentViewerDocument.hidden = true;
   attachmentViewerDocument.classList.remove("is-pdf");
   syncAttachmentViewerWordWrap();
-  attachmentViewer.setAttribute("aria-label", file ? "Предпросмотр файла" : "Просмотр изображения");
+  const viewerLabel = file ? "chat.inputs.filePreview" : "ui.imageView";
+  attachmentViewer.dataset.i18nAriaLabel = viewerLabel;
+  attachmentViewer.setAttribute("aria-label", window.AgentHubInterfaceLanguage.text(viewerLabel));
   attachmentViewer.classList.toggle("is-document", Boolean(file));
   attachmentViewerGallery = file ? [{ name }] : resourceInteractions.imageGallery(
     Array.isArray(gallery) && gallery.length ? gallery : [{ dataUrl, name, type: "image/*" }],
@@ -7899,7 +7907,9 @@ function syncAttachmentViewerWordWrap({ position = false } = {}) {
     : null;
   attachmentViewerWrap.hidden = !visible;
   attachmentViewerWrap.textContent = enabled ? "≡" : "≡↵";
-  attachmentViewerWrap.title = enabled ? "Отключить перенос по словам" : "Переносить по словам";
+  const wrapLabel = enabled ? "chat.inputs.noWordWrap" : "ui.wordWrap";
+  attachmentViewerWrap.dataset.i18nTitle = wrapLabel;
+  attachmentViewerWrap.title = window.AgentHubInterfaceLanguage.text(wrapLabel);
   attachmentViewerWrap.setAttribute("aria-pressed", String(enabled));
   panel.classList.toggle("is-wrapped-source", shouldWrap);
   if (source?.querySelector("mark")) syncAttachmentViewerHighlight(source, { position });
@@ -9026,7 +9036,7 @@ function setChatResultsOpen(open) {
   chatPane.toggleAttribute("data-chat-results-open", open);
   chatResultsPanel.hidden = !open;
   chatResultsToggle.setAttribute("aria-expanded", String(open));
-  chatResultsToggle.textContent = open ? "Свернуть" : "Результаты";
+  window.AgentHubInterfaceLanguage.bind(chatResultsToggle, open ? "chat.history.collapse" : "chat.results");
 }
 
 const chatResultDateFormat = new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" });
@@ -9060,7 +9070,7 @@ function chatResultRows(links, task) {
 function renderChatResults(results) {
   chatResultsMore.hidden = !results.error && !(results.count && (results.rows.length > results.count || results.before != null));
   chatResultsMore.disabled = results.loading;
-  chatResultsMore.textContent = results.error ? "Повторить" : "Ещё...";
+  window.AgentHubInterfaceLanguage.bind(chatResultsMore, results.error ? "common.retry" : "ui.more");
   const status = results.loading ? "Загрузка результатов…"
     : results.error ? "Не удалось загрузить результаты."
       : results.rows.length ? "" : "Результатов пока нет.";
@@ -11616,7 +11626,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   const previousLabel = surface.getAttribute("aria-label");
   surface.tabIndex = -1;
   surface.dataset.responseCitationSourceFocus = "";
-  surface.setAttribute("aria-label", `Цитируемый фрагмент: ${target.quote}`);
+  window.AgentHubInterfaceLanguage.bind(surface, "chat.quotedSelection", { quote: target.quote }, ["aria-label"]);
   const surfaceExchange = surface.closest("details[data-turn-history]");
   if (surfaceExchange) surfaceExchange.open = true;
   revealResponseCitationSource(article, surface);
@@ -23567,7 +23577,7 @@ async function connectJournalSync() {
   journalSyncConnectButton.disabled = true;
   journalSyncConnectButton.setAttribute("aria-busy", "true");
   const previousText = journalSyncConnectButton.textContent;
-  journalSyncConnectButton.textContent = journalSyncLatestStatus?.configured ? "Код…" : "Подкл…";
+  journalSyncConnectButton.textContent = journalSyncCopy(journalSyncLatestStatus?.configured ? "codeBusy" : "connecting");
   try {
     await localSessionReady;
     if (journalSyncLatestStatus?.configured) await requestUsageSyncInvite();
@@ -23630,8 +23640,9 @@ async function requestJournal({ force = false, announce = false } = {}) {
     const exact = Number.isNaN(date.getTime())
       ? ""
       : date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    updatedAt.textContent = stamp || "Обновить";
-    refreshButton.title = exact ? `Журнал обновлён в ${exact}` : "Обновить журнал";
+    updatedAt.textContent = stamp || window.AgentHubInterfaceLanguage.text("common.refresh");
+    refreshButton.title = exact ? window.AgentHubInterfaceLanguage.text("journal.refreshedAt", { time: exact })
+      : window.AgentHubInterfaceLanguage.text("journal.refresh");
     journal.setAttribute("aria-busy", "false");
     if (announce) showToast("Журнал обновлён.");
     return true;
@@ -23711,8 +23722,8 @@ function refreshVisibleJournal(options) {
 }
 
 refreshButton.addEventListener("click", () => {
-  updatedAt.textContent = "Обновление…";
-  refreshButton.title = "Журнал обновляется";
+  updatedAt.textContent = window.AgentHubInterfaceLanguage.text("journal.updating");
+  refreshButton.title = updatedAt.textContent;
   void loadJournal({ force: true, announce: true });
 });
 collapseAllButton.addEventListener("click", () => {

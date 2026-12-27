@@ -3,6 +3,63 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+test("English startup retains translated stages through connection loss and backup", { timeout: 15_000 }, async t => {
+  const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+  const browser = await launchTestChromium(chromium, { headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  let disconnected = false;
+  const health = {
+    ready: false, status: "starting",
+    startup: { startedAtMs: 1000, operations: [
+      { id: "database", state: "completed" },
+      { id: "infrastructure", state: "running" },
+      { id: "web", state: "pending" },
+    ] },
+  };
+  const initial = encodeURIComponent(JSON.stringify(health));
+  await page.route("https://startup-localized.test/**", async route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/") return route.fulfill({
+      contentType: "text/html",
+      body: '<html lang="en"><meta name="agent-hub-startup" content="' + initial + '">'
+        + '<link rel="stylesheet" href="/startup-screen.css"><script src="/interface-language.js"></script>'
+        + '<script type="module" src="/startup-screen.js"></script>',
+    });
+    if (pathname === "/health") {
+      return disconnected ? route.fulfill({ status: 503 }) : route.fulfill({ json: health });
+    }
+    const name = pathname.slice(1);
+    if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css",
+      "agent-hub-mark.png", "interface-language.js"].includes(name)) return route.abort();
+    return route.fulfill({
+      contentType: name.endsWith(".js") ? "text/javascript; charset=utf-8" : name.endsWith(".css") ? "text/css" : "image/png",
+      body: await readFile(new URL("../../assets/web-app/" + name, import.meta.url)),
+    });
+  });
+  await page.goto("https://startup-localized.test/");
+  const screen = page.locator(".hub-startup-screen");
+  await screen.waitFor();
+  assert.equal(await screen.locator(".hub-startup-eyebrow").textContent(), "Agent Hub is starting");
+  assert.equal(await screen.locator(".hub-startup-title").textContent(), "Loading infrastructure");
+  assert.equal(await screen.locator(".hub-startup-stage-count").textContent(), "2 of 3 stages");
+  assert.equal(await screen.getByRole("button", { name: "Retry failed stages" }).count(), 1);
+  await page.waitForResponse(response => new URL(response.url()).pathname === "/health" && response.ok());
+  disconnected = true;
+  await page.locator(".hub-startup-screen.is-disconnected").waitFor();
+  const status = await screen.locator(".hub-startup-connection-status").textContent();
+  assert.match(status, /^Connection could not be confirmed\. Showing the last confirmed stages\. Last response:/u);
+  assert.equal(await screen.locator(".hub-startup-title").textContent(), "Loading infrastructure");
+
+  health.diagnostics = { restart: { operationId: "test-backup", status: "running", phase: "backup", startedAtMs: 2000,
+    backup: { state: "verifying", filesCompleted: 3, filesTotal: 7, totalPages: 40, remainingPages: 12 },
+  } };
+  disconnected = false;
+  await page.getByRole("heading", { name: "Verifying the backup" }).waitFor();
+  assert.equal(await screen.locator(".hub-startup-eyebrow").textContent(), "Agent Hub is restarting");
+  assert.equal(await screen.locator(".hub-startup-stage-count").textContent(), "Files: 3 of 7 · SQLite pages: 28 of 40");
+});
+
 test("failed startup exposes details and retry/restart controls inside the overlay", async () => {
   const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
   const browser = await launchTestChromium(chromium, { headless: true });
@@ -25,13 +82,14 @@ test("failed startup exposes details and retry/restart controls inside the overl
       const url = new URL(route.request().url());
       if (url.hostname !== "startup.test") return route.abort();
       if (url.pathname === "/") return route.fulfill({
-        contentType: "text/html", body: '<title>Agent Hub Startup</title><link rel="stylesheet" href="/startup-screen.css"><script type="module" src="/startup-screen.js"></script>',
+        contentType: "text/html", body: '<html lang="ru"><title>Agent Hub Startup</title><link rel="stylesheet" href="/startup-screen.css">'
+          + '<script src="/interface-language.js"></script><script type="module" src="/startup-screen.js"></script>',
       });
       if (url.pathname === "/health") return route.fulfill({ json: health });
       const name = url.pathname.slice(1);
-      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png"].includes(name)) return route.abort();
+      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "interface-language.js"].includes(name)) return route.abort();
       return route.fulfill({
-        contentType: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "image/png",
+        contentType: name.endsWith(".js") ? "text/javascript; charset=utf-8" : name.endsWith(".css") ? "text/css" : "image/png",
         body: await readFile(new URL(`../../assets/web-app/${name}`, import.meta.url)),
       });
     });
@@ -138,15 +196,15 @@ test("a ready interface stays usable while background repair fails", { timeout: 
       if (url.hostname !== "startup.test") return route.abort();
       if (url.pathname === "/") return route.fulfill({
         contentType: "text/html",
-        body: '<link rel="stylesheet" href="/startup-screen.css">'
+        body: '<html lang="ru"><link rel="stylesheet" href="/startup-screen.css"><script src="/interface-language.js"></script>'
           + '<button id="under" style="position:fixed;left:40px;top:40px">Дашборд</button>'
           + '<script type="module" src="/startup-screen.js"></script>',
       });
       if (url.pathname === "/health") return route.fulfill({ json: health });
       const name = url.pathname.slice(1);
-      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png"].includes(name)) return route.abort();
+      if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "interface-language.js"].includes(name)) return route.abort();
       return route.fulfill({
-        contentType: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "image/png",
+        contentType: name.endsWith(".js") ? "text/javascript; charset=utf-8" : name.endsWith(".css") ? "text/css" : "image/png",
         body: await readFile(new URL(`../../assets/web-app/${name}`, import.meta.url)),
       });
     });

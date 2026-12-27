@@ -93,6 +93,12 @@ test("the confirmed installation language switches in place and preserves the co
     await selectLanguage(locale);
     await page.waitForFunction(expected => document.documentElement.lang === expected, locale);
     assert.equal(await page.locator('[data-i18n="settings.interfaceLanguage"]').first().textContent(), label);
+    if (locale === "en") {
+      assert.equal(await page.locator('[data-quick-message-action-mode] option[value="insert"]').textContent(), "Insert in composer");
+      assert.equal(await page.locator('[data-quick-message-action-mode] option[value="send"]').textContent(), "Send immediately");
+      assert.equal((await page.locator('[data-context-search]').locator("..").textContent()).trim(), "Find a scope");
+      assert.equal((await page.locator('[data-context-own] label').first().textContent()).trim(), "Custom rules");
+    }
     const positions = await page.evaluate(attributes => attributes.map(attribute => {
       const button = document.querySelector(`[${attribute}]`).parentElement.querySelector(".themed-select-button");
       const { left, right, width } = button.getBoundingClientRect();

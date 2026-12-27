@@ -77,7 +77,7 @@ test("real DOM: degraded ready, slow health, queued restart, replacement and tar
       }
       const name = url.pathname.slice(1);
       if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "interface-language.js"].includes(name)) return route.abort();
-      return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "image/png",
+      return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript; charset=utf-8" : name.endsWith(".css") ? "text/css" : "image/png",
         body: await readFile(new URL(`../../assets/web-app/${name}`, import.meta.url)) });
     });
     await page.addInitScript(() => {
@@ -116,7 +116,7 @@ test("real DOM: degraded ready, slow health, queued restart, replacement and tar
       startedAtMs: 3000, operations: [{ id: "provider", label: "Provider starting", state: "running" }],
     } };
     await screen.waitFor({ state: "visible" });
-    await page.waitForFunction(() => document.querySelector(".hub-startup-title")?.textContent === "Provider starting");
+    await page.waitForFunction(() => document.querySelector(".hub-startup-title")?.textContent === "Инициализация провайдера");
     health.startup.operations[0] = { id: "provider", label: "Provider", state: "failed", error: "mandatory unavailable" };
     await page.waitForFunction(() => document.querySelector(".hub-startup-errors")?.textContent.includes("mandatory unavailable"));
     assert.equal(await screen.isVisible(), true);
@@ -160,7 +160,7 @@ test("real DOM: cancelled transitions leave a fresh unready stage title visible"
         + '<button>Chat</button><script src="/interface-language.js"></script><script type="module" src="/startup-screen.js"></script>' });
       const name = url.pathname.slice(1);
       if (!["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "interface-language.js"].includes(name)) return route.abort();
-      return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "image/png",
+      return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript; charset=utf-8" : name.endsWith(".css") ? "text/css" : "image/png",
         body: await readFile(new URL(`../../assets/web-app/${name}`, import.meta.url)) });
     });
     await page.goto("https://startup.test/");

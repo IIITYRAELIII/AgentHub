@@ -1224,7 +1224,7 @@
         <label data-workspace-card-folder-field>
           <span data-i18n="ui.folder">Папка</span>
           <select data-workspace-card-folder>
-            <option value="">Без папки — общий список</option>
+            <option value="" data-i18n="ui.actions.unfiled">Без папки — общий список</option>
           </select>
         </label>
         <label>
@@ -1354,8 +1354,8 @@
             <span class="switch-note" data-quick-message-action-mode-note data-i18n="ui.ctrlClickSend">Ctrl + нажатие — отправить.</span>
           </span>
           <select data-quick-message-action-mode data-i18n-aria-label="ui.promptClick" aria-label="Нажатие на prompt-шаблон">
-            <option value="insert">Вставлять в поле</option>
-            <option value="send">Отправлять сразу</option>
+            <option value="insert" data-i18n="promptTemplates.clickInsert">Вставлять в поле</option>
+            <option value="send" data-i18n="promptTemplates.clickSend">Отправлять сразу</option>
           </select>
         </label>
       </div>
@@ -2000,7 +2000,7 @@
           <summary class="root-agents-summary">Global user instructions</summary>
           <div class="root-agents-body">
             <p class="root-agents-note" data-i18n="context.globalInstructions">Глобальные инструкции Agent Hub, применяемые перед каждым новым ходом.</p>
-            <p class="root-agents-note"><strong data-i18n="context.developerOrder">Порядок developer-слоёв Agent Hub:</strong> Guide &lt; Global &lt; Папка &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</p>
+            <p class="root-agents-note"><strong data-i18n="context.developerOrder">Порядок developer-слоёв Agent Hub:</strong> <span data-i18n="context.developerOrderDetails">Guide &lt; Global &lt; Папка &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</span></p>
             <textarea class="root-agents-input" data-global-pre-turn-input spellcheck="false"
               aria-label="Global user instructions" disabled></textarea>
             <div class="root-agents-actions">
@@ -2030,7 +2030,7 @@
         <summary data-i18n="ui.structure">Папки, воркспейсы и потоки</summary>
         <div class="context-rules-columns" data-context-editor-content hidden>
           <section class="server-card context-rules-sidebar" data-i18n-aria-label="ui.structure" aria-label="Папки, воркспейсы и потоки">
-            <label>Найти объект
+            <label><span data-i18n="context.findScope">Найти объект</span>
               <input type="search" data-context-search data-i18n-placeholder="context.ruleScope" placeholder="Папка, воркспейс или поток">
             </label>
             <div class="context-rules-tree" data-context-targets></div>
@@ -2041,7 +2041,7 @@
               <button type="button" class="chip-button ghost" data-context-preview-target hidden data-i18n="ui.preview">Предпросмотр</button>
             </header>
             <form data-context-own>
-              <label>Собственные правила
+              <label><span data-i18n="workspace.folder.customRules">Собственные правила</span>
                 <textarea class="root-agents-input" name="content" spellcheck="false"></textarea>
               </label>
               <button class="chip-button" type="submit" disabled data-i18n="common.save">Сохранить</button>
@@ -2113,10 +2113,10 @@
 
     <section class="server-card context-rules-preview" data-context-panel="preview" hidden data-i18n-aria-label="ui.preview" aria-label="Предпросмотр">
       <div class="context-rules-inline">
-        <label>Воркспейс
+        <label><span data-i18n="context.workspace">Воркспейс</span>
           <select data-context-preview-workspace data-i18n-aria-label="context.workspace" aria-label="Воркспейс" disabled></select>
         </label>
-        <label>Поток
+        <label><span data-i18n="board.view.stream">Поток</span>
           <select data-context-preview-stream data-i18n-aria-label="ui.stream" aria-label="Поток" disabled></select>
         </label>
         <button type="button" class="chip-button ghost" data-context-reload-preview data-i18n="common.refresh">Обновить</button>
