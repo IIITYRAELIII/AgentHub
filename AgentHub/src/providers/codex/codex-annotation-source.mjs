@@ -75,7 +75,7 @@ function unchanged(before, after) {
 
 // Prove one completed native final in one session and turn. Item identity
 // comes from the lifecycle event; equality with the terminal body is a second check.
-export async function readCodexAnnotationSource(rolloutPath, { threadId, turnId, itemId }) {
+export async function readCodexAnnotationSource(rolloutPath, { threadId, turnId, itemId, includeCompactReferences = false }) {
   if (!rolloutPath || !threadId || !turnId || !/^msg_[a-z0-9_-]+$/iu.test(itemId)) return null;
   let file;
   try {
@@ -113,7 +113,12 @@ export async function readCodexAnnotationSource(rolloutPath, { threadId, turnId,
       }
     }
     if (!completed || !unchanged(before, await stat(rolloutPath))) return null;
-    return codexAssistantResponseProjection(final).text.trim() || null;
+    const projection = codexAssistantResponseProjection(final);
+    const text = projection.text.trim();
+    if (!text) return null;
+    return includeCompactReferences
+      ? { text, references: projection.responseAnnotationReferences.filter(reference => reference.target?.compactBatch) }
+      : text;
   } catch (error) {
     if (error?.code && error.code !== "ENOENT") throw error;
     return null;

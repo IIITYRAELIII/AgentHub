@@ -73,21 +73,37 @@ export function codexCitationBatchMarkers(messages) {
   });
 }
 
-// Retained projections stored the decoded UUID. Re-encoding it is lossless
-// for a canonical compact marker; only an actual prompt marker may replace it.
-export function restoreCodexCitationBatchReferences(references, markers, hasExact) {
+function caseChangedCitationSource(reference, batch, markers, hasExact) {
+  if (!batch) return null;
+  const folded = batch.toLowerCase();
+  const matches = markers.filter(marker => marker.index === reference.index
+    && marker.batch.toLowerCase() === folded);
+  if (matches.length !== 1 || matches[0].batch === batch) return null;
+  const id = reference.target.clientUserMessageId;
+  return id && hasExact(id) ? null : matches[0];
+}
+
+export function hasLegacyCodexCitationBatchCandidate(references, markers, hasExact) {
+  return markers.length > 0 && references.some(reference => {
+    const target = reference.target;
+    return reference.position && target?.explicitBatch && !target.compactBatch && !target.literalBatch
+      && caseChangedCitationSource(reference, compactAnnotationBatch(target.clientUserMessageId), markers, hasExact);
+  });
+}
+
+export function restoreCodexCitationBatchReferences(references, markers, hasExact, nativeReferences = []) {
   if (!markers.length) return references;
   return references.map(reference => {
     const target = reference.target;
     if (!target?.explicitBatch || target.literalBatch) return reference;
-    const id = target.clientUserMessageId;
-    const batch = target.compactBatch ?? compactAnnotationBatch(id);
-    if (!batch) return reference;
-    const matches = markers.filter(marker => marker.index === reference.index
-      && marker.batch.toLowerCase() === batch.toLowerCase());
-    if (matches.length !== 1 || matches[0].batch === batch || (id && hasExact(id))) return reference;
-    return { ...reference, target: { clientUserMessageId: matches[0].clientUserMessageId,
-      batchScoped: true, explicitBatch: true } };
+    // Legacy storage erased the distinction between compact and literal UUIDs.
+    // A native marker must prove the same address at the same projected range.
+    const native = !target.compactBatch && reference.position && nativeReferences.find(candidate =>
+      candidate.index === reference.index && candidate.target?.clientUserMessageId === target.clientUserMessageId
+      && candidate.position?.start === reference.position.start && candidate.position?.end === reference.position.end);
+    const match = caseChangedCitationSource(reference, target.compactBatch ?? native?.target?.compactBatch, markers, hasExact);
+    return match ? { ...reference, target: { clientUserMessageId: match.clientUserMessageId,
+      batchScoped: true, explicitBatch: true } } : reference;
   });
 }
 
@@ -111,6 +127,8 @@ function normalizedResponseAnnotationLocator(value) {
   if (value.explicitBatch === true && BATCH_ID.test(target.clientUserMessageId ?? "")) {
     target.explicitBatch = true;
     if (value.literalBatch === true && UUID_BATCH_ID.test(target.clientUserMessageId)) target.literalBatch = true;
+    if (!target.literalBatch && COMPACT_BATCH_ID.test(value.compactBatch ?? "")
+      && explicitAnnotationBatchId(value.compactBatch) === target.clientUserMessageId) target.compactBatch = value.compactBatch;
   }
   return target;
 }
@@ -183,7 +201,7 @@ export function bindResponseAnnotationTarget(projection, value) {
 }
 
 function annotationLocatorKey(target) {
-  if (target?.unresolved) return "unresolved";
+  if (target?.unresolved) return target.compactBatch ? `compact\u001f${target.compactBatch}` : "unresolved";
   for (const key of ["clientUserMessageId", "sourceOccurrenceId", "itemId"]) {
     if (target?.[key]) return `${key}\u001f${target[key]}`;
   }
@@ -293,10 +311,11 @@ export function codexAssistantResponseProjection(value, references = []) {
       ? suppliedAt.get(`${index}:${start - (firstVisible ?? start)}`)
       : clientUserMessageId
         ? { clientUserMessageId, batchScoped: true, explicitBatch: true,
+          ...(COMPACT_BATCH_ID.test(batch) ? { compactBatch: batch } : {}),
           ...(UUID_BATCH_ID.test(batch) ? { literalBatch: true } : {}) }
         : { unresolved: true, explicitBatch: true,
           ...(COMPACT_BATCH_CASE_FORM.test(batch) ? { compactBatch: batch } : {}) };
-    const locator = !target?.unresolved && annotationLocatorKey(target);
+    const locator = (!target?.unresolved || target.compactBatch) && annotationLocatorKey(target);
     const address = locator && `${index}\u001f${locator}`;
     if (address ? referencedAddresses.has(address) : referencedIndices.has(index)) return false;
     if (address) referencedAddresses.add(address);

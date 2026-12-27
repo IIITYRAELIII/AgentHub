@@ -9,8 +9,12 @@ On an exact miss, compare the compact token to generated markers in the
 confirmed preceding inputs of that answer's turn. A single case-only match
 for the same index supplies the original UUID. Native live items capture those
 markers at the existing item-start boundary. Retained reads use the stored
-request and the existing message order. The existing indexed command lookup
-protects exact references outside the projected turn.
+request and the existing message order. New citations retain the compact
+token through projection. A legacy UUID requires the exact native final from
+the existing Codex annotation-source reader, with the same projected body,
+index, address and citation range. The existing indexed command lookup
+protects exact references outside the projected turn. Different unresolved
+compact addresses keep their own positions until exact resolution.
 
 The correction is a read projection. Source locators, range hashes and
 durable messages retain their existing owners. No scan or migration rewrites
