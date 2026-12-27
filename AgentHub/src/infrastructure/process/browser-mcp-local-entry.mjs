@@ -20,7 +20,7 @@ async function observePage(page, origin) {
   const session = await page.context().newCDPSession(page);
   try {
     const { frameTree } = await session.send("Page.getFrameTree");
-    const pageState = { active: false, cookie: "", entering: "", redirect: "", navigation: Promise.resolve() };
+    const pageState = { cookie: "", pending: null, redirect: "", navigation: Promise.resolve() };
     session.on("Fetch.requestPaused", event => {
       const { requestId, request, frameId, resourceType, responseStatusCode, responseErrorReason } = event;
       let resumed;
@@ -32,20 +32,23 @@ async function observePage(page, origin) {
       } else {
         const mainDocument = frameId === frameTree.frame.id && resourceType === "Document";
         const localRequest = originOf(request.url) === origin;
-        const entering = mainDocument && localRequest && (pageState.entering === documentUrl(request.url)
-          || Boolean(pageState.redirect && pageState.redirect === event.redirectedRequestId));
+        const pending = pageState.pending;
+        const entering = mainDocument && localRequest && pending
+          && (pending.document === documentUrl(request.url)
+            || (pending.loading && pageState.redirect && pageState.redirect === event.redirectedRequestId));
         if (mainDocument) pageState.redirect = "";
         if (entering) {
-          pageState.entering = "";
-          pageState.active = true;
+          pending.document = "";
+          pending.loading = true;
         } else if (mainDocument && !localRequest) {
-          pageState.active = false;
-          pageState.entering = "";
+          pageState.cookie = "";
+          pageState.pending = null;
         }
-        const fromHub = pageState.active && frameId === frameTree.frame.id && originOf(page.url()) === origin;
-        if (localRequest && (entering || fromHub)) {
+        const cookie = (entering || pending?.loading) ? pending.cookie : pageState.cookie;
+        const fromHub = frameId === frameTree.frame.id && originOf(page.url()) === origin;
+        if (localRequest && cookie && (entering || fromHub)) {
           resumed = session.send("Fetch.continueRequest", {
-            requestId, headers: cookieHeaders(request.headers, pageState.cookie),
+            requestId, headers: cookieHeaders(request.headers, cookie),
             ...(mainDocument && { interceptResponse: true }),
           });
         } else resumed = session.send("Fetch.continueRequest", { requestId });
@@ -97,20 +100,23 @@ export function createBrowserMcpLocalEntry(hub) {
       }
       const state = await observed;
       const navigation = state.navigation.catch(() => {}).then(async () => {
-        const needsReload = !state.active || state.cookie !== sessionCookie;
-        state.cookie = sessionCookie;
-        state.entering = documentUrl(url);
+        const document = documentUrl(url);
+        const pending = { document, cookie: sessionCookie, loading: false };
+        state.pending = pending;
         try {
           const options = { waitUntil: "domcontentloaded" };
-          const response = await page.goto(url, options);
-          if (!response && needsReload && page.url() === url && state.entering) {
-            // Fragment navigation did not contact Hub. Reload to initialize a
-            // previously unauthenticated document, or after session renewal.
+          if (state.cookie !== sessionCookie && documentUrl(page.url()) === document) {
+            // A fragment change takes effect immediately. Load the authorized
+            // document first so a refused response preserves the old route.
             await page.reload(options);
-          }
+            if (page.url() !== url) await page.goto(url, options);
+          } else await page.goto(url, options);
+          if (state.pending === pending && pending.loading && matches(page.url())) state.cookie = sessionCookie;
         } catch {
           throw new Error("Could not open the local Agent Hub page.");
-        } finally { state.entering = ""; }
+        } finally {
+          state.pending = null;
+        }
       });
       state.navigation = navigation;
       await navigation;

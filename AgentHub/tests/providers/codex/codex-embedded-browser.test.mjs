@@ -676,3 +676,65 @@ for (const mode of ["headless", "headed"]) {
     assert.equal((await context.cookies(url)).some(cookie => cookie.name === LOCAL_SESSION_COOKIE), false);
   });
 }
+
+test("Browser MCP preserves the old route and retries a refused local document", {
+  skip: !useBrowser, timeout: 30_000,
+}, async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-local-retry-"));
+  const sessionCookie = LOCAL_SESSION_COOKIE + "=fixture";
+  let documentRequests = 0;
+  let unavailable = false;
+  const server = createServer((request, response) => {
+    if (request.url !== "/") {
+      response.writeHead(404).end();
+      return;
+    }
+    documentRequests++;
+    const localSession = request.headers.cookie === sessionCookie;
+    response.writeHead(unavailable ? 503 : 200, { "Content-Type": "text/html; charset=utf-8" });
+    response.end(localSession ? "<h1>Hub chat</h1>" : '<h1>Trust this browser</h1><input aria-label="Draft">');
+  }).listen(0, "127.0.0.1");
+  let owner;
+  t.after(async () => {
+    await owner?.stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let context;
+  owner = new CodexEmbeddedBrowser({
+    dataDir, localEntry: createBrowserMcpLocalEntry({ origin, agentSession: async () => sessionCookie }),
+    launch: async (directory, signal, options) => {
+      context = await launchEmbeddedChromium(directory, signal, useBrowser, options);
+      return context;
+    },
+  });
+  await owner.manage(alpha, { action: "connect", mode: "headless" });
+  await waitReady(owner);
+  const tab = await call(owner, alpha, "browser_tabs", { action: "new" });
+  assert.ok(!tab.isError, resultText(tab));
+  const [page] = context.pages();
+  const oldUrl = origin + "/#/old";
+  const chatUrl = origin + "/#/chat/stream/stream-a";
+  await page.goto(oldUrl);
+  const heading = page.getByRole("heading");
+  assert.equal(await heading.textContent(), "Trust this browser");
+  await page.getByRole("textbox", { name: "Draft" }).fill("Existing draft");
+
+  unavailable = true;
+  const refused = await call(owner, alpha, "browser_navigate", { url: chatUrl });
+  assert.equal(refused.isError, true);
+  assert.equal(page.url(), oldUrl);
+  assert.equal(await heading.textContent(), "Trust this browser");
+  assert.equal(await page.getByRole("textbox", { name: "Draft" }).inputValue(), "Existing draft");
+
+  const beforeRetry = documentRequests;
+  unavailable = false;
+  const retried = await call(owner, alpha, "browser_navigate", { url: chatUrl });
+  assert.ok(!retried.isError, resultText(retried));
+  assert.ok(documentRequests > beforeRetry);
+  assert.equal(page.url(), chatUrl);
+  assert.equal(await heading.textContent(), "Hub chat");
+});
