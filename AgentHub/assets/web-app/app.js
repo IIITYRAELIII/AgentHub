@@ -4547,25 +4547,56 @@ function renderTasksContent(activity) {
 
 function reconcileStreamList(container, rows, end = null) {
   const retained = new Set(rows);
+  const positions = new Map();
   for (const child of [...container.children]) {
-    if (child !== end && !retained.has(child)) child.remove();
+    if (child === end) continue;
+    if (retained.has(child)) positions.set(child, positions.size);
+    else child.remove();
   }
-  let next = container.firstElementChild;
+  const existing = rows.filter(row => positions.has(row));
+  const stationary = existing.every((row, index) => positions.get(row) === index)
+    ? new Set(existing) : orderedStreamRows(existing, positions);
+  let next = end;
   let additions = null;
-  for (const row of rows) {
-    if (row.parentElement !== container) {
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    if (!positions.has(row)) {
       additions ??= document.createDocumentFragment();
-      additions.append(row);
+      additions.prepend(row);
       continue;
     }
     if (additions) {
-      container.insertBefore(additions, next ?? end);
+      const first = additions.firstElementChild;
+      container.insertBefore(additions, next);
+      next = first;
       additions = null;
     }
-    if (row === next) next = next.nextElementSibling;
-    else container.insertBefore(row, next ?? end);
+    if (!stationary.has(row) && row.nextElementSibling !== next) container.insertBefore(row, next);
+    next = row;
   }
-  if (additions) container.insertBefore(additions, next ?? end);
+  if (additions) container.insertBefore(additions, next);
+}
+
+function orderedStreamRows(rows, positions) {
+  // Keep the longest increasing subsequence of old positions in the new
+  // order. Moving one row down leaves the intervening rows connected.
+  const tails = [];
+  const predecessors = new Map();
+  for (const row of rows) {
+    const position = positions.get(row);
+    let start = 0;
+    let end = tails.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (positions.get(tails[middle]) < position) start = middle + 1;
+      else end = middle;
+    }
+    predecessors.set(row, tails[start - 1]);
+    tails[start] = row;
+  }
+  const stationary = new Set();
+  for (let row = tails.at(-1); row; row = predecessors.get(row)) stationary.add(row);
+  return stationary;
 }
 
 function workspaceStreams(tasks) {

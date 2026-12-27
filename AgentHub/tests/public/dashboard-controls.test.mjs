@@ -377,17 +377,28 @@ test("status updates keep unaffected catalog rows connected during chat scroll",
       changed.push({ ...tasks.at(-1), id: "new-stream", streamId: "new-stream", threadId: "new-thread",
         workspaceId: "new-workspace", workspaceName: "Added Workspace" });
       window.AgentHub.setTasks(changed);
-      return { removed, unchangedAttributes, retained, status, originalFirst, newFirst: ids()[0], added: ids().includes("new-workspace"),
-        work, gaps };
+      const promotedOrder = ids();
+      const moves = new MutationObserver(() => {});
+      moves.observe(list, { childList: true });
+      window.AgentHub.setTasks([...tasks, changed.at(-1)]);
+      const moved = moves.takeRecords().flatMap(record => [...record.removedNodes])
+        .map(row => row.dataset?.workspaceId).filter(Boolean);
+      moves.disconnect();
+      return { removed, unchangedAttributes, retained, status, originalFirst, promotedOrder,
+        restoredOrder: ids(), moved, work, gaps };
     });
     t.diagnostic(JSON.stringify(result));
     assert.equal(result.removed, 0);
     assert.equal(result.unchangedAttributes, 0);
     assert.equal(result.retained, true);
     assert.equal(result.status, false);
-    assert.notEqual(result.originalFirst, result.newFirst);
-    assert.equal(result.newFirst, "workspace-27-extra");
-    assert.equal(result.added, true);
+    const promoted = "workspace-27-extra";
+    assert.equal(result.promotedOrder[0], promoted);
+    assert.equal(result.restoredOrder[0], "new-workspace");
+    assert.equal(result.restoredOrder[1], result.originalFirst);
+    const unaffected = ids => ids.filter(id => id !== promoted);
+    assert.deepEqual(unaffected(result.restoredOrder), unaffected(result.promotedOrder));
+    assert.deepEqual(result.moved, [promoted]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
