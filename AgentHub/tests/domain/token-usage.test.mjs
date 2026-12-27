@@ -265,6 +265,21 @@ test("missing or malformed completion time keeps the oldest retained tariff", ()
   assert.deepEqual(modelCreditRates(SOL), oldest);
 });
 
+test("returned tariff objects cannot alter accounting at the historical boundary", () => {
+  const before = { model: SOL, completedAt: BEFORE_PRICE_CHANGE };
+  const after = { model: SOL, completedAt: "2026-09-08T05:00:00+05:00" };
+  const usage = { inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 0 };
+  const dollars = modelPriceRates(SOL, after);
+  const credits = modelCreditRates(SOL, after);
+  dollars.input = 0;
+  credits.input = 0;
+
+  assert.equal(modelPriceRates(SOL, after).input, 4);
+  assert.equal(modelCreditRates(SOL, after).input, 100);
+  assert.equal(turnCreditBreakdown(usage, after).input, 100);
+  assert.equal(turnCreditBreakdown(usage, before).input, 125);
+});
+
 test("current Astra usage is calculated from its exact category prices", () => {
   const usage = {
     inputTokens: 2_000_000,
