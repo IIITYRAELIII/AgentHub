@@ -12022,9 +12022,15 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const liveStage = liveStageParts(live.stage);
   const stageNode = node.querySelector("[data-live-stage]");
   const connection = live.providerConnection;
-  stageNode.textContent = connection?.label || (liveStage.status === "Ход выполняется"
-    ? window.AgentHubStreamTabs.dialogListPresentation(task, { live }).status || "Готовит ответ"
-    : localizedActivityCopy(liveStage.status));
+  const language = window.AgentHubInterfaceLanguage;
+  const preparingCopy = !connection?.label && liveStage.status === "Подготовка хода…"
+    ? () => `${language.text("chat.status.preparing")}…` : null;
+  language.bind(stageNode, preparingCopy);
+  if (!preparingCopy) {
+    stageNode.textContent = connection?.label || (liveStage.status === "Ход выполняется"
+      ? window.AgentHubStreamTabs.dialogListPresentation(task, { live }).status || language.text("chat.status.preparingReply")
+      : localizedActivityCopy(liveStage.status));
+  }
   stageNode.hidden = !stageNode.textContent;
   if (connection?.revision) {
     stageNode.dataset.providerConnectionRevision = String(connection.revision);
