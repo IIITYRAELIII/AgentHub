@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { serverConfigurationEntries } from "../../src/interfaces/web/server-configuration.mjs";
-import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 test("stream tab tooltip and reopened menu follow the confirmed language", async t => {
   const browser = await launchBrowser();
@@ -272,5 +272,45 @@ test("Codex live activity labels use the confirmed interface language", { timeou
     assert.equal(await detail.textContent(), expected);
   }
   assert.equal(await body.innerText(), "Ответ агента дословно");
+  assert.deepEqual(diagnostics, []);
+});
+
+test("the live Codex card translates preparation before provider acceptance", async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  t.after(() => browser.close());
+  page.setDefaultTimeout(4_000);
+  const current = snapshot();
+  current.settings.interfaceLanguage = { value: "en", language: "en", revision: 1 };
+  const diagnostics = await openFixture(page, { fixtureSnapshot: current });
+  await page.evaluate(() => window.AgentHub.showSelectedTask());
+  current.version = "codex-preparing";
+  const task = current.tasks[0];
+  task.running = true;
+  task.run = { id: "preparing-codex", status: "running", operationKind: "user-turn",
+    projectionState: "active", provider: "codex", threadId: task.threadId, stage: "running",
+    clientUserMessageId: "preparing-codex-command" };
+  await applyFixtureSnapshot(page, current);
+  const stage = page.locator("[data-chat-live] [data-live-stage]");
+  await stage.waitFor();
+  assert.equal(await stage.textContent(), "Preparing the turn…");
+
+  const changeLanguage = (language, revision) => page.evaluate(({ language, revision }) =>
+    window.AgentHubInterfaceLanguage.accept({ value: language, language, revision }), { language, revision });
+  await changeLanguage("ru", 2);
+  assert.equal(await stage.textContent(), "Подготовка хода…");
+  await changeLanguage("en", 3);
+  assert.equal(await stage.textContent(), "Preparing the turn…");
+
+  current.version = "codex-accepted";
+  current.settings.interfaceLanguage.revision = 3;
+  task.run.turnId = "accepted-turn";
+  task.run.providerAccepted = true;
+  task.run.providerStart = { state: "accepted-awaiting-first-event", turnId: task.run.turnId };
+  task.run.stage = "Codex принял ход. Ожидаем обновления…";
+  await applyFixtureSnapshot(page, current);
+  await page.locator("[data-chat-live] [data-live-stage-detail]")
+    .getByText("Codex accepted the turn. Waiting for an update…", { exact: true }).waitFor();
+  assert.equal(await stage.textContent(), "Waiting for Codex");
   assert.deepEqual(diagnostics, []);
 });
