@@ -152,9 +152,10 @@ export class CodexEmbeddedBrowser {
   #githubPrompt;
 
   constructor({ dataDir, launch = (directory, signal, options) => launchEmbeddedChromium(directory, signal, undefined, options),
-    idleGraceMs = 15_000, app = null }) {
+    idleGraceMs = 15_000, app = null, localEntry = null }) {
     this.directory = path.resolve(dataDir, app ? "chromium-app" : "embedded-browser");
     this.app = app;
+    this.localEntry = localEntry;
     this.launch = launch;
     this.#idleGraceMs = idleGraceMs;
   }
@@ -547,8 +548,17 @@ export class CodexEmbeddedBrowser {
     if (action === "new") {
       const address = url === undefined ? null : navigationUrl(url);
       const tab = await this.#open(stream);
-      stream.selected = tab.id;
-      if (address) await tab.page.goto(address, { waitUntil: "domcontentloaded" });
+      if (address && this.localEntry?.matches(address)) {
+        try { await this.localEntry.open(tab.page, address); }
+        catch (error) {
+          await tab.page.close().catch(() => {});
+          throw error;
+        }
+        stream.selected = tab.id;
+      } else {
+        stream.selected = tab.id;
+        if (address) await tab.page.goto(address, { waitUntil: "domcontentloaded" });
+      }
     }
     if (action === "select" || action === "close") {
       const id = index === undefined && action === "close" ? stream.selected : stream.listed[index];
@@ -581,7 +591,7 @@ export class CodexEmbeddedBrowser {
           return { content: [{ type: "text", text: `### Open tabs\n- 0: (current) ${appPage.url()}` }] };
         }
         if (!pageTools.has(name)) throw new Error("Unknown Hub browser tool");
-        if (name === "browser_navigate") navigationUrl(args.url);
+        const address = name === "browser_navigate" ? navigationUrl(args.url) : null;
         let page = appPage;
         if (!page) {
           const tab = stream.selected ? this.#tab(stream.selected) : await this.#open(stream);
@@ -589,6 +599,10 @@ export class CodexEmbeddedBrowser {
           page = tab.page;
         }
         const client = await this.#client(stream, page);
+        if (!appPage && address && this.localEntry?.matches(address)) {
+          await this.localEntry.open(page, address);
+          return await client.callTool({ name: "browser_snapshot", arguments: {} }, undefined, { timeout: 30_000 });
+        }
         const toolArgs = await outputArguments(stream.output, name, args);
         // SDK metadata is private to the adapter (in particular its cwd).
         const { _meta, ...input } = toolArgs;

@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 export const LOCAL_WEB_SECRET_PATTERN = /^[A-Za-z0-9_-]{43,128}$/u;
+export const LOCAL_SESSION_COOKIE = "agent_hub_local";
 export const LOCAL_WINDOW_ORIGIN = "http://127.0.0.1:47831";
 const frameLifetimeMs = 30_000;
 const loopbackHosts = ["127.0.0.1", "localhost", "[::1]"];
