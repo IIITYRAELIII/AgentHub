@@ -9,6 +9,7 @@ import {
   fastModeCreditMultiplier,
   formatCredits,
   formatTaskTokenUsage,
+  formatTaskCreditBreakdown,
   formatTurnTokenUsage,
   MODEL_PRICE_CHANGE_EFFECTIVE_FROM,
   modelCreditRates,
@@ -429,6 +430,21 @@ test("credit breakdowns and token counters add without losing fields", () => {
     normalizeTokenUsage({ inputTokens: 2 }),
     normalizeTokenUsage({ inputTokens: 4 }),
   ).inputTokens, 6);
+});
+
+test("credit details preserve Russian percentages across all journal rows", () => {
+  const details = formatTaskCreditBreakdown({
+    input: 1, cache: 2, cacheWrite: 0, output: 3, reasoning: 0, estimate: 1, total: 7,
+  });
+  assert.equal(details, [
+    "📊 За поток: 7 cr",
+    "Вход: 1 cr (14,3%)",
+    "Кэш: 2 cr (28,6%)",
+    "Запись кэша: 0 cr (0%)",
+    "Выход: 3 cr (42,8%)",
+    "Думы: 0 cr (0%)",
+    "ImageGen: 1 cr (14,3%)",
+  ].join("\n"));
 });
 
 test("turn formatting includes a fixed image generation credit estimate", () => {
