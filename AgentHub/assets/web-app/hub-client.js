@@ -3222,14 +3222,16 @@ window.AgentHubVoiceControl = Object.freeze({
   async initializeLanguage(signal) {
     const snapshot = await control("update-setting", { name: "voiceInputLanguage", value: "en-US", initialize: true }, { signal });
     applySnapshot(snapshot);
-    if (!snapshot?.settings?.voiceInputLanguage) throw new Error("Hub не подтвердил язык диктовки.");
+    if (!snapshot?.settings?.voiceInputLanguage) {
+      throw new Error(clientCopy("chat.inputs.voiceLanguageUnconfirmed", "Hub не подтвердил язык диктовки."));
+    }
     return snapshot.setting?.changed === true && snapshot.settings.voiceInputLanguage === "en-US";
   },
   async saveLanguage(value, signal) {
     const snapshot = await control("update-setting", { name: "voiceInputLanguage", value }, { signal });
     applySnapshot(snapshot);
     if (snapshot?.settings?.voiceInputLanguage !== value) {
-      throw new Error("Hub не подтвердил сохранение языка диктовки.");
+      throw new Error(clientCopy("chat.inputs.voiceLanguageSaveUnconfirmed", "Hub не подтвердил сохранение языка диктовки."));
     }
   },
 });
@@ -7934,10 +7936,15 @@ const queueComposerReturn = window.AgentHubQueueComposerReturn.create({
 agentHub.on("queue:edit", ({ clientTraceId = commandTrace.newId(), ...request }) => runAction(
   () => queueComposerReturn.run({ ...request, clientTraceId }),
 ));
-for (const [event, action, fallback] of [
-  ["queue:pause", "pause", "Сообщение приостановлено"],
-  ["queue:resume", "resume", "Очередь возобновлена"],
-  ["queue:retry", "retry", "Повтор сообщения запланирован"],
+const queueControlNoticeKeys = new Map([
+  ["Сообщение в очереди приостановлено", "chat.queue.pausedQueuedNotice"],
+  ["Повторная проверка занятости запущена", "chat.queue.recheckStarted"],
+  ["Сообщение поставлено в очередь", "chat.queue.addedNotice"],
+]);
+for (const [event, action, key, fallback] of [
+  ["queue:pause", "pause", "chat.queue.pausedNotice", "Сообщение приостановлено"],
+  ["queue:resume", "resume", "chat.queue.resumedNotice", "Очередь возобновлена"],
+  ["queue:retry", "retry", "chat.queue.retryScheduled", "Повтор сообщения запланирован"],
 ]) {
   agentHub.on(event, ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(
     id,
@@ -7945,7 +7952,9 @@ for (const [event, action, fallback] of [
     clientTraceId,
     async () => {
       const result = await control("deferred-input", { id, action, clientTraceId });
-      agentHub.toast(result?.message ?? fallback);
+      const noticeKey = queueControlNoticeKeys.get(result?.message);
+      agentHub.toast(noticeKey ? clientCopy(noticeKey, result.message)
+        : controlAcknowledgementCopy(result?.message, key, fallback));
       return result;
     },
   )));

@@ -60,6 +60,9 @@ test("the microphone sits beside Send and updates the composing Stream after nav
     await composer.fill("Мой черновик");
     await mic.click();
     await page.waitForFunction(() => document.querySelector("[data-composer-voice]").getAttribute("aria-pressed") === "true");
+    assert.equal(await mic.getAttribute("aria-label"), "Завершить запись");
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    assert.equal(await mic.getAttribute("aria-label"), "Stop recording");
     const activeRing = await ring();
     assert.equal(activeRing.duration, "0.8s");
     await page.waitForFunction(fill => getComputedStyle(document.querySelector("[data-composer-voice]"), "::before").backgroundImage !== fill, activeRing.fill);
@@ -74,7 +77,7 @@ test("the microphone sits beside Send and updates the composing Stream after nav
     await setSelectedTask(page, "stream-b");
     await composer.fill("Другой поток");
     release({ text: "русская диктовка" });
-    await page.waitForFunction(() => document.querySelector("[data-composer-voice]").title === "Голосовой ввод");
+    await page.waitForFunction(() => document.querySelector("[data-composer-voice]").title === "Voice input");
     assert.equal(await composer.inputValue(), "Другой поток");
     await setSelectedTask(page, "stream-a");
     assert.equal(await composer.inputValue(), "Мой черновик русская диктовка");

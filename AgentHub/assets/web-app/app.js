@@ -12445,9 +12445,8 @@ function updateSendState() {
   });
 }
 
-function voiceRecordingLabel(label, recording = false) {
-  composerVoice.title = label;
-  composerVoice.setAttribute("aria-label", label);
+function voiceRecordingLabel(key, recording = false) {
+  window.AgentHubInterfaceLanguage.bind(composerVoice, key, undefined, ["title", "aria-label"]);
   composerVoice.setAttribute("aria-pressed", String(recording));
   updateSendState();
 }
@@ -12493,14 +12492,16 @@ async function offerVoicePackage(language, id, signal, onDownload) {
   if (!download) return false;
   onDownload?.();
   const status = await window.AgentHubVoiceControl.request("voice-dictation-package", { download, id }, signal);
-  if (status.language === download && !status.installed) throw new Error("Пакет диктовки ещё не загружен.");
+  if (status.language === download && !status.installed) {
+    throw new Error(window.AgentHubInterfaceLanguage.text("chat.inputs.voicePackageMissing"));
+  }
   return true;
 }
 
 async function prepareVoiceLanguage(id, signal) {
   const control = window.AgentHubVoiceControl;
   for (;;) {
-    voiceRecordingLabel("Проверяю язык диктовки…");
+    voiceRecordingLabel("chat.inputs.voiceCheckingLanguage");
     const streaming = Boolean(window.__agentHubVscode || window.AgentHubVoiceCapture?.canStream?.());
     const admission = await control.request("voice-dictation-start", { id, streaming }, signal);
     if (admission.admitted) {
@@ -12513,7 +12514,7 @@ async function prepareVoiceLanguage(id, signal) {
       await control.saveLanguage(language, signal);
       continue;
     }
-    const downloading = () => voiceRecordingLabel("Загружаю пакет диктовки…");
+    const downloading = () => voiceRecordingLabel("chat.inputs.voiceDownloading");
     if (!await offerVoicePackage(admission.language, id, signal, downloading)) return null;
   }
 }
@@ -12574,10 +12575,10 @@ composerVoice?.addEventListener("click", async () => {
     if (!recording) return;
     let result;
     if (window.__agentHubVscode) {
-      voiceRecordingLabel("Диктовка в окне браузера");
+      voiceRecordingLabel("chat.inputs.voiceBrowser");
       result = await measure("capture-window", () => window.AgentHubVoiceControl.openInBrowser(recording));
     } else {
-      voiceRecordingLabel("Подключаю микрофон…");
+      voiceRecordingLabel("chat.inputs.voiceConnecting");
       const capture = window.AgentHubVoiceCapture;
       const request = (action, params) => window.AgentHubVoiceControl.request(action, params, signal);
       if (recording.streaming) {
@@ -12596,11 +12597,11 @@ composerVoice?.addEventListener("click", async () => {
       } else {
         target.capture = await measure("microphone", () => capture.open(signal));
       }
-      voiceRecordingLabel("Завершить запись", true);
+      voiceRecordingLabel("chat.inputs.voiceStopRecording", true);
       const currentCapture = target.capture;
       const audio = await measure("recording", () => currentCapture.recording);
       target.capture = null;
-      voiceRecordingLabel("Распознаю…");
+      voiceRecordingLabel("vscode.voice.recognizing");
       result = currentCapture.finish
         ? await currentCapture.finish(operation => measure("frame-drain", operation))
         : await capture.upload(audio, request, signal, recording);
@@ -12614,7 +12615,7 @@ composerVoice?.addEventListener("click", async () => {
       return;
     }
     if (!composerTaskOperationCurrent(task, { allowDraftEdits: true })) {
-      showToast(`Поток изменился. Распознано "${text}".`);
+      showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.voiceStreamChanged", { text }));
       return;
     }
     const draft = composerDraftSnapshot(task.taskId);
@@ -12632,12 +12633,12 @@ composerVoice?.addEventListener("click", async () => {
       showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.voiceDraft"));
     }
   } catch (error) {
-    if (!signal.aborted) showToast(error.message || "Не удалось выполнить диктовку.");
+    if (!signal.aborted) showToast(error.message || window.AgentHubInterfaceLanguage.text("chat.inputs.voiceFailed"));
   } finally {
     if (target.cancel) void target.cancel().catch(() => {});
     voiceRecording = null;
     renderVoicePreview();
-    voiceRecordingLabel("Голосовой ввод");
+    voiceRecordingLabel("ui.voiceInput");
   }
 });
 window.addEventListener("pagehide", () => voiceRecording?.controller.abort());

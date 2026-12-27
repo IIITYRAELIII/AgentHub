@@ -60,7 +60,8 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
             }
           };
         } else {
-          respond(message, { accepted: true });
+          respond(message, { accepted: true, ...(message.params.action === "pause"
+            ? { message: "Сообщение в очереди приостановлено" } : {}) });
         }
         return;
       }
@@ -91,8 +92,12 @@ test("an exact queue admission enables its controls before the next snapshot", {
   try {
     const page = await browser.newPage();
     const row = await openLiveQueueFixture(page);
+      await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
     await row.locator("[data-action='queue-pause']").click();
     await page.waitForFunction(() => window.__queueControlCalls.length === 2);
+      const notice = await page.waitForFunction(() => window.__toastHistory.find(message =>
+        message === "Queued message paused" || message === "Сообщение в очереди приостановлено"));
+      assert.equal(await notice.jsonValue(), "Queued message paused");
     assert.deepEqual(await page.evaluate(() => {
       const { id, action } = window.__queueControlCalls[1].params;
       return { id, action };
