@@ -7110,17 +7110,18 @@ function selectTaskFromUi(id, {
   const hasSavedMessage = saved?.pinned || (saved && (!saved.anchor.id
     || state.messages.get(id)?.some(message => message.id === saved.anchor.id)));
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
-  if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
-    return select();
-  }
-  if (!state.messages.get(id)?.length && shouldReadHistoryBeforeRendering?.(id, saved)) {
+  const hasLocalTail = Boolean(state.messages.get(id)?.length);
+  const needsColdHistory = shouldReadHistoryBeforeRendering?.(id, saved);
+  if (!hasLocalTail && needsColdHistory) {
     detail.presentAfterDispatch = true;
     detail.preservePane = preservePane;
     return select();
   }
+  if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
+    return select();
+  }
   const previous = currentTask();
-  const catalogAfterHistory = Boolean(selectionTrace && shouldReadHistoryBeforeRendering
-    && state.messages.get(id)?.length);
+  const catalogAfterHistory = Boolean(selectionTrace && needsColdHistory === false && hasLocalTail);
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
