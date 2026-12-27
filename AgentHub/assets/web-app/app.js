@@ -10750,7 +10750,7 @@ const maintenanceMarkerKeys = new Map([
   ["Свёртка контекста не завершилась", "chat.context.marker.failed"],
 ]);
 
-function renderRotationMarker(body, message) {
+function renderRotationMarker(article, body, message) {
   const language = window.AgentHubInterfaceLanguage;
   if (message.maintenanceStatus !== "completed") {
     const detail = message.maintenanceDetail;
@@ -10761,8 +10761,8 @@ function renderRotationMarker(body, message) {
     })));
     return true;
   }
-  body.append(language.bind(el("p"), () => {
-    const estimated = message.measurementKind === "estimated";
+  const estimated = message.measurementKind === "estimated";
+  const caption = () => {
     const stages = [];
     if (Number.isFinite(message.compactionBeforePercent)) {
       stages.push(language.text("chat.context.marker.rotationBefore", { percent: message.compactionBeforePercent }));
@@ -10776,7 +10776,9 @@ function renderRotationMarker(body, message) {
     stages.push(language.text("chat.context.marker.newThread"));
     const summary = language.text("chat.context.marker.rotationComplete", { stages: stages.join(" → ") });
     return estimated ? summary + " · " + language.text("chat.context.completedCompaction.estimateHint") : summary;
-  }));
+  };
+  body.append(language.bind(el("p"), caption));
+  if (estimated) language.bind(article, caption, undefined, ["title"]);
   return true;
 }
 
@@ -10802,6 +10804,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
     "data-client-user-message-id": message.role === "user" ? message.clientUserMessageId || null : null,
     "data-provider": String(message.provider ?? task?.provider ?? "none"),
     ...(maintenance && message.measurementKind === "estimated"
+      && !(message.maintenanceType === "rotation" && message.maintenanceStatus === "completed")
       ? { title: String(message.maintenanceDetail ?? "Предварительная оценка провайдера после свёртки") }
       : {}),
     ...(subagent ? { "data-subagent-response": true } : {}),
@@ -10887,7 +10890,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   } else if (maintenance && maintenanceMarkerKeys.has(message.text)) {
     body.append(localizedTextNode("p", "", maintenanceMarkerKeys.get(message.text)));
   } else if (maintenance && message.maintenanceType === "rotation") {
-    if (!renderRotationMarker(body, message)) renderBody(body);
+    if (!renderRotationMarker(article, body, message)) renderBody(body);
   } else if (retainedTranscript) syncRetainedTurnPlaceholder(body, message);
   else renderBody(body);
 

@@ -466,13 +466,15 @@ test("whole client restores one exact rotation notice after reload, between sour
   const value = snapshot();
   value.tasks[0] = { ...value.tasks[0], threadId: "thread-old", threadPosition: 37, selected: false,
     context: { compaction: { operationId: "rotation-source-operation", status: "completed", rotated: true,
-      beforePercent: 78.408282, afterPercent: 25.770898, completedAt: "2026-09-10T20:53:46.990Z" } } };
+      beforePercent: 78.408282, afterPercent: 25.770898, measurementKind: "estimated",
+      completedAt: "2026-09-10T20:53:46.990Z" } } };
   value.tasks.push({ ...snapshot().tasks[0], threadId: "thread-new", threadPosition: 38, context: { percent: 61 } });
   value.tasks.push({ ...value.tasks[0], threadId: "thread-older", threadPosition: 36,
     context: { compaction: { ...value.tasks[0].context.compaction, operationId: "earlier-rotation", completedAt: "2026-09-09T20:00:00.000Z" } } });
   value.selected.threadId = "thread-new";
   await fixture(async page => {
     let retained;
+    let revision = 0;
     for (const reload of [false, true]) {
       if (reload) await page.reload();
       if (reload) await page.setViewportSize({ width: 1280, height: 900 });
@@ -489,7 +491,13 @@ test("whole client restores one exact rotation notice after reload, between sour
         await page.evaluate(() => window.AgentHub.showSelectedTask());
         const marker = page.locator(".msg-maintenance");
         assert.equal(await marker.count(), 1);
+        await page.evaluate(revision => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision }), ++revision);
         assert.match(await marker.textContent(), /Ротация завершена/u);
+        assert.equal(await marker.getAttribute("title"), await marker.textContent());
+        await page.evaluate(revision => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision }), ++revision);
+        const caption = await marker.textContent();
+        assert.match(caption, /Rotation completed.*78%.*≈26%.*Preliminary provider estimate/u);
+        assert.equal(await marker.getAttribute("title"), caption);
         await marker.waitFor({ state: "visible", timeout: 3000 }).catch(async error => {
           console.log("rotation-visibility", JSON.stringify(await marker.evaluate(node => {
             const result = [];
