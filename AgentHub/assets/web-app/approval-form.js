@@ -177,6 +177,7 @@
 
   // Reuse the text and folding of the live form without attaching an editor.
   function answeredCard(el, answer, renderMarkdown) {
+    const language = window.AgentHubInterfaceLanguage;
     const { dialog, text, questions, answers } = answer;
     const card = el("section", { class: "approval-dialog answered-card" });
     function appendComments(part) {
@@ -199,15 +200,21 @@
       const selectedIndex = selectedOptionIndex(question, answers);
       for (const [index, choice] of question.options.entries()) {
         const selected = index === selectedIndex;
+        const check = selected ? el("strong", { text: "✓", "aria-label": "Выбрано" }) : null;
+        if (check) language?.bind(check, "chat.approval.selected", undefined, ["aria-label"]);
         field.append(el("span", { class: "approval-choice" + (selected ? " answered-selected" : "") }, [
-          selected ? el("strong", { text: "✓", "aria-label": "Выбрано" }) : null,
+          check,
           el("span", { text: choice.label }),
         ]));
       }
-      if (selectedIndex === -1) field.append(el("span", {
-        class: value ? "approval-choice answered-selected" : "answered-skip",
-        text: value ? "Ответ: " + value : "Без ответа",
-      }));
+      if (selectedIndex === -1) {
+        const reply = el("span", {
+          class: value ? "approval-choice answered-selected" : "answered-skip",
+          text: value ? "Ответ: " + value : "Без ответа",
+        });
+        language?.bind(reply, value ? "chat.approval.recordedAnswer" : "chat.approval.noAnswer", { answer: value });
+        field.append(reply);
+      }
       card.append(field);
       appendComments(question.id);
     }
@@ -216,6 +223,7 @@
   }
 
   function attachDialog(el, card, approval, renderMarkdown) {
+    const language = window.AgentHubInterfaceLanguage;
     const surfaces = renderDialogText(card, approval, renderMarkdown);
     const actions = card.querySelector(".approval-actions");
     const list = el("div", { class: "dialog-comments" });
@@ -253,6 +261,7 @@
       if (editing !== entry) finish();
       editing = entry;
       const done = el("button", { type: "button", class: "chip-button primary", text: "Готово" });
+      language?.bind(done, "common.done");
       done.addEventListener("click", finish);
       panel.replaceChildren(entry.input, done);
       panel.hidden = false;
@@ -269,6 +278,7 @@
     }
     function offer(surface, offsets, range, quote) {
       const button = el("button", { class: "dialog-comment-action chip-button primary", type: "button", text: "Комментировать" });
+      language?.bind(button, "chat.approval.comment");
       actions.before(button);
       place(button, range);
       button.addEventListener("pointerdown", event => event.preventDefault());
@@ -276,8 +286,11 @@
         button.remove();
         document.getSelection().removeAllRanges();
         const input = el("textarea", { rows: 2, placeholder: "Твоя правка", "aria-label": "Комментарий к цитате" });
+        language?.bind(input, "chat.approval.commentDraft", undefined, ["placeholder"]);
+        language?.bind(input, "chat.approval.commentAria", undefined, ["aria-label"]);
         const preview = el("button", { type: "button", class: "dialog-note-preview" });
         const remove = el("button", { type: "button", class: "chip-button", text: "Удалить" });
+        language?.bind(remove, "common.delete");
         const row = el("div", { class: "dialog-note-row" }, [preview, remove]);
         // Detaching a Stream moves live browser Range endpoints out of its DOM.
         // Recover only inside the same retained surface with unchanged content.
@@ -337,7 +350,8 @@
     answers.comments = entries.map(({ surface, start, end, quote, original, range, input }) => {
       const part = surface.dataset.dialogPart;
       if (!range || range.toString() !== original.slice(start, end)) {
-        throw new Error("Выделенный фрагмент изменился. Выдели его заново.");
+        throw new Error(window.AgentHubInterfaceLanguage?.text("chat.approval.commentSelectionChanged")
+          ?? "Выделенный фрагмент изменился. Выдели его заново.");
       }
       answers.commentSurfaces[part] = original;
       return { part, start, end, quote, comment: input.value.trim() };

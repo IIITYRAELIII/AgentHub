@@ -755,6 +755,10 @@ test("interrupted history keeps the full ordered transcript on a direct link and
     await trace.waitFor();
     assert.deepEqual(await rows.evaluateAll(nodes => nodes.map(node => node.dataset.itemId)), ["root"]);
     assert.equal(await finalPlaceholder.isVisible(), true);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    await card.locator(":scope > .msg-body").filter({ hasText: "Turn interrupted" }).waitFor();
+    assert.equal(await rows.first().locator(".msg-author").textContent(), "You");
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
     await disclosure.locator(":scope > summary").click();
     await chat.locator('[data-item-id="newer-root"] [data-response-annotation-source]').click();
     await highlightedSource.waitFor();

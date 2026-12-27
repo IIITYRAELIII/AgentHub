@@ -281,8 +281,7 @@ test("Journal mounts scope pages on demand and releases its tree outside the vie
 });
 
 test("virtual Stream mode preserves overview profile and default-open semantics", async () => {
-  const { chromium } = await import("playwright");
-  const browser = await launchTestChromium(chromium, { headless: true });
+  const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const requests = await openProductionJournal(page);
@@ -302,6 +301,15 @@ test("virtual Stream mode preserves overview profile and default-open semantics"
       await groups.nth(0).locator('[data-journal-profile-metric="fileTouches"]').innerText(),
       /4 кас\./u,
     );
+    const profile = groups.nth(0).locator("[data-work-log-task-profile]");
+    const radar = profile.locator("[data-radar-current]");
+    const points = await radar.getAttribute("points");
+    const count = requests.length;
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    assert.equal(await profile.locator("[data-work-log-task-profile-heading] strong").textContent(), "Task profile");
+    assert.match(await profile.locator('[data-radar-hit="fileTouches"]').getAttribute("aria-label"), /Files\. This task: 4 touches\. Median:/u);
+    assert.equal(await radar.getAttribute("points"), points);
+    assert.equal(requests.length, count);
     assert.match(await groups.nth(0).locator("[data-work-log-turn-title]").innerText(), /High turn/u);
     assert.equal(requests.length, 1);
     const request = new URL(requests[0]);

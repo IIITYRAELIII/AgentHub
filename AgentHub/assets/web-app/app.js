@@ -5669,13 +5669,11 @@ function renderStreamChatPreview(task) {
       el("div", { class: "msg-head" }, [
         el("span", { class: "msg-author", "data-live-author": "" }),
         el("span", { class: "msg-stage", "data-live-stage": "" }),
-        el("span", {
+        window.AgentHubInterfaceLanguage.bind(el("span", {
           class: "msg-turn-duration",
           "data-live-turn-duration": "",
-          title: "Длительность хода",
-          "aria-label": "Длительность хода",
           hidden: true,
-        }),
+        }), "chat.turnDuration", undefined, ["title", "aria-label"]),
       ]),
       el("div", { class: "msg-reasoning msg-stage-detail", "data-live-stage-detail": "", hidden: true }),
       el("div", { class: "msg-reasoning", "data-live-reasoning": "", hidden: true }),
@@ -5701,16 +5699,15 @@ function renderStreamChatPreview(task) {
   const scrollDown = createChatScrollDownButton(scroll, task);
   const previewPins = pinsForTask(task);
   const pin = previewPins[0];
-  const shelf = pin ? el("button", {
+  const shelf = pin ? window.AgentHubInterfaceLanguage.bind(el("button", {
     type: "button",
     class: "message-pin-shelf stream-chat-preview-pins",
-    title: pin.available ? "Перейти к закреплённому сообщению" : "Исходное сообщение недоступно",
     disabled: !pin.available,
   }, [
     messagePinIcon("push-pin-simple", "message-pin-shelf-icon"),
     el("span", { class: "message-pin-current-preview", text: pin.preview }),
-    el("span", { class: "message-pin-position", text: `1 из ${previewPins.length}` }),
-  ]) : null;
+    localizedTextNode("span", "message-pin-position", "chat.pinPosition", { position: 1, total: previewPins.length }),
+  ]), pin.available ? "chat.pinPreviewJump" : "ui.actions.pinUnavailable", undefined, ["title"]) : null;
   shelf?.addEventListener("click", () => {
     selectTaskFromUi(task.id);
     state.activeMessagePinByStream.set(String(task.streamId), pin.id);
@@ -8598,9 +8595,27 @@ function scheduleUserMessageDisclosureSync(roots = null) {
 window.addEventListener("resize", scheduleUserMessageDisclosureSync, { passive: true });
 
 function renderedMessageAuthor(message, role) {
-  const author = String(message?.author ?? "").trim()
+  return String(message?.author ?? "").trim()
     || (role === "user" ? "Вы" : role === "system" ? "Система" : "Агент");
-  return message?.kind === "interstream" ? `Служебное · ${author}` : author;
+}
+
+function syncMessageAuthor(node, message, role) {
+  const author = renderedMessageAuthor(message, role);
+  const language = window.AgentHubInterfaceLanguage;
+  const key = message.kind === "interstream" ? "chat.message.interstreamAuthor"
+    : role === "user" && author === "Вы" ? "chat.message.selfAuthor"
+    : role === "system" && author === "Система" ? "chat.message.systemAuthor"
+    : role === "agent" && author === "Агент" ? "chat.streamList.agent" : null;
+  const parameters = { author };
+  if (key) {
+    if (!node.hasAttribute("data-i18n-bound") || node.textContent !== language.text(key, parameters)) {
+      language.bind(node, key, parameters);
+    }
+  } else {
+    language.bind(node, null);
+    if (node.textContent !== author) node.textContent = author;
+  }
+  return node;
 }
 
 function pruneComposerFiles() {
@@ -8709,14 +8724,12 @@ function patchRenderedMessage(node, message, { transcriptEntry = false, turnCard
     setMessageData(article, "deliveryState", String(message.deliveryState ?? ""));
   }
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
-  const author = renderedMessageAuthor(message, role);
   const head = article.querySelector(":scope > .msg-head");
   if (!head) return;
   syncMessageUploadActions(head, message);
   if (!transcriptEntry) MessageView.syncTurnStatus(head, message);
   const authorNode = head?.querySelector(".msg-author");
-  const authorText = article.dataset.answerKind || author;
-  if (authorNode && authorNode.textContent !== authorText) authorNode.textContent = authorText;
+  if (authorNode) syncMessageAuthor(authorNode, message, role);
   let time = head?.querySelector(".msg-time");
   if (message.time) {
     if (!time) {
@@ -8832,9 +8845,19 @@ function retainedTurnCardMessage({ owner, history }) {
     time: owner.turnStartedAt ?? owner.time,
     turnStartedAt: owner.turnStartedAt, turnCompletedAt: owner.turnCompletedAt,
     localExecutionInterrupted: owner.localExecutionInterrupted,
-    text: owner.localExecutionInterrupted ? "Ход прерван" : "",
+    text: "",
     turnHistory: history,
   };
+}
+
+function syncRetainedTurnPlaceholder(body, message) {
+  const language = window.AgentHubInterfaceLanguage;
+  if (message.localExecutionInterrupted) {
+    if (!body.hasAttribute("data-i18n-bound")) language.bind(body, "chat.message.turnInterrupted");
+  } else {
+    language.bind(body, null);
+    if (body.textContent !== message.text) body.textContent = message.text;
+  }
 }
 
 function renderMessages(options = {}, commandId) {
@@ -9033,8 +9056,7 @@ function renderMessagesContent({
       const message = retainedTurnCardMessage(spec);
       const article = node.firstElementChild;
       patchRenderedMessage(article, message, { turnCard: true });
-      const body = article.querySelector(":scope > .msg-body");
-      if (body.textContent !== message.text) body.textContent = message.text;
+      syncRetainedTurnPlaceholder(article.querySelector(":scope > .msg-body"), message);
       patchSavedTranscript(article.querySelector(":scope > details[data-turn-history]"), spec, currentTask());
     });
   }
@@ -9380,9 +9402,10 @@ function appendLocalResourceOverflow(target, link, targetLink, name) {
   const control = el("button", {
     class: "local-resource-overflow",
     type: "button",
-    title: "Действия с файлом",
-    "aria-label": `Действия с файлом ${name || ""}`.trim(),
   });
+  const language = window.AgentHubInterfaceLanguage;
+  language.bind(control, "chat.fileActions", undefined, ["title"]);
+  language.bind(control, name ? "chat.namedFileActions" : "chat.fileActions", { name }, ["aria-label"]);
   control.dataset.agentHubResourceAction = "menu";
   control.dataset.agentHubLocalLink = targetLink.localPath;
   control.dataset.agentHubResourceHref = link.href;
@@ -9713,12 +9736,11 @@ function renderMarkdownCodeBlock(lines, language = "") {
   const copyButton = request ? el("button", {
     type: "button",
     class: "msg-action markdown-code-copy",
-    title: "Копировать блок",
-    "aria-label": "Копировать блок",
     "data-code-block-copy": "",
   }, [
     window.AgentHubStreamTabs.createPhosphorIcon(document, "copy", "msg-action-icon"),
   ]) : null;
+  if (copyButton) window.AgentHubInterfaceLanguage.bind(copyButton, "chat.copyBlock", undefined, ["title", "aria-label"]);
   copyButton?.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -10059,10 +10081,11 @@ function activityItemNode(activity) {
     ...(activity.type === "compaction" ? { title: String(activity.detail ?? "") } : {}),
   }, [
     el("span", { class: "activity-marker", "aria-hidden": "true" }),
-    el("span", { class: "activity-time", text: activity.time
-      ? new Date(activity.time).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-      : "" }),
-    el("span", { class: "activity-label", text: activity.label ?? "Действие" }),
+    activity.time ? window.AgentHubInterfaceLanguage.bind(el("span", { class: "activity-time" }),
+      () => window.AgentHubInterfaceLanguage.formatDate(activity.time, { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
+      : el("span", { class: "activity-time" }),
+    activity.label == null ? localizedTextNode("span", "activity-label", "chat.activity.action")
+      : el("span", { class: "activity-label", text: activity.label }),
     el("span", { class: "activity-detail", text: activity.detail ?? "" }),
   ]);
 }
@@ -10151,10 +10174,10 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
   async function load(offset, generation) {
     if (owner.pending || !details.isConnected) return;
     owner.pending = true;
-    const status = el("div", {
-      class: "activity-load-status", role: "status", "aria-label": "Загрузка выполненных действий",
+    const status = window.AgentHubInterfaceLanguage.bind(el("div", {
+      class: "activity-load-status", role: "status",
       text: "..................",
-    });
+    }), "chat.activity.loading", undefined, ["aria-label"]);
     const current = () => details.isConnected && actionDisclosureLoads.get(details) === owner;
     if (offset === 0) {
       started = true;
@@ -10175,7 +10198,8 @@ function configureActionDisclosure(details, content, identity, scope, groupId, a
       }
     } catch (error) {
       if (!current()) return;
-      const failure = el("div", { role: "status", text: error.message || "Не удалось загрузить действия" });
+      const failure = el("div", { role: "status", text: error.message });
+      if (!error.message) window.AgentHubInterfaceLanguage.bind(failure, "chat.activity.loadFailed");
       status.replaceWith(failure);
       const retry = el("button", { type: "button", text: window.AgentHubInterfaceLanguage.text("common.retry") });
       retry.addEventListener("click", () => { failure.remove(); retry.remove(); void load(offset, generation); }, { once: true });
@@ -10561,7 +10585,8 @@ function traceArchiveNode(identity) {
       trace.afterPaint("ui-render", "trace-page-paint", started, commandId, { direction, groupCount: page.groups.length },
         null, () => details.isConnected && details.open && page === result);
     } catch (error) {
-      if (details.isConnected) status.textContent = error.message || "Не удалось прочитать этапы";
+      if (details.isConnected) status.textContent = error.message
+        || window.AgentHubInterfaceLanguage.text("chat.activity.stagesFailed");
       trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "failed");
     } finally {
       pending = false;
@@ -10824,7 +10849,7 @@ function turnInputPreview(message) {
   return { text, key: key || (!text ? "board.task.attachment" : null) };
 }
 
-function compactTurnInput(article, preview, label, previewKey) {
+function compactTurnInput(article, preview, labelKey, previewKey) {
   let panel = article.querySelector(":scope > .turn-input");
   if (!panel) {
     const head = article.querySelector(":scope > .msg-head");
@@ -10840,7 +10865,7 @@ function compactTurnInput(article, preview, label, previewKey) {
       if (panel.open) openTurnInput(article);
     });
   }
-  if (label) panel.querySelector(".msg-author").textContent = label;
+  if (labelKey) window.AgentHubInterfaceLanguage.bind(panel.querySelector(".msg-author"), labelKey);
   const target = panel.querySelector(".turn-input-preview");
   window.AgentHubInterfaceLanguage.bind(target, previewKey);
   if (previewKey) return;
@@ -10874,7 +10899,8 @@ function submittedAnswerPreview(card, { questions, answers }) {
     }
   }
   return rows.length ? el("span", { class: "turn-input-rows" }, rows)
-    : answers.comments?.[0]?.comment || "Без ответа";
+    : answers.comments?.[0]?.comment
+      || localizedTextNode("span", "turn-input-preview", "chat.approval.noAnswer");
 }
 
 function openTurnInput(article) {
@@ -10925,13 +10951,14 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
     liveAnswers?.forms.set(clientUserMessageId, answer);
     const card = window.AgentHubApprovalForm.answeredCard(el, answer,
       (target, source) => renderMarkdown(target, source, currentFileLinkContext(task)));
-    article.dataset.answerKind = answer.dialog ? "Диалог" : "Вопрос";
+    const kind = answer.dialog ? "dialog" : "question";
+    article.dataset.answerKind = kind;
     delete article.dataset.answerPreview;
     edit?.remove();
     const attachments = bubble.querySelector(":scope > .attachment-strip");
     bubble.replaceWith(card);
     if (attachments) card.after(attachments);
-    compactTurnInput(article, submittedAnswerPreview(card, answer), article.dataset.answerKind);
+    compactTurnInput(article, submittedAnswerPreview(card, answer), "chat.approval." + kind);
     if (wasOpen) openTurnInput(article);
     return article;
   }
@@ -10945,18 +10972,63 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
     if (readable) {
       article.dataset.answerPreview = "";
       if (!article.querySelector(":scope > .turn-input")) {
-        compactTurnInput(article, preview.split(/\r?\n/u, 1)[0], "Ответ");
+        compactTurnInput(article, preview.split(/\r?\n/u, 1)[0], "chat.approval.answer");
       }
       if (restoreOpen) openTurnInput(article);
     } else {
       article.append(el("div", { class: "turn-input-loading", role: "status" }, [
         el("div", { class: "msg-head" }, [
-          el("span", { class: "turn-input-preview", text: "Ответ · Загрузка…" }),
+          localizedTextNode("span", "turn-input-preview", "chat.approval.loadingAnswer"),
         ]),
       ]));
     }
     emitIntent("history:question-answer", { identity, resolve });
   }
+}
+
+// Older maintenance events already stored by the client carry only the Russian caption.
+const maintenanceMarkerKeys = new Map([
+  ["Подготовка обслуживания контекста…", "chat.context.marker.preparing"],
+  ["Запуск обслуживания контекста…", "chat.context.startingHint"],
+  ["Ротация контекста…", "chat.context.marker.rotating"],
+  ["Автосвёртка контекста…", "chat.context.marker.autoCompacting"],
+  ["Свёртка контекста…", "chat.context.marker.compacting"],
+  ["Замер контекста…", "chat.context.marker.measuring"],
+  ["Статус свёртки неизвестен", "chat.context.marker.unknown"],
+  ["Автосвёртка контекста не завершилась", "chat.context.marker.autoFailed"],
+  ["Свёртка контекста не завершилась", "chat.context.marker.failed"],
+]);
+
+function renderRotationMarker(article, body, message) {
+  const language = window.AgentHubInterfaceLanguage;
+  if (message.maintenanceStatus !== "completed") {
+    const detail = message.maintenanceDetail;
+    if (typeof detail !== "string") return false;
+    body.append(language.bind(el("p"), () => language.text("chat.context.marker.rotationFailed", {
+      detail: detail === "Новый Thread не подтвердил готовность"
+        ? language.text("chat.context.marker.rotationUnconfirmed") : detail,
+    })));
+    return true;
+  }
+  const estimated = message.measurementKind === "estimated";
+  const caption = () => {
+    const stages = [];
+    if (Number.isFinite(message.compactionBeforePercent)) {
+      stages.push(language.text("chat.context.marker.rotationBefore", { percent: message.compactionBeforePercent }));
+    }
+    if (Number.isFinite(message.beforePercent)) {
+      stages.push(language.text("chat.context.marker.rotationAfter", {
+        approximation: estimated ? "≈" : "",
+        percent: message.beforePercent,
+      }));
+    }
+    stages.push(language.text("chat.context.marker.newThread"));
+    const summary = language.text("chat.context.marker.rotationComplete", { stages: stages.join(" → ") });
+    return estimated ? summary + " · " + language.text("chat.context.completedCompaction.estimateHint") : summary;
+  };
+  body.append(language.bind(el("p"), caption));
+  if (estimated) language.bind(article, caption, undefined, ["title"]);
+  return true;
 }
 
 function renderMessage(message, { readOnly = false, task = currentTask(), transcriptEntry = false, retainedTranscript = null,
@@ -10981,6 +11053,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
     "data-client-user-message-id": message.role === "user" ? message.clientUserMessageId || null : null,
     "data-provider": String(message.provider ?? task?.provider ?? "none"),
     ...(maintenance && message.measurementKind === "estimated"
+      && !(message.maintenanceType === "rotation" && message.maintenanceStatus === "completed")
       ? { title: String(message.maintenanceDetail ?? "Предварительная оценка провайдера после свёртки") }
       : {}),
     ...(subagent ? { "data-subagent-response": true } : {}),
@@ -10988,7 +11061,6 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
   });
 
   if (!retainedTranscript) bindResponseAnnotationBody(article, message, task?.id);
-  const author = renderedMessageAuthor(message, role);
   const head = inlineCommentary ? null : el(subagent ? "summary" : "div", { class: "msg-head" }, [
     subagent
       ? el("span", { class: "msg-subagent-chevron", "aria-hidden": "true" }, [
@@ -10999,7 +11071,7 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
           ),
         ])
       : null,
-    partialAnswer ? null : el("span", { class: "msg-author", text: author }),
+    partialAnswer ? null : syncMessageAuthor(el("span", { class: "msg-author" }), message, role),
     subagent
       ? el("span", { class: "msg-subagent-title", text: subagentTitle, title: subagentTitle })
       : null,
@@ -11063,7 +11135,11 @@ function renderMessage(message, { readOnly = false, task = currentTask(), transc
         return estimate + " · " + window.AgentHubInterfaceLanguage.text("chat.context.completedCompaction.estimateHint");
       }, undefined, ["title"]);
     }
-  } else if (retainedTranscript) body.textContent = message.text;
+  } else if (maintenance && maintenanceMarkerKeys.has(message.text)) {
+    body.append(localizedTextNode("p", "", maintenanceMarkerKeys.get(message.text)));
+  } else if (maintenance && message.maintenanceType === "rotation") {
+    if (!renderRotationMarker(article, body, message)) renderBody(body);
+  } else if (retainedTranscript) syncRetainedTurnPlaceholder(body, message);
   else renderBody(body);
 
   if (maintenance) article.append(body);
@@ -11312,7 +11388,6 @@ function renderResponseAnnotations(body, message) {
         type: "button",
         tabIndex: 0,
         "data-response-annotation-source": "",
-        title: replying ? "Открыть исходное сообщение" : "Перейти к исходному фрагменту",
       } : {}),
     }, [
       caption,
@@ -11324,6 +11399,8 @@ function renderResponseAnnotations(body, message) {
       content.append(commentNode);
     }
     if (control.interactive) {
+      window.AgentHubInterfaceLanguage.bind(content,
+        replying ? "chat.message.openReplySource" : "chat.message.openQuoteSource", undefined, ["title"]);
       responseCitationSources.set(content, { source: control.source, quote: text });
     }
     annotations.append(content);
@@ -11352,7 +11429,6 @@ function renderResponseCitation(citation) {
       "data-response-citation-index": String(control.index),
       "data-response-citation-target": control.targetMessageKey,
       ...(control.originalQuote ? { "data-response-citation-original-quote": control.originalQuote } : {}),
-      title: control.quote ? `Перейти к цитате: ${control.quote}` : "Перейти к цитате",
     } : {}),
   }, [
     el("span", { class: "msg-response-citation-label", text: control.label }),
@@ -11361,6 +11437,8 @@ function renderResponseCitation(citation) {
     control.unavailable ? el("span", { class: "msg-response-citation-quote",
       "data-citation-unavailable": control.unavailable, "aria-hidden": "true" }) : null,
   ]);
+  if (control.interactive) window.AgentHubInterfaceLanguage.bind(node,
+    control.quote ? "chat.message.openNamedQuote" : "chat.message.openQuote", { quote: control.quote }, ["title"]);
   if (control.interactive && citation.retainedAnnotation) retainedAnnotationCards.set(node, citation.retainedAnnotation);
   return node;
 }
@@ -11368,7 +11446,9 @@ function renderResponseCitation(citation) {
 function renderResponseCitations(message) {
   const citations = Array.isArray(message?.responseCitationPresentations) ? message.responseCitationPresentations : [];
   return citations.length
-    ? el("div", { class: "msg-response-citations", "aria-label": "Цитаты ответа" }, citations.map(renderResponseCitation))
+    ? window.AgentHubInterfaceLanguage.bind(
+      el("div", { class: "msg-response-citations" }, citations.map(renderResponseCitation)),
+      "chat.message.responseCitations", undefined, ["aria-label"])
     : null;
 }
 
@@ -12547,18 +12627,18 @@ function renderQueue() {
 /* ============================================================== композер */
 
 const slashCommands = [
-  { command: "/new", label: "Новая задача", action: "task-new" },
-  { command: "/tasks", label: "Открыть список задач", run: () => setPane("tasks") },
-  { command: "/search", label: "Поиск по сообщениям Workspace", run: openWorkspaceMessageSearch },
-  { command: "/model", label: "Выбрать модель", run: openDialogSettings },
-  { command: "/reasoning", label: "Настроить reasoning", run: openDialogSettings },
-  { command: "/mode", label: "Выбрать режим", run: openDialogSettings },
-  { command: "/rename", label: "Переименовать Workspace", action: "task-rename" },
-  { command: "/status", label: "Статус и лимиты", action: "task-status" },
-  { command: "/diff", label: "Изменения задачи", action: "task-diff" },
-  { command: "/cancel", label: "Остановить ход", action: "task-stop" },
-  { command: "/compact", label: "Свернуть контекст", action: "context-compact" },
-  { command: "/archive", label: "Архивировать задачу", action: "task-archive" },
+  { command: "/new", labelKey: "chat.slash.new", action: "task-new" },
+  { command: "/tasks", labelKey: "chat.slash.tasks", run: () => setPane("tasks") },
+  { command: "/search", labelKey: "workspace.searchMessages", run: openWorkspaceMessageSearch },
+  { command: "/model", labelKey: "chat.slash.model", run: openDialogSettings },
+  { command: "/reasoning", labelKey: "chat.slash.reasoning", run: openDialogSettings },
+  { command: "/mode", labelKey: "chat.slash.mode", run: openDialogSettings },
+  { command: "/rename", labelKey: "chat.slash.rename", action: "task-rename" },
+  { command: "/status", labelKey: "chat.slash.status", action: "task-status" },
+  { command: "/diff", labelKey: "ui.actions.taskDiff", action: "task-diff" },
+  { command: "/cancel", labelKey: "ui.stopTurn", action: "task-stop" },
+  { command: "/compact", labelKey: "ui.collapseContext", action: "context-compact" },
+  { command: "/archive", labelKey: "chat.slash.archive", action: "task-archive" },
 ];
 let slashSelection = 0;
 
@@ -12592,7 +12672,7 @@ function renderSlashMenu({ force = false } = {}) {
     "aria-selected": String(index === slashSelection),
   }, [
     el("strong", { text: entry.command }),
-    el("span", { text: entry.label }),
+    localizedTextNode("span", "", entry.labelKey),
   ])));
   slashMenu.hidden = false;
   slashButton?.setAttribute("aria-expanded", "true");
@@ -13179,8 +13259,14 @@ function renderAttachments() {
   }
   if (attachments.length) attachmentsBox.append(renderAttachmentStrip(attachments, { readOnly: false }));
   if (previews.length) {
+    const language = window.AgentHubInterfaceLanguage;
     const strip = el("div", { class: "attachment-strip" });
     for (const item of previews) {
+      const remove = el("button", {
+        type: "button", class: "attachment-remove", "data-attachment-preparation-remove": item.uploadId, text: "×",
+      });
+      language.bind(remove, "chat.inputs.removeAttachment", undefined, ["title"]);
+      language.bind(remove, "chat.inputs.removeNamedAttachment", { name: item.name }, ["aria-label"]);
       strip.append(el("div", {
         class: `attachment attachment-preparing${item.url ? " attachment-image" : " attachment-file"}`,
         "data-attachment-preparing": "", "data-attachment-preparation-id": item.uploadId,
@@ -13191,12 +13277,9 @@ function renderAttachments() {
         !item.preparing && item.failed ? el("button", {
           type: "button", class: "attachment-preparing-label", "data-attachment-preparation-retry": item.uploadId,
           text: window.AgentHubInterfaceLanguage.text("chat.inputs.attachmentRetry"), "aria-label": window.AgentHubInterfaceLanguage.text("chat.inputs.retryNamed", { name: item.name }),
-        }) : el("span", { class: "attachment-preparing-label", role: "status",
-          text: item.preparing ? "Подготовка…" : "Файл подготовлен" }),
-        el("button", {
-          type: "button", class: "attachment-remove", "data-attachment-preparation-remove": item.uploadId,
-          title: "Удалить вложение", "aria-label": `Удалить ${item.name}`, text: "×",
-        }),
+        }) : language.bind(el("span", { class: "attachment-preparing-label", role: "status" }),
+          item.preparing ? "chat.delivery.preparing" : "chat.inputs.attachmentPrepared"),
+        remove,
       ]));
     }
     attachmentsBox.append(strip);
@@ -13413,14 +13496,12 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
           { detail: { taskId: reference.taskId } },
         )));
       } else {
-        card.append(el("button", {
+        card.append(window.AgentHubInterfaceLanguage.bind(el("button", {
           type: "button",
           class: "attachment-remove",
           "data-task-reference-index": taskReferenceList ? index : null,
-          title: "Убрать Task из сообщения",
-          "aria-label": "Убрать Task из сообщения",
           text: "×",
-        }));
+        }), "chat.inputs.removeTaskReference", undefined, ["title", "aria-label"]));
       }
       strip.append(card);
       return;
@@ -13450,18 +13531,17 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
       : image && source && !queueThumbnail
         ? [attachmentThumbnail(item, source, generatedFinal)]
         : image
-          ? [el("span", {
-            class: "attachment-load-label",
-            text: queueThumbnail || (readOnly && item.id) ? "Загрузка" : text("common.open"),
-          })]
+          ? [localizedTextNode("span", "attachment-load-label",
+            queueThumbnail || (readOnly && item.id) ? "chat.inputs.loadingAttachment" : "common.open")]
           : [el("span", { class: "attachment-file-card" }, [
             el("span", {
               class: "attachment-file-type",
               text: String(item.name ?? "").split(".").at(-1)?.slice(0, 5).toUpperCase() || "FILE",
             }),
-            el("span", { class: "attachment-file-name", text: item.name || "Вложение" }),
+            item.name ? el("span", { class: "attachment-file-name", text: item.name })
+              : localizedTextNode("span", "attachment-file-name", "board.task.attachment"),
             Number(item.size) > 0
-              ? el("span", { class: "attachment-file-size", text: formatAttachmentSize(item.size) })
+              ? localizedTextNode("span", "attachment-file-size", () => formatAttachmentSize(item.size))
               : null,
           ])]);
     if (readOnly && !missing) {
@@ -13492,10 +13572,10 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
     }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item, generatedFinal);
     if (!readOnly && removable) {
-      thumb.append(el("button", {
+      thumb.append(window.AgentHubInterfaceLanguage.bind(el("button", {
         type: "button", class: "attachment-remove", "data-attachment-index": index,
-        title: "Удалить вложение", "aria-label": "Удалить вложение", text: "×",
-      }));
+        text: "×",
+      }), "chat.inputs.removeAttachment", undefined, ["title", "aria-label"]));
     }
     strip.append(thumb);
   });
@@ -13504,9 +13584,12 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
 
 function formatAttachmentSize(value) {
   const bytes = Math.max(0, Number(value) || 0);
-  if (bytes < 1024) return `${Math.round(bytes)} Б`;
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
-  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} МБ`;
+  const language = window.AgentHubInterfaceLanguage;
+  if (bytes < 1024) return language.text("chat.inputs.sizeBytes", { size: Math.round(bytes) });
+  if (bytes < 1024 * 1024) return language.text("chat.inputs.sizeKilobytes", { size: Math.max(1, Math.round(bytes / 1024)) });
+  const digits = bytes < 10 * 1024 * 1024 ? 1 : 0;
+  const size = language.formatNumber(bytes / (1024 * 1024), { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return language.text("chat.inputs.sizeMegabytes", { size });
 }
 
 attachmentsBox.addEventListener("click", (event) => {
@@ -13825,11 +13908,11 @@ function appendAnnotation(annotation, index) {
       el("span", { class: "annotation-quote", tabindex: "0", text: annotation.quote }),
       comment,
     ]),
-    el("button", {
+    window.AgentHubInterfaceLanguage.bind(el("button", {
       type: "button", class: "annotation-remove", "data-annotation-index": index,
       "data-cancel-annotation-preview": pending,
-      title: "Убрать аннотацию", "aria-label": "Убрать аннотацию", text: "×",
-    }),
+      text: "×",
+    }), "chat.inputs.removeAnnotation", undefined, ["title", "aria-label"]),
   ]);
   annotationsBox.append(card);
   return card;
@@ -21764,9 +21847,7 @@ function periodGroupingContent(source, mode) {
   mountJournalScopePages(fragment, ordered, mode, (period, index) => {
     const section = journalGroupSection(period.group, cohort, {
       label: period.label,
-      profileTitle: mode === "week" ? "Профиль недели" : "Профиль месяца",
-      profileItemName: mode === "week" ? "Эта неделя" : "Этот месяц",
-      profileCohortName: mode === "week" ? "видимых недель" : "видимых месяцев",
+      profileScope: mode,
     });
     section.dataset.workLogPeriodSection = mode;
     section.open = index === 0;
@@ -21778,55 +21859,63 @@ function periodGroupingContent(source, mode) {
 const taskProfileAxes = [
   {
     key: "turnCount",
-    label: "Ходы",
-    format: (value) => `${Math.round(value)} шт.`,
+    labelKey: "journal.metricTurns",
+    format: (value) => journalProfileText("turnCount", { value: Math.round(value) }),
   },
   {
     key: "credits",
-    label: "Расход",
+    labelKey: "journal.metricCredits",
     format: (value) => formatUsageValue(value),
   },
   {
     key: "durationSeconds",
-    label: "Время",
+    labelKey: "journal.metricDuration",
     format: formatTaskDuration,
   },
   {
     key: "fileTouches",
-    label: "Файлы",
-    format: (value) => `${Math.round(value)} кас.`,
+    labelKey: "journal.profile.files",
+    format: (value) => journalProfileText("touchCount", { value: Math.round(value) }),
   },
   {
     key: "changedLines",
     label: "Diff",
-    format: (value) => `${Math.round(value)} строк`,
+    format: (value) => journalProfileText("lineCount", { value: Math.round(value) }),
   },
   {
     key: "subagentShare",
-    label: "Субагенты",
-    format: (value) => `${Math.round(value)}% ходов`,
+    labelKey: "journal.profile.subagents",
+    format: (value) => journalProfileText("turnShare", { value: Math.round(value) }),
     linear: true,
   },
   {
     key: "skillCount",
-    label: "Навыки",
-    format: (value) => `${Math.round(value)} уник.`,
+    labelKey: "journal.profile.skills",
+    format: (value) => journalProfileText("skillCount", { value: Math.round(value) }),
     expandable: true,
     detailItems: (group) => group.skillNames ?? [],
-    emptyDetails: "Навыки не использовались",
+    emptyKey: "noSkills",
   },
   {
     key: "mcpCallCount",
     label: "MCP",
-    format: (value) => `${Math.round(value)} выз.`,
+    format: (value) => journalProfileText("callCount", { value: Math.round(value) }),
     expandable: true,
     detailItems: (group) => group.mcpTools ?? [],
-    emptyDetails: "MCP-вызовов не было",
+    emptyKey: "noCalls",
     detailNote: (group) => group.mcpFailures
-      ? `Завершились с ошибкой: ${group.mcpFailures}`
+      ? journalProfileText("failedCalls", { value: group.mcpFailures })
       : "",
   },
 ];
+
+function journalProfileText(key, parameters) {
+  return window.AgentHubInterfaceLanguage.text("journal.profile." + key, parameters);
+}
+
+function journalProfileAxisLabel(axis) {
+  return axis.labelKey ? window.AgentHubInterfaceLanguage.text(axis.labelKey) : axis.label;
+}
 
 function median(values) {
   const sorted = values.filter(Number.isFinite).sort((left, right) => left - right);
@@ -21876,7 +21965,7 @@ function radarPolygon(values, radius = 78) {
 }
 
 function formatProfileAxisValue(axis, value) {
-  return Number.isFinite(value) ? axis.format(value) : "нет данных";
+  return Number.isFinite(value) ? axis.format(value) : window.AgentHubInterfaceLanguage.text("statistics.compare.noData");
 }
 
 function taskProfileAccordion(axis, group) {
@@ -21887,7 +21976,7 @@ function taskProfileAccordion(axis, group) {
   const summary = document.createElement("summary");
   summary.dataset.workLogTaskProfileDetailSummary = "";
   summary.append(
-    el("span", { text: axis.label }),
+    el("span", { text: journalProfileAxisLabel(axis) }),
     el("strong", { text: formatProfileAxisValue(axis, group[axis.key]) }),
   );
 
@@ -21905,8 +21994,8 @@ function taskProfileAccordion(axis, group) {
     content.append(el("span", {
       "data-work-log-task-profile-detail-empty": "",
       text: Number.isFinite(group[axis.key])
-        ? axis.emptyDetails
-        : "Для старых ходов подробные данные недоступны",
+        ? journalProfileText(axis.emptyKey)
+        : journalProfileText("legacyUnavailable"),
     }));
   }
   const note = Number.isFinite(group[axis.key]) ? axis.detailNote?.(group) : "";
@@ -21919,28 +22008,28 @@ function taskProfileAccordion(axis, group) {
 }
 
 function journalProfileMetrics(group) {
+  const language = window.AgentHubInterfaceLanguage;
   const metrics = document.createElement("div");
   metrics.dataset.journalProfileMetrics = "";
   for (const axis of taskProfileAxes.slice(3)) {
     const item = document.createElement("div");
     item.dataset.journalProfileMetric = axis.key;
-    const label = el("span", { text: axis.label });
-    const value = el("strong", { text: formatProfileAxisValue(axis, group[axis.key]) });
+    const label = language.bind(el("span"), () => journalProfileAxisLabel(axis));
+    const value = language.bind(el("strong"), () => formatProfileAxisValue(axis, group[axis.key]));
     if (!Number.isFinite(group[axis.key])) item.dataset.missing = "";
     const detailItems = axis.detailItems?.(group) ?? [];
-    const note = axis.detailNote?.(group) ?? "";
-    if (detailItems.length || note) item.title = [...detailItems, note].filter(Boolean).join("\n");
+    if (detailItems.length || axis.detailNote?.(group)) {
+      language.bind(item, () => [...detailItems, axis.detailNote?.(group)].filter(Boolean).join("\n"), undefined, ["title"]);
+    }
     item.append(label, value);
     metrics.append(item);
   }
   return metrics;
 }
 
-function taskProfile(group, cohort, {
-  title: profileTitle = "Профиль задачи",
-  itemName = "Эта задача",
-  cohortName = "видимых задач",
-} = {}) {
+function taskProfile(group, cohort, profileScope = "task") {
+  const language = window.AgentHubInterfaceLanguage;
+  const itemName = () => journalProfileText(profileScope + ".item");
   const comparableCohort = JournalView.profileCohort(cohort, group.provider);
   const scales = Object.fromEntries(taskProfileAxes.map((axis) => [
     axis.key,
@@ -21964,13 +22053,16 @@ function taskProfile(group, cohort, {
   const heading = document.createElement("div");
   heading.dataset.workLogTaskProfileHeading = "";
   const title = document.createElement("strong");
-  title.textContent = profileTitle;
+  language.bind(title, "journal.profile." + profileScope + ".title");
   const caption = document.createElement("span");
   const providerLabel = group.provider === "claude"
     ? "Claude"
     : group.provider === "codex" ? "Codex" : "";
-  caption.textContent = "vs медиана";
-  caption.title = `Относительно ${cohortName}${providerLabel ? ` ${providerLabel}` : ""}. Больше — не лучше, а больше по масштабу.`;
+  language.bind(caption, "journal.profile.vsMedian");
+  language.bind(caption, () => journalProfileText("comparison", {
+    cohort: journalProfileText(profileScope + ".cohort"),
+    provider: providerLabel ? " " + providerLabel : "",
+  }), undefined, ["title"]);
   heading.append(title, caption);
   copy.append(heading);
 
@@ -21984,9 +22076,9 @@ function taskProfile(group, cohort, {
     const currentValue = formatProfileAxisValue(axis, group[axis.key]);
     const baselineValue = formatProfileAxisValue(axis, baselines[axis.key]);
     tooltip.replaceChildren(
-      el("strong", { text: axis.label }),
-      el("span", { text: `${itemName}: ${currentValue}` }),
-      el("span", { text: `Медиана: ${baselineValue}` }),
+      el("strong", { text: journalProfileAxisLabel(axis) }),
+      el("span", { text: journalProfileText("value", { label: itemName(), value: currentValue }) }),
+      el("span", { text: journalProfileText("value", { label: journalProfileText("median"), value: baselineValue }) }),
     );
     tooltip.style.setProperty("--radar-tooltip-x", `${point.x / 360 * 100}%`);
     tooltip.style.setProperty("--radar-tooltip-y", `${point.y / 260 * 100}%`);
@@ -22006,10 +22098,11 @@ function taskProfile(group, cohort, {
   const svg = svgElement("svg", {
     viewBox: "0 0 360 260",
     role: "img",
-    "aria-label": taskProfileAxes.map((axis) => (
-      `${axis.label}: ${Number.isFinite(group[axis.key]) ? axis.format(group[axis.key]) : "нет данных"}`
-    )).join("; "),
   });
+  language.bind(svg, () => taskProfileAxes.map(axis => journalProfileText("value", {
+    label: journalProfileAxisLabel(axis),
+    value: formatProfileAxisValue(axis, group[axis.key]),
+  })).join("; "), undefined, ["aria-label"]);
   for (const level of [25, 50, 75, 100]) {
     const ring = svgElement("polygon", {
       points: radarPolygon(taskProfileAxes.map(() => level)),
@@ -22053,11 +22146,14 @@ function taskProfile(group, cohort, {
       r: 13,
       tabindex: 0,
       focusable: true,
-      "aria-label": `${axis.label}. ${itemName}: ${
-        formatProfileAxisValue(axis, group[axis.key])
-      }. Медиана: ${formatProfileAxisValue(axis, baselines[axis.key])}.`,
       "data-radar-hit": axis.key,
     });
+    language.bind(hit, () => journalProfileText("axisDetail", {
+      axis: journalProfileAxisLabel(axis),
+      item: itemName(),
+      value: formatProfileAxisValue(axis, group[axis.key]),
+      median: formatProfileAxisValue(axis, baselines[axis.key]),
+    }), undefined, ["aria-label"]);
     bindTooltip(hit, axis, index, point);
     svg.append(dot, hit);
   });
@@ -22070,14 +22166,14 @@ function taskProfile(group, cohort, {
       "dominant-baseline": "middle",
       "data-radar-label": axis.key,
     });
-    label.textContent = axis.label;
+    language.bind(label, () => journalProfileAxisLabel(axis));
     bindTooltip(label, axis, index, radarPoint(index, currentScores[index]));
     svg.append(label);
   });
   const legend = document.createElement("figcaption");
   legend.append(
-    el("span", { "data-radar-legend": "current", text: itemName }),
-    el("span", { "data-radar-legend": "baseline", text: "Медиана" }),
+    language.bind(el("span", { "data-radar-legend": "current" }), itemName),
+    language.bind(el("span", { "data-radar-legend": "baseline" }), "journal.profile.median"),
   );
   figure.append(svg, tooltip, legend);
   section.append(copy, figure);
@@ -22438,9 +22534,7 @@ function journalLedgerSummary(group, { label = "", showStreams = true } = {}) {
 function journalGroupSection(group, cohort, {
   label = "",
   showStreams = true,
-  profileTitle = "Профиль задачи",
-  profileItemName = "Эта задача",
-  profileCohortName = "видимых задач",
+  profileScope = "task",
 } = {}) {
   const details = document.createElement("details");
   details.dataset.workLogTaskGroup = "";
@@ -22461,11 +22555,7 @@ function journalGroupSection(group, cohort, {
   overview.append(journalProfileMetrics(group), body);
   expanded.append(
     overview,
-    taskProfile(group, cohort, {
-      title: profileTitle,
-      itemName: profileItemName,
-      cohortName: profileCohortName,
-    }),
+    taskProfile(group, cohort, profileScope),
   );
   details.append(journalLedgerSummary(group, { label, showStreams }), expanded);
   taskGroupTurns.set(details, [...group.turns, ...group.legacy]);
@@ -23255,11 +23345,7 @@ function renderVirtualWorkspaceProfile(summary, scopeKey) {
   const metrics = details?.querySelector("[data-journal-virtual-workspace-profile-metrics]");
   const profile = details?.querySelector("[data-journal-virtual-workspace-profile]");
   if (metrics) metrics.replaceWith(journalProfileMetrics(group));
-  if (profile) profile.replaceChildren(taskProfile(group, profiles, {
-    title: "Профиль Workspace",
-    itemName: "Этот Workspace",
-    cohortName: "видимых Workspace",
-  }));
+  if (profile) profile.replaceChildren(taskProfile(group, profiles, "workspace"));
 }
 
 async function loadVirtualWorkspaceProfile(details) {
