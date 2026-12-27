@@ -2193,9 +2193,10 @@ function queueBatchedMessageRender(taskIdValue, {
 function renderTaskMessagesNow(taskIdValue, {
   preserveScroll = false,
   exactNavigation = null,
+  stageForSelection = false,
 } = {}) {
   return commandTrace.measure("ui-render", "message-projection", () => renderTaskMessagesContent(taskIdValue, {
-    preserveScroll, exactNavigation,
+    preserveScroll, exactNavigation, stageForSelection,
   }));
 }
 
@@ -2209,7 +2210,7 @@ function answerTarget(messages, final) {
     && message.threadId === final.threadId && message.role === "user"));
 }
 
-function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigation }) {
+function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigation, stageForSelection }) {
   const history = historyByTask.get(taskIdValue);
   if (history) preparedConversationInputs.delete(history);
   const pending = outgoingMessages(taskIdValue);
@@ -2229,14 +2230,15 @@ function renderTaskMessagesContent(taskIdValue, { preserveScroll, exactNavigatio
     }
   } else if (exactNavigation) {
     agentHub.setMessagesForExactNavigation(taskIdValue, messages, exactNavigation);
-  } else if (preserveScroll) agentHub.setMessagesPreservingScroll(taskIdValue, messages);
-  else agentHub.setMessages(taskIdValue, messages);
+  } else if (preserveScroll || stageForSelection) {
+    agentHub.setMessagesPreservingScroll(taskIdValue, messages, { stageForSelection });
+  } else agentHub.setMessages(taskIdValue, messages);
   // A dismissed refusal is shared through localStorage and can change outside
   // this document. Its storage still owns the visibility of the card.
   if (inputs && ![...pending.values()].some(rejectedCardStorageKey)) {
     preparedConversationInputs.set(history, { taskId: taskIdValue, inputs, deferred });
   }
-  considerDisplayedFinal(taskIdValue);
+  if (!stageForSelection) considerDisplayedFinal(taskIdValue);
   return messages;
 }
 
@@ -5316,7 +5318,7 @@ agentHub.setColdHistorySelection((id, saved) => {
 });
 
 function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat,
-  presentAfterDispatch = false, preservePane = false }) {
+  presentAfterDispatch = false, preservePane = false, retainedPresentation = null }) {
   const identity = taskIdentity(id);
   const streamRoute = `#/chat/stream/${encodeURIComponent(id)}`;
   const canReuseActiveChat = reuseActiveChat && selectedTaskId === id
@@ -5358,9 +5360,9 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
   const finishCatalog = () => commandTrace.measure("ui-render", "history-catalog-selection",
     () => agentHub.finishHistoryCatalogSelection(id), traceId);
   const openHistory = () => control("open-task", taskOpenParams(tracedIdentity, { limit: 30 }));
-  const selectOnServer = (deferSnapshot = true) => control("select-task", taskOpenParams(tracedIdentity, {
+  const selectOnServer = (deferSnapshot = true, onDispatch) => control("select-task", taskOpenParams(tracedIdentity, {
     ...(deferSnapshot && { deferSnapshot: true }),
-  }));
+  }), { onDispatch });
   let routeTraced = false;
   const traceSelectionRoute = () => {
     if (!selectionTraceId || routeTraced) return;
@@ -5382,6 +5384,8 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       const missingAnchor = saved?.anchor.id && !saved.pinned
         && !displayedHistory(id).some(message => message.id === saved.anchor.id);
       const independentFocus = lastSnapshot?.openTurnHistoryOnly === true && (readPriority || missingAnchor);
+      const stageRetained = retainedPresentation && retained && !independentFocus && !priority;
+      if (retainedPresentation && !stageRetained) agentHub.selectTask(id, retainedPresentation);
       if (readPriority && !independentFocus) return loadPriorityTurn(tracedIdentity, priority);
       if (missingAnchor && !independentFocus) {
         const fallback = unreadAnswerQueue(task)?.[0];
@@ -5408,33 +5412,59 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       }
       if (retained && !independentFocus) {
         replaceSelectionRoute();
-        agentHub.selectTask(id);
-        syncHistoryPagination(id);
-        if (!priority && reusePreparedConversation(id)) {
-          considerDisplayedFinal(id);
-        } else {
-          renderTaskMessages(id, { preserveScroll: true, ...(priority ? { exactNavigation: {
-            turnId: priority.turnId, turnTarget: priority, streamId: id } } : {}) });
-        }
         const generation = navigationIntents.capture();
-        const paint = firstHistoryPaint(started, traceId,
-          { ...identity, clientAssetRevision: "hub414.history.1", trigger: "retained-page",
-            count: historyWindowByTask.get(id)?.length ?? 0 },
-          () => navigationIntents.current(generation) && selectedTaskId === id
-            && sameIdentity(taskIdentity(id), identity) && historyPageByTask.get(id) === page
-            && !document.hidden && document.documentElement.dataset.view === "chat");
-        // Selection keeps its ordered mutation; the canonical, versioned
-        // history refresh is independent of that mutation and the first paint.
-        const selection = selectOnServer(!vscode);
-        const [snapshot] = await Promise.all([
-          selection,
-          paint.then(() => {
-            if (navigationIntents.current(generation) && selectedTaskId === id) {
-              finishCatalog();
-              void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
+        const presentAndRefresh = async () => {
+          if (!navigationIntents.current(generation) || selectedTaskId !== id) return;
+          if (stageRetained) {
+            // Prepare changed inputs while the outgoing chat still owns the DOM.
+            if (!reusePreparedConversation(id)) renderTaskMessagesNow(id, { stageForSelection: true });
+            syncHistoryPagination(id);
+            agentHub.selectTask(id, retainedPresentation);
+            considerDisplayedFinal(id);
+          } else {
+            agentHub.selectTask(id);
+            syncHistoryPagination(id);
+            if (!priority && reusePreparedConversation(id)) {
+              considerDisplayedFinal(id);
+            } else {
+              renderTaskMessages(id, { preserveScroll: true, ...(priority ? { exactNavigation: {
+                turnId: priority.turnId, turnTarget: priority, streamId: id } } : {}) });
             }
-          }),
-        ]);
+          }
+          await firstHistoryPaint(started, traceId,
+            { ...identity, clientAssetRevision: "hub414.history.1", trigger: "retained-page",
+              count: historyWindowByTask.get(id)?.length ?? 0 },
+            () => navigationIntents.current(generation) && selectedTaskId === id
+              && sameIdentity(taskIdentity(id), identity) && historyPageByTask.get(id) === page
+              && !document.hidden && document.documentElement.dataset.view === "chat");
+          if (navigationIntents.current(generation) && selectedTaskId === id) {
+            finishCatalog();
+            void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
+          }
+        };
+        // Apply the server result only after the current local page has painted.
+        // On ordinary warm selection, start the ordered request before rendering.
+        if (stageRetained) {
+          const presented = Promise.withResolvers();
+          const scroller = document.querySelector("[data-chat-scroll]");
+          let presenting = false;
+          const show = () => {
+            if (presenting) return;
+            presenting = true;
+            window.cancelAnimationFrame(fallback);
+            scroller?.removeEventListener("wheel", show, true);
+            presented.resolve(presentAndRefresh());
+          };
+          // Display the local page on the next frame if the session is slow.
+          // An incoming wheel gesture needs the target viewport immediately.
+          const fallback = window.requestAnimationFrame(show);
+          scroller?.addEventListener("wheel", show, { capture: true, passive: true });
+          const selection = selectOnServer(!vscode, show);
+          void selection.then(show, show);
+          const [snapshot] = await Promise.all([selection, presented.promise]);
+          return { retainedHistory: true, snapshot };
+        }
+        const [, snapshot] = await Promise.all([presentAndRefresh(), selectOnServer(!vscode)]);
         return { retainedHistory: true, snapshot };
       }
       const generation = navigationIntents.capture();

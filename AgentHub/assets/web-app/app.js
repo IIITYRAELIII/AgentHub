@@ -4011,7 +4011,7 @@ function toggleOpenStream(workspaceId, streamId, streams, { additive = false, se
   const target = representativeStreamTask(stream);
   if (!target) return;
   const select = (reuseActiveChat) => selectTaskFromUi(target.id, {
-    preserveStreamTabs: true, reuseActiveChat, selectionTrace,
+    preserveStreamTabs: true, reuseActiveChat, selectionTrace, preserveImmediateSelection: additive,
   });
   const open = state.openStreamsByWorkspace.get(workspaceId) ?? [];
   if (surface === "mobile") {
@@ -4038,7 +4038,9 @@ function toggleOpenStream(workspaceId, streamId, streams, { additive = false, se
   }
   const fallback = representativeStreamTask(streams.find((value) => value.id === next[0]));
   emit("history:close", { id: target.id });
-  if (fallback) selectTaskFromUi(fallback.id, { preserveStreamTabs: true, selectionTrace });
+  if (fallback) selectTaskFromUi(fallback.id, {
+    preserveStreamTabs: true, selectionTrace, preserveImmediateSelection: true,
+  });
 }
 
 /* =========================================================== роутер видов */
@@ -7091,6 +7093,7 @@ function selectTaskFromUi(id, {
   preservePane = false,
   reuseActiveChat = false,
   selectionTrace = null,
+  preserveImmediateSelection = false,
 } = {}) {
   if (!id) return;
   const selectionStarted = selectionTrace?.started ?? performance.now();
@@ -7123,6 +7126,10 @@ function selectTaskFromUi(id, {
   }
   const previous = currentTask();
   const catalogAfterHistory = Boolean(selectionTrace && needsColdHistory === false && hasLocalTail);
+  if (catalogAfterHistory && !target?.unread && !preserveImmediateSelection) {
+    detail.retainedPresentation = { afterHistory: true, presentPane: !preservePane, preserveStreamTabs };
+    return select();
+  }
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
@@ -16996,7 +17003,7 @@ const AgentHub = {
     }
   },
   /** Выбор задачи со стороны backend (например, смена из Telegram). */
-  selectTask(id, { afterHistory = false, presentPane = false } = {}) {
+  selectTask(id, { afterHistory = false, presentPane = false, preserveStreamTabs } = {}) {
     if (state.selectedId === id) {
       if (presentPane) setPane("chat");
       return;
@@ -17010,7 +17017,7 @@ const AgentHub = {
     ensureTaskStreamVisible(selected);
     persistOpenStreams();
     renderCatalogSelection(previous, selected, { afterHistory });
-    renderChat({ preserveStreamTabs: Boolean(selected?.workspaceId
+    renderChat({ preserveStreamTabs: preserveStreamTabs ?? Boolean(selected?.workspaceId
       && streamTabs?.dataset.workspaceId === workspaceKey(selected)) });
     if (presentPane) setPane("chat");
   },
@@ -17136,7 +17143,7 @@ const AgentHub = {
     });
     if (taskId === state.selectedId) renderMessages({ preserveTop: true });
   },
-  setMessagesPreservingScroll(taskId, messages) {
+  setMessagesPreservingScroll(taskId, messages, { stageForSelection = false } = {}) {
     const next = Array.isArray(messages) ? messages.slice() : [];
     const previous = state.messages.get(taskId) ?? [];
     const sameMessages = state.messages.has(taskId) && sameData(previous, next);
@@ -17159,6 +17166,7 @@ const AgentHub = {
         Math.max(visibleLimit, previousTail.visibleCount + Math.min(prependedCount, MESSAGE_RENDER_PAGE_SIZE)),
       );
     }
+    if (stageForSelection) return;
     if (taskId === state.selectedId) {
       renderMessages({ preserveTop: true, prependedCount });
       renderLive();
