@@ -59,8 +59,14 @@
     if (source && ((source.turnId && source.turnId !== turnId)
       || (source.itemId && source.itemId !== itemId))) return null;
     const messageKey = responseAnnotationSourceMessageKey({ provider, threadId, turnId, itemId, role, clientUserMessageId });
+    // The local outgoing item can exist before the provider assigns a turn.
+    // Keep the durable client address and include provider fields only as a pair.
+    const hasProviderLocator = Boolean(turnId && itemId);
     return messageKey ? {
-      provider, threadId, turnId, itemId, role, messageKey,
+      provider, threadId,
+      turnId: hasProviderLocator ? turnId : "",
+      itemId: hasProviderLocator ? itemId : "",
+      role, messageKey,
       ...(clientUserMessageId ? { clientUserMessageId } : {}),
     } : null;
   }
