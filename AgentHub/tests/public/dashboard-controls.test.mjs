@@ -384,8 +384,19 @@ test("status updates keep unaffected catalog rows connected during chat scroll",
       const moved = moves.takeRecords().flatMap(record => [...record.removedNodes])
         .map(row => row.dataset?.workspaceId).filter(Boolean);
       moves.disconnect();
+      const restoredOrder = ids();
+      const member = id => ({ ...tasks.at(-1), id, streamId: id, threadId: id, workspaceId: id,
+        workspaceSettings: { catalogFolder: "Fixture folder" }, workspaceName: id });
+      window.AgentHub.setTasks([...tasks, member("folder-member-a")]);
+      const memberRow = list.querySelector('[data-workspace-id="folder-member-a"]');
+      const folderChanges = new MutationObserver(() => {});
+      folderChanges.observe(list, { childList: true, subtree: true });
+      window.AgentHub.setTasks([...tasks, member("folder-member-a"), member("folder-member-b")]);
+      const folderRemoved = folderChanges.takeRecords().flatMap(record => [...record.removedNodes])
+        .some(node => node === memberRow || node.contains(memberRow));
+      folderChanges.disconnect();
       return { removed, unchangedAttributes, retained, status, originalFirst, promotedOrder,
-        restoredOrder: ids(), moved, work, gaps };
+        restoredOrder, moved, folderRemoved, folderAdded: ids().includes("folder-member-b"), work, gaps };
     });
     t.diagnostic(JSON.stringify(result));
     assert.equal(result.removed, 0);
@@ -399,6 +410,8 @@ test("status updates keep unaffected catalog rows connected during chat scroll",
     const unaffected = ids => ids.filter(id => id !== promoted);
     assert.deepEqual(unaffected(result.restoredOrder), unaffected(result.promotedOrder));
     assert.deepEqual(result.moved, [promoted]);
+    assert.equal(result.folderRemoved, false);
+    assert.equal(result.folderAdded, true);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

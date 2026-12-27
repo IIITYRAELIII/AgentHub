@@ -4695,9 +4695,15 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
   const selected = items.some((item) => item.id === selectedWorkspaceId);
   const draggable = Boolean(folderId && folderCatalogController.canReorder && (surface !== "mobile" || vscodeMode));
   const canExpand = Boolean(folderId && compact.length < items.length);
-  const presentation = JSON.stringify([folder.name, folderId, folder.type, items.length, expanded, canExpand, draggable]);
+  const presentation = JSON.stringify([folder.name, folderId, folder.type, draggable]);
   const previous = previousFolders.get(folderKey);
   const priorList = previous?.querySelector(".task-workspace-folder-list");
+  const toggleLabel = expanded ? "chat.history.collapse" : "chat.streamList.expand";
+  const newToggle = () => window.AgentHubInterfaceLanguage.bind(el("button", {
+    class: "task-workspace-folder-members-toggle",
+    type: "button", "data-folder-members-toggle": folderId,
+    "aria-controls": listId, "aria-expanded": String(expanded),
+  }), toggleLabel);
   const members = visible.length
     ? visible.map(item => renderTaskWorkspaceItem(item, selectedWorkspaceId, { folderMember: true }))
     : [priorList?.querySelector(":scope > .task-workspace-folder-empty")
@@ -4710,6 +4716,15 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
     previous.toggleAttribute("data-unread", unread);
     const details = priorList.parentElement;
     if (details.open !== open) details.open = open;
+    const count = details.querySelector(".task-workspace-folder-count");
+    if (count.textContent !== String(items.length)) count.textContent = String(items.length);
+    const toggle = previous.querySelector(":scope > [data-folder-members-toggle]");
+    if (!canExpand) toggle?.remove();
+    else if (!toggle) details.after(newToggle());
+    else if (toggle.getAttribute("aria-expanded") !== String(expanded)) {
+      toggle.setAttribute("aria-expanded", String(expanded));
+      window.AgentHubInterfaceLanguage.bind(toggle, toggleLabel);
+    }
     reconcileStreamList(priorList, members);
     return previous;
   }
@@ -4742,11 +4757,7 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
       ]), "chat.streamList.folderToggle", null, ["title"]),
       list,
     ]),
-    canExpand ? window.AgentHubInterfaceLanguage.bind(el("button", {
-      class: "task-workspace-folder-members-toggle",
-      type: "button", "data-folder-members-toggle": folderId,
-      "aria-controls": listId, "aria-expanded": String(expanded),
-    }), expanded ? "chat.history.collapse" : "chat.streamList.expand") : null,
+    canExpand ? newToggle() : null,
   ]);
   renderedFolderPresentation.set(row, presentation);
   return row;
