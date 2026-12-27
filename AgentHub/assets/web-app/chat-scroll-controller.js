@@ -5,8 +5,8 @@
   const DEFAULT_TOP_THRESHOLD_PX = 64;
   const DEFAULT_ANIMATION_DURATION_MS = 260;
 
-  function distanceFromBottom(scroll) {
-    return Math.max(0, Number(scroll?.scrollHeight) - Number(scroll?.scrollTop) - Number(scroll?.clientHeight));
+  function distanceFromBottom(scroll, scrollTop = Number(scroll?.scrollTop)) {
+    return Math.max(0, Number(scroll?.scrollHeight) - scrollTop - Number(scroll?.clientHeight));
   }
 
   function shouldLoadOlderPage(scroll, pagination) {
@@ -85,31 +85,50 @@
     }
 
     sync() {
-      const nearBottom = this.isNearBottom();
+      // Read the scroll position before updating the button, which can invalidate layout.
+      const scrollTop = Number(this.scroll.scrollTop);
+      const nearBottom = distanceFromBottom(this.scroll, scrollTop) <= this.threshold;
       if (nearBottom && !this.holdReadingPosition) {
         this.pinned = true;
         this.unreadCount = 0;
       }
       this.updateButton(nearBottom);
-      this.maybeLoadOlder();
+      this.maybeLoadOlder(scrollTop);
     }
 
     updateButton(nearBottom = this.isNearBottom()) {
       if (!this.button) return;
-      this.button.hidden = nearBottom && !this.working;
-      this.button.toggleAttribute?.("data-working", this.working);
-      this.button.toggleAttribute?.("data-has-unread", this.unreadCount > 0);
-      if (this.button.dataset) this.button.dataset.unreadCount = String(this.unreadCount);
-      const label = this.button.querySelector?.(".chat-scroll-label");
+      const hidden = nearBottom && !this.working;
+      if (this.button.hidden !== hidden) this.button.hidden = hidden;
+      if (this.button.hasAttribute("data-working") !== this.working) {
+        this.button.toggleAttribute("data-working", this.working);
+      }
+      const hasUnread = this.unreadCount > 0;
+      if (this.button.hasAttribute("data-has-unread") !== hasUnread) {
+        this.button.toggleAttribute("data-has-unread", hasUnread);
+      }
+      const count = String(this.unreadCount);
+      if (this.button.dataset.unreadCount !== count) this.button.dataset.unreadCount = count;
+      const label = this.button.querySelector(".chat-scroll-label");
       if (label) {
         const language = window.AgentHubInterfaceLanguage;
-        if (language) language.bind(label, this.working ? "chat.streamList.scrollWorking" : "chat.streamList.scrollDownShort");
-        else label.textContent = this.working ? "Ход идёт" : "Вниз";
+        if (language) {
+          if (this.boundLabel !== label || this.boundLabelWorking !== this.working) {
+            language.bind(label, this.working ? "chat.streamList.scrollWorking" : "chat.streamList.scrollDownShort");
+            this.boundLabel = label;
+            this.boundLabelWorking = this.working;
+          }
+        } else {
+          const text = this.working ? "Ход идёт" : "Вниз";
+          if (label.textContent !== text) label.textContent = text;
+        }
       }
-      const counter = this.button.querySelector?.(".chat-scroll-count");
+      const counter = this.button.querySelector(".chat-scroll-count");
       if (counter) {
-        counter.hidden = this.unreadCount <= 0;
-        counter.textContent = this.unreadCount > 99 ? "99+" : String(this.unreadCount);
+        const counterText = this.unreadCount > 99 ? "99+" : count;
+        const counterHidden = !hasUnread;
+        if (counter.hidden !== counterHidden) counter.hidden = counterHidden;
+        if (counter.textContent !== counterText) counter.textContent = counterText;
       }
     }
 
@@ -125,9 +144,9 @@
       this.updateButton(false);
     }
 
-    maybeLoadOlder() {
+    maybeLoadOlder(scrollTop) {
       if (!this.onNearTop || this.nearTopPending || this.nearTopDeferred
-        || Number(this.scroll.scrollTop) > this.topThreshold) return;
+        || (scrollTop ?? Number(this.scroll.scrollTop)) > this.topThreshold) return;
       this.nearTopPending = true;
       Promise.resolve(this.onNearTop()).catch(() => {}).finally(() => {
         this.nearTopPending = false;

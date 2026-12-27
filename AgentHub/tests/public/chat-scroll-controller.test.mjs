@@ -35,6 +35,9 @@ function fakeScrollButton() {
     querySelector(selector) {
       return nodes.get(selector) ?? null;
     },
+    hasAttribute(name) {
+      return this.attributes.has(name);
+    },
     toggleAttribute(name, enabled) {
       if (enabled) this.attributes.add(name);
       else this.attributes.delete(name);
@@ -44,9 +47,10 @@ function fakeScrollButton() {
   });
 }
 
-async function scrollApi() {
+async function scrollApi(interfaceLanguage) {
   const source = await readFile(new URL("../../assets/web-app/chat-scroll-controller.js", import.meta.url), "utf8");
   const window = {
+    AgentHubInterfaceLanguage: interfaceLanguage,
     requestAnimationFrame: (callback) => { callback(0); return 1; },
     cancelAnimationFrame: () => {},
     matchMedia: () => ({ matches: true }),
@@ -63,7 +67,7 @@ test("chat scroll controller follows the bottom until the reader moves away", as
     clientHeight: 200,
     scrollTop: 800,
   });
-  const button = Object.assign(new FakeTarget(), { hidden: false });
+  const button = fakeScrollButton();
   const controller = new ChatScrollController(scroll, button, {
     reducedMotion: () => true,
     requestAnimationFrame: (callback) => { callback(0); return 1; },
@@ -174,14 +178,7 @@ test("chat scroll controller requests history near the top and exposes working s
     clientHeight: 200,
     scrollTop: 40,
   });
-  const button = Object.assign(new FakeTarget(), {
-    hidden: false,
-    attributes: new Set(),
-    toggleAttribute(name, enabled) {
-      if (enabled) this.attributes.add(name);
-      else this.attributes.delete(name);
-    },
-  });
+  const button = fakeScrollButton();
   let requests = 0;
   const controller = new ChatScrollController(scroll, button, {
     onNearTop: () => { requests += 1; },
@@ -244,4 +241,50 @@ test("chat scroll controller counts unseen messages and clears them at the botto
   assert.equal(button.attributes.has("data-has-unread"), false);
   assert.equal(button.dataset.unreadCount, "0");
   assert.equal(button.count.hidden, true);
+});
+
+test("chat scroll controller only updates button fields that change", async () => {
+  const { ChatScrollController } = await scrollApi({
+    bind: (element, key) => {
+      element.textContent = key === "chat.streamList.scrollWorking" ? "Ход идёт" : "Вниз";
+    },
+  });
+  const scroll = Object.assign(new FakeTarget(), { scrollHeight: 1_000, clientHeight: 200, scrollTop: 800 });
+  const button = fakeScrollButton();
+  const writes = [];
+  function track(target, property) {
+    let value = target[property];
+    Object.defineProperty(target, property, {
+      get: () => value,
+      set(next) {
+        writes.push(property);
+        value = next;
+      },
+    });
+  }
+  track(button, "hidden");
+  track(button.dataset, "unreadCount");
+  track(button.label, "textContent");
+  track(button.count, "hidden");
+  track(button.count, "textContent");
+  const toggleAttribute = button.toggleAttribute.bind(button);
+  button.toggleAttribute = (name, enabled) => {
+    writes.push(name);
+    toggleAttribute(name, enabled);
+  };
+  const controller = new ChatScrollController(scroll, button);
+
+  writes.length = 0;
+  controller.sync();
+  assert.deepEqual(writes, []);
+
+  controller.setWorking(true);
+  assert.deepEqual(writes.sort(), ["data-working", "hidden", "textContent"]);
+  assert.equal(button.hidden, false);
+  assert.equal(button.attributes.has("data-working"), true);
+  assert.equal(button.label.textContent, "Ход идёт");
+
+  writes.length = 0;
+  controller.sync();
+  assert.deepEqual(writes, []);
 });
