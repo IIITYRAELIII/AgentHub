@@ -342,7 +342,10 @@ export async function createClientRuntimeComposition({
       }
       return restoredState.restoredTurnEndSnapshot;
     },
-    initializeJournal: (restoredTurnEndSnapshot) => runJournal.initialize(restoredTurnEndSnapshot),
+    initializeJournal: (restoredTurnEndSnapshot) => {
+      workLogUsageStore.setIncludeClaudeUsage(agentPreferences.includeClaudeUsage);
+      return runJournal.initialize(restoredTurnEndSnapshot);
+    },
     startupMaintenance: {
       config,
       taskRuns,
@@ -361,7 +364,6 @@ export async function createClientRuntimeComposition({
   for (const context of codexUsageTracker.contexts.values()) {
     contextCompactions.observeContext(context);
   }
-  workLogUsageStore.setIncludeClaudeUsage(agentPreferences.includeClaudeUsage);
 
   const codexLifecycle = createCodexLifecycleComposition({
     config,

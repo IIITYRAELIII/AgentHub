@@ -19,6 +19,7 @@ test("client runtime restores receipts through bound presentation and shares per
   const saved = [];
   let lifecycle;
   let client;
+  let journalIncludesClaude = true;
   const { createClientRuntimeComposition } = await importCompositionWithPorts(
     new URL("../../src/composition/client-runtime-composition.mjs", import.meta.url), {
       "./client-interface-composition.mjs": { createClientInterfaceComposition: async (options) => {
@@ -31,9 +32,11 @@ test("client runtime restores receipts through bound presentation and shares per
       "./delivery-outbox-composition.mjs": { createDeliveryOutboxComposition: async () => ({}) },
       "./task-state-wiring-composition.mjs": { createTaskStateWiring: () => ({}) },
       "./runtime-facades-composition.mjs": { createRuntimeFacadesComposition: () => ({}) },
-      "./runtime-state-bootstrap-wiring-composition.mjs": { createRuntimeStateBootstrapWiring: async () => {
+      "./runtime-state-bootstrap-wiring-composition.mjs": { createRuntimeStateBootstrapWiring: async ({ initializeJournal }) => {
         ports.deferredInputPresentation.value.updateDeferredDesktopReceipt("client-original", "accepted");
         ports.deferredInputPresentation.value.updateDeferredMessage("chat", "original");
+        state.agentPreferences.includeClaudeUsage = false;
+        await initializeJournal({});
         return { runtimeStateCoordinator: { save: () => saved.push("durable") } };
       } },
       "./state-persistence-composition.mjs": { createStatePersistenceComposition: (options) => ({
@@ -50,13 +53,18 @@ test("client runtime restores receipts through bound presentation and shares per
   const api = { saveState: () => ports.statePersistence.value.saveState(),
     handleCodexMessage: (message) => events.push(["provider", message]) };
   await createClientRuntimeComposition({ config: { deliveryRetryIntervalSeconds: 1 }, constants: {}, state,
-    infrastructure: { workLogUsageStore: { setIncludeClaudeUsage: (value) => events.push(["usage", value]) } },
+    infrastructure: {
+      workLogUsageStore: { setIncludeClaudeUsage(value) { journalIncludesClaude = value; } },
+      runJournal: { initialize: async () => {
+        events.push(["initializeJournal", journalIncludesClaude]);
+      } },
+    },
     provider: { taskRuns: { values: () => [{ id: "run-exact" }] },
       codexUsageTracker: { contexts: new Map([["restored-thread", context]]) },
       contextCompactions: { observeContext: (value) => events.push(["context", value]) },
       hubThreadNaming: { recoverThreadNaming() {} } }, tasks: {}, api, late: {}, ports });
   assert.deepEqual(events.slice(0, 4), [["desktop", "client-original", "accepted"], ["telegram", "chat", "original"],
-    ["context", context], ["usage", true]]);
+    ["initializeJournal", false], ["context", context]]);
   assert.equal(client.runExists("run-exact"), true);
   assert.equal(client.runExists("foreign-run"), false);
   await lifecycle.controllerDependencies.saveState();
