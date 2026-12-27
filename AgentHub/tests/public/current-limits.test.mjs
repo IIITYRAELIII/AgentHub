@@ -314,6 +314,24 @@ test("OpenCode uses the Codex ring in narrow settings and a bar in desktop stati
   assert.deepEqual(desktopDiagnostics, []);
 });
 
+test("OpenCode usage follows the interface language and preserves a diagnostic detail", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const diagnostics = await openLimitsFixture(page, { surface: "desktop", initialView: "statistics" });
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  await page.locator("[data-usage-source-field] .themed-select-button").click();
+  await page.getByRole("option", { name: "OpenCode → OpenAI", exact: true }).click();
+  const detail = page.locator("[data-opencode-usage-result]");
+  await detail.getByText("Estimated usage", { exact: true }).waitFor();
+  assert.match(await detail.textContent(), /9 of 9 requests/u);
+  await page.evaluate(() => window.AgentHub.setOpenCodeUsage({}));
+  assert.equal(await detail.textContent(), "OpenCode → OpenAI data is unavailable.");
+  await page.evaluate(() => window.AgentHub.setOpenCodeUsage({ error: "Исходная диагностика провайдера" }));
+  assert.equal(await detail.textContent(), "Исходная диагностика провайдера");
+  assert.deepEqual(diagnostics, []);
+});
+
 test("settings do not request the private OpenCode account without an authorized local session", async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
@@ -423,7 +441,7 @@ test("saved OpenCode account and budget stay usable while the provider catalog f
       }] } } });
     }),
   });
-  const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
+  const dialog = page.locator("[data-opencode-providers]");
   const search = dialog.getByRole("searchbox");
   await page.locator('[data-view-button="server"]').click();
   await page.locator("[data-opencode-account] > summary").click();
@@ -442,7 +460,11 @@ test("saved OpenCode account and budget stay usable while the provider catalog f
   assert.equal(await amount.inputValue(), "210.00");
   const budgetSaved = performance.now();
   firstCatalog.resolve();
-  await dialog.getByRole("button", { name: "Повторить загрузку каталога" }).click();
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  assert.equal(await dialog.locator("[data-opencode-provider-name]").textContent(), "OpenAI");
+  assert.equal(await amount.inputValue(), "210.00");
+  assert.match(await dialog.innerText(), /9 of 9 observed requests/u);
+  await dialog.getByRole("button", { name: "Retry loading the catalog" }).click();
   await amount.fill("225");
   retryCatalog.resolve();
   await dialog.getByRole("button", { name: "Another provider", exact: true }).waitFor();

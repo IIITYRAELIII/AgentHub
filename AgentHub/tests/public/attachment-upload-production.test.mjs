@@ -13,13 +13,13 @@ async function attach(page, size = 2 * 1024 * 1024 + 7) {
 async function persisted(page) { return page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), draftKey); }
 
 async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = false,
-  steerError = steerRaceRefusal } = {}) {
+  steerError = steerRaceRefusal, steerMessage } = {}) {
   const current = snapshot();
   Object.assign(current.tasks[0], { running: true, run: {
     turnId: "running-turn", operationKind: "user-turn", projectionState: "active",
   } });
   await openFixture(page, { fixtureSnapshot: current });
-  await page.evaluate(({ steerAccepted, holdSteerSnapshot, steerError, current }) => {
+  await page.evaluate(({ steerAccepted, holdSteerSnapshot, steerError, steerMessage, current }) => {
     const bridge = window.__agentHubVscode;
     const post = bridge.postMessage;
     const respond = (message, result, error) => queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
@@ -54,7 +54,7 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
             steerReplied = true;
             const { clientUserMessageId, threadId } = window.__queueControlCalls[0].params;
             if (steerAccepted) {
-              respond(message, { accepted: true, steered: true, turnId: "running-turn", threadId, clientUserMessageId });
+              respond(message, { accepted: true, steered: true, turnId: "running-turn", threadId, clientUserMessageId, message: steerMessage });
             } else {
               respond(message, null, steerError);
             }
@@ -75,7 +75,7 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
         provider, threadId, streamId, clientUserMessageId, id,
         queueAdmission: { id, createdAt: new Date().toISOString(), queueOrder: 17 } });
     };
-  }, { steerAccepted, holdSteerSnapshot, steerError, current });
+  }, { steerAccepted, holdSteerSnapshot, steerError, steerMessage, current });
   await page.locator("[data-composer-input]").fill("Queue this before any refresh");
   await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
   await page.waitForFunction(() => window.__queueControlCalls.length === 1);
@@ -102,17 +102,23 @@ test("an exact queue admission enables its controls before the next snapshot", {
   }
 });
 
-for (const steerAccepted of [true, false]) {
-  test(`exact queue admission is ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} while snapshot is held`, { timeout: 20_000 }, async () => {
+for (const { steerAccepted, locale, steerMessage, expected } of [
+  { steerAccepted: true, locale: "ru", expected: "Сообщение добавлено в текущий ход" },
+  { steerAccepted: true, locale: "en", expected: "Message added to the current turn" },
+  { steerAccepted: true, locale: "en", steerMessage: "Сообщение добавлено в текущий ход.",
+    expected: "Message added to the current turn." },
+  { steerAccepted: false, locale: "ru", expected: steerRaceRefusal },
+]) {
+  test(`exact queue admission is ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} while snapshot is held (${locale}${steerMessage ? ", server caption" : ""})`, { timeout: 20_000 }, async () => {
     const browser = await launchBrowser();
     try {
       const page = await browser.newPage();
-      const row = await openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot: true });
+      const row = await openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot: true, steerMessage });
+      if (locale !== "ru") await page.evaluate(value => window.AgentHubInterfaceLanguage.accept({ value, language: value, revision: 1 }), locale);
       await row.locator("[data-action='queue-steer']").click();
       await page.waitForFunction(() => window.__queueControlCalls.length === 2);
       assert.equal(await page.locator(".queue-item").count(), 0);
       await page.evaluate(() => window.__replyToSteer());
-      const expected = steerAccepted ? "Сообщение добавлено в текущий ход" : steerRaceRefusal;
       await page.waitForFunction(expected => window.__toastHistory.some(message => message.includes(expected)),
         expected, { timeout: 2_500 });
       assert.equal(await page.locator(".queue-item").count(), steerAccepted ? 0 : 1);

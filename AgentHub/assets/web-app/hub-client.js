@@ -118,7 +118,9 @@ async function launchWorkspaceFileBridge(action, localPath) {
   document.body.append(link);
   link.click();
   link.remove();
-  agentHub.toast("Windows File Bridge вызван. Если он не установлен, скачай /api/workspace-file/bridge-installer.ps1");
+  agentHub.toast(clientCopy("files.client.bridgeInvoked",
+    "Windows File Bridge вызван. Если он не установлен, скачай /api/workspace-file/bridge-installer.ps1",
+    { path: "/api/workspace-file/bridge-installer.ps1" }));
 }
 const selectedTaskKey = "agent-hub:selected-task:v1";
 const serverIdentityKey = "agent-hub:server-identity:v1";
@@ -7030,9 +7032,9 @@ document.addEventListener("agenthub:board-action", (event) => {
     applySnapshot(result, { traceMetadata });
     if (detail.type === "start" && result.startedBoardTask) agentHub.showSelectedTask();
     if (result.taskAssignment?.launchStatus === "separate-start") {
-      agentHub.toast("Исполнитель изменён. Запуск в новом Stream выполняется отдельно.");
+      agentHub.toast(clientCopy("board.task.executorChanged", "Исполнитель изменён. Запуск в новом Stream выполняется отдельно."));
     } else if (result.taskAssignment?.launchStatus === "unconfirmed") {
-      agentHub.toast("Исполнитель изменён. Запуск в новом Stream не подтверждён.");
+      agentHub.toast(clientCopy("board.task.executorLaunchUnconfirmed", "Исполнитель изменён. Запуск в новом Stream не подтверждён."));
     }
     if (detail.type === "update") agentHub.toast(clientCopy("client.notice.taskUpdated", "Изменения сохранены"));
     if (detail.type === "status") agentHub.toast(clientCopy("client.notice.taskStatusChanged", "Статус задачи изменён"));
@@ -7751,7 +7753,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue, clientTraceId = commandT
     }
     if (cancelled && localAlias) renderTaskQueue(cancellationTaskId);
     applySnapshot(await control("snapshot", { clientTraceId }));
-    agentHub.toast(result?.message ?? "Отложенное сообщение удалено");
+    agentHub.toast(controlAcknowledgementCopy(result?.message, "chat.queue.deferredRemoved", "Отложенное сообщение удалено"));
   } finally {
     queueActionsInFlight.delete(key);
   }
@@ -7794,9 +7796,15 @@ async function runQueueAction(id, taskIdValue, clientTraceId, operation, { settl
   }
 }
 
+function controlAcknowledgementCopy(message, key, fallback) {
+  if (message == null || message === fallback) return clientCopy(key, fallback);
+  if (message === fallback + ".") return clientCopy(key, fallback) + ".";
+  return message;
+}
+
 agentHub.on("queue:accept", ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(id, taskIdValue, clientTraceId, async () => {
   const result = await control("deferred-input", { id, action: "queue", clientTraceId });
-  agentHub.toast(result?.message ?? "Сообщение будет отправлено после текущего хода");
+  agentHub.toast(controlAcknowledgementCopy(result?.message, "chat.queue.afterTurnAccepted", "Сообщение будет отправлено после текущего хода"));
 })));
 agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTrace.newId() }) => runAction(() => runQueueAction(id, taskIdValue, clientTraceId, async () => {
   const started = commandTrace.now();
@@ -7826,7 +7834,8 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
       || (result.id != null && result.id !== id)
       || (clientUserMessageId && result.clientUserMessageId !== clientUserMessageId)
       || (deferred?.threadId && result.threadId !== deferred.threadId)) {
-      throw new Error(result?.message ?? "Перенос сообщения в текущий ход не подтверждён");
+      throw new Error(controlAcknowledgementCopy(result?.message,
+        "chat.queue.steerNotConfirmed", "Перенос сообщения в текущий ход не подтверждён"));
     }
   } catch (error) {
     if (clientUserMessageId) {
@@ -7853,7 +7862,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
     });
   }
   renderTaskQueue(taskIdValue);
-  agentHub.toast(result.message ?? "Сообщение добавлено в текущий ход");
+  agentHub.toast(controlAcknowledgementCopy(result.message, "chat.queue.steerConfirmed", "Сообщение добавлено в текущий ход"));
   if (clientUserMessageId) commandTrace.afterPaint("ui-render", "queue-steer-ack-paint", started, clientTraceId,
     { targetClientUserMessageId: clientUserMessageId },
     () => visibleMessageAcknowledgement({ clientUserMessageId }),
@@ -8909,7 +8918,7 @@ agentHub.on("server:autostart", ({ enabled }) => runAction(async () => {
   const result = await control("set-autostart", { enabled: enabled === true });
   if (result?.snapshot) applySnapshot(result.snapshot);
   else applySnapshot(await control("snapshot"));
-  agentHub.toast(result?.message ?? "Автозапуск Agent Hub обновлён");
+  agentHub.toast(controlAcknowledgementCopy(result?.message, "server.autoStartUpdated", "Автозапуск Agent Hub обновлён"));
 }));
 async function openCodeOwnerAccess() {
   return lastSnapshot?.ownerAccess ?? await hasLocalWorkspaceFileAccess();
@@ -9024,7 +9033,7 @@ function readOpenCodeSection(section, { clientTraceId = commandTrace.newId(),
     if (clientTraceId !== request.clientTraceId) commandTrace.record("ui-control",
       "opencode-account-read-join", 0, clientTraceId, { section, requestTraceId: request.clientTraceId });
   } else {
-    if (saved && !openCodeSaved) publishOpenCodeAccounts("Загрузка…");
+    if (saved && !openCodeSaved) publishOpenCodeAccounts(clientCopy("common.loading", "Загрузка…"));
     if (!saved && !openCodeCatalog) agentHub.setOpenCodeCatalogStatus("loading");
     const fetchSection = (action, params = {}) => commandTrace.measure("ui-control", action,
       () => openCodeCredentialTransport({ operation: "list", view: section, ...params }, clientTraceId), clientTraceId);
@@ -9042,7 +9051,7 @@ function readOpenCodeSection(section, { clientTraceId = commandTrace.newId(),
     };
     const showFailure = () => {
       if (isCurrent()) {
-        if (saved) publishOpenCodeAccounts("Подключение OpenCode не обновилось", Boolean(openCodeMutation));
+        if (saved) publishOpenCodeAccounts(clientCopy("server.openCode.accountRefreshFailed", "Подключение OpenCode не обновилось"), Boolean(openCodeMutation));
         else agentHub.setOpenCodeCatalogStatus("error");
       }
       return false;
@@ -9078,7 +9087,7 @@ function requestOpenCodeCredentials(params) {
   const changesKey = params.operation === "save" || params.operation === "remove";
   ++openCodeSavedVersion;
   if (changesKey) ++openCodeCatalogVersion;
-  publishOpenCodeAccounts("Загрузка…", true);
+  publishOpenCodeAccounts(clientCopy("common.loading", "Загрузка…"), true);
   openCodeMutation = (async () => {
     try {
       const { providers } = await openCodeCredentialTransport({ ...params, view: "saved" }, clientTraceId);
@@ -9087,13 +9096,13 @@ function requestOpenCodeCredentials(params) {
         openCodeCatalog = openCodeCatalog?.map(provider => provider.id === params.provider
           ? { ...provider, connected: false, models: [] } : provider) ?? null;
       }
-      publishOpenCodeAccounts(params.operation === "remove" ? "Ключ удалён"
-        : params.operation === "set-budget" ? "Месячный ориентир сохранён"
-        : params.operation === "save" ? "Ключ сохранён" : "");
+      publishOpenCodeAccounts(params.operation === "remove" ? clientCopy("server.openCode.keyRemoved", "Ключ удалён")
+        : params.operation === "set-budget" ? clientCopy("server.openCode.budgetSaved", "Месячный ориентир сохранён")
+        : params.operation === "save" ? clientCopy("server.openCode.keySaved", "Ключ сохранён") : "");
     } catch (error) {
       publishOpenCodeAccounts(
         /^(?:Завершите активные ходы OpenCode|Введите сумму в USD|Выберите день сброса)/u.test(error?.message ?? "")
-          ? error.message : "Подключение OpenCode не обновилось");
+          ? error.message : clientCopy("server.openCode.accountRefreshFailed", "Подключение OpenCode не обновилось"));
     }
   })().finally(() => {
     openCodeMutation = null;
@@ -9125,7 +9134,7 @@ let openCodeUsageRequest = 0;
 agentHub.on("opencode:usage", async params => {
   const request = ++openCodeUsageRequest;
   try {
-    if (!await openCodeOwnerAccess()) throw new Error("Статистика OpenCode доступна владельцу Hub.");
+    if (!await openCodeOwnerAccess()) throw new Error(clientCopy("server.openCode.ownerUsage", "Статистика OpenCode доступна владельцу Hub."));
     const payload = await controlTransport("opencode-credentials", { ...params, operation: "usage" });
     if (request === openCodeUsageRequest) agentHub.setOpenCodeUsage(payload);
   } catch (error) {
@@ -9246,12 +9255,15 @@ agentHub.on("server:provider-login", ({ provider }) => runAction(async () => {
   /* Claude Code сам открывает браузер со своим callback; его печатная ссылка —
      ручной путь с кодом, поэтому она открывается только кнопкой. */
   if (provider === "codex" && login?.authUrl) await openExternalHttpsPage(login.authUrl);
-  agentHub.toast(result?.message ?? "Вход запущен");
+  agentHub.toast(controlAcknowledgementCopy(result?.message, "server.login.started", "Вход запущен"));
 }));
 agentHub.on("server:provider-login-code", ({ provider, attemptId, code }) => runAction(async () => {
   const result = await control("submit-provider-login-code", { provider, attemptId, code });
   applyProviderLoginReply(result);
-  agentHub.toast(result?.message ?? "Код передан Claude Code");
+  const message = result?.message === "Код передан Claude Code: дождитесь завершения входа"
+    ? clientCopy("server.login.claudeCodeWait", result.message)
+    : controlAcknowledgementCopy(result?.message, "server.login.claudeCodeSent", "Код передан Claude Code");
+  agentHub.toast(message);
 }));
 agentHub.on("server:provider-login-open", ({ authUrl }) => runAction(() => openExternalHttpsPage(authUrl)));
 agentHub.on("server:provider-login-cancel", ({ provider }) => runAction(async () => {
@@ -9273,10 +9285,12 @@ function showGitHubLogin(login, epoch) {
   if (login.status !== "preparing") {
     const url = new URL(login.authorizationUrl);
     if (url.origin !== "https://github.com" || url.pathname !== "/login/oauth/authorize" || url.username || url.password) {
-      throw new Error("Сервис вернул неверный адрес входа GitHub");
+      throw new Error(clientCopy("server.login.githubInvalidUrl", "Сервис вернул неверный адрес входа GitHub"));
     }
     if (firstUrl && vscode && !login.managed) void openExternalHttpsPage(url.href).catch(() => {
-      if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
+      if (epoch === githubLoginEpoch) {
+        agentHub.toast(clientCopy("server.login.githubOpenLink", "Открой GitHub по ссылке рядом с кнопкой отмены"));
+      }
     });
   }
   githubLogin = login;
@@ -9349,7 +9363,10 @@ agentHub.on("server:config-update", ({ key, value, changes }) => runAction(async
   const result = await control("update-server-configuration", { changes: payload });
   if (result?.snapshot) applySnapshot(result.snapshot);
   else applySnapshot(await control("snapshot"));
-  agentHub.toast(result?.message ?? "Конфигурация сохранена");
+  const message = result?.message === "Конфигурация сохранена. Перезапустите Hub для применения."
+    ? clientCopy("server.config.savedRestart", result.message)
+    : controlAcknowledgementCopy(result?.message, "server.config.saved", "Конфигурация сохранена");
+  agentHub.toast(message);
 }).then((result) => {
   // A rejected toggle must return to its actual persisted state instead of
   // leaving the switch visually changed after the error toast.
@@ -9434,7 +9451,7 @@ document.addEventListener("agenthub:global-pre-turn-update", (event) => void (as
     });
     editor?.setGlobalDocument(result?.document ?? {});
     contextRules?.refreshPreview();
-    agentHub.toast(result?.message ?? "Global pre-turn instructions сохранены");
+    agentHub.toast(controlAcknowledgementCopy(result?.message, "context.instructions.globalSaved", "Global pre-turn instructions сохранены"));
   } catch (error) {
     editor?.setError(hubErrorMessage(error));
     agentHub.toast(hubErrorMessage(error));
@@ -9445,7 +9462,7 @@ document.addEventListener("agenthub:root-agents-update", (event) => void (async 
   try {
     const result = await control("update-root-agents", { content: String(event.detail?.content ?? "") });
     editor?.setDocument(result?.document ?? {});
-    agentHub.toast(result?.message ?? "Корневой AGENTS.md сохранён");
+    agentHub.toast(controlAcknowledgementCopy(result?.message, "context.instructions.rootSaved", "Корневой AGENTS.md сохранён"));
   } catch (error) {
     editor?.setError(hubErrorMessage(error));
     agentHub.toast(hubErrorMessage(error));
@@ -9527,7 +9544,7 @@ agentHub.on("context:compact", () => runAction(async () => {
   if (result?.accepted && result.compactionId) {
     requestedContextCompactions.add(String(result.compactionId));
   }
-  agentHub.toast(result?.message ?? "Свёртка контекста запущена");
+  agentHub.toast(controlAcknowledgementCopy(result?.message, "chat.context.manualCompactionStarted", "Свёртка контекста запущена"));
   applySnapshot(await control("snapshot"));
 }));
 function addressedMessageNavigation(opened, params) {

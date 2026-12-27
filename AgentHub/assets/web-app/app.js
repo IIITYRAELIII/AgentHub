@@ -1294,17 +1294,17 @@ function newStreamModelForAgent(provider) {
 function modelDefaultButton(option) {
   const button = el("button", {
     class: "themed-select-model-default", type: "button", tabindex: "-1",
-    "aria-label": `По умолчанию: ${option.label}`,
     "aria-pressed": "false",
     "data-default-model": option.value,
   });
+  window.AgentHubInterfaceLanguage.bind(button, "chat.modelDefaultOption", { option: option.label }, ["aria-label"]);
   const star = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   star.setAttribute("viewBox", "0 0 24 24");
   star.setAttribute("aria-hidden", "true");
   const outline = document.createElementNS(star.namespaceURI, "path");
   outline.setAttribute("d", "m12 2.8 2.9 5.9 6.5.9-4.7 4.6 1.1 6.5-5.8-3.1-5.8 3.1 1.1-6.5-4.7-4.6 6.5-.9z");
   star.append(outline);
-  button.append(star, document.createTextNode("По умолчанию"));
+  button.append(star, localizedTextNode("span", "", "chat.modelDefaultLabel"));
   return button;
 }
 
@@ -1320,7 +1320,8 @@ function themedSelectOptions(select) {
     items.push({
       action: "model-catalog-refresh",
       index: items.length,
-      label: modelCatalogRefreshing ? "Обновление моделей…" : "Обновить доступные модели",
+      label: window.AgentHubInterfaceLanguage.text(modelCatalogRefreshing
+        ? "chat.modelCatalogRefreshing" : "chat.refreshModelCatalog"),
       disabled: modelCatalogRefreshing,
     });
   }
@@ -2733,10 +2734,8 @@ function renderMessagePinShelf() {
   const { pin, pins, index } = current;
   messagePinCurrent.replaceChildren(
     el("span", { class: "message-pin-current-meta", text: pinMetaLabel(pin) }),
-    el("span", {
-      class: "message-pin-current-preview",
-      text: pin.available ? pin.preview : `Недоступно · ${pin.preview}`,
-    }),
+    pin.available ? el("span", { class: "message-pin-current-preview", text: pin.preview })
+      : localizedTextNode("span", "message-pin-current-preview", "chat.pinnedUnavailable", { preview: pin.preview }),
   );
   messagePinCurrent.disabled = !pin.available;
   window.AgentHubInterfaceLanguage.bind(messagePinCurrent, pin.available ? "chat.pinJump" : "ui.actions.pinUnavailable", {}, ["title"]);
@@ -3028,10 +3027,8 @@ function renderWorkspaceArchive() {
   workspaceArchiveList.replaceChildren(...items.map((workspace) => el("article", {
     class: "workspace-archive-item",
   }, [
-    el("strong", { text: workspace.name || "Без названия" }),
-    el("span", {
-      text: `${workspace.streamCount} Streams · ${workspace.threadCount} Threads · хранится бессрочно`,
-    }),
+    workspace.name ? el("strong", { text: workspace.name }) : localizedTextNode("strong", "", "workspace.untitled"),
+    localizedTextNode("span", "", "workspace.archiveCounts", { streams: workspace.streamCount, threads: workspace.threadCount }),
     el("span", { class: "workspace-archive-actions" }, [
       el("button", {
         type: "button",
@@ -5698,10 +5695,8 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
   });
 
   const titleRow = el("div", { class: "task-title-row" }, [
-    el("span", {
-      class: "task-title",
-      text: task.displayTitle || task.title || "Без названия",
-    }),
+    task.displayTitle || task.title ? el("span", { class: "task-title", text: task.displayTitle || task.title })
+      : localizedTextNode("span", "task-title", "workspace.untitled"),
     time,
   ]);
 
@@ -5716,7 +5711,7 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
     titleRow,
     footer,
     searchMatches.length
-      ? el("div", { class: "task-search-hits" }, searchMatches.map((match) => el("button", {
+      ? el("div", { class: "task-search-hits" }, searchMatches.map((match) => window.AgentHubInterfaceLanguage.bind(el("button", {
         type: "button",
         class: "task-search-hit",
         "data-search-turn": match.turnId,
@@ -5724,8 +5719,7 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
         "data-search-provider": searchResult.provider ?? task.provider,
         "data-search-task-thread": searchResult.threadId ?? task.threadId,
         text: `${match.field}: ${match.snippet}`,
-        title: `Открыть ход: ${match.field}: ${match.snippet}`,
-      })))
+      }), "chat.openHistoryMatch", { field: match.field, snippet: match.snippet }, ["title"])))
       : null,
   ]);
   item.append(dot, body);
@@ -6346,7 +6340,7 @@ function ensureWorkspaceContextMenu() {
   workspaceContextMenu = el("div", {
     class: "stream-context-menu workspace-context-menu",
     role: "menu",
-    "aria-label": "Управление Workspace",
+    "aria-label": window.AgentHubInterfaceLanguage.text("workspace.manage"),
     hidden: true,
   });
   document.body.append(workspaceContextMenu);
@@ -6410,7 +6404,7 @@ function ensureWorkspaceFolderContextMenu() {
   workspaceFolderContextMenu = el("div", {
     class: "stream-context-menu workspace-context-menu",
     role: "menu",
-    "aria-label": "Управление папкой Workspace",
+    "aria-label": window.AgentHubInterfaceLanguage.text("workspace.folder.manage"),
     hidden: true,
   }, [el("button", {
     type: "button",
@@ -6498,7 +6492,7 @@ function ensureStreamContextMenu() {
   streamContextMenu = el("div", {
     class: "stream-context-menu",
     role: "menu",
-    "aria-label": "Управление потоком",
+    "aria-label": window.AgentHubInterfaceLanguage.text("chat.streamList.manage"),
     hidden: true,
   });
   document.body.append(streamContextMenu);
@@ -6546,6 +6540,7 @@ function openStreamContextMenu(event, tab) {
   menu.dataset.provider = provider;
   const oppositeProvider = provider === "codex" ? "claude" : provider === "claude" ? "codex" : "";
   const oppositeLabel = oppositeProvider === "claude" ? "Claude" : oppositeProvider === "codex" ? "Codex" : "";
+  const { text } = window.AgentHubInterfaceLanguage;
   menu.replaceChildren(
     el("button", {
       type: "button", role: "menuitem", class: "stream-context-action",
@@ -6555,23 +6550,19 @@ function openStreamContextMenu(event, tab) {
       type: "button", role: "menuitem", class: "stream-context-action",
       "data-stream-menu-action": "replace-thread", text: window.AgentHubInterfaceLanguage.text("ui.actions.rotate"),
       disabled: tab.hasAttribute("data-running") || !["codex", "claude"].includes(provider),
-      title: tab.hasAttribute("data-running")
-        ? "Сначала завершите текущий ход"
-        : !["codex", "claude"].includes(provider)
-          ? "Ротация доступна для Codex и Claude"
-          : `Завершить текущую работу агента и продолжить поток в новом контексте ${provider === "claude" ? "Claude" : "Codex"}`,
+      title: text(tab.hasAttribute("data-running") ? "stream.card.finishTurn"
+        : !["codex", "claude"].includes(provider) ? "chat.streamList.rotateUnavailable" : "chat.streamList.rotateTitle",
+      { provider: provider === "claude" ? "Claude" : "Codex" }),
     }),
     el("button", {
       type: "button", role: "menuitem", class: "stream-context-action",
       "data-stream-menu-action": "continue-provider",
       "data-provider": oppositeProvider,
-      text: oppositeProvider ? `Продолжить в ${oppositeLabel}` : "Продолжение недоступно",
+      text: text(oppositeProvider ? "stream.card.continueIn"
+        : "stream.card.continueUnavailable", { provider: oppositeLabel }),
       disabled: tab.hasAttribute("data-running") || !oppositeProvider,
-      title: tab.hasAttribute("data-running")
-        ? "Сначала завершите текущий ход"
-        : oppositeProvider
-          ? `Продолжить поток в новом контексте ${oppositeLabel} и передать накопленный контекст`
-          : "Провайдер потока не определён",
+      title: text(tab.hasAttribute("data-running") ? "stream.card.finishTurn"
+        : oppositeProvider ? "chat.streamList.continueTitle" : "stream.card.providerUnknown", { provider: oppositeLabel }),
     }),
   );
   menu.hidden = false;
@@ -7708,7 +7699,7 @@ function settleAttachmentViewerLoad({ generation, index, loaded, message = "", f
     loadedInTime ? undefined : loaded ? "timeout" : failureKind);
   if (attachmentViewerState === "pending") {
     closeAttachmentViewer();
-    showToast(message || "Файл не загрузился вовремя");
+    showToast(message || window.AgentHubInterfaceLanguage.text("chat.inputs.fileLoadTimedOut"));
     return true;
   }
   if (!loadedInTime) disposeAttachmentViewerResource(generation);
@@ -9083,7 +9074,7 @@ function chatResultRows(links, task) {
     const day = timestamp ? chatResultDateFormat.format(time) : "Дата неизвестна";
     const clock = timestamp ? chatResultTimeFormat.format(time) : "—";
     const sourceLink = el("a", { href, "data-agent-hub-turn-link": "", "data-chat-result-source": "",
-      "aria-label": timestamp ? `${day} ${clock}` : "Время неизвестно" }, [
+      "aria-label": timestamp ? `${day} ${clock}` : window.AgentHubInterfaceLanguage.text("chat.history.unknownTime") }, [
       timestamp ? el("time", { datetime: timestamp, text: clock }) : clock,
     ]);
     rows.push(el("li", { "data-chat-result": "", "data-chat-result-day": day }, [sourceLink, link]));
@@ -12884,7 +12875,7 @@ function submitQuickMessage(entry) {
     clearComposer: false,
     restoreOnReject: false,
   });
-  if (sent) showToast(`Отправлено: ${entry.title}`);
+  if (sent) showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.templateSent", { title: entry.title }));
 }
 
 function insertTextAtCaret(input, text) {
@@ -13370,6 +13361,7 @@ attachmentsBox.addEventListener("click", (event) => {
 });
 
 async function readAttachmentFiles(files) {
+  const { text } = window.AgentHubInterfaceLanguage;
   const operation = captureComposerTaskOperation();
   if (!operation) return;
   const initialDraft = composerDraftSnapshot(operation.taskId);
@@ -13407,9 +13399,9 @@ async function readAttachmentFiles(files) {
     remainingBytes -= file.size;
   }
   if (accepted.length === 0) {
-    if (room === 0 || selected.length > room) showToast(`Можно приложить не больше ${limit} файлов.`);
+    if (room === 0 || selected.length > room) showToast(text("chat.inputs.attachmentCountLimit", { limit }));
     else if (unsafe) showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.attachmentRejected"));
-    else if (oversized) showToast(`Общий лимит вложений: ${Math.floor(policy.maxTotalBytes / 1024 / 1024)} МБ.`);
+    else if (oversized) showToast(text("chat.inputs.attachmentTotalLimit", { limit: Math.floor(policy.maxTotalBytes / 1024 / 1024) }));
     return;
   }
   const preview = { operation, items: accepted.map((file) => {
@@ -13456,7 +13448,7 @@ async function readAttachmentFiles(files) {
       if (failed) {
         // Keep the original File, preview and successful siblings in this live draft.
         // Explicit retry performs only the failed work; no message exists yet.
-        showToast(failed.failed?.message ?? "Не удалось прочитать вложение");
+        showToast(failed.failed?.message ?? text("files.client.attachmentReadFailed"));
         return;
       }
       const loaded = preview.items.map((item) => item.result);
@@ -13489,13 +13481,13 @@ async function readAttachmentFiles(files) {
         }, { userEdited: true });
         if (state.selectedId === operation.taskId) attachments = draft.attachments;
       }
-      if (additions.length < canonical.length && !oversized) showToast(`Можно приложить не больше ${limit} файлов.`);
+      if (additions.length < canonical.length && !oversized) showToast(text("chat.inputs.attachmentCountLimit", { limit }));
       window.AgentHubComposerFiles.settle(loaded);
       disposeAttachmentPreview(preview);
       pruneComposerFiles();
-      if (selected.length > room) showToast(`Можно приложить не больше ${limit} файлов.`);
+      if (selected.length > room) showToast(text("chat.inputs.attachmentCountLimit", { limit }));
       else if (unsafe) showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.someAttachmentsRejected"));
-      else if (oversized) showToast(`Общий лимит вложений: ${Math.floor(policy.maxTotalBytes / 1024 / 1024)} МБ.`);
+      else if (oversized) showToast(text("chat.inputs.attachmentTotalLimit", { limit: Math.floor(policy.maxTotalBytes / 1024 / 1024) }));
     } finally {
       preview.busy = false;
       pendingAttachmentPreparations -= 1;
@@ -15684,7 +15676,7 @@ function renderStatus() {
   statusSlot.hidden = false;
   const rows = Array.isArray(state.status.rows) ? state.status.rows : [];
   statusSlot.replaceChildren(
-    el("span", { class: "setting-label", text: "Статус" }),
+    localizedTextNode("span", "setting-label", "board.view.status"),
     ...rows.map((row) => el("div", { class: "status-row" }, [
       el("span", { class: "status-name", text: row.name ?? "" }),
       el("span", { class: "status-value", text: row.value ?? "" }),
@@ -15728,23 +15720,25 @@ const SERVER_CONFIG_ADVANCED_COLUMNS = Object.freeze([
 ]);
 
 const openCodeHasSavedKey = provider => provider.saved ?? provider.connected;
-const openCodeUsdFormat = new Intl.NumberFormat("ru-RU", {
-  style: "currency", currency: "USD", maximumFractionDigits: 6,
-});
+const openCodeCopy = (key, parameters) =>
+  window.AgentHubInterfaceLanguage.text("server.openCode." + key, parameters);
 
 function openCodeUsd(value) {
-  if (!Number.isFinite(value)) return "неизвестно";
-  if (value !== 0 && Math.abs(value) < 0.000001) return `${value < 0 ? "−" : ""}< 0,000001 USD`;
-  return openCodeUsdFormat.format(value);
+  const language = window.AgentHubInterfaceLanguage;
+  if (!Number.isFinite(value)) return language.text("common.unknown");
+  if (value !== 0 && Math.abs(value) < 0.000001) {
+    return `${value < 0 ? "−" : ""}< ${language.formatNumber(0.000001, { maximumFractionDigits: 6 })} USD`;
+  }
+  return language.formatNumber(value, { style: "currency", currency: "USD", maximumFractionDigits: 6 });
 }
 
 function openCodeUsageCoverage(usage) {
-  if (!usage) return "Данные об учтённом расходе недоступны.";
-  const notes = [`Стоимость известна для ${usage.priced} из ${usage.observed} наблюдавшихся запросов.`];
-  if (usage.observed && !usage.priced) notes.push("Недостаточно данных о расходе или цене.");
-  if (usage.unassigned) notes.push(`Запросов без подтверждённой даты: ${usage.unassigned}.`);
-  if (usage.legacyExcluded) notes.push(`Исторических наблюдений без точной даты или среза: ${usage.legacyExcluded}.`);
-  if (usage.scopeExcluded) notes.push(`Запросов за этот период без подтверждённой привязки к выбранному срезу: ${usage.scopeExcluded}.`);
+  if (!usage) return openCodeCopy("coverageUnavailable");
+  const notes = [openCodeCopy("priceCoverage", { priced: usage.priced, observed: usage.observed })];
+  if (usage.observed && !usage.priced) notes.push(openCodeCopy("coverageIncomplete"));
+  if (usage.unassigned) notes.push(openCodeCopy("coverageUndated", { count: usage.unassigned }));
+  if (usage.legacyExcluded) notes.push(openCodeCopy("coverageLegacy", { count: usage.legacyExcluded }));
+  if (usage.scopeExcluded) notes.push(openCodeCopy("coverageUnassigned", { count: usage.scopeExcluded }));
   return notes.join(" ");
 }
 
@@ -15752,9 +15746,9 @@ function selectedOpenCodeProvider() {
   return openCodeProviders?.find(provider => provider.id === openCodeSelectedId);
 }
 
-function renderOpenCodeProviderList(container, providers, empty, select = false) {
+function renderOpenCodeProviderList(container, providers, emptyKey, select = false) {
   if (!providers.length) {
-    container.replaceChildren(el("span", { class: "setting-empty", text: empty }));
+    container.replaceChildren(localizedTextNode("span", "setting-empty", "server.openCode." + emptyKey));
     return;
   }
   container.replaceChildren(el("ul", { class: "opencode-provider-list" }, providers.map(provider => {
@@ -15762,7 +15756,7 @@ function renderOpenCodeProviderList(container, providers, empty, select = false)
       "data-opencode-provider-choice": provider.id,
       "aria-pressed": String(provider.id === openCodeSelectedId) }) : el("span", { text: provider.name });
     return el("li", {}, [name, ...(provider.available === false
-      ? [el("small", { class: "setting-empty", text: "Вне каталога" })] : [])]);
+      ? [localizedTextNode("small", "setting-empty", "server.openCode.outsideCatalog")] : [])]);
   })));
 }
 
@@ -15776,12 +15770,13 @@ function renderOpenCodeProviderSearch() {
   const matches = (openCodeProviders ?? []).filter(provider => provider.available === true
     && (provider.name.toLowerCase().includes(query) || provider.id.toLowerCase().includes(query)));
   if (!matches.length && openCodeCatalogStatus === "error") {
-    openCodeResults.replaceChildren(el("button", { type: "button", class: "chip-button ghost",
-      "data-opencode-catalog-retry": "", text: "Повторить загрузку каталога" }));
+    openCodeResults.replaceChildren(window.AgentHubInterfaceLanguage.bind(el("button", {
+      type: "button", class: "chip-button ghost", "data-opencode-catalog-retry": "",
+    }), "server.openCode.retryCatalog"));
     return;
   }
   renderOpenCodeProviderList(openCodeResults, matches,
-    openCodeCatalogStatus === "loading" ? "Загрузка каталога…" : "Провайдеры не найдены", true);
+    openCodeCatalogStatus === "loading" ? "loadCatalog" : "providersMissing", true);
 }
 
 function renderOpenCodeProviderEditor() {
@@ -15799,39 +15794,41 @@ function renderOpenCodeProviderEditor() {
     if (openCodeBudgetResetDay) openCodeBudgetResetDay.value = String(day);
   }
   const spend = provider?.budgetCycle ? provider.budgetCycle.usage : provider?.monthlySpend;
-  const estimate = Number.isFinite(spend?.usd) ? openCodeUsd(spend.usd) : null;
-  const spendText = [];
-  if (provider?.monthlyBudgetUnavailable) spendText.push("Ориентир недоступен.");
-  spendText.push(estimate
-    ? `Оценка Hub за ${provider?.budgetCycle ? "текущий цикл" : `${spend.month} (UTC)`}: ${estimate}.`
-    : "Оценка расхода за месяц недоступна.");
-  if (spend?.observed || spend?.unassigned || spend?.legacyExcluded) spendText.push(openCodeUsageCoverage(spend));
-  openCodeMonthlySpend.textContent = spendText.join(" ");
+  const language = window.AgentHubInterfaceLanguage;
+  language.bind(openCodeMonthlySpend, () => {
+    const spendText = [];
+    if (provider?.monthlyBudgetUnavailable) spendText.push(openCodeCopy("budgetUnavailable"));
+    spendText.push(Number.isFinite(spend?.usd)
+      ? openCodeCopy(provider?.budgetCycle ? "spendCycle" : "spendMonth", { estimate: openCodeUsd(spend.usd), month: spend.month })
+      : openCodeCopy("monthlySpendUnavailable"));
+    if (spend?.observed || spend?.unassigned || spend?.legacyExcluded) spendText.push(openCodeUsageCoverage(spend));
+    return spendText.join(" ");
+  });
   if (openCodeEditor.dataset.provider !== provider?.id || provider?.available === false) openCodeKey.value = "";
   openCodeEditor.hidden = !provider;
   openCodeEditor.dataset.provider = provider?.id ?? "";
   if (!provider) return;
   const available = provider.available === true;
   const saved = openCodeHasSavedKey(provider);
-  const label = `${saved ? "Заменить" : "Сохранить"} ключ`;
+  const parameters = { provider: provider.name };
   openCodeProviderName.textContent = provider.name;
-  openCodeKeyLabel.textContent = `API-ключ ${provider.name}`;
+  language.bind(openCodeKeyLabel, "server.openCode.keyLabel", parameters);
   openCodeKeyField.hidden = !available;
   openCodeKey.disabled = !available || openCodeBusy;
   openCodeSaveKey.hidden = !available;
   openCodeSaveKey.disabled = openCodeBusy;
-  openCodeSaveKey.textContent = label;
-  openCodeSaveKey.setAttribute("aria-label", `${label} ${provider.name}`);
+  language.bind(openCodeSaveKey, saved ? "server.openCode.replaceKey" : "server.openCode.saveKey");
+  language.bind(openCodeSaveKey, saved ? "server.openCode.replaceNamedKey" : "server.openCode.saveNamedKey", parameters, ["aria-label"]);
   openCodeRemoveKey.hidden = !saved;
   openCodeRemoveKey.disabled = openCodeBusy;
-  openCodeRemoveKey.setAttribute("aria-label", `Удалить ключ ${provider.name}`);
+  language.bind(openCodeRemoveKey, "server.openCode.removeNamedKey", parameters, ["aria-label"]);
 }
 
 function renderOpenCodeProviderDialog() {
   if (!openCodeDialog?.open) return;
   const saved = (openCodeProviders ?? []).filter(openCodeHasSavedKey);
   const focusWasInEditor = openCodeEditor.contains(document.activeElement);
-  renderOpenCodeProviderList(openCodeSavedList, saved, "Ключи пока не добавлены", true);
+  renderOpenCodeProviderList(openCodeSavedList, saved, "noKeys", true);
   renderOpenCodeProviderSearch();
   renderOpenCodeProviderEditor();
   if (focusWasInEditor && openCodeEditor.hidden) openCodeSearch.focus();
@@ -15842,21 +15839,25 @@ function renderOpenCodeInstallation(state, version = lastServerPayload?.openCode
   const provider = version ? `OpenCode ${version}` : "OpenCode";
   openCodeInstall.hidden = !openCodeInstallAvailable || openCodeAccountAvailable;
   openCodeInstall.disabled = pendingOpenCodeInstall || state === "installing" || state === "restarting";
-  openCodeInstallStatus.textContent = pendingOpenCodeInstall || state === "installing"
-    ? `Загрузка и установка ${provider}…`
-    : state === "restarting" ? `${provider} установлен. Hub применит его при безопасном перезапуске.`
-      : state === "failed" ? "Не удалось установить и подключить OpenCode. Попробуй ещё раз." : "";
+  const key = pendingOpenCodeInstall || state === "installing" ? "installing"
+    : state === "restarting" ? "restartToUse" : state === "failed" ? "installFailed" : "";
+  window.AgentHubInterfaceLanguage.bind(openCodeInstallStatus, key ? "server.openCode." + key : null, { provider });
+  if (!key) openCodeInstallStatus.textContent = "";
   openCodeInstallStatus.hidden = openCodeInstall.hidden || !openCodeInstallStatus.textContent;
 }
 
 function renderOpenCodeAccountSummary() {
   if (!openCodeSummary) return;
   const names = (openCodeProviders ?? []).filter(openCodeHasSavedKey).map(provider => provider.name);
-  const empty = openCodeAccountAvailable ? "Ключи пока не добавлены" : "OpenCode не установлен";
+  const emptyKey = openCodeAccountAvailable ? "server.openCode.noKeys" : "server.openCode.notInstalled";
+  const language = window.AgentHubInterfaceLanguage;
   openCodeSummary.replaceChildren(...(openCodeAccountAvailable && names.length
     ? names.flatMap((name, index) => [...(index ? [", "] : []), el("span", { text: name })])
-    : [empty]));
-  openCodeSummary.title = openCodeSummary.textContent;
+    : [localizedTextNode("span", "", emptyKey)]));
+  if (openCodeAccountAvailable && names.length) {
+    language.bind(openCodeSummary, null, undefined, ["title"]);
+    openCodeSummary.title = openCodeSummary.textContent;
+  } else language.bind(openCodeSummary, emptyKey, undefined, ["title"]);
 }
 
 function mountOpenCodeCliControls() {
@@ -16462,7 +16463,7 @@ async function handleAction(action, trigger, event) {
       openWorkspaceArchive();
       break;
     case "workspace-folder-new": {
-      const folderName = await askText({ title: "Название папки Workspace" });
+      const folderName = await askText({ title: window.AgentHubInterfaceLanguage.text("workspace.folder.namePrompt") });
       if (folderName) await createWorkspaceFolder(folderName);
       break;
     }
@@ -16473,7 +16474,7 @@ async function handleAction(action, trigger, event) {
       const provider = state.options.provider.some(entry => entry.value === trigger?.dataset?.provider)
         ? trigger.dataset.provider
         : (currentTask()?.provider ?? "codex");
-      const title = await askText({ title: "Название новой задачи" });
+      const title = await askText({ title: window.AgentHubInterfaceLanguage.text("board.task.newTitlePrompt") });
       if (title != null) emit("task:new", { title, provider });
       break;
     }
@@ -17441,21 +17442,24 @@ const AgentHub = {
   setOpenCodeUsage(payload) {
     if (!openCodeUsageResult) return;
     const usage = payload?.usage;
+    const language = window.AgentHubInterfaceLanguage;
     if (!usage) {
-      openCodeUsageResult.textContent = payload?.error || "Данные OpenCode → OpenAI недоступны.";
+      const detail = payload?.error;
+      if (detail && detail !== "Данные OpenCode → OpenAI недоступны.") openCodeUsageResult.textContent = detail;
+      else openCodeUsageResult.replaceChildren(localizedTextNode("span", "", "server.openCode.usageUnavailable"));
       return;
     }
-    const number = value => Number.isFinite(value) ? value.toLocaleString("ru-RU") : "неизвестно";
+    const number = value => Number.isFinite(value) ? language.formatNumber(value) : language.text("common.unknown");
     openCodeUsageResult.replaceChildren(
       el("dl", { class: "opencode-usage-values" }, [
-        serverFact("Оценка расхода", openCodeUsd(usage.usd)),
-        serverFact("Входные токены", number(usage.inputTokens)),
-        serverFact("Из них из кеша или записаны в кеш", number(usage.cachedTokens)),
-        serverFact("Выходные токены", number(usage.outputTokens)),
-        serverFact("Из них reasoning", number(usage.reasoningTokens)),
+        serverFact(null, () => openCodeUsd(usage.usd), "server.openCode.spendEstimate"),
+        serverFact(null, () => number(usage.inputTokens), "server.openCode.inputTokens"),
+        serverFact(null, () => number(usage.cachedTokens), "server.openCode.cachedTokens"),
+        serverFact(null, () => number(usage.outputTokens), "server.openCode.outputTokens"),
+        serverFact(null, () => number(usage.reasoningTokens), "server.openCode.reasoningTokens"),
       ]),
-      el("p", { class: "statistics-note", text:
-        `${openCodeUsageCoverage(usage)} Токены известны для ${usage.metered} из ${usage.observed} запросов.` }),
+      localizedTextNode("p", "statistics-note", () =>
+        openCodeUsageCoverage(usage) + " " + openCodeCopy("metered", { metered: usage.metered, observed: usage.observed })),
     );
   },
   setGitHubAccount(payload, error = "", browserSession) {
@@ -23632,19 +23636,19 @@ async function requestUsageSyncInvite() {
   if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
   updateJournalSyncStatus(payload.usageSync);
   const code = String(payload.result?.code ?? "").trim();
-  if (!code) throw new Error("Сервер не вернул код Sync");
+  if (!code) throw new Error(journalSyncCopy("missingCode"));
   try {
     await navigator.clipboard?.writeText?.(code);
-    showToast("Код Sync скопирован");
+    showToast(journalSyncCopy("copied"));
   } catch {
-    showToast("Код Sync создан");
+    showToast(journalSyncCopy("generated"));
   }
-  await askText({ title: "Код подключения Sync для другого устройства", value: code });
+  await askText({ title: journalSyncCopy("copyDialog"), value: code });
 }
 
 async function enrollJournalSync() {
   const serverUrl = String(journalSyncLatestStatus?.serverUrl ?? "").trim();
-  const code = await askText({ title: "Введите код подключения Sync" });
+  const code = await askText({ title: journalSyncCopy("enter") });
   if (!code) return;
   const response = await fetch("/api/journal/usage-sync/enroll", {
     method: "POST",
@@ -23659,7 +23663,7 @@ async function enrollJournalSync() {
   if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
   updateJournalSyncStatus(payload.usageSync);
   await requestJournal({ force: true, announce: true });
-  showToast("Sync подключён");
+  showToast(journalSyncCopy("connected"));
 }
 
 async function connectJournalSync() {
@@ -23673,7 +23677,7 @@ async function connectJournalSync() {
     if (journalSyncLatestStatus?.configured) await requestUsageSyncInvite();
     else await enrollJournalSync();
   } catch (error) {
-    showToast(`Sync недоступен: ${error.message}`);
+    showToast(journalSyncCopy("unavailable", { detail: error.message }));
   } finally {
     journalSyncConnectButton.removeAttribute("aria-busy");
     journalSyncConnectButton.textContent = previousText;
@@ -23734,7 +23738,7 @@ async function requestJournal({ force = false, announce = false } = {}) {
     refreshButton.title = exact ? window.AgentHubInterfaceLanguage.text("journal.refreshedAt", { time: exact })
       : window.AgentHubInterfaceLanguage.text("journal.refresh");
     journal.setAttribute("aria-busy", "false");
-    if (announce) showToast("Журнал обновлён.");
+    if (announce) showToast(window.AgentHubInterfaceLanguage.text("journal.refreshDone"));
     return true;
   } catch (error) {
     updatedAt.textContent = (window.AgentHubInterfaceLanguage?.text("chat.status.failed") ?? "Ошибка");
