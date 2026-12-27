@@ -1721,6 +1721,18 @@ export class JournalDatabase {
     };
   }
 
+  #accountingAfterPublication(database, previousRevision, revision) {
+    const accounting = this.#projectionAccounting;
+    if (accounting?.revision !== previousRevision) return accounting;
+    // Publication advances the journal cursor without touching ledger rows.
+    // Revalidate storage along with the cursor, including schema initialized
+    // by the usage store while this projection was being prepared.
+    const schemaVersion = database.prepare("PRAGMA main.schema_version").get().schema_version;
+    const supportsDelta = schemaVersion === accounting.schemaVersion
+      ? accounting.supportsDelta : supportsAccountingRevisionRange(database);
+    return { ...accounting, schemaVersion, supportsDelta, revision };
+  }
+
   async replaceProjection(payload, options = {}) {
     const database = await this.#open();
     const normalized = {
@@ -1763,11 +1775,9 @@ export class JournalDatabase {
         database.prepare("DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources'").run();
       }
       revision = advanceRevision(database);
+      const accounting = this.#accountingAfterPublication(database, currentRevision, revision);
       database.exec("COMMIT");
-      // Publication advances the journal cursor without touching ledger rows.
-      if (this.#projectionAccounting?.revision === currentRevision) {
-        this.#projectionAccounting.revision = revision;
-      }
+      this.#projectionAccounting = accounting;
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
@@ -1817,10 +1827,9 @@ export class JournalDatabase {
         );
       }
       revision = advanceRevision(database);
+      const accounting = this.#accountingAfterPublication(database, currentRevision, revision);
       database.exec("COMMIT");
-      if (this.#projectionAccounting?.revision === currentRevision) {
-        this.#projectionAccounting.revision = revision;
-      }
+      this.#projectionAccounting = accounting;
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;
