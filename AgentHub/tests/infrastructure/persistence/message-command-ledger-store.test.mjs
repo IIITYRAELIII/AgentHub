@@ -463,6 +463,49 @@ test("terminal time repair on an existing database preserves oldest-first batche
   }
 });
 
+test("terminal archive chooses by age or hot limit in terminal time and ID order", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-terminal-payload-order-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  let now = 1050;
+  const options = { dataDir, now: () => now, terminalHotRetentionMs: 100, terminalHotLimit: 10,
+    terminalArchiveBatch: 1 };
+  const reopen = (overrides = {}) => new MessageCommandLedgerStore({ ...options, ...overrides }).close();
+  reopen();
+  const database = new DatabaseSync(messageCommandLedgerPath(dataDir));
+  try {
+    const insert = database.prepare(`
+      INSERT INTO message_commands (client_user_message_id, state, accepted_at_ms, updated_at_ms, terminal_at_ms)
+      VALUES (?, ?, 1, ?, ?)
+    `);
+    for (const [id, state, time] of [
+      ["older-z", "failed", 990],
+      ["older-b", "completed", 1000],
+      ["older-a", "cancelled", 1000],
+      ["fresh-z", "failed", 1001],
+      ["fresh-a", "completed", 1001],
+    ]) insert.run(id, state, time, time);
+    const archived = () => database.prepare(`
+      SELECT client_user_message_id AS id FROM message_command_terminal_archive
+      ORDER BY terminal_at_ms, client_user_message_id
+    `).all().map(row => row.id);
+    reopen();
+    assert.deepEqual(archived(), []);
+    now = 1100;
+    reopen();
+    assert.deepEqual(archived(), ["older-z"]);
+    reopen();
+    assert.deepEqual(archived(), ["older-z", "older-a"]);
+    reopen();
+    assert.deepEqual(archived(), ["older-z", "older-a", "older-b"]);
+    reopen({ terminalHotLimit: 1 });
+    assert.deepEqual(archived(), ["older-z", "older-a", "older-b", "fresh-a"]);
+    reopen({ terminalHotLimit: 1 });
+    assert.deepEqual(archived(), ["older-z", "older-a", "older-b", "fresh-a"]);
+  } finally {
+    database.close();
+  }
+});
+
 test("terminal payload retention is bounded while exact retry tombstones remain", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-message-ledger-retention-"));
   let now = Date.parse("2026-08-25T10:00:00.000Z");

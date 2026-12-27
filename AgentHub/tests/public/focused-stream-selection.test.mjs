@@ -85,6 +85,7 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
       let anchor;
       if (reason === "saved anchor") {
         await page.locator(stream).click();
+        await page.locator(`${selected} [data-turn-id="turn-4"][data-role="agent"]`).waitFor();
         const composer = page.locator("[data-composer-input]:visible").first();
         await composer.fill("Draft B stays here");
         await page.locator(`${selected} [data-turn-id="turn-4"][data-role="agent"]`).evaluate(node => {
@@ -98,9 +99,26 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
         });
         assert.equal(anchor?.turnId, "turn-4");
         assert.ok(Number.isSafeInteger(anchor.historyOrder));
+        await page.evaluate(() => window.AgentHub.setMessages("stream-b", [{
+          id: "local-tail-b", role: "user", text: "A local tail without the saved message",
+        }]));
       }
       await page.evaluate(() => {
         window.__focusedTraces = [];
+        const fetch = window.fetch;
+        window.fetch = function(input, init) {
+          if (init?.body && new URL(input, location.href).pathname === "/api/control") {
+            const request = JSON.parse(init.body);
+            if (request.action === "task-history" && request.params?.streamId === "stream-b" && request.params?.before) {
+              window.__anchorDispatch = {
+                id: request.params.clientTraceId,
+                elapsedMs: performance.now() - window.__focusedClickAt,
+                mountedTask: document.querySelector("[data-chat-pane]").dataset.streamChatTaskId,
+              };
+            }
+          }
+          return fetch.call(this, input, init);
+        };
         window.AgentHubCommandTrace.bindReporter(async batch => window.__focusedTraces.push(...batch.events));
         document.addEventListener("click", event => {
           if (event.target.closest('[data-stream-task-id="stream-b"]')) window.__focusedClickAt = performance.now();
@@ -149,6 +167,12 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
       const read = calls.find(call => !call.selects);
       assert.ok(selection?.params.clientTraceId);
       assert.equal(read?.params.clientTraceId, selection.params.clientTraceId);
+      if (anchor) {
+        const dispatch = await page.evaluate(() => window.__anchorDispatch);
+        assert.equal(dispatch?.id, selection.params.clientTraceId);
+        t.diagnostic(JSON.stringify({ anchorRequestMs: dispatch.elapsedMs, firstVisibleMs: evidence.milliseconds, mountedTask: dispatch.mountedTask }));
+        assert.equal(dispatch.mountedTask, "stream-a", "requests the missing anchor before preparing the target chat");
+      }
       const matching = spans.filter(span => span.commandId === selection.params.clientTraceId);
       const paint = action => matching.find(span => span.metadata?.action === action && span.outcome === "succeeded");
       const shell = paint("stream-shell-paint");
