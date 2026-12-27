@@ -28,7 +28,7 @@ function flushTraces(page) {
   });
 }
 
-for (const reason of ["saved anchor", "unread final", "replacement unread revision"]) {
+for (const reason of ["saved anchor", "unread final", "replacement unread revision", "unread final with a retained tail"]) {
   test(`Stream opens its ${reason} before the ordered selection reply`, { timeout: 20_000 }, async t => {
     const browser = await launchBrowser();
     const gate = Promise.withResolvers();
@@ -36,6 +36,13 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
     before.openTurnHistoryOnly = true;
     const final = { ...binding, turnId: "turn-4", revision: 1, completedAt };
     const replacement = reason === "replacement unread revision";
+    const preloadedUnread = reason === "unread final with a retained tail";
+    const destination = preloadedUnread ? '[data-workspace-select="workspace-2"]' : stream;
+    if (preloadedUnread) {
+      const target = before.workspaces[0].streams.pop();
+      before.workspaces.push({ id: "workspace-2", name: "Workspace B", kind: "project", streams: [target] });
+      Object.assign(before.tasks[1], { workspaceId: "workspace-2", workspaceName: "Workspace B" });
+    }
     if (reason !== "saved anchor") Object.assign(before.tasks[1], {
       unread: true, readyAnswers: [final], latestFinal: { ...final, turnId: "turn-29" },
     });
@@ -118,14 +125,33 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
         await page.waitForFunction(() => Array.isArray(window.__retainedTailTurns));
         assert.deepEqual(await page.evaluate(() => window.__retainedTailTurns), ["turn-28", "turn-29"]);
       }
-      await page.evaluate(() => {
+      if (preloadedUnread) {
+        preloadTail = true;
+        await page.evaluate(() => {
+          const app = window.AgentHub;
+          const publish = app.setMessages.bind(app);
+          app.setMessages = (id, messages, ...rest) => {
+            if (id === "stream-b" && messages.length) {
+              window.__retainedTailTurns = [...new Set(messages.map(message => message.turnId))];
+            }
+            return publish(id, messages, ...rest);
+          };
+          window.emit("workspace:visible-streams", { taskIds: ["stream-a", "stream-b"],
+            retainedTaskIds: ["stream-a", "stream-b"] });
+        });
+        await page.waitForFunction(() => Array.isArray(window.__retainedTailTurns));
+        assert.deepEqual(await page.evaluate(() => window.__retainedTailTurns), ["turn-28", "turn-29"]);
+      }
+      await page.evaluate(destinationSelector => {
         window.__focusedTraces = [];
         const fetch = window.fetch;
         window.fetch = function(input, init) {
           if (init?.body && new URL(input, location.href).pathname === "/api/control") {
             const request = JSON.parse(init.body);
-            if (request.action === "task-history" && request.params?.streamId === "stream-b" && request.params?.before) {
-              window.__anchorDispatch = {
+            const exactRead = (request.action === "task-history" && request.params?.before)
+              || (request.action === "open-turn" && request.params?.historyOnly);
+            if (exactRead && request.params?.streamId === "stream-b") {
+              window.__focusedDispatch ??= {
                 id: request.params.clientTraceId,
                 elapsedMs: performance.now() - window.__focusedClickAt,
                 mountedTask: document.querySelector("[data-chat-pane]").dataset.streamChatTaskId,
@@ -136,13 +162,16 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
         };
         window.AgentHubCommandTrace.bindReporter(async batch => window.__focusedTraces.push(...batch.events));
         document.addEventListener("click", event => {
-          if (event.target.closest('[data-stream-task-id="stream-b"]')) window.__focusedClickAt = performance.now();
+          if (event.target.closest(destinationSelector.replace(":visible", ""))) {
+            window.__focusedClickAt = performance.now();
+            window.__focusedDispatch = null;
+          }
         }, { capture: true });
-      });
+      }, destination);
       await flushTraces(page);
       measured = true;
       if (!replacement) releaseTimer = setTimeout(() => { released = true; gate.resolve(); }, 2000);
-      await page.locator(stream).click();
+      await page.locator(destination).first().click();
       if (replacement) {
         await originalRead.promise;
         const updated = structuredClone(before);
@@ -182,11 +211,12 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
       const read = calls.find(call => !call.selects);
       assert.ok(selection?.params.clientTraceId);
       assert.equal(read?.params.clientTraceId, selection.params.clientTraceId);
-      if (anchor) {
-        const dispatch = await page.evaluate(() => window.__anchorDispatch);
+      if (anchor || preloadedUnread) {
+        const dispatch = await page.evaluate(() => window.__focusedDispatch);
         assert.equal(dispatch?.id, selection.params.clientTraceId);
-        t.diagnostic(JSON.stringify({ anchorRequestMs: dispatch.elapsedMs, firstVisibleMs: evidence.milliseconds, mountedTask: dispatch.mountedTask }));
-        assert.equal(dispatch.mountedTask, "stream-a", "requests the missing anchor before preparing the target chat");
+        t.diagnostic(JSON.stringify({ focusedRequestMs: dispatch.elapsedMs,
+          firstVisibleMs: evidence.milliseconds, mountedTask: dispatch.mountedTask }));
+        assert.equal(dispatch.mountedTask, "stream-a", "dispatches the exact read before preparing the target chat");
       }
       const matching = spans.filter(span => span.commandId === selection.params.clientTraceId);
       const paint = action => matching.find(span => span.metadata?.action === action && span.outcome === "succeeded");
