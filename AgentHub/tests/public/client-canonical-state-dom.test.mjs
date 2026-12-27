@@ -642,6 +642,12 @@ test("compact Inter-Stream attribution survives prompt fallback and origin-only 
     await expectCompact(card("service-history"));
     assert.equal(await card("ordinary-history").locator(".msg-author").textContent(), author);
     assert.equal(await card("ordinary-history").locator("[data-message-disclosure]").count(), 0);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    for (const turn of ["service-live", "service-history"]) {
+      assert.equal(await card(turn).locator(".msg-author").textContent(), "Inter-stream · " + author);
+    }
+    assert.equal(await card("ordinary-history").locator(".msg-author").textContent(), author);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
 
     const late = structuredClone(initial);
     late.version = "service-origin-pending";
@@ -695,5 +701,8 @@ test("live inter-Stream prompt binds to the canonical native root without absorb
     assert.equal(await root.locator("[data-message-disclosure]").getAttribute("aria-expanded"), "false");
     assert.equal(await steer.locator(".msg-author").textContent(), "Вы");
     assert.equal(await steer.locator("[data-message-disclosure]").count(), 0);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    assert.equal(await turn.filter({ has: page.getByText("Inter-stream · " + author, { exact: true }) }).count(), 1);
+    assert.equal(await steer.locator(".msg-author").textContent(), "You");
   }, initial, { fixtureHistory: history, followSelection: true });
 });

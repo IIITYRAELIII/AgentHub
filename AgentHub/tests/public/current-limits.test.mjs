@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { openCodeBudgetBalance } from "../../src/domain/opencode-billing-cycle.mjs";
+import { OpenCodeBudgetSettings } from "../../src/infrastructure/filesystem/opencode-budget-settings.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const source = await readFile(
@@ -314,6 +315,74 @@ test("OpenCode uses the Codex ring in narrow settings and a bar in desktop stati
   assert.deepEqual(desktopDiagnostics, []);
 });
 
+test("OpenCode translates known budget refusals without clearing the input or altering unknown details", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.settings.openCodeEnabled = true;
+  const budgets = new OpenCodeBudgetSettings(process.cwd());
+  const unknown = "Введите сумму в USD: исходная диагностика расширения";
+  let refusal = "amount";
+  const errors = {
+    amount: async ({ provider, amount, resetDay }) => budgets.set(provider, amount, resetDay),
+    resetDay: async ({ provider, amount }) => budgets.set(provider, amount, 32),
+    active: async () => { throw new Error("Завершите активные ходы OpenCode перед заменой ключей"); },
+    unknown: async () => { throw new Error(unknown); },
+  };
+  await openFixture(page, { surface: "desktop", localWeb: true, fixtureSnapshot,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "opencode-credentials") return route.fallback();
+      if (params.operation === "set-budget") {
+        const error = await errors[refusal](params).then(() => null, error => error.message);
+        assert.ok(error);
+        return route.fulfill({ status: 400, json: { ok: false, error } });
+      }
+      return route.fulfill({ json: { ok: true, result: { providers: [openCodeAccount(50)] } } });
+    }),
+  });
+  await page.locator('[data-view-button="server"]').click();
+  await page.locator("[data-opencode-account] > summary").click();
+  await page.locator("[data-opencode-providers-toggle]").click();
+  const dialog = page.locator("[data-opencode-providers]");
+  await dialog.locator("[data-opencode-saved-list]").getByRole("button", { name: "OpenAI" }).click();
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  const budget = dialog.locator("[data-opencode-budget]");
+  const submit = dialog.locator("[data-opencode-budget-save]");
+  const status = dialog.locator("[data-opencode-credentials-status]");
+  for (const [kind, value, expected] of [
+    ["amount", "1.234", "Enter an amount in USD with up to two decimal places, or leave the field blank."],
+    ["resetDay", "225", "Choose a reset day from 1 to 31."],
+    ["active", "226", "Finish active OpenCode turns before changing keys"],
+    ["unknown", "227", unknown],
+  ]) {
+    refusal = kind;
+    await budget.fill(value);
+    await submit.click();
+    await status.getByText(expected, { exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await budget.inputValue(), value);
+  }
+});
+
+test("OpenCode usage follows the interface language and preserves a diagnostic detail", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const diagnostics = await openLimitsFixture(page, { surface: "desktop", initialView: "statistics" });
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  await page.locator("[data-usage-source-field] .themed-select-button").click();
+  await page.getByRole("option", { name: "OpenCode → OpenAI", exact: true }).click();
+  const detail = page.locator("[data-opencode-usage-result]");
+  await detail.getByText("Estimated usage", { exact: true }).waitFor();
+  assert.match(await detail.textContent(), /9 of 9 requests/u);
+  await page.evaluate(() => window.AgentHub.setOpenCodeUsage({}));
+  assert.equal(await detail.textContent(), "OpenCode → OpenAI data is unavailable.");
+  await page.evaluate(() => window.AgentHub.setOpenCodeUsage({ error: "Исходная диагностика провайдера" }));
+  assert.equal(await detail.textContent(), "Исходная диагностика провайдера");
+  assert.deepEqual(diagnostics, []);
+});
+
 test("settings do not request the private OpenCode account without an authorized local session", async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
@@ -423,7 +492,7 @@ test("saved OpenCode account and budget stay usable while the provider catalog f
       }] } } });
     }),
   });
-  const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
+  const dialog = page.locator("[data-opencode-providers]");
   const search = dialog.getByRole("searchbox");
   await page.locator('[data-view-button="server"]').click();
   await page.locator("[data-opencode-account] > summary").click();
@@ -442,7 +511,11 @@ test("saved OpenCode account and budget stay usable while the provider catalog f
   assert.equal(await amount.inputValue(), "210.00");
   const budgetSaved = performance.now();
   firstCatalog.resolve();
-  await dialog.getByRole("button", { name: "Повторить загрузку каталога" }).click();
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  assert.equal(await dialog.locator("[data-opencode-provider-name]").textContent(), "OpenAI");
+  assert.equal(await amount.inputValue(), "210.00");
+  assert.match(await dialog.innerText(), /9 of 9 observed requests/u);
+  await dialog.getByRole("button", { name: "Retry loading the catalog" }).click();
   await amount.fill("225");
   retryCatalog.resolve();
   await dialog.getByRole("button", { name: "Another provider", exact: true }).waitFor();
