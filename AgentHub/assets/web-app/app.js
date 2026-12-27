@@ -7120,12 +7120,13 @@ function selectTaskFromUi(id, {
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
   const hasLocalTail = Boolean(state.messages.get(id)?.length);
   const needsColdHistory = shouldReadHistoryBeforeRendering?.(id, saved);
-  if (!hasLocalTail && needsColdHistory) {
+  const missingSavedMessage = saved && !hasSavedMessage;
+  if (missingSavedMessage || (needsColdHistory && !hasLocalTail)) {
     detail.presentAfterDispatch = true;
     detail.preservePane = preservePane;
     return select();
   }
-  if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
+  if (!saved && target?.unread && fallbackAnswer) {
     return select();
   }
   const previous = currentTask();

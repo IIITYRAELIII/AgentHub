@@ -1758,14 +1758,21 @@ export class MessageCommandLedgerStore {
       SELECT COUNT(*) AS count FROM message_commands
       WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
     `).get(...terminalStates).count);
-    const hasExcess = hotCount > this.#terminalHotLimit ? 1 : 0;
+    const hasExcess = hotCount > this.#terminalHotLimit;
+    // Keep the age predicate indexable and load payloads only after the ordered limit.
     const candidates = this.#database.prepare(`
-      SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands
-      WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
-        AND (terminal_at_ms <= ? OR ? = 1)
-      ORDER BY terminal_at_ms, client_user_message_id
-      LIMIT ?
-    `).all(...terminalStates, cutoff, hasExcess, this.#terminalArchiveBatch);
+      WITH candidate_ids AS MATERIALIZED (
+        SELECT client_user_message_id FROM message_commands
+        WHERE state IN (${placeholders}) AND archived_at_ms IS NULL
+        ${hasExcess ? "" : "AND terminal_at_ms <= ?"}
+        ORDER BY terminal_at_ms, client_user_message_id
+        LIMIT ?
+      )
+      SELECT commands.*, CAST(commands.occupancy_key AS BLOB) AS occupancy_key_bytes
+      FROM candidate_ids
+      JOIN message_commands AS commands USING (client_user_message_id)
+      ORDER BY commands.terminal_at_ms, commands.client_user_message_id
+    `).all(...terminalStates, ...(hasExcess ? [] : [cutoff]), this.#terminalArchiveBatch);
     if (!candidates.length) return { archived: 0, pruned: 0 };
     const archive = this.#database.prepare(`
       INSERT OR REPLACE INTO message_command_terminal_archive (
