@@ -4458,7 +4458,11 @@ function modelTier(value) {
   return "light";
 }
 
+let pendingHistoryCatalogSelection = null;
+let shouldReadHistoryBeforeRendering = null;
+
 function renderTasks(activity) {
+  pendingHistoryCatalogSelection = null;
   return window.AgentHubCommandTrace.measure("ui-render", "task-list",
     () => renderTasksContent(activity ?? projectActivityRail()));
 }
@@ -5180,10 +5184,12 @@ function selectActivityContext(task) {
   });
 }
 
-function renderCatalogSelection(previous, selected) {
-  if (!previous?.workspaceId || previous.workspaceId !== selected?.workspaceId) {
-    renderTasks();
-    return;
+function renderCatalogSelection(previous, selected, { afterHistory = false } = {}) {
+  if (!previous?.workspaceId || previous.workspaceId !== selected?.workspaceId
+    || pendingHistoryCatalogSelection !== null) {
+    if (!afterHistory) return renderTasks();
+    pendingHistoryCatalogSelection = selected?.id ?? null;
+    syncTaskListSelection();
   }
   window.AgentHubCommandTrace.measure("ui-render", "catalog-selection", () => {
     const streamId = streamKey(selected);
@@ -5965,7 +5971,9 @@ activityRailToggle?.addEventListener("click", () => {
 });
 const selectActivityTask = (event) => {
   const item = event.target.closest("[data-activity-task-id]");
-  if (item) selectTaskFromUi(String(item.dataset.activityTaskId ?? ""));
+  if (item) selectTaskFromUi(String(item.dataset.activityTaskId ?? ""), {
+    selectionTrace: chatSelectionTrace(event, "activity"),
+  });
 };
 activityStreamList?.addEventListener("click", selectActivityTask);
 activityRecentList?.addEventListener("click", selectActivityTask);
@@ -7105,7 +7113,14 @@ function selectTaskFromUi(id, {
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
     return select();
   }
+  if (!state.messages.get(id)?.length && shouldReadHistoryBeforeRendering?.(id, saved)) {
+    detail.presentAfterDispatch = true;
+    detail.preservePane = preservePane;
+    return select();
+  }
   const previous = currentTask();
+  const catalogAfterHistory = Boolean(selectionTrace && shouldReadHistoryBeforeRendering
+    && state.messages.get(id)?.length);
   saveDraft();
   state.selectedId = id;
   for (const task of state.tasks) task.selected = task.id === id;
@@ -7115,10 +7130,10 @@ function selectTaskFromUi(id, {
   }
   ensureTaskStreamVisible(currentTask());
   persistOpenStreams();
-  if (preserveTaskList) {
+  if (preserveTaskList && !catalogAfterHistory) {
     syncTaskListSelection();
     renderActivityRail();
-  } else renderCatalogSelection(previous, selected);
+  } else renderCatalogSelection(previous, selected, { afterHistory: catalogAfterHistory });
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
   select();
@@ -16979,8 +16994,11 @@ const AgentHub = {
     }
   },
   /** Выбор задачи со стороны backend (например, смена из Telegram). */
-  selectTask(id) {
-    if (state.selectedId === id) return;
+  selectTask(id, { afterHistory = false, presentPane = false } = {}) {
+    if (state.selectedId === id) {
+      if (presentPane) setPane("chat");
+      return;
+    }
     const previous = currentTask();
     saveDraft();
     state.selectedId = id;
@@ -16989,9 +17007,17 @@ const AgentHub = {
     if (selected) state.activeStreamByWorkspace.set(workspaceKey(selected), streamKey(selected));
     ensureTaskStreamVisible(selected);
     persistOpenStreams();
-    renderCatalogSelection(previous, selected);
+    renderCatalogSelection(previous, selected, { afterHistory });
     renderChat({ preserveStreamTabs: Boolean(selected?.workspaceId
       && streamTabs?.dataset.workspaceId === workspaceKey(selected)) });
+    if (presentPane) setPane("chat");
+  },
+  setColdHistorySelection(predicate) {
+    shouldReadHistoryBeforeRendering = predicate;
+  },
+  finishHistoryCatalogSelection(id = state.selectedId) {
+    if (!pendingHistoryCatalogSelection || pendingHistoryCatalogSelection !== id || state.selectedId !== id) return;
+    renderTasks();
   },
   /** История сообщений задачи. message: { id, role, author, text, time,
    *  attachments }. role: "user" | "agent" | "system". */

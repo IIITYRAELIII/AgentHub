@@ -2551,7 +2551,9 @@ async function hubFetchResponse(input, init, retrySession = true, traceId) {
     await ensureSession("session", false);
     init?.signal?.throwIfAborted?.();
     traceId?.onFetch?.();
-    const response = await measured("transport", () => fetch(input, init));
+    const request = measured("transport", () => fetch(input, init));
+    traceId?.onDispatch?.();
+    const response = await request;
     if (response.status !== 401 || !retrySession || !window.AgentHubBrowserDevice?.ensureSession) {
       return response;
     }
@@ -2938,7 +2940,7 @@ function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, t
   };
 }
 
-async function httpControl(action, params = {}, signal, { previewAccess } = {}) {
+async function httpControl(action, params = {}, signal, { previewAccess, onDispatch } = {}) {
   if (action === "snapshot" && params.view !== "ready-answers-page" && !params.messageReceiptIds?.length) {
     return readSnapshot(params, signal);
   }
@@ -2994,7 +2996,10 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
         { surface: "history", query: "historyTrace", trigger: "exact-quote", exactTracePage: true })
       : interactiveTraceId ? addressedHttpAttempt(interactiveTraceId, wireRequestId,
         { surface: "control", query: addressedTurn ? null : "controlTrace", trigger: interactiveTrigger }) : null;
-    const transportTrace = attempt ?? addressedAttempt ?? params.clientTraceId;
+    const trace = attempt ?? addressedAttempt ?? params.clientTraceId;
+    const transportTrace = onDispatch
+      ? { ...(typeof trace === "object" ? trace : { traceRequestId: trace }), onDispatch }
+      : trace;
     let outcome = "failed";
     let response;
     let readingDiscardedBody = false;
@@ -3147,7 +3152,7 @@ async function waitTaskOperationResult(admission, params) {
   return { ...await control("snapshot"), lifecycleResult };
 }
 
-async function control(action, params = {}, { signal } = {}) {
+async function control(action, params = {}, { signal, onDispatch } = {}) {
   if (action === "snapshot" && params.view !== "ready-answers-page") {
     // Resolve the exact unresolved projections even after their receipt ages
     // out of the recent window. The canonical ledger owns their outcome.
@@ -3178,7 +3183,7 @@ async function control(action, params = {}, { signal } = {}) {
     let transportAcknowledged = false;
     try {
       let result;
-      try { result = await controlTransport(action, tracedParams, signal); }
+      try { result = await controlTransport(action, tracedParams, signal, onDispatch); }
       catch (error) {
         if (!taskOperationId || (!isConnectionFailure(error) && !looksLikeConnectionFailure(error))) throw error;
         // The first admission reply may be lost. The client already chose the
@@ -3219,7 +3224,7 @@ async function control(action, params = {}, { signal } = {}) {
   }, commandId, undefined, traceMetadata);
 }
 
-async function controlTransport(action, params = {}, signal) {
+async function controlTransport(action, params = {}, signal, onDispatch) {
   // VS Code uploads audio over Desktop IPC. Admission shares that authenticated origin.
   const directTransport = action === "voice-dictation-start" ? null : window.__agentHubDirectTransport;
   let directAvailable = false;
@@ -3233,7 +3238,10 @@ async function controlTransport(action, params = {}, signal) {
   }
   signal?.throwIfAborted?.();
   const bridged = directAvailable ? null : bridgeCall(action, params);
-  if (bridged) return bridged;
+  if (bridged) {
+    onDispatch?.();
+    return bridged;
+  }
   if (vscode && action === "send-message") {
     return window.AgentHubMessageSendTransaction.firstSuccessfulWithDelayedFallback({
       primary: () => httpControl(action, params),
@@ -3241,7 +3249,7 @@ async function controlTransport(action, params = {}, signal) {
       delayMs: VSCODE_DIRECT_SEND_HEDGE_DELAY_MS,
     });
   }
-  return httpControl(action, params, signal);
+  return httpControl(action, params, signal, { onDispatch });
 }
 
 window.AgentHubVoiceControl = Object.freeze({
@@ -5255,12 +5263,12 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-async function readStreamSelectionTurn(identity, turnId, revision, signal) {
+async function readStreamSelectionTurn(identity, turnId, revision, signal, onDispatch) {
   try {
     const opened = await control("open-turn", {
       ...identity, taskThreadId: identity.threadId, turnThreadId: identity.threadId,
       turnId, answerRevision: revision, historyOnly: true,
-    }, { signal });
+    }, { signal, onDispatch });
     verifiedTaskHistory(opened.history, identity);
     const turn = opened.focusedTurn;
     if (turn?.provider === identity.provider && focusedTurnTaskThreadId(turn) === identity.threadId
@@ -5272,14 +5280,15 @@ async function readStreamSelectionTurn(identity, turnId, revision, signal) {
   return null;
 }
 
-async function readStreamSelectionAnchor(identity, saved, signal) {
+async function readStreamSelectionAnchor(identity, saved, signal, onDispatch) {
   if (Number.isSafeInteger(saved.historyOrder)) {
     const history = verifiedTaskHistory(await control("task-history", {
       ...identity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20, refreshSource: false,
-    }, { signal }), identity);
+    }, { signal, onDispatch }), identity);
     return historyMessages(history).some(message => message.id === saved.anchor.id) ? { history } : null;
   }
-  const opened = saved.turnId ? await readStreamSelectionTurn(identity, saved.turnId, undefined, signal) : null;
+  const opened = saved.turnId
+    ? await readStreamSelectionTurn(identity, saved.turnId, undefined, signal, onDispatch) : null;
   if (!opened) return null;
   const focus = opened.history.focusedItem;
   const canonical = focus?.id === saved.turnId && focus.provider === identity.provider && focus.threadId === identity.threadId;
@@ -5295,7 +5304,19 @@ function firstHistoryPaint(started, traceId, metadata, isCurrent) {
   });
 }
 
-function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat }) {
+function retainedSelectionPage(id, identity, saved) {
+  const page = historyPageByTask.get(id);
+  return page && sameIdentity(page.identity, identity) && historyWindowByTask.has(id)
+    && (!focusedHistoryWindowByTask.has(id) || saved) ? page : null;
+}
+
+agentHub.setColdHistorySelection((id, saved) => {
+  const identity = taskIdentity(id);
+  return Boolean(identity && !retainedSelectionPage(id, identity, saved));
+});
+
+function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat,
+  presentAfterDispatch = false, preservePane = false }) {
   const identity = taskIdentity(id);
   const streamRoute = `#/chat/stream/${encodeURIComponent(id)}`;
   const canReuseActiveChat = reuseActiveChat && selectedTaskId === id
@@ -5330,11 +5351,12 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
   pendingSelectionId = id;
   rememberSelectedTaskId(id);
   if (!saved && focusedTurn) clearFocusedHistoryWindow(id);
-  const retained = page && sameIdentity(page.identity, identity) && historyWindowByTask.has(id)
-    && (!focusedHistoryWindowByTask.has(id) || saved);
+  const retained = retainedSelectionPage(id, identity, saved);
   const traceId = selectionTraceId || commandTrace.newId();
   const started = Number.isFinite(selectionStarted) ? selectionStarted : performance.now();
   const tracedIdentity = { ...identity, clientTraceId: traceId };
+  const finishCatalog = () => commandTrace.measure("ui-render", "history-catalog-selection",
+    () => agentHub.finishHistoryCatalogSelection(id), traceId);
   const openHistory = () => control("open-task", taskOpenParams(tracedIdentity, { limit: 30 }));
   const selectOnServer = (deferSnapshot = true) => control("select-task", taskOpenParams(tracedIdentity, {
     ...(deferSnapshot && { deferSnapshot: true }),
@@ -5408,6 +5430,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
           selection,
           paint.then(() => {
             if (navigationIntents.current(generation) && selectedTaskId === id) {
+              finishCatalog();
               void enqueueTaskHistoryLoad(id, identity, { preserveScroll: true, traceId });
             }
           }),
@@ -5439,19 +5462,36 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       coldSelectionRead = historyRead;
       syncHistoryPagination(id);
       replaceSelectionRoute();
-      agentHub.selectTask(id);
-      commandTrace.afterPaint("ui-render", "stream-shell-paint", started, traceId, identity, null,
-        () => stillOpening() && selectedTaskId === id && !document.hidden
-          && document.documentElement.dataset.view === "chat");
+      let shellShown = false;
+      let shellFrame = null;
+      const showShell = () => {
+        if (shellFrame !== null) window.cancelAnimationFrame(shellFrame);
+        shellFrame = null;
+        if (shellShown || !stillOpening()) return;
+        shellShown = true;
+        agentHub.selectTask(id, { afterHistory: presentAfterDispatch,
+          presentPane: presentAfterDispatch && !preservePane });
+        commandTrace.afterPaint("ui-render", "stream-shell-paint", started, traceId, identity, null,
+          () => stillOpening() && selectedTaskId === id && !document.hidden
+            && document.documentElement.dataset.view === "chat");
+      };
+      const onDispatch = presentAfterDispatch ? () => {
+        // Let the browser send the exact history request before preparing DOM.
+        if (shellFrame === null && !shellShown && stillOpening()) {
+          shellFrame = window.requestAnimationFrame(showShell);
+        }
+      } : undefined;
+      if (!presentAfterDispatch) showShell();
       const knownFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
       const signal = historyRead.controller.signal;
       const readLatest = () => control("task-history", {
         ...tracedIdentity, limit: 30, coldHistory: true,
         ...(knownFinal && { knownFinal: { provider: knownFinal.provider, threadId: knownFinal.threadId,
           turnId: knownFinal.turnId, revision: knownFinal.revision } }),
-      }, { signal });
+      }, { signal, onDispatch });
       const readFirstPage = async () => {
-        let opened = independentFocus && missingAnchor ? await readStreamSelectionAnchor(tracedIdentity, saved, signal) : null;
+        let opened = independentFocus && missingAnchor
+          ? await readStreamSelectionAnchor(tracedIdentity, saved, signal, onDispatch) : null;
         const restore = opened ? saved : null;
         let final = null;
         if (independentFocus && !opened) {
@@ -5459,7 +5499,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
           // Keep the original selection and follow only a changed unread target.
           let target = currentFocusFinal();
           while (target) {
-            const result = await readStreamSelectionTurn(tracedIdentity, target.turnId, target.revision, signal);
+            const result = await readStreamSelectionTurn(tracedIdentity, target.turnId, target.revision, signal, onDispatch);
             const current = currentFocusFinal();
             if (readMarker.finalIdentity(current) === readMarker.finalIdentity(target)) {
               opened = result;
@@ -5478,6 +5518,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
         }
         const history = verifiedTaskHistory(opened.history, identity);
         if (stillOpening()) {
+          showShell();
           const options = { skipSnapshot: true, settleHistory: false };
           if (opened.focusedTurn) presentOpenedTurn(opened, final, options);
           else applyOpened(opened, options);
@@ -5515,14 +5556,15 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
         }
         return history;
       };
-      const [selection, history] = await Promise.allSettled([
-        selectOnServer(),
-        readFirstPage().finally(() => {
-          if (coldSelectionRead !== historyRead) return;
-          coldSelectionRead = null;
-          syncHistoryPagination(id);
-        }),
-      ]);
+      const read = readFirstPage().finally(() => {
+        if (coldSelectionRead === historyRead) coldSelectionRead = null;
+        if (stillOpening()) syncHistoryPagination(id);
+        showShell();
+        if (presentAfterDispatch && stillOpening()) {
+          finishCatalog();
+        }
+      });
+      const [history, selection] = await Promise.allSettled([read, selectOnServer()]);
       if (history.status === "rejected") throw history.reason;
       if (selection.status === "rejected") throw selection.reason;
       if (independentFocus) return {
@@ -5606,7 +5648,9 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       }
     },
   ).finally(() => {
-    if (chatSelectionAttempt === attempt && pendingSelectionId === id) pendingSelectionId = "";
+    if (chatSelectionAttempt !== attempt) return;
+    if (pendingSelectionId === id) pendingSelectionId = "";
+    agentHub.finishHistoryCatalogSelection();
   });
   return selectionTail;
 }
