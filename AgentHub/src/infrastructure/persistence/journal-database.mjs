@@ -15,7 +15,7 @@ import { readJsonWithBackup } from "./state-store.mjs";
 import { configureTaskTurnProjection } from "./task-turn-projection.mjs";
 import { claimCustodyNamespaces, withClaimCustodySqlPermit } from "./claim-custody-fence.mjs";
 import {
-  configureJournalUsageHistory, journalUsageHistoryQuery, journalUsageHistoryReady,
+  configureJournalUsageHistory, hasJournalProjectionAccounting, journalProjectionAccountingRows, journalUsageHistoryQuery, journalUsageHistoryReady,
   journalUsageHistoryWriter, saveJournalUsageHistoryBatch, stageJournalUsageHistoryBatch, usageHistoryRecord,
 } from "./journal-usage-history-columns.mjs";
 
@@ -375,7 +375,9 @@ function ledgerVersion(database) {
 
 export function journalUsageHistoryRepairWriter(database) {
   if (!tableExists(database, "journal_usage_history")) return () => {};
-  const { save } = journalUsageHistoryWriter(database, ledgerVersion(database));
+  const { save } = journalUsageHistoryWriter(database, ledgerVersion(database), {
+    includeProjectionAccounting: hasJournalProjectionAccounting(database),
+  });
   return (provider, threadId, turnId, json) => save(provider, threadId, turnId, parseLedgerRecord({
     provider, thread_id: threadId, turn_id: turnId, record_json: json,
   }));
@@ -1087,7 +1089,7 @@ export class JournalDatabase {
   // warm projection for all retained records.
   async projectionInput({
     full = false, scope = null, accountingScope = scope, deferFullTurns = false, selectRecord = () => true,
-    accountingProjector = record => record, expectedRevision = null,
+    accountingProjector = record => record, compactAccountingProjector = null, expectedRevision = null,
   } = {}) {
     const database = await this.#open();
     database.exec("BEGIN");
@@ -1130,7 +1132,20 @@ export class JournalDatabase {
       const inserted = [];
       let accountingRecordsRead = 0;
       const accountingPointReads = 0;
-      if (!reuseAccounting) {
+      let accountingCompactRows = 0;
+      const compact = accountingBulkRead && !full && compactAccountingProjector
+        && supportsDelta && ledgerVersion(database) === LEDGER_VERSION && journalProjectionAccountingRows(database);
+      if (compact) {
+        for (const row of compact) {
+          const key = ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id });
+          const record = usageHistoryRecord(row);
+          if (ledgerKey(record) !== key) continue;
+          inserted.push(key);
+          updates.set(key, compactAccountingProjector(record, JSON.parse(row.projection_account_json)));
+          accountingCompactRows += 1;
+        }
+        accountingRecordsRead = accountingCompactRows;
+      } else if (!reuseAccounting) {
         const rows = readDelta
           ? database.prepare(`SELECT provider, thread_id, turn_id, record_json
             FROM journal_records INDEXED BY journal_records_changed_idx
@@ -1185,7 +1200,7 @@ export class JournalDatabase {
       this.#projectionAccounting = { records, order, scope: accountingScope, revision, reset, schemaVersion, supportsDelta };
       return { revision, dirtyDates: [...dirtyDates], turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
         accountingPointReads, accountingBulkRead, accountingIdentityScans: Number(accountingBulkRead),
-        accountingDeltaReads: Number(readDelta), source, current, full, openDate };
+        accountingDeltaReads: Number(readDelta), accountingCompactRows, source, current, full, openDate };
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;

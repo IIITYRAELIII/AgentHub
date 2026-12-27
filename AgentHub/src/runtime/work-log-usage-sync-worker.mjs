@@ -195,9 +195,16 @@ async function projectJournal(payload, id) {
   // Render filters and workspace bindings change which days to publish. Only
   // the default root changes how accountingRecord normalizes a retained row.
   const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
-    selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: requestedRevision };
+    selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: requestedRevision,
+    compactAccountingProjector: (record, supplement) => ({
+      ...record,
+      ...supplement,
+      projectRoot: normalizeProjectRoot(supplement.projectRoot ?? record.projectRoot, payload.defaultProjectRoot),
+    }),
+  };
   phases.accountingIdentityScans = 0;
   phases.accountingDeltaReads = 0;
+  phases.accountingCompactRows = 0;
   phases.ledgerReadMs = 0;
   const readInput = async options => {
     const started = performance.now();
@@ -205,6 +212,7 @@ async function projectJournal(payload, id) {
       const input = await journalOperations.run(() => journal.projectionInput(options));
       phases.accountingIdentityScans += input.accountingIdentityScans ?? 0;
       phases.accountingDeltaReads += input.accountingDeltaReads ?? 0;
+      phases.accountingCompactRows += input.accountingCompactRows ?? 0;
       return input;
     } finally { phases.ledgerReadMs += performance.now() - started; }
   };
