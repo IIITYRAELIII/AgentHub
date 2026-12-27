@@ -148,8 +148,11 @@ function pendingProjectionAccounting(database) {
 
 export function journalProjectionAccountingRows(database) {
   if (!journalUsageHistoryReady(database) || pendingProjectionAccounting(database).get(1)) return null;
-  return database.prepare(`SELECT ${keys}, ${values.join(", ")}
-    FROM journal_usage_history ORDER BY ${keys}`).iterate();
+  const query = database.prepare(`SELECT ${keys}, ${values.join(", ")}
+    FROM journal_usage_history ORDER BY ${keys}`);
+  // usageHistoryRecord converts counters to their canonical JS numbers.
+  query.setReadBigInts(true);
+  return query.iterate();
 }
 
 // Stage one batch from a single read snapshot. The caller verifies that this

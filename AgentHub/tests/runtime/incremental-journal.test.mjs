@@ -37,7 +37,8 @@ test('cold journal accounting uses completed compact rows and preserves the publ
     accountKey: 'fixture-account', accountLabel: 'Fixture Account', accountType: 'subscription',
     accountPlan: 'pro', accountAttribution: 'exact', model: 'gpt-5.6-sol',
     body: 'A historical reply', usageReported: true, usage: { inputTokens: 2000, outputTokens: 50 } };
-  const dated = { ...scope, turnId: 'dated', startedAt: '2026-09-29T10:00:00Z', completedAt: '2026-09-29T11:00:00Z' };
+  const dated = { ...scope, turnId: 'dated', startedAt: '2026-09-29T10:00:00Z', completedAt: '2026-09-29T11:00:00Z',
+    usage: { inputTokens: 10_000_000_000_000_000, outputTokens: 50 } };
   const undated = { ...scope, turnId: 'undated', startedAt: '2026-09-29T09:00:00Z', completedAt: '',
     usageReported: false, imageGenerationCount: 1, prompt: 'Create a synthetic fixture image' };
   await journal.upsertRecords([dated, undated]);
