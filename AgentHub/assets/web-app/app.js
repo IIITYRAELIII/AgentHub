@@ -7209,13 +7209,22 @@ function renderChatHistoryOnSwitch(task, restoredScroll) {
   const commandId = trace.currentId() || trace.newId();
   if (retainedChatHistory.has(task.id) && trace.measure("ui-render", "messages-retained",
     () => restoreRenderedChatHistory(task, restoredScroll), commandId,
-    restored => ({ outcome: restored ? "succeeded" : "superseded" }))) return;
+    restored => ({ outcome: restored ? "succeeded" : "superseded" }))) return false;
   const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
   const messages = state.messages.get(task.id);
+  // A pending first page has no history or reading position to reconcile.
+  // Show its loader without measuring or pinning the empty message viewport.
+  if (!messages && !restoredScroll && !state.live.get(task.id)
+    && state.historyPagination.get(task.id)?.loading) {
+    MessageView.claimKeyedChildrenOwner(chatLog, task.id);
+    renderHistoryLoader();
+    renderEmptyChatHistory(false);
+    return true;
+  }
   const targetLimit = Math.min(limit, MessageView.conversationSurfaceMessages(messages ?? []).length);
   if ((restoredScroll && !restoredScroll.pinned) || targetLimit <= CHAT_SWITCH_RENDER_BATCH) {
     renderMessages({ forceBottom: !restoredScroll, restoredScroll });
-    return;
+    return false;
   }
   let visible = CHAT_SWITCH_RENDER_BATCH;
   renderMessages({ forceBottom: !restoredScroll, restoredScroll, tailLimit: visible }, commandId);
@@ -7235,6 +7244,7 @@ function renderChatHistoryOnSwitch(task, restoredScroll) {
     }
   };
   window.requestAnimationFrame(() => window.requestAnimationFrame(expand));
+  return false;
 }
 
 function messageCountLabel(count) {
@@ -7587,15 +7597,17 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   renderStreamChatDeck();
 
   let restoredScroll = null;
+  let waitingForFirstPage = false;
   if (taskChanged) {
     activeChatId = task.id;
     activeChatHistoryBinding = historyBinding;
     activeChatNavigationTraceId = window.AgentHubCommandTrace.currentId();
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
     restoredScroll = savedChatPosition(task);
-    renderChatHistoryOnSwitch(task, restoredScroll);
+    waitingForFirstPage = renderChatHistoryOnSwitch(task, restoredScroll);
   }
-  renderLive();
+  if (waitingForFirstPage) hideLiveCard();
+  else renderLive();
   // Both streams share the viewport. The restored offset can be clamped
   // until the destination's live turn has replaced the outgoing one.
   if (restoredScroll && !restoredScroll.pinned) restoreRetainedChatScroll(restoredScroll);
@@ -8877,6 +8889,18 @@ function renderMessages(options = {}, commandId) {
   }
 }
 
+function renderEmptyChatHistory(historyLoaded) {
+  const text = historyLoaded
+    ? "История пуста. Отправьте первое сообщение агенту."
+    : "Загрузка истории…";
+  const empty = chatLog.firstElementChild;
+  if (chatLog.childElementCount !== 1 || !empty?.classList.contains("chat-log-empty")) {
+    chatLog.replaceChildren(el("p", { class: "chat-log-empty", text }));
+  } else if (empty.textContent !== text) {
+    empty.textContent = text;
+  }
+}
+
 function renderMessagesContent({
   forceBottom = false,
   preserveTop = false,
@@ -8952,15 +8976,7 @@ function renderMessagesContent({
   const messages = MessageView.messageTailWindow(allMessages, visibleLimit);
   renderHistoryLoader();
   if (messages.length === 0) {
-    const emptyText = historyLoaded
-      ? "История пуста. Отправьте первое сообщение агенту."
-      : "Загрузка истории…";
-    const existingEmpty = chatLog.querySelector(":scope > .chat-log-empty");
-    if (chatLog.children.length !== 1 || !existingEmpty) {
-      chatLog.replaceChildren(el("p", { class: "chat-log-empty", text: emptyText }));
-    } else {
-      existingEmpty.textContent = emptyText;
-    }
+    renderEmptyChatHistory(historyLoaded);
     if (exactNavigation) focusRenderedMessage(exactNavigation, { behavior: "auto" });
     else if (anchor && anchor.liveOffset == null) restoreChatAnchor(anchor);
     else if (stickToBottom) pinChatToBottom();
@@ -12202,6 +12218,12 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   return true;
 }
 
+function hideLiveCard() {
+  chatLive.hidden = true;
+  chatLive.parentElement.hidden = true;
+  trackDurationNodes(chatLive, [], refreshLiveDuration);
+}
+
 function renderLive(previousLive = null) {
   return preserveChatSelection(() => renderLiveContent(previousLive));
 }
@@ -12250,9 +12272,7 @@ function renderLiveContent(previousLive) {
     }
   }
   if (!hasContent) {
-    chatLive.hidden = true;
-    layout.hidden = true;
-    trackDurationNodes(chatLive, [], refreshLiveDuration);
+    hideLiveCard();
     if (stickToBottom) pinChatToBottom();
     scheduleUnderfilledHistoryLoad();
     return;
