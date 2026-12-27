@@ -672,6 +672,21 @@ async function readStableLegacyLedger(target) {
   throw new Error(`Legacy journal changed repeatedly while importing: ${target}`);
 }
 
+// REPLACE may silently remove another identity with recursive triggers off.
+// Only the canonical primary key of a WITHOUT ROWID table can conflict.
+function supportsAccountingRevisionRange(database) {
+  const table = database.prepare(`SELECT wr FROM pragma_table_list('journal_records')
+    WHERE schema = 'main'`).get();
+  if (table?.wr !== 1 || database.prepare("PRAGMA encoding").get().encoding !== "UTF-8") return false;
+  const unique = database.prepare(`SELECT name, origin FROM pragma_index_list('journal_records', 'main')
+    WHERE "unique"`).all();
+  if (unique.length !== 1 || unique[0].origin !== "pk") return false;
+  const key = database.prepare(`SELECT name, coll FROM pragma_index_xinfo(?, 'main')
+    WHERE key ORDER BY seqno`).all(unique[0].name);
+  const identity = ["provider", "thread_id", "turn_id"];
+  return key.length === identity.length && key.every(({ name, coll }, i) => name === identity[i] && coll === "BINARY");
+}
+
 // Inserts arrive in SQLite BINARY order. Find their positions in the stable
 // UTF-8 key array, then copy that array once, even for a batch of new records.
 function mergeAccountingOrder(existing, inserted) {
@@ -1092,11 +1107,13 @@ export class JournalDatabase {
       };
       const reset = storeMetadataValue(database, "journal_accounting_reset");
       const prior = this.#projectionAccounting;
-      const sameAccounting = Boolean(reset) && prior?.reset === reset && prior.scope === accountingScope
-        && prior.revision <= revision;
+      const schemaVersion = database.prepare("PRAGMA main.schema_version").get().schema_version;
+      const sameSchema = prior?.schemaVersion === schemaVersion;
+      const supportsDelta = sameSchema ? prior.supportsDelta : supportsAccountingRevisionRange(database);
+      const sameAccounting = sameSchema && Boolean(reset) && prior.reset === reset
+        && prior.scope === accountingScope && prior.revision <= revision;
       const reuseAccounting = sameAccounting && prior.revision === revision;
-      const readDelta = sameAccounting && !reuseAccounting
-        && database.prepare("PRAGMA encoding").get().encoding === "UTF-8";
+      const readDelta = sameAccounting && !reuseAccounting && supportsDelta;
       const accountingBulkRead = !reuseAccounting && !readDelta;
       const records = sameAccounting && !accountingBulkRead ? prior.records : new Map();
       const updates = accountingBulkRead ? records : new Map();
@@ -1108,9 +1125,12 @@ export class JournalDatabase {
           ? database.prepare(`SELECT provider, thread_id, turn_id, record_json
             FROM journal_records INDEXED BY journal_records_changed_idx
             WHERE changed_revision > ? AND changed_revision <= ?
-            ORDER BY provider, thread_id, turn_id`).iterate(prior.revision, revision)
-          : database.prepare(`SELECT provider, thread_id, turn_id, record_json
-            FROM journal_records ORDER BY provider, thread_id, turn_id`).iterate();
+            ORDER BY provider COLLATE BINARY, thread_id COLLATE BINARY, turn_id COLLATE BINARY`)
+            .iterate(prior.revision, revision)
+          : database.prepare(`SELECT provider, thread_id, turn_id, record_json FROM journal_records
+            ORDER BY ${supportsDelta
+              ? "provider COLLATE BINARY, thread_id COLLATE BINARY, turn_id COLLATE BINARY"
+              : "provider, thread_id, turn_id"}`).iterate();
         for (const row of rows) {
           const key = ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id });
           const parsed = {};
@@ -1155,7 +1175,7 @@ export class JournalDatabase {
       if (readDelta) {
         for (const [key, record] of updates) records.set(key, record);
       }
-      this.#projectionAccounting = { records, order, scope: accountingScope, revision, reset };
+      this.#projectionAccounting = { records, order, scope: accountingScope, revision, reset, schemaVersion, supportsDelta };
       return { revision, dirtyDates: [...dirtyDates], turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
         accountingPointReads, accountingBulkRead, accountingIdentityScans: Number(accountingBulkRead),
         accountingDeltaReads: Number(readDelta), source, current, full, openDate };

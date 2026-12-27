@@ -205,6 +205,67 @@ test('accounting reads only committed revision deltas and rebuilds after invalid
   }
 });
 
+for (const schema of ['legacy rowid', 'alternate unique index', 'temporary unique index']) {
+  test(`accounting drops a record displaced by REPLACE in a ${schema} ledger`, async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'ah-accounting-replace-'));
+    const databaseFile = path.join(root, 'journal.sqlite');
+    const journal = new JournalDatabase(databaseFile);
+    const coldReader = new JournalDatabase(databaseFile);
+    const raw = new DatabaseSync(databaseFile);
+    const rowidSchema = schema === 'legacy rowid';
+    const temporaryIndex = schema === 'temporary unique index';
+    const createAlternateIndex = 'CREATE UNIQUE INDEX fixture_task_unique ON journal_records(task_thread_id)';
+    const record = (threadId, turnId) => ({ provider: 'codex', threadId, turnId, projectRoot: root,
+      completedAt: '2026-09-06T10:00:00Z', body: turnId });
+    try {
+      raw.exec('PRAGMA recursive_triggers = OFF');
+      if (rowidSchema) {
+        raw.exec(`CREATE TABLE journal_records (
+          provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+          project_root TEXT NOT NULL, task_thread_id TEXT NOT NULL, completed_at_ms INTEGER,
+          record_json TEXT NOT NULL, PRIMARY KEY (provider, thread_id, turn_id)
+        )`);
+      }
+      const victim = record('a', 'removed');
+      const other = record('z', 'stays');
+      const replacement = { ...record('b', 'replacement'), taskThreadId: victim.threadId };
+      const initial = await journal.upsertRecords([victim, other]);
+      if (!rowidSchema && !temporaryIndex) raw.exec(createAlternateIndex);
+      const identities = input => Object.values(input.accounting).map(row => row.turnId);
+      assert.deepEqual(identities(await journal.projectionInput()), ['removed', 'stays']);
+
+      raw.exec('BEGIN IMMEDIATE');
+      if (temporaryIndex) raw.exec(createAlternateIndex);
+      const replacedRowid = rowidSchema
+        ? [raw.prepare('SELECT rowid FROM journal_records WHERE turn_id = ?').get(victim.turnId).rowid]
+        : [];
+      const date = Date.parse(replacement.completedAt);
+      raw.prepare(`INSERT OR REPLACE INTO journal_records
+        (${rowidSchema ? 'rowid, ' : ''}provider, thread_id, turn_id, project_root, task_thread_id,
+          completed_at_ms, observed_at_ms, changed_revision, record_json)
+        VALUES (${rowidSchema ? '?, ' : ''}?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(...replacedRowid, replacement.provider, replacement.threadId, replacement.turnId, root,
+          replacement.taskThreadId, date, date, initial.revision + 1, JSON.stringify(replacement));
+      raw.prepare("UPDATE journal_store_meta SET value = ? WHERE key = 'revision'").run(String(initial.revision + 1));
+      if (temporaryIndex) raw.exec('DROP INDEX fixture_task_unique');
+      raw.exec('COMMIT');
+
+      const actual = await journal.projectionInput();
+      const cold = await coldReader.projectionInput();
+      assert.equal(actual.accountingDeltaReads, 0);
+      assert.equal(actual.accountingIdentityScans, 1);
+      assert.deepEqual(identities(actual), ['replacement', 'stays']);
+      assert.deepEqual(Object.entries(actual.accounting), Object.entries(cold.accounting));
+      assert.equal((await journal.projectionInput()).accountingIdentityScans, 0);
+    } finally {
+      raw.close();
+      journal.close();
+      coldReader.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test('scoped journal bodies and expected revision share one SQLite snapshot', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'ah-turn-snapshot-'));
   const databaseFile = path.join(root, 'journal.sqlite');
