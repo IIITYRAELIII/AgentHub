@@ -50,6 +50,7 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
     const originalRead = Promise.withResolvers();
     const originalReply = Promise.withResolvers();
     let holdAnchor = false;
+    let preloadTail = false;
     try {
       const errors = await openFixture(page, { surface: "web", fixtureSnapshot: before });
       await page.route(url => url.pathname === "/api/control", async route => {
@@ -68,7 +69,7 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
         } : action === "select-task" ? { selectionChanged: true, snapshotDeferred: true }
           : action === "open-task" ? { history: history(28, 30, "latest") }
             : params.before ? history(0, Math.min(12, params.before), "around")
-              : measured ? history(28, 30, "latest") : history(0, 12, "initial");
+              : measured || preloadTail ? history(28, 30, "latest") : history(0, 12, "initial");
         if (measured && selects) await gate.promise;
         if (replacement && action === "open-turn" && params.answerRevision === 1) {
           originalRead.resolve();
@@ -99,9 +100,23 @@ for (const reason of ["saved anchor", "unread final", "replacement unread revisi
         });
         assert.equal(anchor?.turnId, "turn-4");
         assert.ok(Number.isSafeInteger(anchor.historyOrder));
-        await page.evaluate(() => window.AgentHub.setMessages("stream-b", [{
-          id: "local-tail-b", role: "user", text: "A local tail without the saved message",
-        }]));
+        preloadTail = true;
+        await page.evaluate(() => {
+          const app = window.AgentHub;
+          for (const name of ["setMessages", "setMessagesPreservingScroll"]) {
+            const publish = app[name];
+            app[name] = function (id, messages, ...rest) {
+              if (id === "stream-b" && messages.some(message => message.turnId === "turn-29")) {
+                window.__retainedTailTurns = [...new Set(messages.map(message => message.turnId))];
+              }
+              return publish.call(this, id, messages, ...rest);
+            };
+          }
+          window.emit("workspace:visible-streams", { taskIds: ["stream-a", "stream-b"],
+            retainedTaskIds: ["stream-a", "stream-b"] });
+        });
+        await page.waitForFunction(() => Array.isArray(window.__retainedTailTurns));
+        assert.deepEqual(await page.evaluate(() => window.__retainedTailTurns), ["turn-28", "turn-29"]);
       }
       await page.evaluate(() => {
         window.__focusedTraces = [];

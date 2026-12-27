@@ -7113,12 +7113,12 @@ function selectTaskFromUi(id, {
   const hasLocalTail = Boolean(state.messages.get(id)?.length);
   const needsColdHistory = shouldReadHistoryBeforeRendering?.(id, saved);
   const missingSavedMessage = saved && !hasSavedMessage;
-  if (needsColdHistory && (!hasLocalTail || missingSavedMessage)) {
+  if (missingSavedMessage || (needsColdHistory && !hasLocalTail)) {
     detail.presentAfterDispatch = true;
     detail.preservePane = preservePane;
     return select();
   }
-  if ((!saved && target?.unread && fallbackAnswer) || missingSavedMessage) {
+  if (!saved && target?.unread && fallbackAnswer) {
     return select();
   }
   const previous = currentTask();
