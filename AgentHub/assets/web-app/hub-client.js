@@ -7799,7 +7799,7 @@ async function runQueueAction(id, taskIdValue, clientTraceId, operation, { settl
 }
 
 function controlAcknowledgementCopy(message, key, fallback) {
-  if (message == null || message === fallback) return clientCopy(key, fallback);
+  if (message == null || message === "" || message === fallback) return clientCopy(key, fallback);
   if (message === fallback + ".") return clientCopy(key, fallback) + ".";
   return message;
 }
@@ -9090,6 +9090,12 @@ function readOpenCodeSection(section, { clientTraceId = commandTrace.newId(),
   return request.promise;
 }
 
+const openCodeCredentialErrorKeys = new Map([
+  ["Завершите активные ходы OpenCode перед заменой ключей", "server.openCode.activeTurnsBeforeKeyChange"],
+  ["Введите сумму в USD с точностью до двух знаков или оставьте поле пустым.", "server.openCode.invalidBudgetAmount"],
+  ["Выберите день сброса от 1 до 31.", "server.openCode.invalidBudgetResetDay"],
+]);
+
 function requestOpenCodeCredentials(params) {
   if (openCodeMutation) return openCodeMutation;
   const clientTraceId = commandTrace.newId();
@@ -9109,9 +9115,10 @@ function requestOpenCodeCredentials(params) {
         : params.operation === "set-budget" ? clientCopy("server.openCode.budgetSaved", "Месячный ориентир сохранён")
         : params.operation === "save" ? clientCopy("server.openCode.keySaved", "Ключ сохранён") : "");
     } catch (error) {
-      publishOpenCodeAccounts(
-        /^(?:Завершите активные ходы OpenCode|Введите сумму в USD|Выберите день сброса)/u.test(error?.message ?? "")
-          ? error.message : clientCopy("server.openCode.accountRefreshFailed", "Подключение OpenCode не обновилось"));
+      const detail = error?.message;
+      const key = openCodeCredentialErrorKeys.get(detail);
+      publishOpenCodeAccounts(key ? clientCopy(key, detail)
+        : detail || clientCopy("server.openCode.accountRefreshFailed", "Подключение OpenCode не обновилось"));
     }
   })().finally(() => {
     openCodeMutation = null;

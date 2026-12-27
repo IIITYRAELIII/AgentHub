@@ -110,11 +110,12 @@ test("an exact queue admission enables its controls before the next snapshot", {
 for (const { steerAccepted, locale, steerMessage, expected } of [
   { steerAccepted: true, locale: "ru", expected: "Сообщение добавлено в текущий ход" },
   { steerAccepted: true, locale: "en", expected: "Message added to the current turn" },
+  { steerAccepted: true, locale: "en", steerMessage: "", expected: "Message added to the current turn" },
   { steerAccepted: true, locale: "en", steerMessage: "Сообщение добавлено в текущий ход.",
     expected: "Message added to the current turn." },
   { steerAccepted: false, locale: "ru", expected: steerRaceRefusal },
 ]) {
-  test(`exact queue admission is ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} while snapshot is held (${locale}${steerMessage ? ", server caption" : ""})`, { timeout: 20_000 }, async () => {
+  test(`exact queue admission is ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} while snapshot is held (${locale}${steerMessage === "" ? ", empty caption" : steerMessage ? ", server caption" : ""})`, { timeout: 20_000 }, async () => {
     const browser = await launchBrowser();
     try {
       const page = await browser.newPage();

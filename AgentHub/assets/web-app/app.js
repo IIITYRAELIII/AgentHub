@@ -4409,10 +4409,13 @@ telegram?.onEvent?.("fullscreenFailed", (event) => {
 const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
 
 function streamProviderModelTitle({ provider = "", agentLabel = "", modelLabel = "" } = {}) {
+  const { text } = window.AgentHubInterfaceLanguage;
   const normalizedProvider = String(provider ?? "").trim();
-  const providerName = String(agentLabel || providerLabels[normalizedProvider] || normalizedProvider || "не указан").trim();
+  const providerName = String(agentLabel || providerLabels[normalizedProvider] || normalizedProvider).trim()
+    || text("chat.streamList.providerMissing");
   const modelName = String(modelLabel ?? "").trim();
-  return `Провайдер: ${providerName}${modelName ? `. Модель: ${modelName}` : ""}`;
+  return text(modelName ? "chat.streamList.providerWithModel" : "chat.streamList.providerOnly",
+    { provider: providerName, model: modelName });
 }
 
 function shortModelLabel(value) {
@@ -4767,7 +4770,7 @@ function projectActivityRail() {
 
 function streamPresentation(task) {
   const provider = String(task?.provider ?? "none");
-  const agentLabel = task?.agentLabel || providerLabels[provider] || "Агент";
+  const agentLabel = task?.agentLabel || providerLabels[provider] || window.AgentHubInterfaceLanguage.text("chat.streamList.agent");
   const { running, answerReady, statusLabel } = window.AgentHubStreamTabs.streamStatusPresentation(task);
   const time = running && task?.startedAt
     ? formatRunningDuration(task.startedAt)
@@ -5228,7 +5231,7 @@ function renderStreamTabs() {
     const task = representativeStreamTask(stream);
     const streamName = window.AgentHubStreamTabs.streamDisplayName(stream, streams.length);
     const provider = String(task?.provider ?? "none");
-    const agentLabel = task?.agentLabel || providerLabels[provider] || "Агент";
+    const agentLabel = task?.agentLabel || providerLabels[provider] || window.AgentHubInterfaceLanguage.text("chat.streamList.agent");
     const { running, answerReady, statusLabel } = window.AgentHubStreamTabs.streamStatusPresentation(task);
     const statusState = window.AgentHubStreamTabs.streamStatusState(task);
     const { text } = window.AgentHubInterfaceLanguage;
@@ -6340,9 +6343,9 @@ function ensureWorkspaceContextMenu() {
   workspaceContextMenu = el("div", {
     class: "stream-context-menu workspace-context-menu",
     role: "menu",
-    "aria-label": window.AgentHubInterfaceLanguage.text("workspace.manage"),
     hidden: true,
   });
+  window.AgentHubInterfaceLanguage.bind(workspaceContextMenu, "workspace.manage", undefined, ["aria-label"]);
   document.body.append(workspaceContextMenu);
   attachWorkspaceMenuKeyboard(workspaceContextMenu,closeWorkspaceContextMenu);
   workspaceContextMenu.addEventListener("click", async (event) => {
@@ -6404,17 +6407,18 @@ function ensureWorkspaceFolderContextMenu() {
   workspaceFolderContextMenu = el("div", {
     class: "stream-context-menu workspace-context-menu",
     role: "menu",
-    "aria-label": window.AgentHubInterfaceLanguage.text("workspace.folder.manage"),
     hidden: true,
-  }, [el("button", {
+  }, [window.AgentHubInterfaceLanguage.bind(el("button", {
     type: "button",
     role: "menuitem",
     class: "stream-context-action",
     "data-workspace-folder-menu-action": "edit",
-    text: window.AgentHubInterfaceLanguage.text("ui.actions.editFolder"),
-  }), el("span", { class: "resource-context-menu-divider", role: "separator" }),
-  el("button", { type: "button", role: "menuitem", class: "stream-context-action folder-catalog-danger",
-    "data-workspace-folder-menu-action": "remove", text: window.AgentHubInterfaceLanguage.text("ui.actions.deleteFolder") })]);
+  }), "ui.actions.editFolder"), el("span", { class: "resource-context-menu-divider", role: "separator" }),
+  window.AgentHubInterfaceLanguage.bind(el("button", {
+    type: "button", role: "menuitem", class: "stream-context-action folder-catalog-danger",
+    "data-workspace-folder-menu-action": "remove",
+  }), "ui.actions.deleteFolder")]);
+  window.AgentHubInterfaceLanguage.bind(workspaceFolderContextMenu, "workspace.folder.manage", undefined, ["aria-label"]);
   document.body.append(workspaceFolderContextMenu);
   attachWorkspaceMenuKeyboard(workspaceFolderContextMenu,closeWorkspaceFolderContextMenu);
   workspaceFolderContextMenu.addEventListener("click", async (event) => {
@@ -6492,9 +6496,9 @@ function ensureStreamContextMenu() {
   streamContextMenu = el("div", {
     class: "stream-context-menu",
     role: "menu",
-    "aria-label": window.AgentHubInterfaceLanguage.text("chat.streamList.manage"),
     hidden: true,
   });
+  window.AgentHubInterfaceLanguage.bind(streamContextMenu, "chat.streamList.manage", undefined, ["aria-label"]);
   document.body.append(streamContextMenu);
   streamContextMenu.addEventListener("click", async (event) => {
     const action = event.target.closest("[data-stream-menu-action]");

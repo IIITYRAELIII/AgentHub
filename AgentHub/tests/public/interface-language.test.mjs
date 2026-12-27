@@ -3,6 +3,29 @@ import { test } from "node:test";
 import { serverConfigurationEntries } from "../../src/interfaces/web/server-configuration.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("stream tab tooltip and reopened menu follow the confirmed language", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.tasks[0].model = "GPT-6.2-Sol";
+  await openFixture(page, { fixtureSnapshot });
+  const tab = page.locator(".stream-tab[data-stream-tab-id='stream-a']").first();
+  const menu = page.locator(".stream-context-menu:not(.workspace-context-menu):not([hidden])");
+  assert.match(await tab.getAttribute("title"), /Провайдер: Codex\. Модель: GPT-6\.2-Sol/u);
+  await tab.dispatchEvent("contextmenu", { clientX: 100, clientY: 100 });
+  assert.equal(await menu.getAttribute("aria-label"), "Управление потоком");
+  await page.setViewportSize({ width: 1290, height: 900 });
+  await menu.waitFor({ state: "hidden" });
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+  const tooltip = await tab.getAttribute("title");
+  assert.match(tooltip, /Provider: Codex\. Model: GPT-6\.2-Sol\. Select to switch streams/u);
+  assert.doesNotMatch(tooltip, /\p{Script=Cyrillic}/u);
+  await tab.dispatchEvent("contextmenu", { clientX: 100, clientY: 100 });
+  assert.equal(await menu.getAttribute("aria-label"), "Manage stream");
+  assert.equal(await menu.getByRole("menuitem").first().evaluate(node => node === document.activeElement), true);
+});
+
 test("Results translates loading, empty and failed states and keeps result labels", { timeout: 20_000 }, async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
