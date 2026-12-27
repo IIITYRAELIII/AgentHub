@@ -7212,6 +7212,15 @@ function renderChatHistoryOnSwitch(task, restoredScroll) {
     restored => ({ outcome: restored ? "succeeded" : "superseded" }))) return;
   const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
   const messages = state.messages.get(task.id);
+  // A pending first page has no history or reading position to reconcile.
+  // Show its loader without measuring or pinning the empty message viewport.
+  if (!messages && !restoredScroll && !state.live.get(task.id)
+    && state.historyPagination.get(task.id)?.loading) {
+    MessageView.claimKeyedChildrenOwner(chatLog, task.id);
+    renderHistoryLoader();
+    renderEmptyChatHistory(false);
+    return;
+  }
   const targetLimit = Math.min(limit, MessageView.conversationSurfaceMessages(messages ?? []).length);
   if ((restoredScroll && !restoredScroll.pinned) || targetLimit <= CHAT_SWITCH_RENDER_BATCH) {
     renderMessages({ forceBottom: !restoredScroll, restoredScroll });
@@ -8849,6 +8858,18 @@ function renderMessages(options = {}, commandId) {
   }
 }
 
+function renderEmptyChatHistory(historyLoaded) {
+  const text = historyLoaded
+    ? "История пуста. Отправьте первое сообщение агенту."
+    : "Загрузка истории…";
+  const empty = chatLog.firstElementChild;
+  if (chatLog.childElementCount !== 1 || !empty?.classList.contains("chat-log-empty")) {
+    chatLog.replaceChildren(el("p", { class: "chat-log-empty", text }));
+  } else if (empty.textContent !== text) {
+    empty.textContent = text;
+  }
+}
+
 function renderMessagesContent({
   forceBottom = false,
   preserveTop = false,
@@ -8924,15 +8945,7 @@ function renderMessagesContent({
   const messages = MessageView.messageTailWindow(allMessages, visibleLimit);
   renderHistoryLoader();
   if (messages.length === 0) {
-    const emptyText = historyLoaded
-      ? "История пуста. Отправьте первое сообщение агенту."
-      : "Загрузка истории…";
-    const existingEmpty = chatLog.querySelector(":scope > .chat-log-empty");
-    if (chatLog.children.length !== 1 || !existingEmpty) {
-      chatLog.replaceChildren(el("p", { class: "chat-log-empty", text: emptyText }));
-    } else {
-      existingEmpty.textContent = emptyText;
-    }
+    renderEmptyChatHistory(historyLoaded);
     if (exactNavigation) focusRenderedMessage(exactNavigation, { behavior: "auto" });
     else if (anchor && anchor.liveOffset == null) restoreChatAnchor(anchor);
     else if (stickToBottom) pinChatToBottom();
