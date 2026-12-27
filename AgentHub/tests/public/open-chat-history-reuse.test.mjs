@@ -956,6 +956,25 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
       const bridge = window.__fixtureBridge;
       const original = bridge.postMessage.bind(bridge);
       window.__reuse = { histories, hold: false, held: [], reads: [], clicks: [] };
+      const starts = new Map();
+      const fetch = window.fetch;
+      window.__switchDispatches = [];
+      document.addEventListener("agenthub:intent", event => {
+        if (event.detail.type === "task:select") {
+          starts.set(event.detail.selectionTraceId, event.detail.selectionStarted);
+        }
+      });
+      window.fetch = function (input, options) {
+        if (typeof input === "string" && input.startsWith("/api/control") && typeof options?.body === "string") {
+          const { action, params } = JSON.parse(options.body);
+          if (action === "select-task") window.__switchDispatches.push({
+            id: params.clientTraceId, stream: params.streamId,
+            owner: document.querySelector("[data-chat-log]").dataset.messageOwnerKey,
+            ms: performance.now() - (starts.get(params.clientTraceId) ?? performance.now()),
+          });
+        }
+        return fetch.call(this, input, options);
+      };
       bridge.postMessage = (message) => {
         const p = window.__reuse;
         if (["open-task", "task-history", "select-task"].includes(message.action)) {
@@ -1078,7 +1097,12 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         projections: spans.filter(span => span.metadata?.action === "message-projection").length,
       };
     });
-    t.diagnostic(JSON.stringify({ warmTraces }));
+    const warmDispatches = await page.evaluate(ids => window.__switchDispatches
+      .filter(event => ids.includes(event.id)), warmSelectionIds);
+    t.diagnostic(JSON.stringify({ warmTraces, warmDispatches }));
+    assert.deepEqual(warmDispatches.map(({ stream, owner }) => [stream, owner]),
+      [["stream-a", "stream-b"], ["stream-b", "stream-a"]],
+      "ordinary warm selection dispatches before replacing the outgoing chat");
     assert.equal(warmTraces.length, 2);
     for (const trace of warmTraces) {
       assert.equal(typeof trace.paint, "number");
@@ -1088,6 +1112,34 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.ok((await page.locator("[data-chat-log]").textContent()).includes("Loaded answer b/11"));
     assert.ok(Math.abs(await page.locator("[data-chat-scroll]").evaluate(node => node.scrollTop) - expectedScrollB) <= 2);
+    // A changed deferred-input set invalidates the previously prepared conversation.
+    // The target projection must be refreshed before the first local presentation.
+    await page.evaluate(() => {
+      const current = window.__agentHubFixture.snapshot;
+      window.__agentHubFixture.snapshot = { ...current, version: "fixture-warm-queue-change", deferredInputs: [{
+        id: "warm-queue-change", clientUserMessageId: "warm-queue-input", provider: "codex",
+        streamId: "stream-b", threadId: "thread-b", state: "queued", text: "Queued in the outgoing chat",
+        createdAt: "2026-09-09T15:51:41.497Z",
+      }] };
+      document.querySelector("[data-provider-connection-retry]").click();
+    });
+    await page.locator(".queue-item[data-queue-id='warm-queue-change']").first().waitFor({ state: "attached" });
+    await page.evaluate(() => {
+      const hub = window.AgentHub;
+      const project = hub.setMessagesPreservingScroll.bind(hub);
+      window.__warmProjections = [];
+      hub.setMessagesPreservingScroll = (id, messages, options) => {
+        if (id === "stream-a") window.__warmProjections.push({
+          staged: options?.stageForSelection === true,
+          owner: document.querySelector("[data-chat-log]").dataset.messageOwnerKey,
+        });
+        return project(id, messages, options);
+      };
+    });
+    await click("a");
+    await activeHistory.locator('[data-turn-id="turn-a-11"].msg-agent').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__warmProjections), [{ staged: true, owner: "stream-b" }]);
+    await page.evaluate(() => window.__reuse.release());
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
