@@ -27,7 +27,7 @@ import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory } from 
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { codexRolloutHistory, TaskViewController } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { row, message, start, turnId, observer } from "../providers/codex/codex-rollout-answer.fixture.mjs";
-import { applyFixtureSnapshot, launchBrowser, openFixture, setSelectedTask, snapshot } from "./composer-production.fixture.mjs";
+import { applyFixtureSnapshot, bridgeCalls, launchBrowser, openFixture, setSelectedTask, snapshot, submit } from "./composer-production.fixture.mjs";
 
 const user = (id, comment, leadingAnnotations = []) => row("response_item", { type: "message", role: "user", id,
   internal_chat_message_metadata_passthrough: { turn_id: turnId },
@@ -240,6 +240,106 @@ for (const role of ["user", "agent"]) {
     } finally { await browser.close(); }
   });
 }
+
+
+test("an accepted user message can be quoted before its turn is known and reopened from history", { timeout: 25_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4_000);
+    const fragment = "не хочу.";
+    const seedText = "First source. Second source.";
+    const seed = { id: "seed-turn", status: "completed", completed: true, messages: [
+      { role: "user", itemId: "seed-user", text: "Start" },
+      { role: "agent", itemId: "seed-agent", text: seedText, phase: "final_answer" },
+    ] };
+    const history = (...items) => ({
+      provider: "codex", threadId: "thread-a", streamId: "stream-a",
+      start: 0, end: items.length, total: items.length, version: "quote-user-history", items,
+    });
+    const errors = await openFixture(page, { fixtureHistory: history(seed), surface: "browser", localWeb: true });
+    await page.evaluate(() => {
+      localStorage.setItem("fixture:send-mode", "accept");
+      window.AgentHub.showSelectedTask();
+    });
+
+    const annotate = async (target, start, end) => {
+      await target.scrollIntoViewIfNeeded();
+      await target.evaluate((node, { start, end }) => {
+        const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, start, end);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }, { start, end });
+      await target.click({ button: "right", position: { x: 8, y: 8 } });
+      await page.locator('[data-action="annotate-selection"]').click();
+    };
+    const seedBody = page.locator('[data-item-id="seed-agent"] .msg-body');
+    await annotate(seedBody, 0, "First source.".length);
+    const comments = page.locator("[data-annotation-comment-index]");
+    await comments.nth(0).fill(fragment);
+    await annotate(seedBody, seedText.indexOf("Second"), seedText.length);
+    await comments.nth(1).fill(fragment);
+    const submissions = () => bridgeCalls(page, "send-message");
+    const waitForSubmission = async count => {
+      await page.waitForFunction(count =>
+        window.__agentHubFixture.log.filter(record => record.action === "send-message").length === count, count);
+      return (await submissions()).at(-1).params;
+    };
+    await submit(page, { text: "Compare these two comments" });
+    const first = await waitForSubmission(1);
+    assert.equal(first.responseAnnotations.length, 2);
+
+    const running = snapshot([{
+      id: `item-${first.clientUserMessageId}`, provider: "codex", threadId: "thread-a", streamId: "stream-a",
+      accepted: true, providerAccepted: true, clientProjectionIntent: "conversation",
+      clientUserMessageId: first.clientUserMessageId,
+    }]);
+    running.version = "quote-before-provider-turn";
+    running.tasks[0].running = true;
+    running.tasks[0].run = { id: "run-before-turn", status: "running", operationKind: "user-turn",
+      projectionState: "active", providerAccepted: true, clientUserMessageId: first.clientUserMessageId, stage: "running" };
+    await applyFixtureSnapshot(page, running);
+    await page.locator("[data-chat-live] [data-live-stage]").waitFor();
+
+    const sent = page.locator(`[data-chat-log] article[data-client-user-message-id="${first.clientUserMessageId}"]`);
+    const selected = sent.locator('[data-response-annotation-index="2"] .msg-annotation-comment p');
+    await selected.waitFor();
+    assert.equal(await sent.getAttribute("data-item-id"), `item-${first.clientUserMessageId}`);
+    assert.equal(await sent.getAttribute("data-turn-id"), "");
+    await annotate(selected, 0, fragment.length);
+    const card = page.locator("[data-annotations] .annotation-quote").getByText(fragment, { exact: true });
+    const refusal = page.getByText("Не удалось подтвердить источник выделенного фрагмента.", { exact: true });
+    await card.or(refusal).waitFor();
+    assert.equal(await refusal.count(), 0, "an accepted user source with an incomplete provider locator must be quotable");
+    const [annotation] = await page.evaluate(() => composerDraftState("stream-a").annotations);
+    assert.deepEqual([annotation.source.provider, annotation.source.threadId, annotation.source.clientUserMessageId,
+      annotation.source.turnId, annotation.source.itemId], ["codex", "thread-a", first.clientUserMessageId, "", ""]);
+
+    await submit(page, { text: "Open the second comment" });
+    const followup = await waitForSubmission(2);
+    assert.deepEqual(followup.responseAnnotations, [{ text: fragment, annotation: "", source: annotation.source }]);
+
+    const completed = (id, itemId, command) => ({ id, status: "completed", completed: true, messages: [
+      { role: "user", itemId, clientUserMessageId: command.clientUserMessageId,
+        text: command.text, responseAnnotations: command.responseAnnotations },
+      { role: "agent", itemId: `${id}-agent`, text: "Done.", phase: "final_answer" },
+    ] });
+    const reopened = await browser.newPage();
+    reopened.setDefaultTimeout(4_000);
+    const reopenErrors = await openFixture(reopened, { surface: "browser", localWeb: true,
+      fixtureHistory: history(seed, completed("confirmed-turn", "confirmed-item", first),
+        completed("followup-turn", "followup-item", followup)) });
+    await reopened.evaluate(() => window.AgentHub.showSelectedTask());
+    await reopened.locator('[data-item-id="followup-item"] [data-response-annotation-source]').click();
+    const source = reopened.locator('[data-item-id="confirmed-item"]');
+    const highlight = source.locator(".msg-source-citation-highlight");
+    await highlight.waitFor();
+    assert.equal(await highlight.textContent(), fragment);
+    assert.equal(await highlight.evaluate(node => node.closest("[data-response-annotation-index]").dataset.responseAnnotationIndex), "2");
+    assert.equal(await reopened.locator(".msg-source-citation-highlight").count(), 1);
+    assert.deepEqual([...errors, ...reopenErrors], []);
+  } finally { await browser.close(); }
+});
 
 test("a retained exact body opens beyond the current page and a wrong hash shows a result", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-source-"));
