@@ -430,6 +430,40 @@ test("cold Workspace selection dispatches history before replacing the chat and 
         }
       }, { capture: true });
     });
+    const live = page.locator("[data-chat-live]");
+    await page.evaluate(() => window.AgentHub.setLive("stream-a", {
+      provider: "codex", threadId: "thread-a", turnId: "active-a", text: "Live reply in A",
+    }));
+    await live.filter({ hasText: "Live reply in A" }).waitFor();
+    await page.evaluate(() => {
+      const viewport = document.querySelector("[data-chat-scroll]");
+      const log = document.querySelector("[data-chat-log]");
+      const loading = () => log.dataset.messageOwnerKey === "stream-b" && log.querySelector(".chat-log-empty");
+      const properties = ["scrollHeight", "scrollTop", "clientHeight"];
+      const geometry = [];
+      window.__coldLoadingGeometry = geometry;
+      const observer = new MutationObserver(() => {
+        if (!loading()) return;
+        observer.disconnect();
+        for (const property of properties) delete viewport[property];
+      });
+      observer.observe(log, { childList: true });
+      // Measure only the synchronous work to install the loading chat.
+      for (const property of properties) {
+        const { get, set } = Object.getOwnPropertyDescriptor(Element.prototype, property);
+        Object.defineProperty(viewport, property, {
+          configurable: true,
+          get() {
+            if (loading()) geometry.push(property);
+            return get.call(this);
+          },
+          ...(set && { set(value) {
+            if (loading()) geometry.push(property + "=");
+            set.call(this, value);
+          } }),
+        });
+      }
+    });
     const target = page.locator('[data-workspace-select="workspace-2"]').first();
     await target.click();
     const id = await historyArrived.promise;
@@ -440,6 +474,9 @@ test("cold Workspace selection dispatches history before replacing the chat and 
     await page.waitForFunction(() => document.querySelector('[data-workspace-select="workspace-2"]').hasAttribute("data-selected"));
     await page.locator('[data-chat-log][data-message-owner-key="stream-b"] .chat-log-empty').waitFor();
     assert.equal(await log.locator("[data-message-id]").count(), 0, "the previous Stream must not appear in the loading chat");
+    assert.equal(await live.isHidden(), true, "the live reply from the previous Stream must be hidden");
+    assert.deepEqual(await page.evaluate(() => window.__coldLoadingGeometry), [],
+      "installing the loader must not measure or write the empty viewport");
     releaseHistory.resolve();
     await log.locator('[data-turn-id="turn-b-11"]').first().waitFor();
     await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
