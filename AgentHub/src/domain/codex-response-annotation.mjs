@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { responseAnnotationDetails } from "./response-annotation-prompt.mjs";
 
 const MARKER_HEAD = ":(?:agent|codex)-annotation";
 const MARKER_FIELDS = String.raw`index="([^"\r\n]*)"(?:[ \t]+batch="[^"\r\n]*")?`;
@@ -20,6 +21,8 @@ const DECIMAL_INDEX = /^\d+$/u;
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 const UUID_BATCH_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const COMPACT_BATCH_ID = /^~[A-Za-z0-9_-]{21}[AQgw]$/u;
+const COMPACT_BATCH_CASE_FORM = /^~[A-Za-z0-9_-]{21}[AaQqGgWw]$/u;
+const PROMPT_MARKER_HEADING = "Copy the complete reference marker for each item you answer:\n";
 const FENCE_START = /^[ \t]{0,3}(`{3,}|~{3,})/u;
 
 export const MAX_CODEX_RESPONSE_ANNOTATION_INDEX = 20;
@@ -34,12 +37,74 @@ export function codexAnnotationPromptReferences(text, clientUserMessageId, annot
   if (instructionStart < 1 || text[instructionStart - 1] !== "\n"
     || text.slice(instructionStart, annotationBlock) !== legacy) return text;
 
-  const batch = "~" + Buffer.from(clientUserMessageId.replaceAll("-", ""), "hex").toString("base64url");
+  const batch = compactAnnotationBatch(clientUserMessageId);
   const markers = Array.from({ length: annotationCount }, (_, offset) =>
-    `Item ${offset + 1}: :agent-annotation{index="${offset + 1}" batch="${batch}"}`);
+    promptAnnotationMarker(offset + 1, batch));
   return text.slice(0, instructionStart)
-    + "Copy the complete reference marker for each item you answer:\n"
+    + PROMPT_MARKER_HEADING
     + markers.join("\n") + text.slice(annotationBlock);
+}
+
+function compactAnnotationBatch(clientUserMessageId) {
+  return UUID_BATCH_ID.test(clientUserMessageId ?? "")
+    ? "~" + Buffer.from(clientUserMessageId.replaceAll("-", ""), "hex").toString("base64url") : "";
+}
+
+function promptAnnotationMarker(index, batch) {
+  return `Item ${index}: :agent-annotation{index="${index}" batch="${batch}"}`;
+}
+
+export function codexCitationBatchMarkers(messages) {
+  return (messages ?? []).flatMap(message => {
+    if (message.role !== "user" || message.intakeRejected || message.providerAccepted === false) return [];
+    const batch = compactAnnotationBatch(message.clientUserMessageId);
+    if (!batch || typeof message.text !== "string") return [];
+    const heading = message.text.indexOf(PROMPT_MARKER_HEADING);
+    const opening = heading < 0 ? -1 : message.text.indexOf("\n<response-annotations>", heading);
+    if (opening < 0) return [];
+    const markerLines = message.text.slice(heading + PROMPT_MARKER_HEADING.length, opening).split("\n");
+    const sentAnnotations = responseAnnotationDetails(message.text)?.items ?? [];
+    const annotations = Array.isArray(message.responseAnnotations) ? message.responseAnnotations : sentAnnotations;
+    return annotations.slice(0, MAX_CODEX_RESPONSE_ANNOTATION_INDEX).flatMap((annotation, offset) => {
+      const index = offset + 1;
+      return annotation && sentAnnotations[offset] && markerLines[offset] === promptAnnotationMarker(index, batch)
+        ? [{ index, batch, clientUserMessageId: message.clientUserMessageId }] : [];
+    });
+  });
+}
+
+function caseChangedCitationSource(reference, batch, markers, hasExact) {
+  if (!batch) return null;
+  const folded = batch.toLowerCase();
+  const matches = markers.filter(marker => marker.index === reference.index
+    && marker.batch.toLowerCase() === folded);
+  if (matches.length !== 1 || matches[0].batch === batch) return null;
+  const id = reference.target.clientUserMessageId;
+  return id && hasExact(id) ? null : matches[0];
+}
+
+export function hasLegacyCodexCitationBatchCandidate(references, markers, hasExact) {
+  return markers.length > 0 && references.some(reference => {
+    const target = reference.target;
+    return reference.position && target?.explicitBatch && !target.compactBatch && !target.literalBatch
+      && caseChangedCitationSource(reference, compactAnnotationBatch(target.clientUserMessageId), markers, hasExact);
+  });
+}
+
+export function restoreCodexCitationBatchReferences(references, markers, hasExact, nativeReferences = []) {
+  if (!markers.length) return references;
+  return references.map(reference => {
+    const target = reference.target;
+    if (!target?.explicitBatch || target.literalBatch) return reference;
+    // Legacy storage erased the distinction between compact and literal UUIDs.
+    // A native marker must prove the same address at the same projected range.
+    const native = !target.compactBatch && reference.position && nativeReferences.find(candidate =>
+      candidate.index === reference.index && candidate.target?.clientUserMessageId === target.clientUserMessageId
+      && candidate.position?.start === reference.position.start && candidate.position?.end === reference.position.end);
+    const match = caseChangedCitationSource(reference, target.compactBatch ?? native?.target?.compactBatch, markers, hasExact);
+    return match ? { ...reference, target: { clientUserMessageId: match.clientUserMessageId,
+      batchScoped: true, explicitBatch: true } } : reference;
+  });
 }
 
 function explicitAnnotationBatchId(batch) {
@@ -59,7 +124,12 @@ function normalizedResponseAnnotationLocator(value) {
   if (!Object.keys(target).length) return null;
   if (value.origin === "native-item") target.origin = "native-item";
   if (value.batchScoped === true) target.batchScoped = true;
-  if (value.explicitBatch === true && BATCH_ID.test(target.clientUserMessageId ?? "")) target.explicitBatch = true;
+  if (value.explicitBatch === true && BATCH_ID.test(target.clientUserMessageId ?? "")) {
+    target.explicitBatch = true;
+    if (value.literalBatch === true && UUID_BATCH_ID.test(target.clientUserMessageId)) target.literalBatch = true;
+    if (!target.literalBatch && COMPACT_BATCH_ID.test(value.compactBatch ?? "")
+      && explicitAnnotationBatchId(value.compactBatch) === target.clientUserMessageId) target.compactBatch = value.compactBatch;
+  }
   return target;
 }
 
@@ -71,6 +141,8 @@ export function normalizedResponseAnnotationTarget(value) {
   }
   if (value?.unresolved === true) return {
     unresolved: true, ...origin, ...(value.explicitBatch === true ? { explicitBatch: true } : {}),
+    ...(value.explicitBatch === true && COMPACT_BATCH_CASE_FORM.test(value.compactBatch ?? "")
+      ? { compactBatch: value.compactBatch } : {}),
   };
   return normalizedResponseAnnotationLocator(value);
 }
@@ -129,7 +201,7 @@ export function bindResponseAnnotationTarget(projection, value) {
 }
 
 function annotationLocatorKey(target) {
-  if (target?.unresolved) return "unresolved";
+  if (target?.unresolved) return target.compactBatch ? `compact\u001f${target.compactBatch}` : "unresolved";
   for (const key of ["clientUserMessageId", "sourceOccurrenceId", "itemId"]) {
     if (target?.[key]) return `${key}\u001f${target[key]}`;
   }
@@ -238,9 +310,12 @@ export function codexAssistantResponseProjection(value, references = []) {
     const target = batch === undefined
       ? suppliedAt.get(`${index}:${start - (firstVisible ?? start)}`)
       : clientUserMessageId
-        ? { clientUserMessageId, batchScoped: true, explicitBatch: true }
-        : { unresolved: true, explicitBatch: true };
-    const locator = !target?.unresolved && annotationLocatorKey(target);
+        ? { clientUserMessageId, batchScoped: true, explicitBatch: true,
+          ...(COMPACT_BATCH_ID.test(batch) ? { compactBatch: batch } : {}),
+          ...(UUID_BATCH_ID.test(batch) ? { literalBatch: true } : {}) }
+        : { unresolved: true, explicitBatch: true,
+          ...(COMPACT_BATCH_CASE_FORM.test(batch) ? { compactBatch: batch } : {}) };
+    const locator = (!target?.unresolved || target.compactBatch) && annotationLocatorKey(target);
     const address = locator && `${index}\u001f${locator}`;
     if (address ? referencedAddresses.has(address) : referencedIndices.has(index)) return false;
     if (address) referencedAddresses.add(address);

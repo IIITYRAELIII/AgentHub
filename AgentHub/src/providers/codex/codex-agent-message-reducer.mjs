@@ -1,4 +1,4 @@
-import { bindResponseAnnotationTarget, codexAssistantResponseProjection, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../../domain/codex-response-annotation.mjs";
+import { bindResponseAnnotationTarget, codexAssistantResponseProjection, codexCitationBatchMarkers, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../../domain/codex-response-annotation.mjs";
 import { codexAgentMessagePhase } from "../../domain/codex-agent-message-phase.mjs";
 
 const MAX_AGENT_MESSAGES = 64;
@@ -52,6 +52,14 @@ function providerText(item) {
 
 export function codexAgentMessageSourceText(item) {
   return providerText(item);
+}
+
+// This evidence belongs to the native item that saw those user packets.
+// Later steers must not change the inputs used to recover its citations.
+const citationBatchMarkers = new WeakMap();
+
+export function codexAgentMessageCitationBatchMarkers(item) {
+  return citationBatchMarkers.get(item) ?? [];
 }
 
 function setProviderText(item, value, knownProjection = null) {
@@ -112,6 +120,7 @@ function upsertAgentMessage(run, reference, defaults = {}, captureContext = true
     const target = normalizedResponseAnnotationTarget(defaults.responseAnnotationTarget)
       ?? (captureContext ? responseAnnotationTargetForMessages(run.userMessages) : null);
     if (target) item.responseAnnotationTarget = target;
+    if (captureContext) citationBatchMarkers.set(item, codexCitationBatchMarkers(run.userMessages));
     items.push(item);
     if (items.length > MAX_AGENT_MESSAGES) items.shift();
   }
@@ -289,6 +298,9 @@ export function hydrateCodexAgentMessages(run, items = [], { turnId = null } = {
       ...(previous.get(normalizedId(item.id))?.rolloutRecord
         ? { rolloutRecord: { ...previous.get(normalizedId(item.id)).rolloutRecord } } : {}),
     };
+    if (retained?.turnId === message.turnId && citationBatchMarkers.has(retained)) {
+      citationBatchMarkers.set(message, citationBatchMarkers.get(retained));
+    }
     setProviderText(message, agentMessageText(item));
     markNativeMessage(message);
     return message;

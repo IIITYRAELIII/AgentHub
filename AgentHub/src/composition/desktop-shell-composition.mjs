@@ -347,7 +347,7 @@ export function createDesktopShellComposition({
       hasAllowedUsers: () => Boolean(config.allowedUserIds.size),
       androidEnabled: () => Boolean(config.components.androidApp),
       readCodexAnnotationSource: async (identity, startedAt) => {
-        const file = await findCodexRolloutPath(identity.threadId, startedAt);
+        const file = await findCodexRolloutPath(identity.threadId, startedAt, { requireUnique: identity.includeCompactReferences === true });
         return file ? readCodexAnnotationSourceInWorker(file, identity) : null;
       },
       readCachedHistory,
@@ -355,6 +355,7 @@ export function createDesktopShellComposition({
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
+      hasHistoryAnnotationCommand: (identity) => taskSyncStore.hasHistoryAnnotationCommand(identity),
       readLocalInterruptions: candidates => readHistoryLocalInterruptions(config.dataDir, candidates),
       ...createDesktopHistoryProjection({
         taskSyncStore, turnEndDelivery, readStateStore: taskReadStateStore, warn: (...args) => console.warn(...args),

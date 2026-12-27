@@ -1532,6 +1532,162 @@ test("exact prior batch opens the saved comment in and outside the history windo
 });
 
 
+test("Codex recovers the citation changed only by case from the exact original input", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-case-citation-"));
+  const local = { ...binding, projectRoot: directory };
+  const makeStore = () => new LocalTaskSyncStore({ filePath: path.join(directory, "tasks.json") });
+  let store = makeStore();
+  const browser = await launchBrowser();
+  try {
+    await store.load();
+    const marker = batch => `:agent-annotation{index="1" batch="${batch}"}`;
+    const original = "~TKlqzzo7THaiVKpt_tNqaQ";
+    const changed = "~TKlqzzo7THAiVKpt_tNqaQ";
+    const collision = "~TKlqzzo7ThaIVKpt_tNqaQ";
+    const makePacket = (batch, itemId, selected) => {
+      const { clientUserMessageId } = codexAssistantResponseProjection(marker(batch)).responseAnnotationReferences[0].target;
+      const responseAnnotations = [{ text: selected, annotation: "" }];
+      const instruction = `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.`;
+      const prompt = `# Response annotations:\n${instruction}\n<response-annotations>\n${JSON.stringify(responseAnnotations)}\n</response-annotations>`;
+      const text = codexAnnotationPromptReferences(prompt, clientUserMessageId, 1);
+      assert.ok(text.includes(marker(batch)));
+      return { role: "user", itemId, clientUserMessageId, text, responseAnnotations };
+    };
+    const source = makePacket(original, "original-packet", "Original selected fragment");
+    const other = makePacket(collision, "other-packet", "Other selected fragment");
+    const rawAnswer = marker(changed);
+    const run = { ...binding, id: "case-citation-live", userMessages: [source] };
+    startCodexAgentMessage(run, { turnId, item: { type: "agentMessage", id: "live-final", phase: "final_answer" } });
+    run.userMessages.push(other);
+    completeCodexAgentMessage(run, { turnId, item: {
+      type: "agentMessage", id: "live-final", phase: "final_answer", text: rawAnswer,
+    } });
+    const live = desktopRunSnapshot(run, { operationKind: "user-turn" });
+    assert.equal(live.responseAnnotationReferences[0].target.clientUserMessageId, source.clientUserMessageId);
+
+    const answer = codexAssistantResponseProjection(rawAnswer);
+    const storedId = answer.responseAnnotationReferences[0].target.clientUserMessageId;
+    assert.notEqual(storedId, source.clientUserMessageId);
+    const final = { role: "agent", itemId: "case-final", phase: "final_answer", text: answer.text,
+      responseAnnotationReferences: answer.responseAnnotationReferences };
+    const completed = messages => ({ id: turnId, status: "completed", completed: true, answer: final.text, messages });
+    await store.recordHistory(local, [completed([source, final])]);
+    await store.close();
+    store = makeStore();
+    await store.load();
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => local.provider, threadId: () => local.threadId, chatId: () => 42 },
+      catalog: { entries: () => [local] },
+      historyReader: { readPage: (keys, options) => store.readHistoryPage(keys, options),
+        readAnnotationBatch: key => store.historyAnnotationBatch(key),
+        readCodexAnnotationSource: identity =>
+          readCodexAnnotationSourceInWorker(path.join(directory, "legacy-final.jsonl"), identity),
+        hasAnnotationCommand: key => store.hasHistoryAnnotationCommand(key) },
+      runs: { forTask: () => null, list: () => [] },
+      responseBudget: { fit: fitTaskHistoryPayload },
+    });
+    const readHistory = () => api({ ...local, refreshSource: false, includeActive: false });
+    const saved = await readHistory();
+    assert.equal(saved.items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId, source.clientUserMessageId);
+    const unchanged = store.historyTurn({ ...local, turnId });
+    assert.equal(unchanged.messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId, storedId);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5_000);
+    const errors = await openFixture(page, { fixtureHistory: saved });
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      await page.evaluate(() => window.AgentHub.showSelectedTask());
+      await page.locator('[data-item-id="case-final"] button[data-response-citation-target]').click();
+      await page.locator('[data-item-id="original-packet"] .msg-annotation-content.is-citation-target')
+        .getByText("Original selected fragment", { exact: true }).waitFor();
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+
+    await store.recordHistory(local, [completed([source, other, final])]);
+    const ambiguous = await readHistory();
+    assert.equal(ambiguous.items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId, storedId);
+    const negative = await browser.newPage();
+    negative.setDefaultTimeout(5_000);
+    const negativeErrors = await openFixture(negative, { fixtureHistory: ambiguous });
+    await negative.evaluate(() => window.AgentHub.showSelectedTask());
+    await negative.locator('[data-item-id="case-final"] [data-citation-unavailable]').waitFor();
+    assert.deepEqual(negativeErrors, []);
+    await negative.close();
+
+    const exactAnswer = codexAssistantResponseProjection(marker(original));
+    const exact = { ...final, responseAnnotationReferences: exactAnswer.responseAnnotationReferences };
+    await store.recordHistory(local, [completed([source, other, exact])]);
+    const control = await readHistory();
+    assert.equal(control.items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
+      source.clientUserMessageId);
+
+    const literal = codexAssistantResponseProjection(marker(storedId));
+    await store.recordHistory(local, [completed([source, { ...final,
+      responseAnnotationReferences: literal.responseAnnotationReferences }])]);
+    const literalControl = await readHistory();
+    assert.equal(literalControl.items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId, storedId);
+
+    const rollout = path.join(directory, "legacy-final.jsonl");
+    const nativeFinal = { ...final, itemId: "msg_legacy-case-final", responseAnnotationReferences:
+      literal.responseAnnotationReferences.map(({ target: { literalBatch, ...target }, ...reference }) => ({ ...reference, target })) };
+    const writeNativeFinal = (text) => {
+      const event = (type, fields = {}) => row("event_msg", { type, thread_id: local.threadId, turn_id: turnId, ...fields });
+      return writeFile(rollout, row("session_meta", { id: local.threadId }) + event("task_started")
+        + event("item_completed", { item: { type: "AgentMessage", id: nativeFinal.itemId, phase: "final_answer", content: text } })
+        + event("task_complete", { last_agent_message: text }));
+    };
+    await store.recordHistory(local, [completed([source, nativeFinal])]);
+    await store.close();
+    store = makeStore();
+    await store.load();
+    assert.equal((await readHistory()).items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
+      storedId, "a missing native answer must leave the legacy target unchanged");
+    await writeNativeFinal(marker(storedId));
+    assert.equal((await readHistory()).items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
+      storedId, "a legacy literal must stay literal after SQLite is reopened");
+    await writeNativeFinal("Another answer: " + rawAnswer);
+    assert.equal((await readHistory()).items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
+      storedId, "a native marker from a different body cannot retarget the saved answer");
+    await writeNativeFinal(rawAnswer);
+    assert.equal((await readHistory()).items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
+      source.clientUserMessageId, "the native compact marker proves the legacy reference");
+
+    const distinctBatch = "~" + Buffer.from("e23438ccd78346abbecf3cdc9a42d957", "hex").toString("base64url");
+    const distinct = makePacket(distinctBatch, "distinct-packet", "Distinct selected fragment");
+    const changedEnd = original.slice(0, -1) + "q";
+    for (const [batches, targets] of [
+      [[distinctBatch, changedEnd], [distinct, source]],
+      [[changedEnd, distinctBatch], [source, distinct]],
+    ]) {
+      const both = codexAssistantResponseProjection(batches.map(marker).join("\n"));
+      await store.recordHistory(local, [{ ...completed([source, distinct, { ...final, text: both.text,
+        responseAnnotationReferences: both.responseAnnotationReferences }]), answer: both.text }]);
+      const history = await readHistory();
+      const references = history.items[0].messages.at(-1).responseAnnotationReferences;
+      assert.deepEqual(references.map(reference => reference.target.clientUserMessageId), targets.map(target => target.clientUserMessageId));
+      const bothPage = await browser.newPage();
+      bothPage.setDefaultTimeout(5_000);
+      const bothErrors = await openFixture(bothPage, { fixtureHistory: history });
+      await bothPage.evaluate(() => window.AgentHub.showSelectedTask());
+      const links = bothPage.locator('[data-item-id="case-final"] button[data-response-citation-target]');
+      await links.nth(1).waitFor();
+      assert.equal(await links.count(), 2);
+      for (const [index, target] of targets.entries()) {
+        await links.nth(index).click();
+        await bothPage.locator(`[data-item-id="${target.itemId}"] .msg-annotation-content.is-citation-target`)
+          .getByText(target.responseAnnotations[0].text, { exact: true }).waitFor();
+      }
+      assert.deepEqual(bothErrors, []);
+      await bothPage.close();
+    }
+  } finally {
+    await store.close();
+    await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("one response citation click reveals its exact loaded annotation after a deferred snapshot", { timeout: 30_000 }, async () => {
   const { provider, threadId, streamId } = binding;
   const marker = "Цитата 1";

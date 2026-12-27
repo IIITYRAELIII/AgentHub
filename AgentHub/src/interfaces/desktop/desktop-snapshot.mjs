@@ -1,4 +1,5 @@
-import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { codexAssistantResponseProjection, restoreCodexCitationBatchReferences } from "../../domain/codex-response-annotation.mjs";
+import { codexAgentMessageCitationBatchMarkers } from "../../providers/codex/codex-agent-message-reducer.mjs";
 import { VOICE_INPUT_LANGUAGES } from "../../domain/voice-input-language.mjs";
 import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { turnActivityPreview } from "../../domain/run-activity.mjs";
@@ -217,6 +218,7 @@ export function createDesktopSnapshotFactory({
   server = {},
   commandTrace = null,
   readState = null,
+  hasHistoryAnnotationCommand = null,
   revision = null,
   monotonicNow = () => performance.now(),
   warn,
@@ -534,15 +536,21 @@ export function createDesktopSnapshotFactory({
     const responseItems = (Array.isArray(run.responseItems) ? run.responseItems : [])
       .filter((item) => String(item?.id ?? "") === String(run.responseItemId ?? ""));
     const responseItem = responseItems[0];
-    const exactItemReferences = responseItems.length === 1 && run.provider === "codex" && run.turnId && run.responseItemId
+    const exactResponseItem = responseItems.length === 1 && run.provider === "codex" && run.turnId && run.responseItemId
       && responseItem?.turnId === run.turnId && responseItem.text === run.responseText
-      && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase)
-      ? responseItem.responseAnnotationReferences : null;
+      && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase) ? responseItem : null;
+    const exactItemReferences = exactResponseItem?.responseAnnotationReferences ?? null;
     // The exact native item owns the marker positions and batches for its body.
     const authoritativeEmpty = responseItem?.status === "completed" && exactItemReferences?.length === 0;
     const responseReferences = exactItemReferences?.length || authoritativeEmpty ? exactItemReferences
       : run.responseAnnotationReferences ?? responseItem?.responseAnnotationReferences;
     const responseProjection = codexAssistantResponseProjection(run.responseText, responseReferences);
+    const projectedReferences = exactResponseItem
+      ? restoreCodexCitationBatchReferences(responseProjection.responseAnnotationReferences,
+        codexAgentMessageCitationBatchMarkers(exactResponseItem), clientUserMessageId =>
+          runUserMessages.some(message => message.role === "user" && message.clientUserMessageId === clientUserMessageId)
+          || hasHistoryAnnotationCommand?.({ provider: run.provider, threadId: run.threadId, clientUserMessageId }))
+      : responseProjection.responseAnnotationReferences;
     return {
       id: run.id,
       turnId: run.turnId ?? null,
@@ -671,9 +679,9 @@ export function createDesktopSnapshotFactory({
         ? run.responseAttachments.map((attachment) => ({ ...attachment }))
         : [],
       ...(responseProjection.text.trim() && !["analysis", "commentary", "reasoning", "partial_answer"].includes(responseItem?.phase)
-        && (responseProjection.responseAnnotationReferences.length || authoritativeEmpty)
+        && (projectedReferences.length || authoritativeEmpty)
         ? {
-          responseAnnotationReferences: responseProjection.responseAnnotationReferences,
+          responseAnnotationReferences: projectedReferences,
         }
         : {}),
       ...(responseItem?.phase ? { responsePhase: String(responseItem.phase) } : {}),

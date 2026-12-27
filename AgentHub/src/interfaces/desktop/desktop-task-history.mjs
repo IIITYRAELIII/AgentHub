@@ -24,7 +24,10 @@ import {
   normalizedResponseAnnotations,
   normalizedResponseAnnotationSource,
 } from "../../domain/response-annotation-source.mjs";
-import { normalizedCodexResponseAnnotationReferences } from "../../domain/codex-response-annotation.mjs";
+import {
+  codexCitationBatchMarkers, hasLegacyCodexCitationBatchCandidate,
+  normalizedCodexResponseAnnotationReferences, restoreCodexCitationBatchReferences,
+} from "../../domain/codex-response-annotation.mjs";
 import {
   canonicalizeUserMessages,
   mergedUserMessageSnapshotAuthority,
@@ -671,6 +674,39 @@ export function createDesktopTaskHistoryFactory({
     return clientUserMessageId ? receipts.forMessage?.({ provider, threadId, clientUserMessageId }) : null;
   }
 
+  function annotationRecoveryInputs(message, messages, messageIndex, { provider, threadId }) {
+    const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
+    const markers = provider === "codex" && references.some(reference => reference.target?.explicitBatch)
+      ? codexCitationBatchMarkers(messages.slice(0, messageIndex)) : [];
+    const hasExact = clientUserMessageId =>
+      messages.some(candidate => candidate.role === "user" && candidate.clientUserMessageId === clientUserMessageId)
+      || historyReader.hasAnnotationCommand?.({ provider, threadId, clientUserMessageId });
+    return { references, markers, hasExact };
+  }
+
+  function projectedAnnotationReferences(message, messages, messageIndex, identity, nativeReferences) {
+    const { references, markers, hasExact } = annotationRecoveryInputs(message, messages, messageIndex, identity);
+    return restoreCodexCitationBatchReferences(references, markers, hasExact, nativeReferences);
+  }
+
+  async function legacyCompactReferences(turn, message, messages, messageIndex, identity, measure) {
+    const itemId = message.itemId;
+    if (!historyReader.readCodexAnnotationSource || identity.provider !== "codex"
+      || turn.completed !== true || turn.active || message.role !== "agent" || message.kind === "subagent"
+      || !["final", "final_answer", "finalAnswer"].includes(message.phase) || !/^msg_[a-z0-9_-]+$/iu.test(itemId ?? "")) return;
+    const { references, markers, hasExact } = annotationRecoveryInputs(message, messages, messageIndex, identity);
+    if (!hasLegacyCodexCitationBatchCandidate(references, markers, hasExact)
+      || messages.filter(candidate => candidate.role === "agent" && candidate.itemId === itemId).length !== 1) return;
+    try {
+      const source = await measure("history-annotation-native-final", () => historyReader.readCodexAnnotationSource({
+        threadId: identity.threadId, turnId: turn.id, itemId, includeCompactReferences: true,
+      }, turn.startedAt));
+      if (source?.text === String(message.text ?? "").trim() && Array.isArray(source.references)) return source.references;
+    } catch (error) {
+      warn("Cannot verify compact citation in native final", error?.code ?? error?.name);
+    }
+  }
+
   function retainedAnnotationBatches(references, { provider, threadId, turnId }, messages, cache) {
     if (!historyReader.readAnnotationBatch) return [];
     return references.flatMap(({ index, target }) => {
@@ -1027,7 +1063,10 @@ export function createDesktopTaskHistoryFactory({
           });
         if (!presentation.text && !sourceAttachments.length) return result;
       }
-      const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
+      const identity = { provider, threadId: selectedThreadId };
+      const messageIndex = messages.indexOf(message);
+      const nativeReferences = await legacyCompactReferences(turn, message, messages, messageIndex, identity, measure);
+      const references = projectedAnnotationReferences(message, messages, messageIndex, identity, nativeReferences);
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))
           .filter(user => user.role === "user" && user.responseAnnotations?.length)
@@ -1702,6 +1741,20 @@ export function createDesktopTaskHistoryFactory({
       }
     }
     const annotationBatches = new Map();
+    const nativeReferences = new Map();
+    if (historyReader.readCodexAnnotationSource) {
+      await Promise.all(page.flatMap((item, index) => {
+        const source = pageSources[index];
+        const identity = { provider: source?.provider ?? provider, threadId: source?.threadId ?? selectedThreadId };
+        if (identity.provider !== "codex" || item.completed !== true || !Array.isArray(item.messages)) return [];
+        return item.messages.map(async (message, messageIndex) => {
+          const references = await legacyCompactReferences(item, message, item.messages, messageIndex, identity, measure);
+          if (!references?.length) return;
+          if (!nativeReferences.has(item)) nativeReferences.set(item, new Map());
+          nativeReferences.get(item).set(message.itemId, references);
+        });
+      }));
+    }
     const payload = sync("history-project-page", () => ({
       ...(binding.streamId ? { streamId: binding.streamId } : {}),
       // A Stream reference is authoritative.  The caller may still carry the
@@ -1938,7 +1991,8 @@ export function createDesktopTaskHistoryFactory({
                 ? message.startedAt ?? item.startedAt ?? null
                 : null;
               const references = role === "agent"
-                ? normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences) : [];
+                ? projectedAnnotationReferences(message, sourceMessages, messageIndex,
+                  { provider: itemProvider, threadId: itemThreadId }, nativeReferences.get(item)?.get(message.itemId)) : [];
               const retainedBatches = references.length
                 ? retainedAnnotationBatches(references, { provider: itemProvider, threadId: itemThreadId, turnId: item.id },
                   sourceMessages.slice(0, messageIndex), annotationBatches)

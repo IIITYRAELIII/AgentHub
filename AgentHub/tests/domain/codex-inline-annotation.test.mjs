@@ -110,7 +110,13 @@ test('a compact batch uses its one canonical UUID encoding and rejects damaged t
   const id = "e23438cc-d783-46ab-becf-3cdc9a42d957";
   const batch = Buffer.from(id.replaceAll("-", ""), "hex").toString("base64url");
   const marker = address => `:agent-annotation{index="1" batch="${address}"}`;
-  assert.deepEqual(project(marker("~" + batch)), project(marker(id)));
+  const literal = project(marker(id));
+  const compact = project(marker("~" + batch));
+  assert.equal(literal.text, compact.text);
+  assert.deepEqual(literal.responseAnnotationReferences[0].target,
+    { clientUserMessageId: id, batchScoped: true, explicitBatch: true, literalBatch: true });
+  assert.deepEqual(compact.responseAnnotationReferences[0].target,
+    { clientUserMessageId: id, batchScoped: true, explicitBatch: true, compactBatch: "~" + batch });
   for (const damaged of [batch.slice(1), batch + "=", batch.slice(0, -1) + "R"]) {
     assert.deepEqual(project(marker("~" + damaged)).responseAnnotationReferences[0].target,
       { unresolved: true, explicitBatch: true });
