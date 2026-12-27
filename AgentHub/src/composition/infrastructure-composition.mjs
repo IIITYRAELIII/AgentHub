@@ -11,6 +11,8 @@ import { RunJournalService } from "../application/run-journal-service.mjs";
 import { createClaimCustodyRuntime } from "../infrastructure/process/claim-custody-runtime.mjs";
 import { HubMcpService } from "../application/hub-mcp-service.mjs";
 import { CodexEmbeddedBrowser } from "../providers/codex/codex-embedded-browser.mjs";
+import { createBrowserMcpLocalEntry } from "../infrastructure/process/browser-mcp-local-entry.mjs";
+import { chromiumAppSession } from "../infrastructure/process/open-chromium-app.mjs";
 import { chromiumWindowClient } from "../infrastructure/process/chromium-window-owner.mjs";
 import { measureTaskOperation } from "../infrastructure/process/task-operation-timing.mjs";
 import { TaskLifecycleService } from "../application/task-lifecycle-service.mjs";
@@ -227,7 +229,10 @@ export async function createHubInfrastructure({
   const instanceGuard = new SingleInstanceGuard({ dataDir: config.dataDir, lockFile: instanceLockFile, runtimeWriterProtocol: 1 });
   await startupStep("instance-lock", () => instanceGuard.acquire());
   let githubAccount;
-  const browserSessions = new CodexEmbeddedBrowser({ dataDir: config.dataDir });
+  const browserSessions = new CodexEmbeddedBrowser({ dataDir: config.dataDir,
+    localEntry: config.miniApp.enabled ? createBrowserMcpLocalEntry(chromiumAppSession({
+      host: config.miniApp.host, port: config.miniApp.port, readSecret: async () => (await readFile(path.join(runtimeCommandRoot, "local-web.secret"), "utf8")).trim(),
+    })) : null });
   const sqliteRecoveryCoordinator = new SharedSqliteRecoveryCoordinator({
     databaseFile: journalDatabaseFile,
     instanceId: instanceGuard.instanceToken,

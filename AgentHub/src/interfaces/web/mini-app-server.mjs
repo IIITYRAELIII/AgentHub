@@ -31,7 +31,7 @@ import { validLocalWebviewSession } from "./local-webview-session.mjs";
 import { hasHubOwnerAccess } from "../desktop/desktop-control-router.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
 import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
-import { LOCAL_WINDOW_ORIGIN, localBrowserEntryProof, localWindowFrameUrl } from "../../infrastructure/network/loopback-web-access.mjs";
+import { LOCAL_SESSION_COOKIE, LOCAL_WINDOW_ORIGIN, localBrowserEntryProof, localWindowFrameUrl } from "../../infrastructure/network/loopback-web-access.mjs";
 import { decodePreviewText, PLAIN_TEXT_PREVIEW_BYTES } from "../../../assets/web-app/attachments/plain-text.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
@@ -254,7 +254,6 @@ const PUBLIC_AUTH_ATTEMPT_LIMIT = 30;
 const PUBLIC_AUTH_BUCKET_CAPACITY = 2_000;
 const TELEGRAM_AUTH_MAX_AGE_SECONDS = 86_400;
 const LOCAL_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
-const LOCAL_SESSION_COOKIE = "agent_hub_local";
 const LOCAL_STARTUP_COOKIE = "agent_hub_startup";
 const LOCAL_COOKIE_ATTRIBUTES = "Path=/; HttpOnly; SameSite=Strict";
 const DEVICE_SESSION_COOKIE = "agent_hub_device";

@@ -4,7 +4,7 @@ import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { localBrowserEntryProof } from "../network/loopback-web-access.mjs";
+import { LOCAL_SESSION_COOKIE, localBrowserEntryProof } from "../network/loopback-web-access.mjs";
 import { callDesktopControl } from "./desktop-control.mjs";
 
 export const CHROMIUM_DESKTOP_SHORTCUT_PROOF = ".agent-hub-desktop-window-shortcut.sha256";
@@ -142,7 +142,7 @@ export function chromiumAppSession({ host, port, readSecret,
       ? { instance, state: "starting" } : null;
   }
 
-  async function authenticate(context, signal, { startingInstance, readyInstance } = {}) {
+  async function verifiedEntry(signal, { startingInstance, readyInstance } = {}) {
     const secret = await entryOperation("HUB_ENTRY_SECRET_READ", readSecret);
     const entry = await entryOperation("HUB_ENTRY_READY_REQUEST", () => probeInstance(secret, signal));
     if (startingInstance) {
@@ -153,6 +153,12 @@ export function chromiumAppSession({ host, port, readSecret,
     } else if (entry?.state !== "ready" || (readyInstance && entry.instance !== readyInstance)) {
       throw entryFailure("HUB_ENTRY_READY_UNPROVEN", "The local Agent Hub listener did not prove readiness");
     }
+    return { secret, entry };
+  }
+
+  async function authenticate(context, signal, options = {}) {
+    const { startingInstance, readyInstance } = options;
+    const { secret, entry } = await verifiedEntry(signal, options);
     // Use the existing local session endpoint and Chromium's cookie jar. The
     // bootstrap secret never appears in a browser URL, history or tool result.
     const headers = { Authorization: `local ${secret}` };
@@ -191,6 +197,29 @@ export function chromiumAppSession({ host, port, readSecret,
 
   return {
     origin: hub.origin,
+    async agentSession(cookie) {
+      const { secret, entry } = await verifiedEntry();
+      const request = (method, headers, body) => fetch(sessionUrl, {
+        method, headers, body, redirect: "error", signal: AbortSignal.timeout(requestOptions.timeout),
+      });
+      if (cookie) {
+        const check = await request("HEAD", { Cookie: cookie });
+        await check.body?.cancel();
+        if (check.status === 204) return cookie;
+      }
+      const response = await request("POST", {
+        Authorization: `local ${secret}`,
+        "Content-Type": "application/json",
+        ...(entry.instance !== "legacy" && { "X-Agent-Hub-Ready-Instance": entry.instance }),
+      }, "{}");
+      const sessionCookie = response.headers.getSetCookie().find(value =>
+        value.startsWith(`${LOCAL_SESSION_COOKIE}=`))?.split(";", 1)[0];
+      await response.body?.cancel();
+      if (!response.ok || !sessionCookie) {
+        throw entryFailure("HUB_SESSION_OPEN_REJECTED", "Could not establish the local Agent Hub session");
+      }
+      return sessionCookie;
+    },
     async observeInstance(signal) {
       return probeInstance(await readSecret(), signal);
     },

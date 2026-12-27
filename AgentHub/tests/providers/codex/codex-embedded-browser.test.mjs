@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,7 +11,11 @@ import { CodexEmbeddedBrowser } from "../../../src/providers/codex/codex-embedde
 import { launchEmbeddedChromium } from "../../../src/infrastructure/process/embedded-chromium.mjs";
 import { chromiumAppSession } from "../../../src/infrastructure/process/open-chromium-app.mjs";
 import { openChromiumPanel } from "../../../src/infrastructure/process/open-chromium-panel.mjs";
-import { localBrowserEntryProof } from "../../../src/infrastructure/network/loopback-web-access.mjs";
+import { LOCAL_SESSION_COOKIE, localBrowserEntryProof } from "../../../src/infrastructure/network/loopback-web-access.mjs";
+
+import { createBrowserMcpLocalEntry } from "../../../src/infrastructure/process/browser-mcp-local-entry.mjs";
+import { MiniAppServer } from "../../../src/interfaces/web/mini-app-server.mjs";
+import { snapshot } from "../../public/composer-production.fixture.mjs";
 
 const alpha = { provider: "codex", workspaceId: "workspace", streamId: "alpha" };
 const beta = { ...alpha, streamId: "beta" };
@@ -575,3 +579,100 @@ test("the agent browser protects other Streams, retires empty Chromium and retai
   assert.equal(secondBrowser.isConnected(), false);
   assert.equal((await owner.manage(alpha, { action: "status" })).state, "idle");
 });
+for (const mode of ["headless", "headed"]) {
+  test(`Browser MCP enters its local Hub without pairing in ${mode} mode`, {
+    skip: !useBrowser || (mode === "headed" && process.platform === "win32" && !process.env.AGENT_HUB_LAUNCHER),
+    timeout: 45_000,
+  }, async t => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-local-entry-"));
+    const secretFile = path.join(dataDir, "local-web.secret");
+    let secret = "v".repeat(43);
+    await writeFile(secretFile, secret);
+    const fixture = snapshot();
+    let snapshots = 0;
+    let ready = true;
+    const hub = new MiniAppServer({
+      port: 0, host: "127.0.0.1", telegramRuntime: false,
+      localAccessSecret: secret, localAccessSecretFile: secretFile,
+      health: { snapshot: () => ({ live: true, ready, status: ready ? "ready" : "starting", capabilities: [] }) },
+      journalDatabase: { subscribe: () => () => {} },
+      controlHandler: async ({ action, params }) => {
+        if (action === "snapshot") snapshots++;
+        if (action === "runtime-health") return { live: true, ready: true, status: "ready" };
+        if (action === "open-task") return { snapshot: fixture,
+          history: { ...params, version: "empty", start: 0, end: 0, total: 0, items: [] } };
+        return fixture;
+      },
+    });
+    let neighbourGotAuthority = false;
+    const neighbour = createServer((request, response) => {
+      neighbourGotAuthority ||= Boolean(request.headers.authorization ||
+        request.headers.cookie?.includes(LOCAL_SESSION_COOKIE + "="));
+      response.end("Neighbouring service");
+    }).listen(0, "127.0.0.1");
+    const listening = once(neighbour, "listening");
+    let context;
+    let owner;
+    t.after(async () => {
+      await owner?.stop();
+      neighbour.closeAllConnections();
+      await new Promise(resolve => neighbour.close(resolve));
+      await hub.close();
+      await rm(dataDir, { recursive: true, force: true });
+    });
+    const { url, port } = await hub.start();
+    await listening;
+    const external = `http://127.0.0.1:${neighbour.address().port}/`;
+    const entry = createBrowserMcpLocalEntry(chromiumAppSession({
+      host: "127.0.0.1", port, readSecret: () => readFile(secretFile, "utf8"),
+    }));
+    owner = new CodexEmbeddedBrowser({
+      dataDir, localEntry: entry,
+      launch: async (directory, signal, options) => {
+        context = await launchEmbeddedChromium(directory, signal, useBrowser, options);
+        return context;
+      },
+    });
+    await owner.manage(alpha, { action: "connect", mode });
+    await waitReady(owner);
+
+    const unmanaged = await context.browser().newContext();
+    try {
+      const plain = await unmanaged.newPage();
+      await plain.goto(url);
+      await plain.locator('html[data-browser-auth="required"]').waitFor({ timeout: 5000 });
+    } finally { await unmanaged.close(); }
+    assert.equal(snapshots, 0);
+
+    const chatUrl = url + "#/chat/stream/stream-a";
+    const newTab = await call(owner, alpha, "browser_tabs", { action: "new", url: chatUrl });
+    assert.ok(!newTab.isError, resultText(newTab));
+    const page = context.pages().find(candidate => candidate.url().startsWith(url));
+    assert.ok(page);
+    const agentHubChat = async () => {
+      await page.locator('[data-stream-task-id="stream-a"]:visible').first().waitFor({ timeout: 5000 });
+      await page.locator("[data-chat-pane]:visible").waitFor({ timeout: 5000 });
+    };
+    await agentHubChat();
+    assert.ok(snapshots > 0);
+    assert.equal((await context.cookies(url)).some(cookie => cookie.name === LOCAL_SESSION_COOKIE), false);
+
+    const outside = await call(owner, alpha, "browser_navigate", { url: external });
+    assert.ok(!outside.isError, resultText(outside));
+    assert.equal(page.url(), external);
+    assert.equal(neighbourGotAuthority, false);
+
+    ready = false;
+    const refused = await call(owner, alpha, "browser_navigate", { url: chatUrl });
+    assert.equal(refused.isError, true);
+    assert.equal(page.url(), external);
+    ready = true;
+    secret = "w".repeat(43);
+    await writeFile(secretFile, secret);
+    const returned = await call(owner, alpha, "browser_navigate", { url: chatUrl });
+    assert.ok(!returned.isError, resultText(returned));
+    await agentHubChat();
+    assert.equal(new URL(page.url()).origin, new URL(url).origin);
+    assert.equal((await context.cookies(url)).some(cookie => cookie.name === LOCAL_SESSION_COOKIE), false);
+  });
+}

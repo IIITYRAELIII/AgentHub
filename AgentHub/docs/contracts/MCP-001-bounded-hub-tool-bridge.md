@@ -137,6 +137,14 @@ its popups belong to the owner and are outside the Stream tab list. They
 participate in the existing mode and idle lifecycle.
 See [ADR-HUB-768](../decisions/ADR-HUB-768-github-chromium-session.md).
 
+On the default `browser` surface, explicit MCP navigation to the configured
+local Hub address opens the interface with the existing local session after
+the listener proves its identity. This applies in both Chromium modes and to
+a new or existing tab. The browser owner supplies the session only to requests
+for the exact Hub origin, including its port. The shared profile never stores
+this session. Opening the Hub again restores an expired session. Other origins
+and ordinary unconnected profiles keep their current authorization.
+
 On Windows, the `hub` surface exposes the exact user-opened Chromium app
 window to every authenticated managed Stream. It uses the same Chromium
 installation, a separate persistent profile and the same private Playwright MCP
