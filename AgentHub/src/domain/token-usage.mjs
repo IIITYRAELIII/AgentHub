@@ -372,7 +372,6 @@ export function turnCredits(usage, options = {}) {
 }
 
 function formatCreditBreakdown(breakdown) {
-  const number = (value) => value.toLocaleString("ru-RU", { maximumFractionDigits: 1 });
   const [
     inputPercent,
     cachePercent,
@@ -388,7 +387,9 @@ function formatCreditBreakdown(breakdown) {
     breakdown.reasoning,
     breakdown.estimate,
   ]);
-  const creditWithPercent = (value, percent) => `${formatCredits(value)} (${number(percent)}%)`;
+  const creditWithPercent = (value, percent) => (
+    `${formatCredits(value)} (${INTEGER_CREDIT_FORMATTER.format(percent)}%)`
+  );
   const lines = [
     `📊 За поток: ${formatCredits(breakdown.total)}`,
     `Вход: ${creditWithPercent(breakdown.input, inputPercent)}`,
