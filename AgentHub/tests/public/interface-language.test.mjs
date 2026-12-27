@@ -3,6 +3,78 @@ import { test } from "node:test";
 import { serverConfigurationEntries } from "../../src/interfaces/web/server-configuration.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("Results translates loading, empty and failed states and keeps result labels", { timeout: 20_000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  for (const failFirst of [false, true]) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const current = snapshot();
+    current.settings.interfaceLanguage = { value: "en", language: "en", revision: 1 };
+    const pending = Promise.withResolvers();
+    let calls = 0;
+    try {
+      await openFixture(page, { fixtureSnapshot: current, localWeb: true, surface: "web" });
+      await page.route("**/api/control", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (action !== "task-history" || !params.resultSources) return route.fallback();
+        calls++;
+        await pending.promise;
+        if (failFirst && calls === 1) {
+          return route.fulfill({ json: { ok: false, error: "Results fixture failed" } });
+        }
+        const { provider, threadId, streamId } = params;
+        const links = failFirst ? [{
+          provider, threadId, turnId: "turn-result", itemId: "answer-result",
+          time: "2026-09-04T08:01:00Z", markdown: '[Отчёт](https://example.com/report "hub-result")',
+        }] : [];
+        return route.fulfill({ json: { ok: true, result: { provider, threadId, streamId, links, nextBefore: null } } });
+      });
+      await page.getByRole("button", { name: "Results", exact: true }).click();
+      await page.getByText("Loading results…", { exact: true }).waitFor();
+      pending.resolve();
+      if (failFirst) {
+        await page.getByText("Could not load results.", { exact: true }).waitFor();
+        await page.getByRole("button", { name: "Retry", exact: true }).click();
+        const result = page.locator('[data-chat-result] a[href="https://example.com/report"]');
+        await result.waitFor();
+        assert.equal(await result.textContent(), "Отчёт");
+        await page.locator("[data-chat-results-status]").waitFor({ state: "hidden" });
+      } else {
+        await page.getByText("No results yet.", { exact: true }).waitFor();
+      }
+    } finally {
+      pending.resolve();
+      await page.close();
+    }
+  }
+});
+
+test("Configuration restart localizes a queued acknowledgement and preserves unknown details", { timeout: 12_000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const current = snapshot();
+  current.settings.interfaceLanguage = { value: "en", language: "en", revision: 1 };
+  await openFixture(page, { fixtureSnapshot: current, localWeb: true, surface: "web" });
+  let response = { accepted: true, waiting: true, operationId: "fixture-restart",
+    message: "Перезапуск запрошен. Hub дождётся завершения активных ходов.", snapshot: current };
+  await page.route("**/api/control", async route => {
+    if (route.request().postDataJSON().action !== "restart-server") return route.fallback();
+    return route.fulfill({ json: { ok: true, result: response } });
+  });
+  const restart = page.locator('[data-action="hub-restart"]');
+  assert.equal((await restart.textContent()).trim(), "Restart");
+  await restart.evaluate(button => button.click());
+  const waitForToast = message => page.waitForFunction(
+    text => window.__toastHistory.at(-1) === text, message, { timeout: 5000 },
+  );
+  await waitForToast("Restart requested. Hub will wait for active turns to finish.");
+  response = { accepted: false, message: "Сбой чтения: EIO", snapshot: current };
+  await restart.evaluate(button => button.click());
+  await waitForToast(response.message);
+});
+
 test("the confirmed installation language switches in place and preserves the composer", { timeout: 20_000 }, async t => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ locale: "es-ES", viewport: { width: 900, height: 850 } });
@@ -100,6 +172,10 @@ test("the confirmed installation language switches in place and preserves the co
       assert.deepEqual(await voice.locator("option").allTextContents(), ["English", "Russian"]);
       assert.equal(await voice.inputValue(), "ru-RU");
       assert.equal(await page.locator("[data-stream-recent-hours] + span").textContent(), "h");
+      assert.equal(await page.locator('[data-quick-message-action-mode] option[value="insert"]').textContent(), "Insert in composer");
+      assert.equal(await page.locator('[data-quick-message-action-mode] option[value="send"]').textContent(), "Send immediately");
+      assert.equal((await page.locator('[data-context-search]').locator("..").textContent()).trim(), "Find a scope");
+      assert.equal((await page.locator('[data-context-own] label').first().textContent()).trim(), "Custom rules");
     }
     const positions = await page.evaluate(attributes => attributes.map(attribute => {
       const button = document.querySelector(`[${attribute}]`).parentElement.querySelector(".themed-select-button");

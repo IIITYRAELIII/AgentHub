@@ -54,18 +54,18 @@ screen.innerHTML = `
       </div>
     </section>
     <section class="hub-startup-completed">
-      <div class="hub-startup-section-label">${t("startup.completed")}</div>
+      <div class="hub-startup-section-label" data-i18n="startup.completed">${t("startup.completed")}</div>
       <div class="hub-startup-completed-list"></div>
     </section>
     <section class="hub-startup-queue">
-      <div class="hub-startup-section-label">${t("startup.next")}</div>
+      <div class="hub-startup-section-label" data-i18n="startup.next">${t("startup.next")}</div>
       <ol class="hub-startup-queue-list"></ol>
     </section>
     <section class="hub-startup-recovery">
       <div class="hub-startup-errors"></div>
       <div class="hub-startup-actions">
-        <button type="button" data-startup-retry>${t("startup.retryFailed")}</button>
-        <button type="button" data-startup-restart>${t("startup.restart")}</button>
+        <button type="button" data-startup-retry data-i18n="startup.retryFailed">${t("startup.retryFailed")}</button>
+        <button type="button" data-startup-restart data-i18n="startup.restart">${t("startup.restart")}</button>
       </div>
       <p class="hub-startup-action-status" role="status"></p>
     </section>
@@ -81,6 +81,7 @@ const diagnosticErrors = document.createElement("div");
 const diagnosticRetry = document.createElement("button");
 diagnosticRetry.type = "button";
 diagnosticRetry.textContent = t("startup.retryFailed");
+diagnosticRetry.dataset.i18n = "startup.retryFailed";
 const diagnosticStatus = document.createElement("p");
 diagnosticStatus.setAttribute("role", "status");
 diagnostics.append(diagnosticSummary, diagnosticErrors, diagnosticRetry, diagnosticStatus);

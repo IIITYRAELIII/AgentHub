@@ -287,7 +287,7 @@ if (permissionButton && permissionBlocked && answerNoticesEnabled && !vscode
     if (notifications.permission !== "default") return syncAnswerPermission();
     permissionButton.disabled = true;
     try { await notifications.requestPermission(); }
-    catch { agentHub.toast("Браузер не разрешил уведомления"); }
+    catch { agentHub.toast(clientCopy("client.notice.notificationDenied", "Браузер не разрешил уведомления")); }
     finally {
       permissionButton.disabled = false;
       syncAnswerPermission();
@@ -2669,11 +2669,11 @@ function observeQueuedRemoteMessage(commandId, params) {
     },
     reject: (error) => {
       releaseOptimisticQueue("rejected");
-      agentHub.toast(String(error?.message ?? "Сообщение отклонено локальным Agent Hub"));
+      agentHub.toast(String(error?.message ?? clientCopy("client.notice.messageRejected", "Сообщение отклонено локальным Agent Hub")));
     },
     unconfirm: () => {
       releaseOptimisticQueue("unconfirmed");
-      agentHub.toast("Hub не подтвердил приём сообщения. Статус будет уточнён по snapshot.");
+      agentHub.toast(clientCopy("client.notice.messageUnconfirmed", "Hub не подтвердил приём сообщения. Статус будет уточнён по snapshot."));
     },
     refresh: () => { void refresh(); },
     definitelyRejected: messageSendDefinitelyRejected,
@@ -3682,12 +3682,14 @@ function observeContextCompactions(tasks, { notify = true } = {}) {
       && !previous.started
       && compaction.origin === "automatic"
       && recent) {
-      agentHub.toast(`Началась автосвёртка контекста · ${taskDisplayTitle(task)}`);
+      const title = taskDisplayTitle(task);
+      agentHub.toast(clientCopy("client.notice.compactionStarted", `Началась автосвёртка контекста · ${title}`, { task: title }));
     } else if (status === "completed" && previousStatus !== "completed") {
       requestedContextCompactions.delete(compactionId);
     } else if (status === "timeout" && previousStatus !== "timeout") {
       if (requested || (compaction.origin === "automatic" && recent)) {
-        agentHub.toast(`Не удалось подтвердить завершение свёртки контекста · ${taskDisplayTitle(task)}`);
+        const title = taskDisplayTitle(task);
+        agentHub.toast(clientCopy("client.notice.compactionUnconfirmed", `Не удалось подтвердить завершение свёртки контекста · ${title}`, { task: title }));
       }
       requestedContextCompactions.delete(compactionId);
     }
@@ -6587,7 +6589,7 @@ agentHub.on("message:dismiss-rejected", ({ provider, threadId, streamId, clientU
   try {
     localStorage.setItem(storageKey, "1");
   } catch {
-    agentHub.toast("Не удалось сохранить скрытие сообщения");
+    agentHub.toast(clientCopy("client.notice.messageHideFailed", "Не удалось сохранить скрытие сообщения"));
     return;
   }
   renderTaskMessages(id, { preserveScroll: true });
@@ -6783,16 +6785,16 @@ function maybeImportLegacyWorkspaceFolders(snapshot) {
 }
 agentHub.on("workspace:archive", ({ workspaceId }) => runAction(async () => {
   applySnapshot(await control("archive-workspace", { workspaceId }));
-  agentHub.toast("Workspace перемещён в бессрочный архив");
+  agentHub.toast(clientCopy("client.notice.workspaceArchived", "Workspace перемещён в бессрочный архив"));
 }));
 agentHub.on("workspace:restore", ({ workspaceId }) => runAction(async () => {
   applySnapshot(await control("restore-workspace", { workspaceId }));
-  agentHub.toast("Workspace восстановлен");
+  agentHub.toast(clientCopy("client.notice.workspaceRestored", "Workspace восстановлен"));
 }));
 agentHub.on("workspace:delete-permanently", ({ workspaceId, confirmationName }) => runAction(async () => {
   try {
     applySnapshot(await control("delete-archived-workspace", { workspaceId, confirmationName }));
-    agentHub.toast("Workspace удалён окончательно");
+    agentHub.toast(clientCopy("client.notice.workspaceDeleted", "Workspace удалён окончательно"));
   } catch (error) {
     document.dispatchEvent(new CustomEvent("agenthub:workspace-delete-rejected", {
       detail: {
@@ -6896,10 +6898,10 @@ function browseHostDirectory(initialPath) {
   return new Promise(resolve => {
     const dialog = document.createElement("dialog");
     dialog.className = "hub-host-directory-picker";
-    dialog.setAttribute("aria-label", "Папка на машине Hub");
+    dialog.setAttribute("aria-label", clientCopy("client.folder.hub", "Папка на машине Hub"));
     const address = document.createElement("input");
     address.type = "text";
-    address.setAttribute("aria-label", "Путь к папке на машине Hub");
+    address.setAttribute("aria-label", clientCopy("client.folder.hubPath", "Путь к папке на машине Hub"));
     address.value = initialPath;
     const files = document.createElement("div");
     files.className = "hub-host-directory-list";
@@ -6937,7 +6939,7 @@ function browseHostDirectory(initialPath) {
       } catch {
         if (request !== requested || !dialog.open) return;
         files.replaceChildren();
-        status.textContent = "Не удалось открыть папку. Проверьте путь на машине Hub.";
+        status.textContent = clientCopy("client.folder.openFailed", "Не удалось открыть папку. Проверьте путь на машине Hub.");
       }
     }
     const form = document.createElement("form");
@@ -7017,7 +7019,7 @@ document.addEventListener("agenthub:board-action", (event) => {
   const traceMetadata = moveTraceId ? boardMoveTrace : undefined;
   void runAction(async () => {
     if (!lastSnapshot?.boardLayout && ["move-column", "update-comment"].includes(detail.type)) {
-      agentHub.toast("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
+      agentHub.toast(clientCopy("client.notice.updating", "Agent Hub завершает обновление runtime. Повторите действие через минуту."));
       return;
     }
     const actions = {
@@ -7039,7 +7041,7 @@ document.addEventListener("agenthub:board-action", (event) => {
       const result = await control("board-task-attachment-add", { id: detail.id, attachments });
       succeeded = true;
       applySnapshot(result);
-      agentHub.toast("Вложения добавлены");
+      agentHub.toast(clientCopy("client.notice.attachmentsAdded", "Вложения добавлены"));
       return;
     }
     const action = actions[detail.type];
@@ -7067,9 +7069,9 @@ document.addEventListener("agenthub:board-action", (event) => {
     } else if (result.taskAssignment?.launchStatus === "unconfirmed") {
       agentHub.toast("Исполнитель изменён. Запуск в новом Stream не подтверждён.");
     }
-    if (detail.type === "update") agentHub.toast("Изменения сохранены");
-    if (detail.type === "status") agentHub.toast("Статус задачи изменён");
-    if (detail.type === "remove") agentHub.toast("Задача удалена");
+    if (detail.type === "update") agentHub.toast(clientCopy("client.notice.taskUpdated", "Изменения сохранены"));
+    if (detail.type === "status") agentHub.toast(clientCopy("client.notice.taskStatusChanged", "Статус задачи изменён"));
+    if (detail.type === "remove") agentHub.toast(clientCopy("client.notice.taskDeleted", "Задача удалена"));
   }, error => { actionError = String(error?.message ?? error); }, moveTraceId, traceMetadata).finally(() => {
     window.AgentHubTaskBoard?.finishAction?.({
       type: detail.type,
@@ -7755,7 +7757,7 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue, clientTraceId = commandT
     if (!messages.has(cancellationClientId)) {
       renderTaskQueue(cancellationTaskId);
       renderTaskMessages(cancellationTaskId);
-      agentHub.toast("Сообщение уже отменено");
+      agentHub.toast(clientCopy("client.notice.messageAlreadyCancelled", "Сообщение уже отменено"));
       return;
     }
   }
@@ -8886,7 +8888,7 @@ agentHub.on("hub:restart", () => runAction(async () => {
   const result = await control("restart-server");
   if (result?.snapshot) applySnapshot(result.snapshot);
   else applySnapshot(await control("snapshot"));
-  agentHub.toast(result?.message ?? "Перезапуск Agent Hub запрошен");
+  agentHub.toast(startupRestartCopy(result) ?? clientCopy("server.panel.restartRequested", "Перезапуск Agent Hub запрошен"));
 }));
 // The browser reads the same-origin observer while the old control process is
 // gone. Authenticated control still supplies private errors and serves WebView.
@@ -8894,6 +8896,29 @@ window.__agentHubStartupRuntimeHealth = Object.assign(
   (clientTraceId, signal) => control("runtime-health", { clientTraceId }, { signal }),
   { preferPublic: !vscode },
 );
+// Recovery commands also work through older Desktop transports that return plain text.
+const startupRecoveryCopyKeys = new Map([
+  ["Перезапуск остановлен. Для восстановления открой независимую панель Agent Hub.", "connection.recovery"],
+  ["Исход перезапуска уточняется", "startup.restartReconciling"],
+  ["Перезапуск уже выполняется", "startup.restartInProgress"],
+  ["Перезапуск уже запрошен. Hub дождётся завершения активных ходов.", "startup.restartAlreadyWaiting"],
+  ["Перезапуск уже запрошен и запущен повторно", "startup.restartResumed"],
+  ["Повтор запуска недоступен в этой версии", "startup.retryUnavailable"],
+  ["Координатор запуска ещё недоступен", "startup.coordinatorUnavailable"],
+  ["Процесс Хаба уже сменился. Обновите состояние запуска.", "startup.processChanged"],
+  ["Первичный запуск ещё выполняется. Можно перезапустить Хаб.", "startup.initialRunning"],
+  ["Оставшиеся инфраструктурные этапы требуют перезапуска Хаба.", "startup.restartRequired"],
+]);
+function startupRecoveryCopy(message) {
+  const key = startupRecoveryCopyKeys.get(message);
+  return key ? clientCopy(key, message) : message;
+}
+function startupRestartCopy(result) {
+  if (result?.accepted !== true) return startupRecoveryCopy(result?.message);
+  return result.waiting
+    ? clientCopy("startup.restartWaiting", "Перезапуск запрошен. Hub дождётся завершения активных ходов.")
+    : clientCopy("startup.restarting", "Agent Hub перезапускается");
+}
 document.addEventListener("agenthub:startup-recovery", (event) => {
   const { action, startedAtMs } = event.detail ?? {};
   if (!["retry-startup", "restart-server"].includes(action)) return;
@@ -8901,9 +8926,16 @@ document.addEventListener("agenthub:startup-recovery", (event) => {
     let message;
     try {
       const result = await control(action, action === "retry-startup" ? { startedAtMs } : {});
-      message = result?.message ?? "Запрос принят";
+      if (result?.accepted === true && action === "retry-startup") {
+        message = clientCopy("startup.retryStarted", "Повтор неудачных этапов запущен");
+      } else {
+        const copy = action === "restart-server" ? startupRestartCopy(result) : startupRecoveryCopy(result?.message);
+        message = copy ?? clientCopy("startup.requestAccepted", "Запрос принят");
+      }
     } catch (error) {
-      message = `Не удалось подтвердить выполнение: ${error.message}. Проверьте состояние Хаба перед повтором.`;
+      const detail = startupRecoveryCopy(error.message);
+      message = clientCopy("startup.recoveryUnconfirmed",
+        `Не удалось подтвердить выполнение: ${detail}. Проверьте состояние Хаба перед повтором.`, { detail });
     }
     document.dispatchEvent(new CustomEvent("agenthub:startup-recovery-result", { detail: { message } }));
   })();
@@ -8943,7 +8975,7 @@ if (repositoryGitLocks) {
       const recover = document.createElement("button");
       recover.type = "button";
       recover.className = "chip-button";
-      recover.textContent = "Восстановить";
+      recover.textContent = clientCopy("ui.actions.restore", "Восстановить");
       recover.addEventListener("click", () => update(async () => {
         const commandId = pendingRecoveries.get(original.selection) ?? commandTrace.newId();
         pendingRecoveries.set(original.selection, commandId);
@@ -9260,7 +9292,7 @@ agentHub.on("server:provider-login-open", ({ authUrl }) => runAction(() => openE
 agentHub.on("server:provider-login-cancel", ({ provider }) => runAction(async () => {
   const result = await control("cancel-provider-login", { provider });
   applyProviderLoginReply(result);
-  agentHub.toast(result?.message ?? "Вход отменён");
+  agentHub.toast(result?.message ?? clientCopy("server.login.cancelled", "Вход отменён"));
 }));
 let githubLoginEpoch = 0;
 let githubLogin = null;

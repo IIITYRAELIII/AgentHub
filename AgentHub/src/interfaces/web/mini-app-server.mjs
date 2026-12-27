@@ -33,6 +33,7 @@ import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/
 import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 import { LOCAL_WINDOW_ORIGIN, localBrowserEntryProof, localWindowFrameUrl } from "../../infrastructure/network/loopback-web-access.mjs";
 import { decodePreviewText, PLAIN_TEXT_PREVIEW_BYTES } from "../../../assets/web-app/attachments/plain-text.mjs";
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
 
@@ -1110,7 +1111,8 @@ export class MiniAppServer {
       const localSession = url.pathname === "/api/local-session";
       const staticRead = read && Boolean(this.#staticDescriptor(url.pathname, await this.#activeAssetBundle()));
       if (!localSession && !(read && url.pathname === "/health") && !staticRead) {
-        json(response, 503, { error: "Agent Hub запускается", starting: true }, method);
+        const translator = interfaceLocalization.forLocale(this.#interfaceLanguageSetting?.snapshot().language ?? "ru");
+        json(response, 503, { error: translator.text("startup.starting"), starting: true }, method);
         return;
       }
     }
@@ -1214,7 +1216,8 @@ export class MiniAppServer {
       if (startupView || readyInstance !== undefined) {
         const ready = this.#health.entryReady?.() ?? this.#health.snapshot().ready;
         if (this.#startupOnly || !ready) {
-          json(response, 503, { error: "Agent Hub запускается", starting: true }, method);
+          const translator = interfaceLocalization.forLocale(this.#interfaceLanguageSetting?.snapshot().language ?? "ru");
+          json(response, 503, { error: translator.text("startup.starting"), starting: true }, method);
           return;
         }
       }

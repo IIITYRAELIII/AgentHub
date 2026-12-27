@@ -40,10 +40,10 @@ async function fixture({ preferPublic = false } = {}) {
     if (u.pathname === "/") return route.fulfill({ contentType: "text/html", body:
       '<title>Agent Hub startup health fixture</title><link rel="stylesheet" href="/startup-screen.css">'
       + '<main><button id="chat">Chat</button></main><script src="/command-trace.js" defer></script>'
-      + '<script type="module" src="/startup-screen.js"></script>' });
+      + '<script src="/interface-language.js"></script><script type="module" src="/startup-screen.js"></script>' });
     const name = u.pathname.slice(1);
-    assert.ok(["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "command-trace.js"].includes(name));
-    return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript" : name.endsWith(".css") ? "text/css" : "image/png",
+    assert.ok(["startup-screen.js", "startup-screen-model.js", "startup-screen.css", "agent-hub-mark.png", "command-trace.js", "interface-language.js"].includes(name));
+    return route.fulfill({ contentType: name.endsWith(".js") ? "text/javascript; charset=utf-8" : name.endsWith(".css") ? "text/css" : "image/png",
       body: await readFile(new URL(`../../assets/web-app/${name}`, import.meta.url)) });
   });
   await page.goto("https://startup.test/");

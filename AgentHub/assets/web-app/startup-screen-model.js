@@ -1,4 +1,9 @@
-const text = (key, fallback) => globalThis.window?.AgentHubInterfaceLanguage?.text(key) ?? fallback;
+const text = (key, fallback, parameters) => {
+  const view = globalThis.window;
+  const localization = view?.AgentHubInterfaceLanguage
+    ?? view?.AgentHubInterfaceLocalization?.forLocale(view.document?.documentElement?.lang || "ru");
+  return localization?.text(key, parameters) ?? fallback;
+};
 
 const OPERATION_STATES = new Set(["pending", "running", "completed", "failed", "skipped"]);
 const SETTLED_STATES = new Set(["completed", "failed", "skipped"]);
@@ -6,7 +11,8 @@ const SETTLED_STATES = new Set(["completed", "failed", "skipped"]);
 function operationLabel(operation, index) {
   const key = "startup.operation." + operation?.id;
   const label = text(key, "");
-  return label && label !== key ? label : String(operation?.label ?? "").trim() || `Этап ${index + 1}`;
+  return label && label !== key ? label : String(operation?.label ?? "").trim()
+    || text("startup.operationNumber", `Этап ${index + 1}`, { number: index + 1 });
 }
 
 function normalizedOperation(operation, index) {
@@ -38,7 +44,8 @@ export function createStartupScreenModel(snapshot, nowMs = Date.now()) {
   const capabilityFailures = (Array.isArray(snapshot?.capabilities) ? snapshot.capabilities : [])
     .filter(capability => capability?.critical === true && capability.state === "failed")
     .map(capability => ({ id: `capability:${capability.name}`,
-      label: capability.name === "provider" ? "Провайдер — текущее состояние" : String(capability.name),
+      label: capability.name === "provider"
+        ? text("startup.providerStatus", "Провайдер — текущее состояние") : String(capability.name),
       state: "failed", background: false, error: String(capability.error ?? "") }));
   for (const operation of operations) {
     const failure = capabilityFailures.find(capability => capability.id === `capability:${operation.id}`);
@@ -86,7 +93,7 @@ export function createStartupScreenModel(snapshot, nowMs = Date.now()) {
     currentIndex,
     eyebrow: finished
       ? (failed ? text("startup.attention", "Требуется внимание") : text("startup.finished", "Запуск завершён"))
-      : "Agent Hub запускается",
+      : text("startup.starting", "Agent Hub запускается"),
     title: activeOperation?.label
       ?? (failed ? text("startup.failed", "Запуск завершён с ошибкой") : text("startup.ready", "Agent Hub готов")),
     elapsed: formatStartupElapsed(snapshot.startup.startedAtMs, snapshot.startup.completedAtMs || nowMs),
@@ -113,25 +120,29 @@ export function createMaintenanceStartupModel(restart, nowMs = Date.now()) {
     || !Number.isFinite(startedAtMs) || startedAtMs <= 0) return null;
   const backup = restart.backup;
   const copying = restart.phase === "backup";
-  const label = copying ? "Резервное копирование" : "Остановка текущего процесса";
+  const label = copying ? text("startup.backup", "Резервное копирование")
+    : text("startup.retiring", "Остановка текущего процесса");
   const model = createStartupScreenModel({ ready: false, startup: {
     startedAtMs, operationId: restart.operationId,
     operations: [{ id: restart.phase, label, state: "running" }],
   } }, nowMs);
   model.maintenanceActive = true;
-  model.eyebrow = "Agent Hub перезапускается";
+  model.eyebrow = text("startup.restarting", "Agent Hub перезапускается");
   if (copying) {
     const details = [];
     if (Number.isSafeInteger(backup?.filesTotal) && Number.isSafeInteger(backup.filesCompleted)) {
-      details.push(`Файлов: ${backup.filesCompleted} из ${backup.filesTotal}`);
+      details.push(text("startup.backupFiles", `Файлов: ${backup.filesCompleted} из ${backup.filesTotal}`,
+        { completed: backup.filesCompleted, total: backup.filesTotal }));
     }
     if (Number.isSafeInteger(backup?.totalPages) && Number.isSafeInteger(backup.remainingPages)) {
-      details.push(`Страниц SQLite: ${backup.totalPages - backup.remainingPages} из ${backup.totalPages}`);
+      const completed = backup.totalPages - backup.remainingPages;
+      details.push(text("startup.backupPages", `Страниц SQLite: ${completed} из ${backup.totalPages}`,
+        { completed, total: backup.totalPages }));
     }
-    model.stageLabel = details.join(" · ") || "Подготовка резервной копии";
-    if (backup?.state === "verifying") model.title = "Проверка резервной копии";
-    if (backup?.state === "completed") model.title = "Копирование завершено";
-    if (backup?.state === "failed") model.title = "Сбой резервного копирования";
+    model.stageLabel = details.join(" · ") || text("startup.backupPreparing", "Подготовка резервной копии");
+    if (backup?.state === "verifying") model.title = text("startup.backupVerifying", "Проверка резервной копии");
+    if (backup?.state === "completed") model.title = text("startup.backupCompleted", "Копирование завершено");
+    if (backup?.state === "failed") model.title = text("startup.backupFailed", "Сбой резервного копирования");
   }
   return model;
 }
@@ -149,7 +160,7 @@ export function createStartupDisconnectedModel(model, {
       status: "unknown",
       connectionLost: true,
       stale: true,
-      connectionStatus: "Связь не подтверждена. Показаны последние подтверждённые этапы.",
+      connectionStatus: text("startup.staleStages", "Связь не подтверждена. Показаны последние подтверждённые этапы."),
       lastConfirmedAtMs: model.confirmedAtMs,
     };
   }
@@ -174,7 +185,8 @@ export function createStartupDisconnectedModel(model, {
     failedOperations,
     queueOperations: [],
     connectionLost: true,
-    eyebrow: restarting ? "Agent Hub перезапускается" : text("connection.offline", "Нет связи с Agent Hub"),
+    eyebrow: restarting ? text("startup.restarting", "Agent Hub перезапускается")
+      : text("connection.offline", "Нет связи с Agent Hub"),
     title: restarting ? text("startup.waitingReplacement", "Ожидание нового процесса") : text("startup.waitingConnection", "Ожидание соединения"),
     waitingSinceMs,
     elapsed: waitingSinceMs ? formatStartupElapsed(waitingSinceMs, nowMs) : "—",
