@@ -370,6 +370,98 @@ test("a metadata-only history refresh keeps the first visible chat and reading a
   }
 });
 
+test("cold Workspace selection dispatches history before replacing the chat and finishes the catalog after paint", { timeout: 30_000 }, async t => {
+  const browser = await launchBrowser();
+  const historyArrived = Promise.withResolvers();
+  const releaseHistory = Promise.withResolvers();
+  const releaseSelection = Promise.withResolvers();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const initial = snapshot();
+    const second = initial.tasks[1];
+    second.workspaceId = "workspace-2";
+    second.workspaceName = "Other workspace";
+    const stream = initial.workspaces[0].streams.pop();
+    initial.workspaces.push({ id: second.workspaceId, name: second.workspaceName, kind: "project", streams: [stream] });
+    const events = [];
+    const errors = await openClientEventFixture(page, {
+      surface: "web", localWeb: true, fixtureSnapshot: initial, fixtureHistory: history("a"), assetOverrides,
+    });
+    await page.route("**/api/command-trace/client-events", async route => {
+      events.push(...route.request().postDataJSON().events);
+      await route.fulfill({ json: { ok: true } });
+    });
+    await page.route("**/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (params.streamId !== "stream-b") return route.fallback();
+      if (action === "task-history") {
+        if (params.coldHistory) {
+          historyArrived.resolve(params.clientTraceId);
+          await releaseHistory.promise;
+        }
+        return route.fulfill({ json: { ok: true, result: history("b") } });
+      }
+      if (action === "select-task") {
+        await releaseSelection.promise;
+        return route.fulfill({ json: { ok: true, result: { snapshotDeferred: true } } });
+      }
+      return route.fallback();
+    });
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="turn-a-0"]').first().waitFor();
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = function (input, options) {
+        if (typeof input === "string" && input.startsWith("/api/control") && typeof options?.body === "string") {
+          const { action, params } = JSON.parse(options.body);
+          if (action === "task-history" && params.coldHistory && params.streamId === "stream-b") {
+            window.__coldDispatch = {
+              id: params.clientTraceId,
+              owner: document.querySelector("[data-chat-log]").dataset.messageOwnerKey,
+              ms: performance.now() - window.__coldClickStarted,
+            };
+          }
+        }
+        return original.call(this, input, options);
+      };
+      document.addEventListener("click", event => {
+        if (event.target.closest('[data-workspace-select="workspace-2"]')) {
+          window.__coldClickStarted = performance.now();
+        }
+      }, { capture: true });
+    });
+    const target = page.locator('[data-workspace-select="workspace-2"]').first();
+    await target.click();
+    const id = await historyArrived.promise;
+    const dispatch = await page.evaluate(() => window.__coldDispatch);
+    assert.equal(dispatch.id, id);
+    t.diagnostic(JSON.stringify({ dispatch }));
+    assert.equal(dispatch.owner, "stream-a", "history is dispatched while the original chat DOM is still mounted");
+    await page.waitForFunction(() => document.querySelector('[data-workspace-select="workspace-2"]').hasAttribute("data-selected"));
+    releaseHistory.resolve();
+    await log.locator('[data-turn-id="turn-b-11"]').first().waitFor();
+    await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
+    for (let count = 0; count < 16; count++) {
+      await page.waitForFunction(() => !window.AgentHubCommandTrace.diagnostics().flushing);
+      await page.evaluate(() => window.AgentHubCommandTrace.flush());
+      if (await page.evaluate(() => window.AgentHubCommandTrace.diagnostics().pending === 0)) break;
+    }
+    const spans = events.filter(event => event.commandId === id && event.outcome === "succeeded");
+    const paint = spans.find(event => event.metadata?.action === "history-page-paint"
+      && event.metadata.trigger === "cold-page");
+    const catalog = spans.find(event => event.metadata?.action === "history-catalog-selection");
+    assert.ok(paint && catalog, "history paint and catalog update share the original click ID");
+    assert.ok(catalog.observedAtMs >= paint.observedAtMs);
+    t.diagnostic(JSON.stringify({ id, dispatchMs: dispatch.ms, firstPaintMs: paint.monotonicDurationMs,
+      catalogDoneMs: catalog.observedAtMs - paint.observedAtMs + paint.monotonicDurationMs }));
+    assert.deepEqual(errors, []);
+  } finally {
+    releaseHistory.resolve();
+    releaseSelection.resolve();
+    await browser.close();
+  }
+});
+
 test("cold history replaces provisional order and cursor after terminal recovery", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
