@@ -12737,7 +12737,8 @@ function renderQueueForTask(taskId, container) {
     const rawText = String(entry.text || entry.summary || "").trim();
     const rawPreview = String(entry.preview || "").trim();
     const annotationEnvelope = /(?:^#\s*Response annotations:|<response-annotations>)/iu;
-    const visibleText = rawText && !(entryAnnotations.length && annotationEnvelope.test(rawText))
+    const visibleText = rawText && !(entryAnnotations.length
+      && (entry.annotationCaption === true || annotationEnvelope.test(rawText)))
       ? rawText
       : (!entryAnnotations.length && rawPreview ? rawPreview : "");
     const formattedText = visibleText ? el("div", { class: "queue-text" }) : null;
@@ -12749,6 +12750,9 @@ function renderQueueForTask(taskId, container) {
     const content = el("div", { class: "queue-content" }, [
       entry.author ? el("strong", { class: "queue-author", text: entry.author }) : null,
       formattedText,
+      !visibleText && entryAnnotations.length
+        ? localizedTextNode("div", "queue-text", "chat.queue.annotationCaption", { count: entryAnnotations.length })
+        : null,
       entry.manualOpenCodeSteer
         ? entry.waitReason === "provider-steer-unconfirmed"
           ? localizedTextNode("div", "queue-status", "chat.queue.checkingSteerStatus")

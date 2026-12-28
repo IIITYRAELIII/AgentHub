@@ -1568,6 +1568,7 @@
   "chat.queue.reply": "Antwort auf eine Nachricht",
   "chat.queue.quote": "Zitat {index}",
   "chat.queue.message": "Nachricht",
+  "chat.queue.annotationCaption": "Anmerkungen: {count}",
   "chat.delivery.preparing": "Wird vorbereitet…",
   "chat.delivery.sending": "Wird gesendet…",
   "chat.delivery.steering": "Im aktuellen Durchlauf",

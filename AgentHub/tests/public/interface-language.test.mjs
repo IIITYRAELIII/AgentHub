@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { deferredPendingInputSnapshot } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { serverConfigurationEntries } from "../../src/interfaces/web/server-configuration.mjs";
 import { reduceCodexLiveItemEvent } from "../../src/providers/codex/codex-live-item-reducer.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
@@ -149,6 +150,50 @@ test("Git locks localizes status messages and keeps recovery diagnostics verbati
   await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
   await refresh.click();
   await waitForStatus("Блокировок Git нет");
+});
+
+test("the queue localizes the generated annotation caption and preserves typed text", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const current = snapshot();
+  current.settings.interfaceLanguage = { value: "en", language: "en", revision: 1 };
+  const text = "Аннотации к ответу: 1";
+  const annotations = [{ text: "Исходная цитата", annotation: "Мой комментарий" }];
+  const entry = {
+    id: "annotation-only", clientUserMessageId: "annotation-command", state: "queued",
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+  };
+  function project(item, request) {
+    const receipt = { ...item, result: { displayText: text,
+      responseAnnotations: annotations, responseAnnotationRequest: request } };
+    return { ...deferredPendingInputSnapshot({ ...item, input: request }, {
+      inputPreview: value => value, responseAnnotations: () => annotations,
+    }, { forMessage: () => receipt }), state: "queued" };
+  }
+  const authoritative = project(entry, "");
+  const literal = project({ ...entry, id: "typed", clientUserMessageId: "typed-command" }, text);
+  await openFixture(page, { fixtureSnapshot: { ...current, deferredInputs: [authoritative, literal] } });
+  const row = page.locator('[data-queue-id="annotation-only"].queue-item:visible');
+  await row.waitFor();
+  const caption = row.locator(".queue-text");
+  assert.equal(await caption.textContent(), "Annotations: 1");
+
+  await page.evaluate(row => window.AgentHub.setQueue("stream-a", [row]), { ...entry, annotations, text: "" });
+  assert.equal(await caption.count(), 1);
+  assert.equal(await caption.textContent(), "Annotations: 1");
+
+  await applyFixtureSnapshot(page, { ...current, version: "annotation-queue", deferredInputs: [authoritative, literal] });
+  const typed = page.locator('[data-queue-id="typed"].queue-item:visible .queue-text');
+  await typed.waitFor();
+  assert.equal(await caption.textContent(), "Annotations: 1");
+  assert.equal(await typed.textContent(), text);
+  assert.equal(await row.locator(".queue-annotation-quote").textContent(), annotations[0].text);
+  assert.equal(await row.locator(".queue-annotation-comment").textContent(), annotations[0].annotation);
+
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
+  assert.equal(await caption.textContent(), text);
 });
 
 test("the confirmed installation language switches in place and preserves the composer", { timeout: 20_000 }, async t => {

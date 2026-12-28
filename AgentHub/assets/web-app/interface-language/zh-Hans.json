@@ -1563,6 +1563,7 @@
   "chat.queue.reply": "回复消息",
   "chat.queue.quote": "引用 {index}",
   "chat.queue.message": "消息",
+  "chat.queue.annotationCaption": "批注：{count}",
   "chat.delivery.preparing": "准备中…",
   "chat.delivery.sending": "正在发送…",
   "chat.delivery.steering": "在当前轮次中",
