@@ -9,7 +9,6 @@ import { setImmediate } from "node:timers/promises";
 import { parse as parseJavaScript } from "acorn";
 
 import { uuidV7TimestampMs } from "./codex-subagent-accounting.mjs";
-import { IMAGE_GENERATION_ESTIMATE_CREDITS } from "../../domain/codex-usage-estimate.mjs";
 import { isCodexContextProbeClientId } from "../../domain/codex-service-usage-identity.mjs";
 import {
   codexAssistantResponseProjection,
@@ -867,8 +866,8 @@ function createTurnAccumulator(turnId) {
         type: "generated-path",
         value,
       })),
-      estimatedCredits: imageGenerationCount * IMAGE_GENERATION_ESTIMATE_CREDITS,
-      estimateKind: imageGenerationCount > 0 ? "imagegen-default" : "",
+      estimatedCredits: 0,
+      estimateKind: "",
       limitSamples,
       model: model || latestModel,
       serviceTier,
@@ -1358,8 +1357,8 @@ function historicalTurnResult(turn, latestModel, latestServiceTier) {
     })),
     toolMetricsKnown: true,
     imageGenerationCount,
-    estimatedCredits: imageGenerationCount * IMAGE_GENERATION_ESTIMATE_CREDITS,
-    estimateKind: imageGenerationCount > 0 ? "imagegen-default" : "",
+    estimatedCredits: 0,
+    estimateKind: "",
     model: turn.model || latestModel,
     serviceTier: turn.serviceTier || latestServiceTier,
     compactionOnly,
@@ -1928,7 +1927,7 @@ export async function findCodexRolloutPath(threadId, startedAt, {
 const exactTurnReads = {
   requests: 0, forwardPasses: 0, reverseBytes: 0, forwardBytes: 0, cachedResults: 0, cachedStarts: 0,
 };
-const exactTurnCallers = new Map(["reconciliation", "lifecycle", "imageBackfill", "other"]
+const exactTurnCallers = new Map(["reconciliation", "lifecycle", "other"]
   .map(key => [key, { ...exactTurnReads }]));
 
 export function codexExactTurnCallerDiagnostics() {

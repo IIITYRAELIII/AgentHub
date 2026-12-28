@@ -42,6 +42,143 @@ async function withSurface(body, { mobile = false, beforeOpen = async () => {}, 
   }
 }
 
+test("context counters refresh the open meter without replacing chat content", async () => {
+  await withSurface(async page => {
+    await page.evaluate(() => {
+      const api = window.AgentHub;
+      window.showPercent = percent => api.setTasks([{ id: "stream-a", streamId: "stream-a",
+        workspaceId: "workspace-1", provider: "codex", threadId: "thread-a", selected: true,
+        context: { percent, modelContextWindow: 1000, usedTokens: percent * 10 } }]);
+      window.showPercent(23);
+      api.setMessages("stream-a", [{ id: "request", threadId: "thread-a", turnId: "turn",
+        role: "user", text: "Keep this message" }]);
+    });
+    await page.locator("[data-context-usage]").click();
+    const counts = await page.evaluate(() => {
+      const observer = new MutationObserver(() => {});
+      observer.observe(document.querySelector("[data-chat-scroll]"), { childList: true, subtree: true });
+      window.showPercent(47);
+      return observer.takeRecords().length;
+    });
+    assert.equal(counts, 0);
+    assert.match(await page.locator("[data-context-label]").textContent(), /47/);
+    assert.equal(await page.locator("[data-context-usage-summary-percent]").textContent(), "47%");
+  });
+});
+
+test("live trace updates preserve decoded commentary and user thumbnails", async t => {
+  await withSurface(async page => {
+    await page.evaluate(() => {
+      const api = window.AgentHub;
+      const common = { provider: "codex", threadId: "thread-a", turnId: "active" };
+      window.reads = { inline: 0, thumb: 0 };
+      api.on("resource:inline-image", ({ render }) => {
+        window.reads.inline++;
+        render(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90"/>'], { type: "image/svg+xml" }));
+      });
+      api.on("attachment:thumbnail", ({ render }) => {
+        window.reads.thumb++;
+        render('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"/>');
+      });
+      window.publishTrace = (n, file = "one") => {
+        const attachments = [{ id: file, name: file + ".png", type: "image/png" }];
+        api.setMessages("stream-a", [
+          { ...common, id: "request", role: "user", text: "Request", clientUserMessageId: "root",
+            attachments, turnUserSlot: "root" },
+          { ...common, id: "steer", role: "user", text: "Note", clientUserMessageId: "note",
+            attachments, turnUserSlot: "steer" },
+        ]);
+        api.setLive("stream-a", { ...common, itemId: "answer", projectionState: "active",
+          operationKind: "user-turn", text: "Writing",
+          activityGroups: [{ id: "comment", sourceItemId: "a", phase: "commentary",
+            reasoning: "![Picture](</D:/Demo/" + file + ".png>)", activities: [] },
+          { id: "next", sourceItemId: "b", phase: "commentary", reasoning: "Step " + n, activities: [] }] });
+      };
+      window.publishTrace(1);
+    });
+    const trace = page.locator("[data-live-trace]");
+    await trace.locator(".inline-image-link img").waitFor();
+    await trace.locator(".attachment img").waitFor();
+    const result = await page.evaluate(async () => {
+      const trace = document.querySelector("[data-live-trace]");
+      const scroll = document.querySelector("[data-chat-scroll]");
+      const originals = [...trace.querySelectorAll("img")];
+      await Promise.all(originals.map(node => node.decode()));
+      const height = trace.offsetHeight;
+      const top = scroll.scrollTop;
+      let missing = 0;
+      const frame = () => new Promise(resolve => requestAnimationFrame(() => {
+        if (trace.querySelector(".attachment-loading") || trace.querySelectorAll("img").length !== originals.length) missing++;
+        resolve();
+      }));
+      for (const n of [2, 3, 4]) {
+        window.publishTrace(n);
+        await frame();
+        await frame();
+      }
+      return { ...window.reads, missing, heightDelta: trace.offsetHeight - height, scrollDelta: scroll.scrollTop - top,
+        retained: originals.every(node => trace.contains(node)) };
+    });
+    t.diagnostic(JSON.stringify(result));
+    assert.deepEqual(result, { inline: 1, thumb: 2, missing: 0, heightDelta: 0, scrollDelta: 0, retained: true });
+    await page.evaluate(() => window.publishTrace(5, "two"));
+    await trace.locator('a[href*="two.png"] img').waitFor();
+    await trace.locator('img[alt="two.png"]').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.reads), { inline: 2, thumb: 4 });
+  });
+});
+
+test("an open saved timeline keeps its image during newer turns and queue changes", async t => {
+  await withSurface(async page => {
+    await page.evaluate(() => {
+      const api = window.AgentHub;
+      const common = { provider: "codex", threadId: "thread-a" };
+      window.reads = { inline: 0, thumb: 0 };
+      api.on("resource:inline-image", ({ render }) => {
+        window.reads.inline++;
+        render(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90"/>'], { type: "image/svg+xml" }));
+      });
+      api.on("attachment:thumbnail", ({ render }) => {
+        window.reads.thumb++;
+        render('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"/>');
+      });
+      window.update = n => {
+        api.setMessages("stream-a", [
+          { ...common, id: "request", turnId: "a", role: "user", text: "Screenshot " + n,
+            clientUserMessageId: "root", attachments: [{ id: "a", type: "image/png", name: "shot.png" }] },
+          { ...common, id: "answer", itemId: "final", turnId: "a", role: "agent", text: "Done " + n,
+            activityGroups: [{ id: "g", phase: "commentary", sourceItemId: "c",
+              reasoning: "![Picture](</D:/Demo/one.png>)", activities: [] }] },
+          ...(n ? [{ ...common, turnId: "b", id: "next", role: "user", text: "Next message" }] : []),
+        ]);
+        if (n) api.setLive("stream-a", { ...common, turnId: "b", itemId: "second", projectionState: "active",
+          operationKind: "user-turn", text: "Working " + n });
+        api.setQueue("stream-a", n === 1 ? [{ id: "queued", text: "Queued" }] : []);
+      };
+      window.update(0);
+    });
+    const log = page.locator("[data-chat-log]");
+    await log.locator("details[data-turn-history] > summary").click();
+    await log.locator(".inline-image-link img").waitFor();
+    await log.locator(".attachment img").waitFor();
+    const result = await log.evaluate(async node => {
+      const originals = [...node.querySelectorAll("img")];
+      await Promise.all(originals.map(image => image.decode()));
+      let missing = 0;
+      for (const n of [1, 2]) {
+        window.update(n);
+        for (let frame = 0; frame < 3; frame++) {
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          if (node.querySelector(".attachment-loading") || node.querySelectorAll("img").length !== 2) missing++;
+        }
+      }
+      return { ...window.reads, missing, retained: originals.every(image => node.contains(image)) };
+    });
+    t.diagnostic(JSON.stringify(result));
+    assert.deepEqual(result, { inline: 1, thumb: 1, missing: 0, retained: true });
+  });
+});
+
 test("inline images keep their decoded nodes and the reader's position during history and live updates", async () => {
   await withSurface(async page => {
     await page.evaluate(() => {

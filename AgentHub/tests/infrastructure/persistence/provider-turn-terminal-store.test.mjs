@@ -471,6 +471,11 @@ test("terminal owner migrates bounded payload metadata and provides indexed reco
   database = new DatabaseSync(databaseFile);
   const columns = database.prepare("PRAGMA table_info(provider_turn_terminals)").all();
   assert.ok(columns.some((column) => column.name === "payload_bytes"));
+  const lookup = database.prepare(`
+    EXPLAIN QUERY PLAN SELECT 1 FROM provider_turn_terminals INDEXED BY provider_turn_terminals_history_size_idx
+    WHERE provider = ? AND thread_id = ? AND turn_id = ? AND payload_bytes BETWEEN 1 AND ?
+  `).all("codex", "legacy-thread-204", "legacy-turn-204", 1024);
+  assert.match(lookup[0].detail, /COVERING INDEX provider_turn_terminals_history_size_idx/u);
   assert.equal(database.prepare(`
     SELECT count(*) AS count FROM provider_turn_terminals WHERE payload_bytes > 0
   `).get().count, 200);

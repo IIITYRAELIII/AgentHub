@@ -432,18 +432,6 @@ for (const scenario of [
     expected: { updated: 1, projected: true },
   },
   {
-    method: "synchronizeUsageEstimatesAndProject",
-    input: (record) => ({ items: [{
-      ...record, estimatedCredits: 20, estimateKind: "imagegen-default", imageGenerationCount: 2,
-    }] }),
-    verify: (record) => {
-      assert.equal(record.estimatedCredits, 20);
-      assert.equal(record.estimateKind, "imagegen-default");
-      assert.equal(record.imageGenerationCount, 2);
-    },
-    expected: { updated: 1, projected: true },
-  },
-  {
     method: "recordAutomaticBatchAndProject",
     input: (record) => ({ records: [{ ...record, body: "Corrected batch answer" }] }),
     verify: (record) => assert.equal(record.body, "Corrected batch answer"),

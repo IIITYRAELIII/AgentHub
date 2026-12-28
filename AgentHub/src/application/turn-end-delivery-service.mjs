@@ -720,6 +720,7 @@ export class TurnEndDeliveryService {
     }
     let complete = false;
     let check = "no-complete-evidence";
+    let reusedImages = false;
     const span = this.commandTrace?.startBestEffortSpan?.({
       ...terminalTraceInput("codex-terminal-attachment-recovery", terminal),
       recordStarted: true,
@@ -738,7 +739,7 @@ export class TurnEndDeliveryService {
               imageGenerationCount: job.details.imageGenerationCount,
               verifySnapshotCompleteness: true,
               onRolloutLookup: operation => this.#measureAttachmentLookup(terminal, operation),
-              onRecoveryCheck: result => { check = result; },
+              onRecoveryCheck: (result, details) => { check = result; reusedImages = details?.reusedImages === true; },
               onSettled: () => { complete = true; },
             },
           ),
@@ -766,7 +767,7 @@ export class TurnEndDeliveryService {
       await store.updateAttachmentRecovery(job, complete ? null : this.now() + retryDelayMs, quietAttempts);
       outcome = complete ? "succeeded" : "unknown";
     } finally {
-      span?.finish({ outcome, metadata: { recoveryCheck: complete ? "settled" : check, retryDelayMs } });
+      span?.finish({ outcome, metadata: { recoveryCheck: complete ? "settled" : check, retryDelayMs, reusedImages } });
     }
     return 0;
   }
@@ -1133,7 +1134,7 @@ export class TurnEndDeliveryService {
         terminalRevision: terminal.terminalRevision,
       };
       const completion = this.legacy.completion(identity);
-      if (completion?.usageReported || Number(completion?.estimatedCredits) > 0) return completion;
+      if (completion?.usageReported || completion?.imageGenerationCount > 0 || Number(completion?.estimatedCredits) > 0) return completion;
       await this.sleep(50);
     }
     const terminal = await this.terminalCommits?.get(identity);

@@ -21,6 +21,7 @@ import {
 } from "../../domain/task-board-task.mjs";
 import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 
+const REQUESTED_CANCELLATION = "json_extract(task_execution_json, '$.cancellation.phase') = 'requested'";
 const TASK_EXECUTION_RECEIPTS = `receipt_state NOT IN ('succeeded', 'failed')
   OR json_extract(task_execution_json, '$.cancellation') IS NOT NULL`;
 const LOCK_INVENTORY_RECEIPTS = `receipt_state IN ('pending', 'reconciling')
@@ -360,7 +361,10 @@ function configureSchema(database) {
     database.exec("ALTER TABLE hub_mcp_operations ADD COLUMN receipt_state TEXT NOT NULL DEFAULT 'pending'");
     database.exec("UPDATE hub_mcp_operations SET receipt_state = status");
   }
-  // Lease checks must see fresh cancellations without visiting every completed Task receipt.
+  // A lease check needs only the presence of a request, even on a terminal receipt.
+  database.exec(`CREATE INDEX IF NOT EXISTS hub_task_cancel_requested_idx
+    ON hub_mcp_operations(json_extract(task_execution_json, '$.taskId'))
+    WHERE ${REQUESTED_CANCELLATION}`);
   database.exec(`CREATE INDEX IF NOT EXISTS hub_task_execution_pending_idx
     ON hub_mcp_operations(json_extract(task_execution_json, '$.taskId'), created_at_ms)
     WHERE ${TASK_EXECUTION_RECEIPTS}`);
@@ -1664,6 +1668,12 @@ export class WorkspaceCatalogStore {
         WHERE request_id=?`).run(JSON.stringify({ ...state, cancellation }), requestId);
       return cancellation;
     });
+  }
+
+  hasRequestedTaskCancellation(taskId) {
+    return Boolean(this.#database.prepare(`SELECT 1 FROM hub_mcp_operations
+      WHERE json_extract(task_execution_json, '$.taskId')=? AND ${REQUESTED_CANCELLATION}
+      LIMIT 1`).get(taskId));
   }
 
   taskOperationExecutions(taskId) {

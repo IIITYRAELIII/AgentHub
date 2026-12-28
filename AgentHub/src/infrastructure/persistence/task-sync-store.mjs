@@ -9,6 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { committedAnswerReferences } from "./ready-answer-index.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
+import { configureHistoryRecoveryChecks, saveHistoryRecoveryChecks } from "./history-recovery-checks.mjs";
 import { TaskHistoryRecoveryReader } from "./task-history-recovery-reader.mjs";
 import { TerminalProjectionReader } from "./terminal-projection-reader.mjs";
 import { journalHistoryFingerprint } from "./terminal-history-proof.mjs";
@@ -1211,6 +1212,7 @@ function configure(database) {
       VALUES (new.id, new.message_text, new.annotation_text, new.attachment_names);
     END;
   `);
+  configureHistoryRecoveryChecks(database);
   const historyReceiptColumns = database.prepare("PRAGMA table_info(task_terminal_history_receipts)").all();
   if (!historyReceiptColumns.some(column => column.name === "journal_proof_json")) {
     database.exec("ALTER TABLE task_terminal_history_receipts ADD COLUMN journal_proof_json TEXT");
@@ -3750,7 +3752,15 @@ export class LocalTaskSyncStore {
     return this.#historyRecoveryReader.read(
       normalizedHistoryReferences(references).toReversed(), maximumPayloadBytes,
       timing?.worker?.("history-missing-turn-candidates-worker"),
-    );
+    ).then(async ({ candidates, checks }) => {
+      if (checks.length && !this.historyRecoverySignal.aborted) {
+        // One atomic cache write, independent of the public chat revision.
+        await this.#mutations.run(() => {
+          if (this.#database) saveHistoryRecoveryChecks(this.#database, checks);
+        }, { retryContention: false }).catch(() => { /* A missed cache write only repeats discovery. */ });
+      }
+      return candidates;
+    });
   }
 
   #retainedRolloutKey({ provider, threadId, turn }) {

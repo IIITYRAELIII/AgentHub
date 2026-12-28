@@ -276,6 +276,7 @@ function fixture(overrides = {}) {
     state.refresh = async () => ({ history: structuredClone(state.history) });
   }
   const desktopTaskHistory = createDesktopTaskHistoryFactory({
+    readQuestionAnswers: overrides.readQuestionAnswers,
     backgroundVisibility: overrides.backgroundVisibility,
     readLocalInterruptions: overrides.readLocalInterruptions,
     selection: {
@@ -2191,6 +2192,30 @@ test("Stream history head selection refuses missing lineage and preserves exact 
     await assert.rejects(history(request), /Поток не найден в локальном каталоге/u);
     assert.equal(reads, readCount, "missing current authority cannot read an old page as its substitute");
   }
+});
+
+test("history includes frozen answers for the fitted page only and leaves conditional reads cheap", async () => {
+  const id = "question-answer:" + "a".repeat(64);
+  const answer = { dialog: true, text: "Details", questions: [], answers: {} };
+  const batches = [];
+  const { desktopTaskHistory } = fixture({
+    run: null, history: [{ id: "turn", completed: true, messages: [
+      { role: "user", itemId: "user", clientUserMessageId: id, text: "Answer" },
+      { role: "agent", itemId: "final", text: "OK" },
+    ] }],
+    readQuestionAnswers: ({ messages }) => { batches.push(messages); return [answer]; },
+  });
+  const request = { includeActive: false, includeQuestionAnswers: true };
+  const page = await desktopTaskHistory(request);
+  const identity = { provider: "codex", threadId: "thread-1", clientUserMessageId: id };
+  assert.deepEqual(batches, [[identity]]);
+  assert.deepEqual(page.questionAnswers, [{ ...identity, answer }]);
+  assert.ok((await desktopTaskHistory({ ...request, knownVersion: page.version })).notModified);
+  assert.equal(batches.length, 1);
+  answer.text = "x".repeat(65000 * 2);
+  const small = await desktopTaskHistory({ ...request, maxResponseBytes: 65536 });
+  assert.equal(small.questionAnswers, undefined);
+  assert.deepEqual(small.items, page.items);
 });
 
 test("desktop task history returns a compact marker for an unchanged completed page", async () => {

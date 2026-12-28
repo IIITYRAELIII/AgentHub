@@ -1,3 +1,4 @@
+import { historyRecoveryChecks } from "./history-recovery-checks.mjs";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
@@ -5,7 +6,7 @@ import { parentPort, workerData } from "node:worker_threads";
 const { databaseFile, terminalDatabaseFile, historyLimit } = workerData;
 const database = new DatabaseSync(databaseFile, { readOnly: true });
 
-function find(references, maximumPayloadBytes) {
+function find(references, maximumPayloadBytes, result) {
   if (!existsSync(terminalDatabaseFile)) return [];
   if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal_records' AND type = 'table'").get()) {
     return [];
@@ -36,13 +37,23 @@ function find(references, maximumPayloadBytes) {
     if (!terminals.prepare("SELECT 1 FROM pragma_table_info('provider_turn_terminals') WHERE name = 'payload_bytes'").get()) {
       return [];
     }
+    // The WITHOUT ROWID primary key also holds the entire answer. SQLite
+    // prefers it for unique probes even when all we need is the payload size.
+    const sizeIndex = terminals.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='provider_turn_terminals_history_size_idx'").get()
+      ? "INDEXED BY provider_turn_terminals_history_size_idx" : "";
     const eligible = terminals.prepare(`
-      SELECT 1 FROM provider_turn_terminals
+      SELECT 1 FROM provider_turn_terminals ${sizeIndex}
       WHERE provider = ? AND thread_id = ? AND turn_id = ?
         AND payload_bytes BETWEEN 1 AND ?
     `);
     const identities = [];
-    for (const { provider, threadId } of references) {
+    const checks = historyRecoveryChecks(database, terminals, references, historyLimit, maximumPayloadBytes);
+    for (const [index, { provider, threadId }] of references.entries()) {
+      if (checks?.[index] === null) {
+        result.skipped++;
+        continue;
+      }
+      const before = identities.length;
       // Replay inserts before the first later position, then keeps the
       // tail. With a full window, a turn that ended before the first retained
       // turn began would be inserted and immediately evicted.
@@ -55,6 +66,7 @@ function find(references, maximumPayloadBytes) {
         identities.push({ provider, threadId, turnId });
         if (identities.length === 4) return identities;
       }
+      if (checks && identities.length === before) result.checks.push(checks[index]);
     }
     return identities;
   } finally {
@@ -65,8 +77,9 @@ function find(references, maximumPayloadBytes) {
 parentPort.on("message", ({ id, references, maximumPayloadBytes }) => {
   const startedAtMs = Date.now();
   try {
-    const candidates = find(references, maximumPayloadBytes);
-    parentPort.postMessage({ id, candidates, startedAtMs, finishedAtMs: Date.now() });
+    const result = { checks: [], skipped: 0 };
+    const candidates = find(references, maximumPayloadBytes, result);
+    parentPort.postMessage({ id, candidates, ...result, startedAtMs, finishedAtMs: Date.now() });
   } catch (error) {
     parentPort.postMessage({ id, error: { message: error.message, code: error.code },
       startedAtMs, finishedAtMs: Date.now() });

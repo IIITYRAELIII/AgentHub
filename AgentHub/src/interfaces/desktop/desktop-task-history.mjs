@@ -1,3 +1,4 @@
+import { addAnswerIdentity, includeQuestionAnswers } from "./desktop-question-answers.mjs";
 import { receiptHasAttachmentCaption, receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { redactExecInput, redactSecrets } from "../../infrastructure/diagnostics/secret-redaction.mjs";
@@ -646,7 +647,25 @@ function historyMessagePresentation(message, identity, receipt, { auditedOrigin 
     messageKind: origin ? "interstream" : String(message.kind ?? "").trim() };
 }
 
+// Frozen forms are presentation data. Add only those fitting the spare
+// envelope space, without displacing turns, changing cursors or versioning
+// a second copy of the user's message.
+function includeHistoryAnswers(page, maxBytes, itemsJson, read) {
+  const identities = new Map();
+  for (const turn of [...page.items, page.focusedItem]) {
+    for (const { role, clientUserMessageId } of turn?.messages ?? []) {
+      if (role === "user") addAnswerIdentity(identities, { provider: turn.provider,
+        threadId: turn.threadId, streamId: page.streamId }, clientUserMessageId);
+    }
+  }
+  if (!identities.size) return;
+  // Reuse the version input. Only the envelope still needs measuring.
+  const envelopeBytes = Buffer.byteLength(JSON.stringify({ ...page, items: [] })) - 2;
+  includeQuestionAnswers(page, identities, maxBytes - envelopeBytes - Buffer.byteLength(itemsJson), read);
+}
+
 export function createDesktopTaskHistoryFactory({
+  readQuestionAnswers,
   selection,
   catalog,
   backgroundVisibility = () => null,
@@ -2119,13 +2138,14 @@ export function createDesktopTaskHistoryFactory({
       });
       return { ...history, ...focusPayload };
     });
-    const { itemsVersion, version } = sync("history-version", () => {
+    const { itemsVersion, version, itemsJson } = sync("history-version", () => {
       const { items, ...metadata } = fitted;
-      const itemsVersion = createHash("sha256").update(JSON.stringify(items))
+      const itemsJson = JSON.stringify(items);
+      const itemsVersion = createHash("sha256").update(itemsJson)
         .digest("base64url").slice(0, HISTORY_VERSION_LENGTH);
       const version = createHash("sha256").update(JSON.stringify({ itemsVersion, ...metadata }))
         .digest("base64url").slice(0, HISTORY_VERSION_LENGTH);
-      return { itemsVersion, version };
+      return { itemsVersion, version, itemsJson };
     });
     // This request's refresh outcome also matters when its page bytes match.
     const refreshOutcome = {
@@ -2143,6 +2163,16 @@ export function createDesktopTaskHistoryFactory({
         ...refreshOutcome,
       };
     }
-    return { ...fitted, version, itemsVersion, ...refreshOutcome };
+    const response = { ...fitted, version, itemsVersion, ...refreshOutcome };
+    if (params.includeQuestionAnswers === true && readQuestionAnswers) {
+      try {
+        sync("history-question-answers", () =>
+          includeHistoryAnswers(response, historyResponseBytes(params.maxResponseBytes), itemsJson, readQuestionAnswers));
+      } catch {
+        // Leave the readable message and the ordinary addressed lookup available.
+        warn("History answer projection unavailable");
+      }
+    }
+    return response;
   };
 }

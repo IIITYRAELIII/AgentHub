@@ -82,7 +82,7 @@ export function createCodexAssistantAttachmentImporter({
   const generatedRoot = path.resolve(generatedImageRoot);
   const allowedViewRoots = [...new Set(viewImageRoots.map((value) => path.resolve(value)))];
 
-  return async function importCodexAssistantAttachments(values, { onGeneratedImageReady } = {}) {
+  return async function importCodexAssistantAttachments(values, { onGeneratedImageReady, onGeneratedImageFiles } = {}) {
     const imported = [];
     const generatedKeys = new Set();
     await mkdir(targetRoot, { recursive: true });
@@ -140,6 +140,7 @@ export function createCodexAssistantAttachmentImporter({
         if (sourceInfo) onGeneratedImageReady?.(sourceInfo.mtimeMs);
         const { name, target, info } = await retainedGeneratedImage(targetRoot, key, extension, maxBytes);
         if (sourceInfo && (!info?.isFile() || info.size !== sourceInfo.size)) await copyGeneratedImage(source, target);
+        if (sourceInfo) onGeneratedImageFiles?.(source, target);
         imported.push(descriptor(name, extension, {
           privateName: true, missing: !sourceInfo && !usableImage(info, maxBytes),
         }));

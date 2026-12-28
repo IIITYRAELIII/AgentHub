@@ -159,6 +159,7 @@ export function createDesktopReadSystemWiring({
       },
       approvals: {
         snapshot: services.approvalSnapshot,
+        readAnswers: services.readQuestionAnswers,
       },
       restart: {
         request: state.restartRequest,
@@ -186,6 +187,7 @@ export function createDesktopReadSystemWiring({
       lastTaskMessage: services.lastTaskMessage,
     },
     history: {
+      readQuestionAnswers: services.readQuestionAnswers,
       backgroundVisibility: services.backgroundVisibility,
       recoverCompactionEstimate: services.recoverCompactionEstimate,
       readLocalInterruptions: services.readLocalInterruptions,

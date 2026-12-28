@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { zstdCompressSync } from "node:zlib";
 import { AsyncSqliteMutationQueue } from "../../src/infrastructure/persistence/async-sqlite-mutation-queue.mjs";
+import { trackHistoryRecoverySource } from "../../src/infrastructure/persistence/history-recovery-checks.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
@@ -736,6 +737,46 @@ test("a full chat window does not replay older completed turns it would immediat
   assert.equal(measured.length, 2);
   assert.ok(measured.every(sample => sample.stage === "history-missing-turn-candidates-worker"
     && sample.outcome === "succeeded" && sample.finishedAtMs >= sample.startedAtMs));
+});
+
+test("negative history checks survive restart and invalidate only changed threads", async t => {
+  const other = { ...task, threadId: "second" };
+  let terminal, journal;
+  t.after(async () => {
+    terminal?.close();
+    await journal?.close();
+  });
+  const f = await fixture(t, [], []);
+  terminal = new DatabaseSync(f.options.terminalDatabaseFile);
+  trackHistoryRecoverySource(terminal, "provider_turn_terminals");
+  journal = new JournalDatabase(f.options.databaseFile);
+  const gap = legacyTurn("late");
+  const record = ref => ({ ...ref, turnId: gap.id, taskThreadId: ref.threadId,
+    status: "completed", startedAt: gap.startedAt, completedAt: gap.startedAt,
+    prompt: gap.prompt, body: gap.answer });
+  await journal.upsertRecords([record(task)]);
+  const skipped = [];
+  const timing = { worker: () => sample => skipped.push(sample.skipped) };
+  const find = (maximumPayloadBytes = 1024) =>
+    f.store.missingRecentHistoryTurns([task, other], { maximumPayloadBytes, timing });
+  assert.deepEqual(await find(), []);
+  assert.deepEqual(await find(), []);
+  await f.reopen();
+  assert.deepEqual(await find(), []);
+  await journal.upsertRecords([record(other)]);
+  assert.deepEqual(await find(), []);
+  assert.deepEqual(skipped, [0, 2, 2, 1]);
+  terminal.prepare("INSERT INTO provider_turn_terminals VALUES (?,?,?,?,?,?)")
+    .run(task.provider, task.threadId, gap.id, "{}", 2, gap.startedAt);
+  const expected = [{ provider: task.provider, threadId: task.threadId, turnId: gap.id }];
+  assert.deepEqual(await find(), expected);
+  assert.deepEqual(await find(), expected);
+  assert.deepEqual(await find(1), []);
+  assert.deepEqual(await find(), expected);
+  await f.store.recordHistory(task, [gap]);
+  assert.deepEqual(await find(), []);
+  assert.deepEqual(await find(), []);
+  assert.deepEqual(skipped.slice(4), [1, 1, 0, 0, 1, 2]);
 });
 
 test("a cold first page is independent of another history recovery lookup", async () => {

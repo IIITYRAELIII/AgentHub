@@ -1724,6 +1724,33 @@ test("Mini App serves the SQLite journal and announces revision changes", async 
   }
 });
 
+test("Mini App forwards the live question answer option only for opted-in snapshots", async () => {
+  const questionAnswers = [{ clientUserMessageId: "question-answer:" + "a".repeat(64), answer: { dialog: true } }];
+  const server = new MiniAppServer({
+    host: "127.0.0.1",
+    port: 0,
+    journalDatabase: memoryJournal(),
+    controlHandler: async ({ params }) => {
+      if (params.includeQuestionAnswers === true) {
+        assert.deepEqual(params.knownQuestionAnswers, ["one", "two"]);
+        return { questionAnswers };
+      }
+      assert.equal(Object.hasOwn(params, "includeQuestionAnswers"), false);
+      return {};
+    },
+  });
+  try {
+    const { url } = await server.start();
+    const snapshot = url + "api/snapshot?snapshotProtocol=4";
+    const live = await fetch(snapshot + "&includeQuestionAnswers=1&knownQuestionAnswer=one&knownQuestionAnswer=two");
+    assert.deepEqual(await live.json(), { questionAnswers });
+    const legacy = await fetch(snapshot);
+    assert.deepEqual(await legacy.json(), {});
+  } finally {
+    await server.close();
+  }
+});
+
 test("Mini App forwards authenticated control commands to Agent Hub", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-mini-app-control-"));
   const attachmentDirectory = path.join(directory, "attachments");

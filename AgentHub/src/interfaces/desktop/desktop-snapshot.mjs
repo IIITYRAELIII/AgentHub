@@ -7,6 +7,7 @@ import { providerConnectionView } from "../../domain/provider-turn-connection.mj
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "../../providers/opencode/opencode-server.mjs";
 import { receiptHasAttachmentCaption, receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
+import { addAnswerIdentity, includeQuestionAnswers as attachQuestionAnswers } from "./desktop-question-answers.mjs";
 import {
   dashboardStartPrompt,
   displayUserPrompt,
@@ -224,6 +225,46 @@ export function createDesktopSnapshotFactory({
   warn,
 }) {
   const versionCache = new Map();
+
+  function withLiveAnswers(response, tasks, maxBytes, snapshotStartedAt, knownKeys) {
+    if (!approvals.readAnswers) return response;
+    const delta = response.collectionDeltas?.conversations;
+    if (delta && !delta.reset && !delta.upserts?.length) return response;
+    const identities = new Map();
+    for (const { run, streamId } of delta?.upserts ?? tasks) {
+      if (!run) continue;
+      const target = { provider: run.provider, threadId: run.threadId, streamId };
+      addAnswerIdentity(identities, target, run.clientUserMessageId);
+      for (const item of run.userMessages ?? []) {
+        if (item.role === "user") addAnswerIdentity(identities, target, item.clientUserMessageId);
+      }
+    }
+    // A collection version says nothing about which optional forms fit on
+    // this client. Only the requesting browser can confirm a cached answer.
+    if (identities.size && Array.isArray(knownKeys) && knownKeys.length) {
+      const known = new Set(knownKeys);
+      for (const [key, { provider, threadId, streamId, clientUserMessageId }] of identities) {
+        if (known.has(JSON.stringify([provider, threadId, streamId ?? "", clientUserMessageId]))) identities.delete(key);
+      }
+    }
+    if (identities.size) {
+      const started = monotonicNow();
+      const timing = response.snapshotTiming;
+      // Reserve space for both elapsed times before budgeting optional forms.
+      timing.totalMs = timing.liveAnswersMs = Number.MAX_SAFE_INTEGER;
+      try {
+        const spare = Math.min(maxBytes, 3_500_000) - Buffer.byteLength(JSON.stringify(response));
+        attachQuestionAnswers(response, identities, spare, approvals.readAnswers);
+      } catch {
+        warn?.("Live answer projection unavailable");
+      } finally {
+        const end = monotonicNow();
+        timing.liveAnswersMs = Math.round((end - started) * 10) / 10;
+        timing.totalMs = Math.round((end - snapshotStartedAt) * 10) / 10;
+      }
+    }
+    return response;
+  }
   const conversationDelta = createSnapshotCollectionDelta({
     keyOf: (item) => [item?.streamId, item?.provider, item?.threadId].join("\u0000"),
     reuseItems: true,
@@ -886,6 +927,9 @@ export function createDesktopSnapshotFactory({
     knownVersion = "",
     compactSnapshot = false,
     snapshotProtocol = 3,
+    includeQuestionAnswers = false,
+    knownQuestionAnswers,
+    maxResponseBytes = 3_500_000,
     readyAnswerSummary = false,
     projectTask = null,
     projectTasks = null,
@@ -1303,13 +1347,13 @@ export function createDesktopSnapshotFactory({
       && knownVersion === version
       && collectionVersionsMatch(collectionVersions)
     ) return finishTiming({ notModified: true, version });
-    if (protocol < 4) return finishTiming({ ...snapshot, generatedAt: clock.nowIso(), version });
-    return finishTiming({
-      ...transportSnapshot,
-      collectionDeltas,
+    const response = finishTiming({
+      ...(protocol < 4 ? snapshot : { ...transportSnapshot, collectionDeltas }),
       generatedAt: clock.nowIso(),
       version,
     });
+    return includeQuestionAnswers === true
+      ? withLiveAnswers(response, taskSnapshots, maxResponseBytes, snapshotStartedAt, knownQuestionAnswers) : response;
   }
 
   return {

@@ -263,6 +263,7 @@ export class DesktopTaskService {
       taskTitle: taskDisplayTitle(entry),
     };
     const historyParams = {
+      ...(params.includeQuestionAnswers === true ? { includeQuestionAnswers: true } : {}),
       streamId: resolvedParams.streamId,
       provider: resolvedParams.provider,
       threadId: resolvedParams.threadId,
@@ -526,6 +527,7 @@ export class DesktopTaskService {
       } : {}),
     };
     const historyParams = {
+      ...(params.includeQuestionAnswers === true ? { includeQuestionAnswers: true } : {}),
       streamId: entry.streamId,
       provider: targetProvider,
       threadId: taskThread,

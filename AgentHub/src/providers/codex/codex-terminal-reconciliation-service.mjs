@@ -11,8 +11,9 @@ function sameHistoricalUsage(record, usageResult) {
   if (!record || record.provisional === true) return false;
   return record.usageReported === (usageResult.reported === true)
     && JSON.stringify(normalizeTokenUsage(record.usage)) === JSON.stringify(normalizeTokenUsage(usageResult.usage))
-    && (Number(record.estimatedCredits) || 0) === (Number(usageResult.estimatedCredits) || 0)
-    && String(record.estimateKind ?? "") === String(usageResult.estimateKind ?? "")
+    && (record.estimateKind === "imagegen-default" && !usageResult.estimatedCredits
+      || ((Number(record.estimatedCredits) || 0) === (Number(usageResult.estimatedCredits) || 0)
+        && String(record.estimateKind ?? "") === String(usageResult.estimateKind ?? "")))
     && Math.max(0, Math.floor(Number(record.imageGenerationCount) || 0))
       === Math.max(0, Math.floor(Number(usageResult.imageGenerationCount) || 0))
     && String(record.model ?? "").trim().toLowerCase() === String(usageResult.model ?? "").trim().toLowerCase()
@@ -462,6 +463,7 @@ export class CodexTerminalReconciliationService {
       usageReported: usageResult.reported === true,
       estimatedCredits: usageResult.estimatedCredits,
       estimateKind: usageResult.estimateKind,
+      imageGenerationCount: usageResult.imageGenerationCount,
       limitSamples: usageResult.limitSamples,
       model: usageResult.model,
       serviceTier: usageResult.serviceTier,

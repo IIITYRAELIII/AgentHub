@@ -243,10 +243,8 @@ async function projectJournal(payload, id) {
   const readFullInput = () => readInput({ ...inputOptions, full: true });
   let accountingVersionCurrent = await journal.pricingProjectionVersion()
     === WORK_LOG_ACCOUNTING_PROJECTION_VERSION;
-  let imageVersionCurrent = payload.imageBackfillVersion == null
-    || await journal.imageBackfillVersion() === payload.imageBackfillVersion;
-  if (!input.full && (!accountingVersionCurrent || !imageVersionCurrent)) {
-    phases.fullRenderReason = accountingVersionCurrent ? "image-version" : "pricing-version";
+  if (!input.full && !accountingVersionCurrent) {
+    phases.fullRenderReason = "pricing-version";
     input = await readFullInput();
     if (input.conflict) return stale(input.revision);
   }
@@ -306,15 +304,12 @@ async function projectJournal(payload, id) {
   // journal revision. Initial observations cannot authorize the consuming path.
   accountingVersionCurrent = await journal.pricingProjectionVersion()
     === WORK_LOG_ACCOUNTING_PROJECTION_VERSION;
-  imageVersionCurrent = payload.imageBackfillVersion == null
-    || await journal.imageBackfillVersion() === payload.imageBackfillVersion;
   // Rebinding existing Threads can affect historical days without a ledger edit.
   // New Threads only affect their dirty dates. Scope/version changes use one rebuild.
-  if (!full && (!accountingVersionCurrent || !imageVersionCurrent
+  if (!full && (!accountingVersionCurrent
     || (previousSource.bindings ?? []).some(([key, value]) => bindings.has(key)
       && JSON.stringify(bindings.get(key)) !== JSON.stringify(value)))) {
     if (!accountingVersionCurrent) phases.fullRenderReason = "pricing-version";
-    else if (!imageVersionCurrent) phases.fullRenderReason = "image-version";
     else phases.fullRenderReason = "workspace-binding";
     full = true;
     input = await readFullInput();
@@ -336,7 +331,7 @@ async function projectJournal(payload, id) {
   };
   const reuseKey = version => {
     const hash = crypto.createHash("sha256");
-    hash.update(JSON.stringify([scope, version, payload.imageBackfillVersion,
+    hash.update(JSON.stringify([scope, version,
       payload.localDeviceId, payload.localDeviceLabel, new Date().toLocaleDateString("ru-RU")]));
     // Hash each existing scalar binding/catalog object; retain no second set.
     for (const entry of bindings) hash.update(JSON.stringify(entry));
@@ -345,7 +340,7 @@ async function projectJournal(payload, id) {
   };
   phases.reuseCheckMs = 0;
   const reuseCandidate = journalReuse;
-  const reuseEligible = !full && input.dirtyDates.length === 0 && accountingVersionCurrent && imageVersionCurrent
+  const reuseEligible = !full && input.dirtyDates.length === 0 && accountingVersionCurrent
     && expectedRevision === input.revision && expectedRevision === reuseCandidate?.revision
     && reuseCandidate.key === reuseKey(current?.version)
     && factsIdentity.revision === reuseCandidate.factsRevision
@@ -354,7 +349,6 @@ async function projectJournal(payload, id) {
   if (reuseEligible && await measure("reuseCheckMs", () => journal.projectionReuseFence({
       revision: expectedRevision, factsRevision: factsIdentity.revision, factsGeneration: factsIdentity.generation,
       pricingProjectionVersion: WORK_LOG_ACCOUNTING_PROJECTION_VERSION,
-      imageBackfillVersion: payload.imageBackfillVersion,
     }).catch(() => false))) {
     return {
       projected: false, reason: "unchanged", projectionReused: true,
@@ -432,7 +426,7 @@ async function projectJournal(payload, id) {
   const projectionSource = { revision: expectedRevision, projectRoots: roots,
     incrementalVersion: 1, scope, bindings: [...bindings], openDate: input.openDate };
   if (!full && input.dirtyDates.length === 0 && current && currentHtml === lazyPayload.html
-    && accountingVersionCurrent && imageVersionCurrent
+    && accountingVersionCurrent
     && await journal.currentRevision() === expectedRevision
     && previousSource?.revision + 1 >= expectedRevision
     && JSON.stringify(previousSource.projectRoots) === JSON.stringify(roots)) {
@@ -444,7 +438,6 @@ async function projectJournal(payload, id) {
       incrementalSource: true,
       accountUsageProjectionVersion: WORK_LOG_ACCOUNT_USAGE_PROJECTION_VERSION,
       pricingProjectionVersion: WORK_LOG_ACCOUNTING_PROJECTION_VERSION,
-      imageBackfillVersion: payload.imageBackfillVersion,
     })));
   }
   try {
@@ -453,7 +446,6 @@ async function projectJournal(payload, id) {
       if (window && await journal.projectionReuseFence({
         revision: result.revision, factsRevision: factsSnapshot.revision, factsGeneration: factsSnapshot.generation,
         pricingProjectionVersion: WORK_LOG_ACCOUNTING_PROJECTION_VERSION,
-        imageBackfillVersion: payload.imageBackfillVersion,
       })) {
         journalReuse = { key: reuseKey(result.version), revision: result.revision,
           factsRevision: factsSnapshot.revision, factsGeneration: factsSnapshot.generation, window,

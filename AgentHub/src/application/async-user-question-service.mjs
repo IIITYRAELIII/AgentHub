@@ -180,7 +180,11 @@ export class AsyncUserQuestionService {
       throw new Error("Не удалось определить поток для ответа");
     }
     const claim = await this.store.claim(key, answers, replyTarget);
-    if (claim.state === "submitted") return { decision: "submitted", clientUserMessageId: claim.clientUserMessageId };
+    // The form is already on the submitting client. Return the destination
+    // and normalized values from the immutable claim, including on retry.
+    const submittedReceipt = { decision: "submitted", clientUserMessageId: claim.clientUserMessageId,
+      replyTarget: claim.replyTarget, answers: claim.answers };
+    if (claim.state === "submitted") return submittedReceipt;
     if (this.#inflight.has(key)) return this.#inflight.get(key);
     const operation = (async () => {
       const receipt = await this.sendAnswer({ ...claim.replyTarget,
@@ -191,7 +195,7 @@ export class AsyncUserQuestionService {
         throw new Error("Приём ответа не подтверждён. Повторная отправка сохранит тот же идентификатор.");
       }
       await this.store.markSubmitted(key);
-      return { decision: "submitted", clientUserMessageId: claim.clientUserMessageId };
+      return submittedReceipt;
     })();
     this.#inflight.set(key, operation);
     try { return await operation; } finally { this.#inflight.delete(key); }

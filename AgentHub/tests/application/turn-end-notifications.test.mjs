@@ -264,7 +264,7 @@ test("turn-end completion keeps the first exact client and origin on conflicting
   assert.deepEqual(ready.messageOrigin, { kind: "interstream", ...messageOrigin });
 });
 
-test("completed Codex image generation without token events receives a rough estimate", () => {
+test("an image prompt without usage does not create estimated credits", () => {
   const registry = new TurnEndNotificationRegistry();
   const ready = registry.recordCompletion(completion({
     usageReported: false,
@@ -272,19 +272,20 @@ test("completed Codex image generation without token events receives a rough est
     prompt: "Нарисуй чёрную дыру — это будет фон журнала",
   }));
   assert.equal(ready.usageReported, false);
-  assert.equal(ready.estimatedCredits, 90);
-  assert.equal(ready.estimateKind, "imagegen-default");
+  assert.equal(ready.estimatedCredits, 0);
+  assert.equal(ready.estimateKind, "");
 });
 
-test("completed imagegen estimate is added when ordinary Codex usage is reported", () => {
+test("completed generations retain their count without a surcharge on reported usage", () => {
   const registry = new TurnEndNotificationRegistry();
   const ready = registry.recordCompletion(completion({
     imageGenerationCount: 2,
   }));
   assert.equal(ready.usageReported, true);
   assert.equal(ready.usage.inputTokens, 10);
-  assert.equal(ready.estimatedCredits, 180);
-  assert.equal(ready.estimateKind, "imagegen-default");
+  assert.equal(ready.estimatedCredits, 0);
+  assert.equal(ready.estimateKind, "");
+  assert.equal(ready.imageGenerationCount, 2);
 });
 
 test("turn-end titles retain up to 100 characters", () => {
