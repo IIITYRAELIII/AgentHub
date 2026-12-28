@@ -9784,15 +9784,6 @@ const unavailableToolCommand = Object.freeze({
   "zh-Hans": "无法根据此调用记录确定执行的命令。",
 });
 
-const savedExecInputLabel = Object.freeze({
-  ru: "Код, переданный в exec",
-  en: "Code sent to exec",
-  es: "Código enviado a exec",
-  fr: "Code transmis à exec",
-  de: "An exec übergebener Code",
-  "zh-Hans": "传给 exec 的代码",
-});
-
 function activityToolNode(activity, readActivity) {
   const content = el("div", { class: "activity-tool-detail" });
   const details = el("details", { class: "activity-tool-call", "data-status": activity.status ?? "" }, [
@@ -9832,11 +9823,13 @@ function activityToolNode(activity, readActivity) {
       const emptyText = activity.action === "command"
         ? unavailableToolCommand[document.documentElement.lang] ?? unavailableToolCommand.en
         : toolActivityCopy("noDetails");
+      const parameters = call.parameters ? el("pre", { text: call.parameters }) : null;
+      const parametersFirst = !call.execInput || activity.action === "command";
       content.replaceChildren(...[
-        call.toolName ? el("code", { text: call.toolName }) : null,
-        call.parameters ? el("pre", { text: call.parameters }) : null,
-        call.execInput ? el("span", { text: savedExecInputLabel[document.documentElement.lang] ?? savedExecInputLabel.en }) : null,
+        !call.execInput && call.toolName ? el("code", { text: call.toolName }) : null,
+        parametersFirst ? parameters : null,
         call.execInput ? el("pre", { text: call.execInput }) : null,
+        parametersFirst ? null : parameters,
         call.failure ? el("span", { text: call.failure }) : null,
         empty ? el("span", { text: emptyText }) : null,
       ].filter(Boolean));
