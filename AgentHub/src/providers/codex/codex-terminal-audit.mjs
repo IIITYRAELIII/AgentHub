@@ -530,7 +530,7 @@ export class CodexTerminalAudit {
     return await this.resolveProject(thread);
   }
 
-  #budget(startedAtMs) {
+  #budget(startedAtMs, backlogThreads) {
     return {
       startedAtMs,
       bytes: 0,
@@ -538,7 +538,7 @@ export class CodexTerminalAudit {
       turns: 0,
       workUnits: 0,
       scanElapsedMs: 0,
-      backlogThreads: new Set([...this.positions].filter(([, position]) => position.backlog || position.pendingScan).map(([id]) => id)),
+      backlogThreads,
       yielded: "",
     };
   }
@@ -1183,6 +1183,12 @@ export class CodexTerminalAudit {
         const threadId = String(thread?.id ?? "").trim();
         if (threadId && !uniqueThreads.has(threadId)) uniqueThreads.set(threadId, thread);
       }
+      // Pending turns retain their priority even when discovery no longer finds the file.
+      // Only discovered rollouts or unread bytes observed during this pass justify catch-up.
+      const savedBacklog = [...this.positions]
+        .filter(([, position]) => position.backlog || position.pendingScan)
+        .map(([id]) => id);
+      const backlogThreads = new Set(savedBacklog.filter((id) => uniqueThreads.has(id)));
       for (const [threadId, pending] of this.pendingTurns) {
         if (!uniqueThreads.has(threadId)) uniqueThreads.set(threadId, pending.thread);
       }
@@ -1193,7 +1199,7 @@ export class CodexTerminalAudit {
       const ordinaryThreads = [...candidates.slice(startIndex), ...candidates.slice(0, startIndex)];
       const priorityThreadId = this.priorityTurn
         ? [...new Set([
-          ...[...this.positions].filter(([, position]) => position.backlog || position.pendingScan).map(([id]) => id),
+          ...savedBacklog,
           ...this.pendingTurns.keys(),
         ])].find((id) => (
           uniqueThreads.has(id)
@@ -1208,7 +1214,7 @@ export class CodexTerminalAudit {
         String(thread.id).trim(),
         ordinaryThreads.length > 1 ? String(ordinaryThreads[(index + 1) % ordinaryThreads.length].id).trim() : "",
       ]));
-      const budget = this.#budget(this.now());
+      const budget = this.#budget(this.now(), backlogThreads);
       for (const [index, thread] of threads.entries()) {
         if (index >= Math.max(64, this.auditThreadsPerRun * 16)) {
           budget.yielded ||= "entries";
