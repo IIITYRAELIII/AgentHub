@@ -715,8 +715,12 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
     execInput: 'const summary = { status: "ready" };\ntext(summary);' };
   const mcp = { ...first, id: "mcp-wrapper", detail: "mcp__agent_hub__hub_tasks_list", action: "tool",
     execInput: 'const tasks = await tools.mcp__agent_hub__hub_tasks_list({ limit: 3 });\ntext(tasks);' };
+  const shell = { ...first, id: "shell-wrapper", type: "command", detail: "shell_command", action: "command",
+    execInput: 'await tools.shell_command(load("args"));' };
+  const patch = { ...first, id: "patch-wrapper", type: "file", detail: "apply_patch", action: "changeFiles",
+    execInput: 'await tools.apply_patch(load("args"));' };
   const missing = { ...first, id: "missing-command" };
-  const calls = [first, second, search, wrapper, mcp, missing];
+  const calls = [first, second, search, wrapper, mcp, shell, patch, missing];
   const activityGroups = [{ id: "tool-series-group", activities: calls }];
   const held = Promise.withResolvers();
   const requests = [];
@@ -775,9 +779,11 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   await searchRow.locator("summary").click();
   await searchRow.getByText("mode = phrase", { exact: true }).waitFor();
   assert.deepEqual(await searchRow.locator(".activity-tool-detail > *").allTextContents(), [search.execInput, search.parameters]);
-  const wrapperRow = rows.nth(3);
-  const mcpRow = rows.nth(4);
-  for (const [row, title, input] of [[wrapperRow, "Ran code", wrapper.execInput], [mcpRow, mcp.detail, mcp.execInput]]) {
+  for (const [index, title, input] of [
+    [3, "Ran code", wrapper.execInput], [4, mcp.detail, mcp.execInput],
+    [5, "Ran a command", shell.execInput], [6, "Changed files", patch.execInput],
+  ]) {
+    const row = rows.nth(index);
     assert.equal(await row.locator(".activity-tool-title").textContent(), title);
     await row.locator("summary").click();
     await row.locator(".activity-tool-detail > pre").waitFor();
@@ -786,7 +792,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
     await row.locator("summary").click();
     await row.locator("pre").waitFor({ state: "detached" });
   }
-  const missingRow = rows.nth(5);
+  const missingRow = rows.nth(7);
   await missingRow.locator("summary").evaluate(node => node.scrollIntoView({ block: "center" }));
   await missingRow.locator("summary").click();
   await missingRow.getByText("Could not load the tool call", { exact: true }).waitFor();
@@ -804,6 +810,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
     assert.ok(spans.some(span => span.commandId === id && span.stage === "ui-render"
       && span.metadata.action === "tool-detail-paint" && span.metadata.decision === decision && span.outcome === outcome));
   }
-  assert.deepEqual(requests, [undefined, first.id, second.id, second.id, search.id, wrapper.id, mcp.id, missing.id, missing.id]);
+  assert.deepEqual(requests, [undefined, first.id, second.id, second.id,
+    search.id, wrapper.id, mcp.id, shell.id, patch.id, missing.id, missing.id]);
   assert.deepEqual(errors, []);
 });

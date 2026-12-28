@@ -6,6 +6,7 @@ import { fitTaskHistoryPayload } from "../../../src/domain/response-budget.mjs";
 import { codexItemActivity, turnActivityPreview } from "../../../src/domain/run-activity.mjs";
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
 import { readCodexTracePage } from "../../../src/providers/codex/codex-trace-page.mjs";
+import { codexTraceActivityDetails, codexTraceEntry } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -3898,6 +3899,48 @@ test("tool summaries omit parameters and exact detail returns only the addressed
   assert.doesNotMatch(JSON.stringify(other), /SYNTHETIC_PRIVATE|git status/);
   await assert.rejects(() => read({ ...request, activityId: "missing-tool" }), /недоступен/u);
   assert.deepEqual(detailReads, [["thread-1", turn.id, "first-tool"], ["thread-1", turn.id, "other-tool"]]);
+});
+
+test("saved exec code does not turn a tool name into a command or parameter", async () => {
+  const calls = [
+    { type: "response_item", payload: {
+      id: "shell", type: "custom_tool_call", name: "exec", input: 'await tools.shell_command(load("args"));',
+    } },
+    { type: "response_item", payload: {
+      id: "patch", type: "custom_tool_call", name: "exec", input: 'await tools.apply_patch(load("args"));',
+    } },
+    { type: "response_item", payload: {
+      id: "known", type: "custom_tool_call", name: "exec", input: 'await tools.shell_command({ cmd: "git status --short" });',
+    } },
+    { type: "response_item", payload: {
+      id: "search", type: "custom_tool_call", name: "exec",
+      input: 'await tools.mcp__agent_hub__hub_messages_search({ mode: "phrase" });',
+    } },
+  ];
+  const activities = calls.map(call => codexTraceEntry(call).activities[0]);
+  activities.push({ id: "legacy", type: "command", detail: "git diff\nFinished", status: "completed" });
+  const turn = { id: "exec-code-turn", completed: true, terminalRevision: 1, activities, messages: [] };
+  const { desktopTaskHistory, state } = fixture({ run: null, history: [turn], fit: fitTaskHistoryPayload,
+    readTurn: async () => turn,
+    refresh: async (_source, { tracePage }) => {
+      const call = calls.find(record => tracePage.activityId === "item:" + record.payload.id);
+      return { ...tracePage, activityDetail: codexTraceActivityDetails(call, tracePage.activityId) };
+    } });
+  state.entries = [{ ...state.entries[0], streamId: "tools-stream" }];
+  const projection = await Promise.all(activities.map(async ({ id }) => {
+    const { activityPage } = await desktopTaskHistory({
+      provider: "codex", threadId: "thread-1", streamId: "tools-stream",
+      activityPage: { turnId: turn.id, scope: "turn", offset: 0, summaryOnly: true, activityId: id },
+    });
+    const [entry] = activityPage.entries;
+    return { id: entry.id, toolName: entry.toolName, parameters: entry.parameters, execInput: entry.execInput };
+  }));
+  assert.deepEqual(projection.map(({ id, parameters }) => [id, parameters]), [
+    ["item:shell", ""], ["item:patch", ""], ["item:known", "git status --short"],
+    ["item:search", "mode = phrase"], ["legacy", "git diff"],
+  ]);
+  assert.deepEqual(projection.slice(0, 2).map(entry => entry.toolName), ["shell_command", "apply_patch"]);
+  assert.deepEqual(projection.map(entry => entry.execInput), [...calls.map(call => call.payload.input), undefined]);
 });
 
 test("ordinary trace presentation does not publish private worker fields", async () => {
