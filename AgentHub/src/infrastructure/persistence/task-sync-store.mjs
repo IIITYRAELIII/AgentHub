@@ -3144,6 +3144,11 @@ export class LocalTaskSyncStore {
     });
     if (change) {
       change.activityOnly = !pruned && !taskMetadataChanged({ ...existing, lastActivityAtMs: next.lastActivityAtMs }, next);
+      if (!change.activityOnly) {
+        // Only fixed schema field names go into the catalog publication trace.
+        const fields = Object.keys(taskMetadata(next)).filter(key => key !== "lastActivityAtMs" && next[key] !== existing[key]);
+        change.cause = pruned ? "pruned" : `metadata:${fields.join(",")}`;
+      }
     }
     return true;
   }

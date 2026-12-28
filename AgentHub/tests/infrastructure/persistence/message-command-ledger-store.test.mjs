@@ -47,6 +47,67 @@ test("addressed and batch receipts skip dispatch payloads and retain legacy item
   assert.deepEqual(store.get(receipt.clientUserMessageId).dispatchRun, parse(dispatch));
 });
 
+test("unchanged projections reuse SQLite reads without retaining caller data or stale ownership", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-receipt-reuse-"));
+  const store = new MessageCommandLedgerStore({ dataDir });
+  const external = new MessageCommandLedgerStore({ dataDir });
+  t.after(async () => { external.close(); store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const first = accept(store, "one");
+  const other = messageCommandFixture({ clientUserMessageId: "message-two" }).receipt;
+  const receipts = [first.receipt, other, first.receipt];
+  const raw = { desktopMessageReceipts: receipts };
+  const prepare = DatabaseSync.prototype.prepare;
+  let reads = 0;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    if (/FROM message_commands WHERE client_user_message_id|JOIN message_commands ON/u.test(sql)) reads++;
+    return prepare.call(this, sql);
+  });
+  const initial = store.projectReceipts(receipts);
+  initial[0].result.cancelled = true;
+  assert.deepEqual(store.withoutOwnedProjections(raw).desktopMessageReceipts, [other]);
+  const firstReads = reads;
+  assert.ok(firstReads > 0);
+  const fallback = { ...other, result: { fresh: true } };
+  const next = store.projectReceipts([first.receipt, fallback, first.receipt]);
+  assert.notEqual(next[0].result.cancelled, true);
+  assert.notEqual(next[0].result, next[2].result);
+  assert.equal(next[1], fallback);
+  assert.deepEqual(store.withoutOwnedProjections(raw).desktopMessageReceipts, [other]);
+  assert.equal(reads, firstReads);
+  const second = accept(external, "two");
+  assert.deepEqual(store.withoutOwnedProjections(raw).desktopMessageReceipts, []);
+  assert.deepEqual(store.projectReceipts(receipts)[1], store.projectReceipt(second.receipt));
+  store.cancelQueuedInput(first.item);
+  assert.equal(store.projectReceipts(receipts)[0].result.cancelled, true);
+  const reversed = [second.receipt, first.receipt, second.receipt];
+  assert.deepEqual(store.projectReceipts(reversed), reversed.map(row => store.projectReceipt(row)));
+});
+
+test("rolled-back projections cannot survive as committed receipt or ownership batches", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-rollback-projection-"));
+  const store = new MessageCommandLedgerStore({ dataDir });
+  t.after(async () => { store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const { receipt } = accept(store, "transaction");
+  const prepare = DatabaseSync.prototype.prepare;
+  let connection;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+    connection = this;
+    return prepare.call(this, sql);
+  });
+  const raw = { desktopMessageReceipts: [receipt] };
+  const expected = store.projectReceipt(receipt);
+  connection.exec("BEGIN IMMEDIATE");
+  try {
+    connection.prepare("DELETE FROM message_commands WHERE client_user_message_id = ?").run(receipt.clientUserMessageId);
+    assert.equal(store.projectReceipts([receipt])[0], receipt);
+    assert.equal(store.withoutOwnedProjections(raw), raw);
+  } finally {
+    connection.exec("ROLLBACK");
+  }
+  assert.deepEqual(store.projectReceipts([receipt]), [expected]);
+  assert.deepEqual(store.withoutOwnedProjections(raw).desktopMessageReceipts, []);
+});
+
 test("batch receipt projection preserves order, runtime fallback and canonical updates", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-batch-receipts-"));
   const store = new MessageCommandLedgerStore({ dataDir });

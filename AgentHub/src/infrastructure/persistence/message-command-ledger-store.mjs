@@ -608,6 +608,7 @@ function overlayRecords(value, records) {
 
 export class MessageCommandLedgerStore {
   #database;
+  #projectionBatches = new Map();
   #now;
   #restoredSteerRetries = new WeakMap();
   #maxActiveCommands;
@@ -1686,21 +1687,41 @@ export class MessageCommandLedgerStore {
     return record ? projectedReceipt(record) ?? receipt : receipt;
   }
 
-  projectReceipts(receipts) {
-    if (!receipts.length) return [];
-    const positions = receipts.map((_, index) => `(${index}, ?)`).join(", ");
+  #projectionBatch(kind, ids, read) {
+    // Keep only the latest batch per reader. total_changes covers this
+    // connection and data_version covers commits on other connections.
+    // Never let an uncommitted view survive a rollback.
+    if (this.#database.isTransaction) return read();
+    const revision = this.revision;
+    const prior = this.#projectionBatches.get(kind);
+    if (prior?.revision === revision && ids.length === prior.ids.length
+      && ids.every((id, index) => id === prior.ids[index])) return prior.value;
+    const value = read();
+    this.#projectionBatches.set(kind, { revision, ids, value });
+    return value;
+  }
+
+  #readReceiptBatch(ids) {
+    const positions = ids.map((_, index) => `(${index}, ?)`).join(", ");
     // Let SQLite match each bound ID exactly as get() does. Decoding the stored
     // TEXT key in JS cannot round-trip every accepted JSON string.
     const rows = this.#database.prepare(`
       WITH requested(receipt_position, requested_id) AS (VALUES ${positions})
       SELECT receipt_position, ${RECEIPT_COLUMNS} FROM requested
       JOIN message_commands ON client_user_message_id = requested_id
-    `).all(...receipts.map(clientMessageId));
-    const result = receipts.slice();
-    for (const row of rows) {
-      result[row.receipt_position] = projectedReceipt(recordFromRow(row)) ?? receipts[row.receipt_position];
-    }
-    return result;
+    `).all(...ids);
+    const projected = [];
+    for (const row of rows) projected[row.receipt_position] = projectedReceipt(recordFromRow(row));
+    return projected;
+  }
+
+  projectReceipts(receipts) {
+    if (!receipts.length) return [];
+    const ids = receipts.map(clientMessageId);
+    const projected = this.#projectionBatch("receipts", ids, () => this.#readReceiptBatch(ids));
+    // Runtime-only values belong to this caller, even on a cache hit.
+    const copies = structuredClone(projected);
+    return receipts.map((receipt, index) => copies[index] ?? receipt);
   }
 
   records() {
@@ -1720,8 +1741,11 @@ export class MessageCommandLedgerStore {
       Array.isArray(value[key]) ? value[key].map(clientMessageId).filter(Boolean) : []
     )));
     if (!ids.size) return value;
-    const owns = this.#database.prepare("SELECT 1 FROM message_commands WHERE client_user_message_id = ?");
-    const owned = new Set([...ids].filter(id => owns.get(id)));
+    const keys = [...ids];
+    const owned = this.#projectionBatch("ownership", keys, () => {
+      const owns = this.#database.prepare("SELECT 1 FROM message_commands WHERE client_user_message_id = ?");
+      return new Set(keys.filter(id => owns.get(id)));
+    });
     if (!owned.size) return value;
     const compacted = { ...value };
     for (const key of projectionKeys) {
