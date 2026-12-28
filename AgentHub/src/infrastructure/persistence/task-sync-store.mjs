@@ -3108,18 +3108,19 @@ export class LocalTaskSyncStore {
   recordSnapshot(task, snapshot = {}, {
     executionOwner = null,
     nowMs = Date.now(),
+    change = null,
   } = {}) {
     const capturedTask = { ...task };
     const capturedSnapshot = { ...snapshot };
     return this.#mutations.run(() => this.#recordSnapshot(capturedTask, capturedSnapshot, {
-      executionOwner, nowMs,
+      executionOwner, nowMs, change,
     }), {
       timeoutMs: this.#mutationTimeoutMs,
       requestId: `task-sync:snapshot:${catalogTaskKey(capturedTask)}`,
     });
   }
 
-  #recordSnapshot(task, snapshot, { executionOwner, nowMs }) {
+  #recordSnapshot(task, snapshot, { executionOwner, nowMs, change }) {
     const existing = this.#readTask(task) ?? {};
     const activityAtMs = Number(snapshot.activityAtMs ?? snapshot.modifiedAtMs ?? nowMs) || nowMs;
     const next = persistedTask({
@@ -3136,10 +3137,14 @@ export class LocalTaskSyncStore {
       syncedAtMs: nowMs,
     }, this.#canonicalizeProjectRoot);
     if (!next || !taskMetadataChanged(existing, next)) return false;
+    let pruned;
     this.#transaction(() => {
       this.#writeTask(next);
-      this.#prune();
+      pruned = this.#prune();
     });
+    if (change) {
+      change.activityOnly = !pruned && !taskMetadataChanged({ ...existing, lastActivityAtMs: next.lastActivityAtMs }, next);
+    }
     return true;
   }
 

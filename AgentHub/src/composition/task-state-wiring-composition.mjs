@@ -43,6 +43,7 @@ export function createTaskStateWiring({
   } = {}) {
     if (!run?.provider || !run?.threadId) return;
     try {
+      const change = {};
       const changed = await taskSyncStore.recordSnapshot(run, {
         active,
         turnId: run.turnId,
@@ -53,8 +54,11 @@ export function createTaskStateWiring({
         executionOwner: run.executionOwner,
       }, {
         executionOwner: run.executionOwner,
+        change,
       });
       if (changed) {
+        if (change.activityOnly && active && taskRuns.forTask(run) === run
+          && taskCatalogService.applyRunActivity(run)) return;
         invalidateTaskCatalog();
       }
     } catch (error) {

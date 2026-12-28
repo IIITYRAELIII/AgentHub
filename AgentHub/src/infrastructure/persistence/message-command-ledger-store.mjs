@@ -958,13 +958,24 @@ export class MessageCommandLedgerStore {
       const evidenceIds = new Set([...receipts.keys(), ...pending.keys(), ...queued.keys(), ...runs.keys()]);
       if (timing) timing.evidenceIds = evidenceIds.size;
       if (!evidenceIds.size) return { scanned: 0, changed: 0 };
-      // Final receipts can still be in RAM. Filter by active state before
-      // reading their payloads and reuse the statement for the exact IDs.
+      // Retired runs can outnumber live commands by hundreds. Read the covering
+      // index once, keeping evidence order and the exact state check at lookup.
       const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
+      let candidates = [...evidenceIds];
+      if (candidates.length > 1) {
+        // SQLite TEXT returned by Node can truncate at NUL. Compare full UTF-8
+        // keys, normalizing lone surrogates as SQLite parameter binding does.
+        const rows = this.#database.prepare(`
+          SELECT CAST(client_user_message_id AS BLOB) AS id FROM message_commands
+          INDEXED BY message_commands_state_idx WHERE state IN (${placeholders})
+        `).all(...ACTIVE_STATES);
+        const active = new Set(rows.map(row => Buffer.from(row.id).toString("utf8")));
+        candidates = candidates.filter(id => active.has(id.toWellFormed()));
+      }
       const find = this.#database.prepare(`
         SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands WHERE client_user_message_id = ? AND state IN (${placeholders})
       `);
-      records = [...evidenceIds].map(id => recordFromRow(find.get(id, ...ACTIVE_STATES))).filter(Boolean);
+      records = candidates.map(id => recordFromRow(find.get(id, ...ACTIVE_STATES))).filter(Boolean);
     }
     if (timing) timing.matchingRecords = records.length;
     if (!records.length) return { scanned: 0, changed: 0 };

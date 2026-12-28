@@ -172,6 +172,24 @@ test("steer reservation can refine a provisional lane only within the known bind
   assert.equal(record.revision, original.revision + 1);
 });
 
+test("snapshot prefilter rechecks active IDs across connections and skips unrelated commands", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-active-ids-"));
+  const store = new MessageCommandLedgerStore({ dataDir });
+  const writer = new MessageCommandLedgerStore({ dataDir });
+  t.after(async () => { writer.close(); store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const unrelated = accept(writer, "other");
+  const latest = accept(writer, "точный-🌍");
+  const activeRuns = Array.from({ length: 546 }, (_, i) => ({ clientUserMessageId: String(i) }));
+  const snapshot = { activeRuns, queuedInputs: [{ ...latest.item, paused: true }] };
+  const timing = {};
+  assert.equal(store.projectSnapshot(snapshot, timing).scanned, 1);
+  assert.equal(timing.evidenceIds, 547);
+  assert.equal(store.get(latest.item.clientUserMessageId).item.paused, true);
+  writer.cancelQueuedInput(latest.item);
+  assert.equal(store.projectSnapshot(snapshot).scanned, 0);
+  assert.equal(store.get(unrelated.item.clientUserMessageId).state, "queued");
+});
+
 test("snapshot writes project active commands and compact terminal tombstone references", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub583-ledger-snapshot-"));
   const store = new MessageCommandLedgerStore({ dataDir, terminalHotLimit: 0, terminalArchiveLimit: 0 });
