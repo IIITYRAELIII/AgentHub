@@ -59,12 +59,13 @@ test("stalled update backups keep their original intents until the ordinary cycl
   f.owner.list = async () => ({ items: ["a", "b"].map(id => ({ id, cursor: id })), done: true });
   f.owner.prune = async ({ candidate, operationId }) => {
     calls.push(operationId);
-    return { status: "unknown", reason: candidate.id === "a"
-      ? "backup-retirement-no-longer-eligible" : "backup-delete-unconfirmed" };
+    return candidate.id === "a"
+      ? { status: "unknown", reason: "backup-retirement-no-longer-eligible" }
+      : { status: "unknown", reason: "backup-delete-unconfirmed", observation: "entry-present" };
   };
   f.owner.reconcile = async ({ operationId }) => {
     calls.push(operationId);
-    return { status: "unknown", reason: "backup-delete-unconfirmed" };
+    return { status: "unknown", reason: "backup-delete-unconfirmed", observation: "entry-changed" };
   };
   const initial = await f.make().runOnce();
   assert.equal(initial.sleepingBackups, 2);

@@ -441,7 +441,10 @@ export class StorageRetentionService {
       if (step.child && owner.id === "runtime-update-backup") {
         const original = state.pending.find(p => p.operationId === step.child.operationId);
         if (original) {
-          if (result.status === "unknown" && ["backup-retirement-no-longer-eligible", "backup-delete-unconfirmed"].includes(result.reason)) {
+          // A failed observation or checkpoint can still confirm absence on the next pass.
+          const entryRemains = result.reason === "backup-delete-unconfirmed"
+            && (result.observation === "entry-present" || result.observation === "entry-changed");
+          if (result.status === "unknown" && (result.reason === "backup-retirement-no-longer-eligible" || entryRemains)) {
             original.retryAfter = this.now().getTime() + this.intervalMs;
           } else delete original.retryAfter;
         }

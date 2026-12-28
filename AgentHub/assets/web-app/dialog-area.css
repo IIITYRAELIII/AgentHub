@@ -1378,7 +1378,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .turn-inputs:empty,
-.msg-user:has(> .turn-input-loading) > :not(.turn-input-loading),
+.msg-user[data-answer-loading] > :not(.turn-input-loading),
 .msg-stack-user:has(> .msg-user > .turn-input-loading) > .msg-actions {
   display: none;
 }
