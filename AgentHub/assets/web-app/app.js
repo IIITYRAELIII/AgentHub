@@ -1919,11 +1919,15 @@ function trackDurationNodes(area, nodes, refresh, anchor = node => node) {
   else durationTargetsByArea.delete(area);
 }
 
-function refreshDurationTarget(target, now) {
+function visibleDurationClock(target) {
   const clock = durationClocks.get(target);
-  if (clock && target.isConnected && target.checkVisibility?.({ visibilityProperty: true }) !== false) {
-    clock.refresh(clock.node, now);
-  }
+  return clock && target.isConnected && target.checkVisibility?.({ visibilityProperty: true }) !== false
+    ? clock : null;
+}
+
+function refreshDurationTarget(target, now) {
+  const clock = visibleDurationClock(target);
+  if (clock) clock.refresh(clock.node, now);
 }
 
 function refreshTaskDuration(node, now) {
@@ -1950,7 +1954,13 @@ function trackPreviewDurations() {
 function refreshTaskDurations() {
   if (document.hidden) return;
   const now = Date.now();
-  for (const target of visibleDurationTargets) refreshDurationTarget(target, now);
+  // A visibility check can flush the layout dirtied by a clock's text update.
+  const clocks = [];
+  for (const target of visibleDurationTargets) {
+    const clock = visibleDurationClock(target);
+    if (clock) clocks.push(clock);
+  }
+  for (const clock of clocks) clock.refresh(clock.node, now);
   if (providerTurnTelemetry.visible) refreshProviderTurnDetails(now);
   const minute = Math.floor(now / 60_000);
   if (minute !== lastActivityRailRefreshMinute) {
@@ -17006,8 +17016,9 @@ const AgentHub = {
   patchTask(id, patch) {
     const task = state.tasks.find((item) => item.id === id);
     if (!task) return;
-    const changed = Object.entries(patch ?? {}).some(([key, value]) => !Object.is(task[key], value));
-    if (!changed) return;
+    const changed = Object.keys(patch ?? {}).filter(key => !Object.is(task[key], patch[key]));
+    if (!changed.length) return;
+    const questionOnly = changed.length === 1 && changed[0] === "openQuestion";
     Object.assign(task, patch);
     transientAnswerArrivalTaskIds = window.AgentHubStreamTabs.answerArrivalTaskIds(
       [task],
@@ -17015,10 +17026,10 @@ const AgentHub = {
     );
     try {
       renderTasks();
-      if (id === state.selectedId) renderChat();
+      if (id === state.selectedId && !questionOnly) renderChat();
       else {
         renderStreamTabs();
-        if (state.visibleStreamTaskIds.includes(id)) renderStreamChatDeck({ force: true });
+        if (!questionOnly && state.visibleStreamTaskIds.includes(id)) renderStreamChatDeck({ force: true });
       }
     } finally {
       transientAnswerArrivalTaskIds = new Set();

@@ -88,6 +88,71 @@ test("rendered active duration begins at provider acceptance and advances withou
   } finally { await browser.close(); }
 });
 
+test("duration ticks read visible clocks before updating their labels", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.addInitScript(() => {
+      const prototype = Node.prototype;
+      const textContent = Object.getOwnPropertyDescriptor(prototype, "textContent");
+      const checkVisibility = Element.prototype.checkVisibility;
+      const schedule = window.setInterval.bind(window);
+      let events;
+      window.durationTicks = [];
+      Element.prototype.checkVisibility = function (...args) {
+        if (events && this.matches(".task-time[data-task-started-at]")) events.push("read");
+        return checkVisibility.apply(this, args);
+      };
+      Object.defineProperty(prototype, "textContent", {
+        ...textContent,
+        set(value) {
+          if (events && this.matches?.(".task-time[data-task-started-at]")) events.push("write");
+          textContent.set.call(this, value);
+        },
+      });
+      window.setInterval = (callback, delay, ...args) => {
+        if (delay !== 1000) return schedule(callback, delay, ...args);
+        return schedule(function (...callbackArgs) {
+          events = [];
+          try { return callback.apply(this, callbackArgs); }
+          finally {
+            if (events.includes("read")) window.durationTicks.push(events);
+            events = null;
+          }
+        }, delay, ...args);
+      };
+    });
+    const value = snapshot();
+    const acceptedAt = new Date(Date.now() - 7000).toISOString();
+    value.tasks = value.tasks.map((task, index) => ({ ...task, running: true, run: {
+      id: "timed-run-" + index, turnId: "timed-turn-" + index, operationKind: "user-turn",
+      projectionState: "active", startedAt: acceptedAt, stage: "Working",
+      providerStart: { state: "observed", turnId: "timed-turn-" + index, acceptedAt },
+    } }));
+    const errors = await openClientEventFixture(page, { fixtureSnapshot: value });
+    const tickHandle = await page.waitForFunction(() => window.durationTicks.find(tick =>
+      tick.filter(event => event === "write").length >= 2), null, { timeout: 5000 });
+    const tick = await tickHandle.jsonValue();
+    assert.ok(tick.lastIndexOf("read") < tick.indexOf("write"), JSON.stringify(tick));
+    const readLabels = () => page.locator(".task-time[data-task-started-at]").allTextContents();
+    await page.evaluate(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      window.dispatchEvent(new Event("visibilitychange"));
+    });
+    const paused = await readLabels();
+    const ticksBeforePause = await page.evaluate(() => window.durationTicks.length);
+    await page.waitForTimeout(1150);
+    assert.deepEqual(await readLabels(), paused);
+    assert.equal(await page.evaluate(() => window.durationTicks.length), ticksBeforePause);
+    await page.evaluate(() => {
+      delete document.hidden;
+      window.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert.notDeepEqual(await readLabels(), paused);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("rename uses the emitted target rather than the selected chat and preserves Workspace ownership", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   let page;
