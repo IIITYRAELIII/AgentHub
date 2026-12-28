@@ -764,7 +764,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   await rows.nth(0).locator("summary").click();
   held.resolve();
   await rows.nth(1).locator("summary").click();
-  await rows.nth(1).locator("pre").waitFor({ state: "detached" });
+  await rows.nth(1).locator("pre").first().waitFor({ state: "detached" });
   assert.doesNotMatch(await group.textContent(), /git diff|git status/);
   await rows.nth(1).locator("summary").click();
   await rows.nth(1).getByText("git status --short", { exact: true }).waitFor();
