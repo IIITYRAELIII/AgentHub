@@ -1,3 +1,4 @@
+import { configureDesktopSnapshotRevision } from "./desktop-snapshot-source-revision.mjs";
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { isInterstreamOnlyTurn, sameInterstreamOrigin, trustedAuditedInterstreamBodyDetails, trustedInterstreamMessageDetails } from "../../domain/interstream-message.mjs";
 import { normalizeTerminalFailureCode, TERMINAL_FAILURE_CODES } from "../../domain/provider-terminal-failure.mjs";
@@ -33,6 +34,16 @@ export function configureTerminalReadIndexes(database) {
     END;
   `);
   configureLegacyReadyStatusTriggers(database);
+  configureStaleReadyAnswers(database);
+  configureDesktopSnapshotRevision(database, "ready_answer_terminals", [
+    { table: "provider_turn_terminals", columns: ["provider", "thread_id", "turn_id", "terminal_revision"] },
+    { table: "provider_turn_terminal_outbox", columns: ["provider", "thread_id", "turn_id", "terminal_revision", "state"],
+      includes: row => `${row}.state IN ('pending','projecting')` },
+    { table: "stale_ready_answer" },
+  ]);
+}
+
+function configureStaleReadyAnswers(database) {
   if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='stale_ready_answer'").get()) return;
   database.exec("SAVEPOINT stale_ready_schema");
   try {
@@ -114,6 +125,11 @@ export function configureReadyAnswers(database) {
     database.exec("ALTER TABLE ready_answer_title ADD COLUMN status_revision INTEGER");
   }
   configurePreparedTitleTriggers(database);
+  configureDesktopSnapshotRevision(database, "ready_answer_index", [
+    { table: "ready_answer_index" },
+    // The title companion can be downgraded by removing optional columns.
+    { table: "ready_answer_title", columns: [] },
+  ]);
 }
 
 function configureLegacyReadyStatusTriggers(database) {

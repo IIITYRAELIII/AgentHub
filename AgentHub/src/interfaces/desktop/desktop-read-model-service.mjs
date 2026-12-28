@@ -10,7 +10,7 @@ function sameFinal(requested, final) {
 
 export class DesktopReadModelService {
   #answerProjectionCache = new Map();
-  #answerProjectionRevision = null;
+  #compactReads = new WeakMap();
 
   constructor({
     snapshot,
@@ -119,11 +119,9 @@ export class DesktopReadModelService {
     return { provider: task?.provider, threadId: task?.threadId, savedFinal, directFinal };
   }
 
-  #resetAnswerCache(revision) {
-    if (revision != null && revision !== this.#answerProjectionRevision) {
-      this.#answerProjectionRevision = revision;
-      this.#answerProjectionCache.clear();
-    }
+  #cachedAnswers(key, revision, compactRevision = null) {
+    const cached = key && this.#answerProjectionCache.get(key);
+    return cached && (cached.revision === revision || cached.revision === compactRevision) ? cached : null;
   }
 
   #answerKey(accountId, source, revision) {
@@ -133,12 +131,14 @@ export class DesktopReadModelService {
   }
 
   #cacheAnswers(key, answers, revision) {
-    if (key && revision === this.#answerProjectionRevision) {
-      this.#answerProjectionCache.set(key, answers);
+    const entry = { answers, revision };
+    if (key && revision != null) {
+      this.#answerProjectionCache.set(key, entry);
       if (this.#answerProjectionCache.size > 2_000) {
         this.#answerProjectionCache.delete(this.#answerProjectionCache.keys().next().value);
       }
     }
+    return entry;
   }
 
   async #readSnapshotBatch(entries, accountId, reader, revision, summary) {
@@ -152,7 +152,6 @@ export class DesktopReadModelService {
     });
     reader.assertOpen();
     const currentRevision = this.readStateStore.projectionRevision;
-    this.#resetAnswerCache(currentRevision);
     const answers = new Map();
     for (const [index, entry] of work.entries()) {
       const answer = part.answers[index];
@@ -162,48 +161,84 @@ export class DesktopReadModelService {
     return { answers, currentRevision, workMs: part.workMs };
   }
 
-  async #readCompactBatch(entries, accountId, reader, revision) {
-    const results = [];
+  #readCompactAnswers(entries, accountId, reader, revision, compactRevision) {
+    if (revision == null && compactRevision == null) {
+      return this.#readCompactBatch(entries, accountId, reader, revision, compactRevision);
+    }
+    let inFlight = this.#compactReads.get(reader);
+    if (!inFlight) {
+      inFlight = new Map();
+      this.#compactReads.set(reader, inFlight);
+    }
+    const key = JSON.stringify([accountId, compactRevision ?? revision, entries.map(entry => entry.key ?? entry.source)]);
+    const shared = inFlight.get(key);
+    if (shared) return shared.then(({ answers }) => ({ answers, batches: 0, shared: 1 }));
+
+    const request = Promise.resolve().then(() => this.#readCompactBatch(entries, accountId, reader, revision, compactRevision))
+      .finally(() => inFlight.delete(key));
+    inFlight.set(key, request);
+    return request;
+  }
+
+  async #readCompactBatch(entries, accountId, reader, revision, compactRevision) {
+    const expected = compactRevision ?? revision;
+    const currentRevision = () => compactRevision == null
+      ? this.readStateStore.projectionRevision : this.readStateStore.compactProjectionRevision;
+    const answers = [];
+    let batches = 0;
     for (let offset = 0; offset < entries.length; offset += 16) {
       if (offset > 0) await setImmediate();
       reader.assertOpen();
-      if (this.readStateStore.projectionRevision !== revision) return null;
+      if (currentRevision() !== expected) return { answers: null, batches, shared: 0 };
       const batch = entries.slice(offset, offset + 16);
+      batches += 1;
       const result = this.readStateStore.tryCompactRead(store => batch.map(({ source }) => {
         const projection = projectReadyAnswers(store, accountId, source, this.hasUnread,
           (provider, threadId, cursor) => store.compactReadyAnswers(provider, threadId, cursor, 32));
         return projection && summarizeReadyAnswers(projection);
       }));
-      if (this.readStateStore.projectionRevision !== revision) return null;
-      results.push(...(result ?? batch.map(() => null)));
+      if (currentRevision() !== expected) return { answers: null, batches, shared: 0 };
+      answers.push(...(result ?? batch.map(() => null)));
     }
-    return results;
+    return { answers, batches, shared: 0 };
   }
 
   async #projectSnapshotTasks(tasks, accountId, reader, summary) {
     reader.assertOpen();
     const revision = this.readStateStore.projectionRevision;
-    this.#resetAnswerCache(revision);
+    const compactRevision = summary ? this.readStateStore.compactProjectionRevision ?? null : null;
     const entries = tasks.map(task => {
       if (task.backgroundThread) return { task };
       const source = this.#answerSource(task);
       const base = this.#answerKey(accountId, source, revision);
       const key = base && summary ? `summary:${base}` : base;
-      return { task, source, key, cached: key && this.#answerProjectionCache.get(key) };
+      return { task, source, key, cached: this.#cachedAnswers(key, revision, compactRevision) };
     });
     let missing = entries.filter(entry => entry.source && !entry.cached);
     let compactCount = 0;
+    let compactBatches = 0;
+    let sharedCompactRead = 0;
     if (summary && missing.length > 0 && this.readStateStore.tryCompactRead) {
-      const compact = await this.#readCompactBatch(missing, accountId, reader, revision);
-      if (compact) {
+      const compact = await this.#readCompactAnswers(missing, accountId, reader, revision, compactRevision);
+      reader.assertOpen();
+      compactBatches = compact.batches;
+      sharedCompactRead = compact.shared;
+      const currentRevision = this.readStateStore.projectionRevision;
+      const currentCompactRevision = this.readStateStore.compactProjectionRevision ?? null;
+      for (const entry of entries) {
+        if (entry.cached && entry.cached.revision !== currentRevision
+          && entry.cached.revision !== currentCompactRevision) entry.cached = null;
+      }
+      const version = compactRevision ?? revision;
+      if (compact.answers && version === (compactRevision == null ? currentRevision : currentCompactRevision)) {
         missing.forEach((entry, index) => {
-          if (!compact[index]) return;
-          entry.cached = compact[index];
-          this.#cacheAnswers(entry.key, entry.cached, revision);
+          const answers = compact.answers[index];
+          if (!answers) return;
+          entry.cached = this.#cacheAnswers(entry.key, answers, version);
           compactCount += 1;
         });
-        missing = missing.filter(entry => !entry.cached);
       }
+      missing = entries.filter(entry => entry.source && !entry.cached);
     }
     let answers;
     let workMs = 0;
@@ -224,19 +259,18 @@ export class DesktopReadModelService {
       }
     }
     return {
-      tasks: entries.map(entry => this.#applyAnswers(entry.task, answers?.get(entry.key ?? entry) ?? entry.cached)),
+      tasks: entries.map(entry => this.#applyAnswers(entry.task, answers?.get(entry.key ?? entry) ?? entry.cached?.answers)),
       workMs,
-      ...(summary ? { compactCount, workerCount } : {}),
+      ...(summary ? { compactCount, workerCount, compactBatches, sharedCompactRead } : {}),
     };
   }
 
   projectTask(task, accountId = this.accountId(), projectionRevision = null) {
     if (task?.backgroundThread) return this.#applyAnswers(task);
     const source = this.#answerSource(task);
-    this.#resetAnswerCache(projectionRevision);
     const key = this.#answerKey(accountId, source, projectionRevision);
-    const cached = key && this.#answerProjectionCache.get(key);
-    if (cached) return this.#applyAnswers(task, cached);
+    const cached = this.#cachedAnswers(key, projectionRevision);
+    if (cached) return this.#applyAnswers(task, cached.answers);
     const answers = projectReadyAnswers(this.readStateStore, accountId, source, this.hasUnread);
     this.#cacheAnswers(key, answers, projectionRevision);
     return this.#applyAnswers(task, answers);

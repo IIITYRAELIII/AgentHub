@@ -7,6 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
+import { openRuntimeDatabase } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
@@ -275,7 +276,9 @@ async function sqliteSnapshotFixture(t, { beforeProject, afterProject, beforeRes
   const catalogDatabaseFile = join(dataDir, "journal.sqlite");
   const catalog = new WorkspaceCatalogStore({ databaseFile: catalogDatabaseFile });
   const store = new TaskReadStateStore({ dataDir, snapshotCatalogDatabaseFile: catalogDatabaseFile });
+  let external;
   t.after(async () => {
+    external?.close();
     await store.close();
     catalog.close();
     await rm(dataDir, { recursive: true, force: true });
@@ -303,8 +306,108 @@ async function sqliteSnapshotFixture(t, { beforeProject, afterProject, beforeRes
     readStateStore: store, trustedDeviceUserId: () => "owner",
     lastTaskMessage: () => null, hasUnread: taskHasUnreadAnswer,
   });
-  return { store, service, tasks, terminal };
+  return { store, service, tasks, terminal, openExternal: () => (external ??= openRuntimeDatabase(dataDir)) };
 }
+
+test("compact snapshot answers survive unrelated writes and follow committed answer and cursor changes", async t => {
+  const { store, service, terminal, tasks: [task], openExternal } = await sqliteSnapshotFixture(t);
+  const external = openExternal();
+  const snapshot = async () => (await service.snapshot({ tasks: [task], snapshotProtocol: 4, readyAnswerSummary: true }))[0];
+  const compact = t.mock.method(store, "tryCompactRead", store.tryCompactRead.bind(store));
+  const initial = await snapshot();
+  assert.equal(initial.unread, true);
+  assert.equal(compact.mock.callCount(), 1);
+  external.exec("CREATE TABLE unrelated_activity (counter INTEGER); INSERT INTO unrelated_activity VALUES (1)");
+  assert.deepEqual((await snapshot()).readyAnswerQueue, initial.readyAnswerQueue);
+  assert.equal(compact.mock.callCount(), 1, "an unrelated write must keep cached compact answers");
+
+  const completedAt = "2026-08-05T10:01:00.000Z";
+  const result = await terminal.commit({ ...task, turnId: "new-turn", completedAt, status: "completed", finalAnswer: "New answer" });
+  assert.equal((await snapshot()).latestFinal.turnId, "new-turn");
+  external.prepare("UPDATE ready_answer_title SET prefix = ? WHERE provider = ? AND thread_id = ? AND turn_id = ?")
+    .run("Corrected index title", task.provider, task.threadId, "new-turn");
+  assert.equal((await snapshot()).latestFinal.title, "Corrected index title");
+  external.prepare(`INSERT INTO task_read_state
+    (account_id,provider,thread_id,answer_at_ms,answer_turn_id,answer_revision,read_at_ms,updated_at)
+    VALUES ('local',?,?,?,?,?,?,?)`).run(task.provider, task.threadId, Date.parse(completedAt),
+    "new-turn", result.terminal.terminalRevision, Date.parse(completedAt), completedAt);
+  assert.equal((await snapshot()).unread, false, "an external cursor commit must invalidate the cache");
+
+  // A previous writer can update the canonical terminal before its ready index.
+  external.prepare(`UPDATE provider_turn_terminals SET terminal_revision=terminal_revision+1, last_message_json=?
+    WHERE provider=? AND thread_id=? AND turn_id=?`).run(JSON.stringify({
+    text: "Legacy correction", updatedAt: completedAt,
+  }), task.provider, task.threadId, "new-turn");
+  const corrected = await snapshot();
+  assert.equal(corrected.latestFinal.revision, result.terminal.terminalRevision + 1);
+  assert.equal(corrected.latestFinal.title, "Legacy correction");
+  assert.equal(corrected.unread, true);
+});
+
+test("identical compact snapshot reads share work, preserve caller state and recover after failure", async t => {
+  const { store, service, tasks: [task] } = await sqliteSnapshotFixture(t);
+  const tasks = [task, ...Array.from({ length: 32 }, (_, i) => ({ provider: "codex", threadId: "extra-" + i }))];
+  const select = (items, userId) => service.snapshot({ tasks: items, snapshotProtocol: 4, readyAnswerSummary: true }, { userId });
+  service.trustedDeviceUserId = context => context.userId;
+  const complete = store.tryCompactRead.bind(store);
+  let fail = true;
+  const compact = t.mock.method(store, "tryCompactRead", read => {
+    if (fail) throw new Error("test compact read failure");
+    return complete(read);
+  });
+  const errors = await Promise.allSettled([select(tasks, "local"), select(tasks, "local")]);
+  assert.ok(errors.every(result => result.status === "rejected" && /test compact read failure/u.test(result.reason.message)));
+  assert.equal(compact.mock.callCount(), 1);
+  fail = false;
+  const running = [...tasks];
+  running[0] = { ...task, running: true, run: { turnId: "in-progress", operationKind: "user-turn" } };
+  const [idle, live] = await Promise.all([select(tasks, "local"), select(running, "local")]);
+  assert.equal(compact.mock.callCount(), 4, "three SQLite batches for the two callers together");
+  assert.equal(idle[0].running, false);
+  assert.equal(live[0].running, true);
+  assert.deepEqual(idle[0].readyAnswerQueue, live[0].readyAnswerQueue);
+  await store.markRead({ ...task, accountId: "local", answerTurnId: "turn-" + task.threadId,
+    answerRevision: 1, answerAt: "2026-08-05T10:00:00.000Z" });
+  const [read, unread] = await Promise.all([select(tasks, "local"), select(tasks, "remote")]);
+  assert.equal(compact.mock.callCount(), 10, "different accounts read their own three batches");
+  assert.equal(read[0].unread, false);
+  assert.equal(unread[0].unread, true);
+
+  const firstBatch = Promise.withResolvers();
+  compact.mock.mockImplementationOnce(read => {
+    firstBatch.resolve();
+    return complete(read);
+  });
+  const old = [select(tasks, "new-account"), select(tasks, "new-account")];
+  const rejected = Promise.allSettled(old);
+  await firstBatch.promise;
+  await store.close();
+  assert.ok((await rejected).every(result => result.status === "rejected" && /reader is closed/u.test(result.reason.message)));
+  await store.initialize();
+  assert.equal((await select(tasks, "local"))[0].unread, false);
+});
+
+test("a compact snapshot discards partial results when its answer inputs change mid-read", async t => {
+  const { store, service, tasks, openExternal } = await sqliteSnapshotFixture(t);
+  const external = openExternal();
+  const [a, b] = tasks;
+  const inputs = [a, ...Array.from({ length: 15 }, (_, i) => ({ provider: "codex", threadId: "middle-" + i })), b];
+  const oldTime = "2026-08-05T10:00:00.000Z";
+  const compact = store.tryCompactRead.bind(store);
+  t.mock.method(store, "tryCompactRead", read => {
+    const result = compact(read);
+    external.exec("BEGIN");
+    for (const task of tasks) {
+      external.prepare("INSERT INTO task_read_state VALUES ('local',?,?,?,?,1,?,?)").run(
+        task.provider, task.threadId, Date.parse(oldTime), "turn-" + task.threadId, Date.parse(oldTime), oldTime);
+    }
+    external.exec("COMMIT");
+    return result;
+  }, { times: 1 });
+  const projected = await service.snapshot({ tasks: inputs, snapshotProtocol: 4, readyAnswerSummary: true });
+  assert.equal(projected[0].unread, false);
+  assert.equal(projected.at(-1).unread, false);
+});
 
 test("interstream bulk read preserves a concurrent failure, while clear-all may acknowledge it", async t => {
   const { store, service, terminal, tasks: [task] } = await sqliteSnapshotFixture(t);
