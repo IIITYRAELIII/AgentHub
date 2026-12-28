@@ -1,6 +1,7 @@
 import { constants, PerformanceObserver } from "node:perf_hooks";
 import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { scheduleRuntimeWorkerMemory, RUNTIME_WORKER_MEMORY_OWNERS, RUNTIME_WORKER_MEMORY_METRICS } from "./runtime-worker-memory.mjs";
+import { startHeapSample } from "./runtime-heap-sample.mjs";
 import { createRuntimeCpuSample } from "./runtime-cpu-sample.mjs";
 
 // Observe natural major collections only. The callback runs later, so keep
@@ -18,12 +19,12 @@ function majorGcSample(entry) {
   };
 }
 
-export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
+export function createRuntimePerformanceSampler({ trace, readHealth, instanceId, takeHeapRequest,
   cpuSample = createRuntimeCpuSample({ trace, instanceId }),
   observePerformance = callback => new PerformanceObserver(callback),
   setIntervalImpl = setInterval, clearIntervalImpl = clearInterval, intervalMs = 10_000,
   clock = Date.now, monotonicClock = () => performance.now() }) {
-  let timer, previousTick, observer, lastMajorGc;
+  let timer, previousTick, observer, lastMajorGc, heapSample;
   let majorCount = 0;
   function sample(window = {}, tickMonotonicMs) {
     try {
@@ -87,9 +88,11 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
             if (!major.length) return;
             lastMajorGc = majorGcSample(major.at(-1));
             majorCount += major.length;
+            heapSample?.afterMajorGc(lastMajorGc, majorCount);
           } catch { /* Leave the preceding sample intact. */ }
         });
         observer.observe({ entryTypes: ["gc"] });
+        if (takeHeapRequest?.()) heapSample = startHeapSample({ trace, instanceId });
       } catch { /* Existing process and worker samples remain available. */ }
       previousTick = { atMs: clock(), monotonicMs: monotonicClock() };
       timer = setIntervalImpl(takeIntervalSample, intervalMs);
@@ -99,6 +102,8 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
       if (timer) clearIntervalImpl(timer);
       timer = null;
       observer?.disconnect();
+      heapSample?.stop();
+      heapSample = undefined;
       observer = lastMajorGc = undefined;
       majorCount = 0;
       return cpuSample.stop();
