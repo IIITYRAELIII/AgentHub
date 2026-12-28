@@ -1137,6 +1137,8 @@
   "workspace.folder.workspacePlural": "Workspace folder",
   "workspace.folder.name": "Name",
   "workspace.folder.comment": "Comment",
+  "workspace.folder.minimum": "Minimum visible Workspaces",
+  "workspace.folder.minimumInvalid": "Enter a whole number from 0 to 9007199254740991.",
   "workspace.folder.customRules": "Custom rules",
   "workspace.folder.linkedRules": "Linked rules",
   "workspace.folder.noSharedRules": "There are no shared rules yet.",

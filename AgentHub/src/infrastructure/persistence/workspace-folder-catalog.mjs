@@ -10,7 +10,10 @@ const settingsOf = row => {
   try { const value = JSON.parse(row.settings_json); return value && typeof value === "object" && !Array.isArray(value) ? value : {}; }
   catch { return {}; }
 };
-const folderOf = row => row ? { id: row.id, name: row.name, comment: String(row.comment ?? ""), revision: row.revision } : null;
+const DEFAULT_MINIMUM_VISIBLE_WORKSPACES = 3;
+const folderOf = row => row ? { id: row.id, name: row.name, comment: String(row.comment ?? ""),
+  minimumVisibleWorkspaces: row.minimum_visible_workspaces ?? DEFAULT_MINIMUM_VISIBLE_WORKSPACES,
+  revision: row.revision } : null;
 const FOLDER_SQL = "json_extract(CASE WHEN json_valid(settings_json) THEN settings_json ELSE '{}' END,'$.catalogFolder')";
 export const WORKSPACE_FOLDER_ORDER_KEY = "workspace_folder_order_v1";
 
@@ -25,7 +28,8 @@ export function configureWorkspaceFolders(database) {
   database.exec(`
     CREATE TABLE IF NOT EXISTS hub_workspace_folders (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
-      revision INTEGER NOT NULL CHECK(revision > 0), deleted_at_ms INTEGER, comment TEXT NOT NULL DEFAULT ''
+      revision INTEGER NOT NULL CHECK(revision > 0), deleted_at_ms INTEGER, comment TEXT NOT NULL DEFAULT '',
+      minimum_visible_workspaces INTEGER NOT NULL DEFAULT ${DEFAULT_MINIMUM_VISIBLE_WORKSPACES}
     ) WITHOUT ROWID;
     CREATE UNIQUE INDEX IF NOT EXISTS hub_workspace_folder_live_name
       ON hub_workspace_folders(name_key) WHERE deleted_at_ms IS NULL;
@@ -37,8 +41,16 @@ export function configureWorkspaceFolders(database) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS hub_workspace_folder_members_idx ON hub_workspaces(${FOLDER_SQL});
   `);
-  if (!database.prepare("PRAGMA table_info(hub_workspace_folders)").all().some(column => column.name === "comment")) {
+  const columns = new Set(database.prepare("PRAGMA table_info(hub_workspace_folders)").all().map(column => column.name));
+  if (!columns.has("comment")) {
     database.exec("ALTER TABLE hub_workspace_folders ADD COLUMN comment TEXT NOT NULL DEFAULT ''");
+  }
+  if (!columns.has("minimum_visible_workspaces")) {
+    // The catalog schema owner reinstalls this trigger with all current columns.
+    database.exec(`
+      ALTER TABLE hub_workspace_folders ADD COLUMN minimum_visible_workspaces INTEGER NOT NULL DEFAULT ${DEFAULT_MINIMUM_VISIBLE_WORKSPACES};
+      DROP TRIGGER IF EXISTS hub_desktop_revision_workspace_hub_workspace_folders_update;
+    `);
   }
   if (!database.prepare("SELECT value FROM hub_workspace_catalog_meta WHERE key='workspace_folders_v1'").get()) {
     const find = database.prepare("SELECT name FROM hub_workspace_folders WHERE name_key=? AND deleted_at_ms IS NULL");
@@ -85,12 +97,20 @@ export class WorkspaceFolderCatalog {
   named(name) { return this.db.prepare("SELECT * FROM hub_workspace_folders WHERE name_key=? AND deleted_at_ms IS NULL").get(keyOf(name)); }
   catalogState() {
     // Keep both reads in one SQLite snapshot and return the order payload once.
-    const rows = this.db.prepare(`
-      SELECT id, name, comment, revision, NULL AS order_json
+    const readCatalog = minimum => this.db.prepare(`
+      SELECT id, name, comment, ${minimum} AS minimum_visible_workspaces, revision, NULL AS order_json
       FROM hub_workspace_folders WHERE deleted_at_ms IS NULL
       UNION ALL
-      SELECT NULL, NULL, NULL, NULL, value FROM hub_workspace_catalog_meta WHERE key=?
+      SELECT NULL, NULL, NULL, NULL, NULL, value FROM hub_workspace_catalog_meta WHERE key=?
     `).all(WORKSPACE_FOLDER_ORDER_KEY);
+    let rows;
+    try {
+      rows = readCatalog("minimum_visible_workspaces");
+    } catch (error) {
+      // Read-only catalog evidence can predate the writable schema migration.
+      if (!/no such column: minimum_visible_workspaces\b/u.test(error.message)) throw error;
+      rows = readCatalog(DEFAULT_MINIMUM_VISIBLE_WORKSPACES);
+    }
     const folders = rows.filter(row => row.id !== null).map(folderOf)
       .sort((a,b) => a.name.localeCompare(b.name,"ru") || a.id.localeCompare(b.id));
     const orderJson = rows.find(row => row.id === null)?.order_json;
@@ -178,20 +198,25 @@ export class WorkspaceFolderCatalog {
     this.db.prepare("UPDATE hub_workspaces SET settings_json=?,updated_at_ms=? WHERE id=?")
       .run(JSON.stringify(settings),this.now(),row.id);
   }
-  update(folder, name, comment) {
+  update(folder, name, comment, minimum = folder.minimum_visible_workspaces) {
     if (typeof name !== "string") refuse("FOLDER_NAME_REQUIRED", "Введите имя папки.");
     const normalized = workspaceFolderName(name);
     if (!normalized) refuse("FOLDER_NAME_REQUIRED", "Введите имя папки.");
     if (typeof comment !== "string" || comment.length > 1000) refuse("FOLDER_COMMENT_INVALID", "Комментарий должен содержать не больше 1000 символов.");
+    if (!Number.isSafeInteger(minimum) || minimum < 0) {
+      refuse("FOLDER_MINIMUM_INVALID", "Введите целое число от 0 до 9007199254740991.");
+    }
     const normalizedComment = comment.trim();
     const duplicate = this.named(normalized);
     if (duplicate && duplicate.id !== folder.id) refuse("FOLDER_NAME_EXISTS", "Папка с таким именем уже существует.");
-    if (folder.name === normalized && folder.comment === normalizedComment) return { folder: folderOf(folder), workspaceCount: 0 };
+    if (folder.name === normalized && folder.comment === normalizedComment && folder.minimum_visible_workspaces === minimum) {
+      return { folder: folderOf(folder), workspaceCount: 0 };
+    }
     const renamed = folder.name !== normalized;
     const rows = renamed ? this.rows(folder.name) : [];
     if (renamed) this.retireName(folder.name);
-    this.db.prepare("UPDATE hub_workspace_folders SET name=?,name_key=?,comment=?,revision=revision+1 WHERE id=?")
-      .run(normalized,keyOf(normalized),normalizedComment,folder.id);
+    this.db.prepare(`UPDATE hub_workspace_folders SET name=?,name_key=?,comment=?,minimum_visible_workspaces=?,
+      revision=revision+1 WHERE id=?`).run(normalized,keyOf(normalized),normalizedComment,minimum,folder.id);
     for (const row of rows) this.updateMembership(row,normalized);
     return { folder: folderOf(this.row(folder.id)), workspaceCount: rows.length };
   }
@@ -208,7 +233,7 @@ export class WorkspaceFolderCatalog {
     }
     if (action === "update") {
       const folder = this.requireFolder(payload.folderId, payload.expectedRevision);
-      const result = this.update(folder, payload.name, payload.comment);
+      const result = this.update(folder, payload.name, payload.comment, payload.minimumVisibleWorkspaces);
       if (Object.hasOwn(payload, "rules")) new WorkspaceContextRules(this.db).applyFolderDraft(folder.id, payload.rules);
       return result;
     }

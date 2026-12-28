@@ -256,7 +256,7 @@ test("legacy settings folders migrate once under the schema transaction and keep
   const first = current.workspaceFolderCatalog();
   assert.equal(first.folders.length,1); assert.equal(first.folders[0].name,"Клиенты");
   assert.equal(current.workspace("legacy-a").settings.marker,"preserved");
-  assert.equal(current.meta("schema_version"),"17");
+  assert.equal(current.meta("schema_version"),"18");
   current.close(); current = new WorkspaceCatalogStore({ databaseFile }); await current.load();
   assert.deepEqual(current.workspaceFolderCatalog(),first);
 });
@@ -327,7 +327,7 @@ test("folder update persistence failure rolls back fields, memberships and the r
   assert.equal(store.workspaceFolderCommandResult(input).status,"unknown");
 });
 
-test("schema16 folder records migrate with empty comments and retain identity/revision",async t=>{
+test("schema16 folder records migrate with defaults and retain identity/revision",async t=>{
   const root=await mkdtemp(path.join(os.tmpdir(),"agent-hub-folder-schema16-")),databaseFile=path.join(root,"journal.sqlite");
   const legacy=new DatabaseSync(databaseFile);
   legacy.exec(`CREATE TABLE hub_workspace_folders(id TEXT PRIMARY KEY,name TEXT NOT NULL,name_key TEXT NOT NULL,revision INTEGER NOT NULL,deleted_at_ms INTEGER) WITHOUT ROWID;
@@ -337,9 +337,76 @@ test("schema16 folder records migrate with empty comments and retain identity/re
     INSERT INTO hub_workspace_catalog_meta VALUES('workspace_folders_v1','completed');`);legacy.close();
   const store=new WorkspaceCatalogStore({databaseFile});await store.load();
   t.after(async()=>{store.close();await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
-  assert.deepEqual(store.workspaceFolderCatalog().folders,[{id:"retained-id",name:"Existing",comment:"",revision:7}]);
+  assert.deepEqual(store.workspaceFolderCatalog().folders,[
+    { id: "retained-id", name: "Existing", comment: "", minimumVisibleWorkspaces: 3, revision: 7 },
+  ]);
   assert.deepEqual(store.workspaceFolderCatalog().placements, []);
-  assert.equal(store.meta("schema_version"),"17");
+  assert.equal(store.meta("schema_version"),"18");
+});
+
+test("folder minima persist separately and survive an update from an older client", async t => {
+  const { store, open } = await fixture(t);
+  const alpha = create(store, "Alpha");
+  const beta = create(store, "Beta");
+  const before = store.workspaceFolderCatalog();
+  assert.deepEqual(before.folders.map(folder => folder.minimumVisibleWorkspaces), [3, 3]);
+  const setMinimum = (folder, minimumVisibleWorkspaces) => command(store, "update", {
+    folderId: folder.id, expectedRevision: folder.revision,
+    name: folder.name, comment: folder.comment, minimumVisibleWorkspaces,
+  });
+  for (const invalid of [-1, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(setMinimum(alpha, invalid).receipt.error.code, "FOLDER_MINIMUM_INVALID");
+  }
+  assert.deepEqual(store.workspaceFolderCatalog(), before);
+  const zero = setMinimum(alpha, 0).receipt;
+  assert.equal(zero.result.folder.minimumVisibleWorkspaces, 0);
+  assert.equal(setMinimum(beta, 5).receipt.result.folder.minimumVisibleWorkspaces, 5);
+  assert.notEqual(store.workspaceFolderCatalog().revision, before.revision);
+  const legacy = command(store, "update", {
+    folderId: alpha.id, expectedRevision: zero.result.folder.revision,
+    name: "Alpha renamed", comment: "Updated without a minimum",
+  });
+  assert.equal(legacy.receipt.status, "succeeded");
+  assert.equal(legacy.receipt.result.folder.minimumVisibleWorkspaces, 0);
+  store.close();
+  const restarted = await open();
+  assert.deepEqual(restarted.workspaceFolderCatalog().folders.map(({ name, minimumVisibleWorkspaces }) =>
+    [name, minimumVisibleWorkspaces]), [["Alpha renamed", 0], ["Beta", 5]]);
+});
+
+test("a read-only schema17 catalog defaults to three before the writer migrates it", async t => {
+  const { store, databaseFile, open } = await fixture(t);
+  const folder = create(store, "Existing");
+  store.close();
+  const legacy = new DatabaseSync(databaseFile);
+  legacy.exec(`
+    DROP TRIGGER hub_desktop_revision_workspace_hub_workspace_folders_update;
+    ALTER TABLE hub_workspace_folders DROP COLUMN minimum_visible_workspaces;
+    UPDATE hub_workspace_catalog_meta SET value='17' WHERE key='schema_version';
+    CREATE TRIGGER hub_desktop_revision_workspace_hub_workspace_folders_update
+      AFTER UPDATE ON hub_workspace_folders WHEN OLD.revision IS NOT NEW.revision
+      BEGIN UPDATE hub_desktop_snapshot_revisions SET revision=revision+1 WHERE scope='workspace'; END;
+  `);
+  legacy.close();
+  const reader = new WorkspaceCatalogStore({ databaseFile, readOnly: true });
+  await reader.load();
+  try {
+    assert.deepEqual(reader.workspaceFolderCatalog().folders, [folder]);
+  } finally {
+    reader.close();
+  }
+  const writer = await open();
+  assert.deepEqual(writer.workspaceFolderCatalog().folders, [folder]);
+  const external = new DatabaseSync(databaseFile);
+  try {
+    const revision = () => external.prepare("SELECT revision FROM hub_desktop_snapshot_revisions WHERE scope='workspace'").get().revision;
+    const before = revision();
+    external.prepare("UPDATE hub_workspace_folders SET minimum_visible_workspaces=5 WHERE id=?").run(folder.id);
+    assert.equal(revision(), before + 1);
+    assert.equal(writer.workspaceFolderCatalog().folders[0].minimumVisibleWorkspaces, 5);
+  } finally {
+    external.close();
+  }
 });
 
 test("a fresh Node process reopens the same edited fields and original receipt",async t=>{

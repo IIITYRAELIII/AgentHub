@@ -1137,6 +1137,8 @@
   "workspace.folder.workspacePlural": "Arbeitsbereichsordner",
   "workspace.folder.name": "Name",
   "workspace.folder.comment": "Kommentar",
+  "workspace.folder.minimum": "Mindestanzahl sichtbarer Workspaces",
+  "workspace.folder.minimumInvalid": "Gib eine ganze Zahl zwischen 0 und 9007199254740991 ein.",
   "workspace.folder.customRules": "Eigene Regeln",
   "workspace.folder.linkedRules": "Verknüpfte Regeln",
   "workspace.folder.noSharedRules": "Es gibt noch keine gemeinsamen Regeln.",

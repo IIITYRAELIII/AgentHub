@@ -1140,6 +1140,8 @@
   "workspace.folder.workspacePlural": "Dossier d’espaces de travail",
   "workspace.folder.name": "Nom",
   "workspace.folder.comment": "Commentaire",
+  "workspace.folder.minimum": "Nombre minimal de Workspaces visibles",
+  "workspace.folder.minimumInvalid": "Saisissez un nombre entier compris entre 0 et 9007199254740991.",
   "workspace.folder.customRules": "Règles propres",
   "workspace.folder.linkedRules": "Règles associées",
   "workspace.folder.noSharedRules": "Aucune règle partagée pour le moment.",

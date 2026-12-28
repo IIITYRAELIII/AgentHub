@@ -4616,7 +4616,7 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
     running ||= hasRunningStream;
     return hasRunningStream || recentWorkspaceIds.has(item.id);
   });
-  let remaining = 3 - requiredItems.length;
+  let remaining = (folderCatalogController?.minimumVisibleWorkspaces(folder.name) ?? 0) - requiredItems.length;
   const compact = remaining > 0 ? items.filter(item => {
     if (requiredItems.includes(item)) return true;
     if (remaining <= 0) return false;
@@ -4651,7 +4651,7 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
         el("span", { class: "task-workspace-folder-name", text: folder.name }),
         el("span", { class: "task-workspace-folder-count", text: String(items.length) }),
       ]), "chat.streamList.folderToggle", null, ["title"]),
-      el("ul", { class: "task-workspace-folder-list", id: listId }, visible.length
+      el("ul", { class: "task-workspace-folder-list", id: listId }, items.length
         ? visible.map((item) => renderTaskWorkspaceItem(item, selectedWorkspaceId, { folderMember: true }))
         : [window.AgentHubInterfaceLanguage.bind(el("li", {
             class: "task-workspace-folder-empty", role: "presentation",

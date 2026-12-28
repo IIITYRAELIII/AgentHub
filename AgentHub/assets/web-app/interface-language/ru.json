@@ -1143,6 +1143,8 @@
   "workspace.folder.workspacePlural": "Папка воркспейсов",
   "workspace.folder.name": "Наименование",
   "workspace.folder.comment": "Комментарий",
+  "workspace.folder.minimum": "Минимум видимых Workspace",
+  "workspace.folder.minimumInvalid": "Введите целое число от 0 до 9007199254740991.",
   "workspace.folder.customRules": "Собственные правила",
   "workspace.folder.linkedRules": "Подключённые правила",
   "workspace.folder.noSharedRules": "Общих правил пока нет.",

@@ -1,6 +1,8 @@
 "use strict";
 (() => {
   const translate = (key, fallback, parameters) => window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
+  const defaultMinimum = 3;
+  const folderMinimum = folder => folder?.minimumVisibleWorkspaces ?? defaultMinimum;
   const pendingTitle = action => {
     if (action === "remove") return translate("workspace.folder.removeResult", "Результат удаления пока не подтверждён");
     if (action === "move") return translate("workspace.folder.moveResult", "Результат перемещения пока не подтверждён");
@@ -326,7 +328,7 @@
         modal.record = record; modal.busy = true; modal.dialog.setAttribute("aria-busy","true");
         modal.cancel.disabled = true; modal.confirm.setAttribute("aria-disabled","true");
         if (modal.editor) {
-          modal.name.disabled = modal.comment.disabled = modal.close.disabled = true;
+          modal.name.disabled = modal.comment.disabled = modal.minimum.disabled = modal.close.disabled = true;
           modal.rules.fields.disabled = true;
           modal.confirm.disabled = true;
           modal.error.hidden = true;
@@ -488,7 +490,7 @@
       current.busy = false; current.refreshing = false; current.mode = "edit"; current.record = null;
       current.title.textContent = translate("workspace.folder.edit", "Редактирование папки");
       current.dialog.setAttribute("aria-busy","false");
-      current.name.disabled = current.comment.disabled = current.close.disabled = current.cancel.disabled = false;
+      current.name.disabled = current.comment.disabled = current.minimum.disabled = current.close.disabled = current.cancel.disabled = false;
       current.rules.fields.disabled = false;
       current.rules.fields.hidden = !current.rules.base;
       current.confirm.disabled = false; current.confirm.removeAttribute("aria-disabled");
@@ -550,7 +552,7 @@
         if (!latest) {
           current.mode = "absent";
           current.error.hidden = false; current.error.textContent = translate("workspace.folder.missing", "Папка больше не существует");
-          current.name.disabled = current.comment.disabled = current.confirm.disabled = true;
+          current.name.disabled = current.comment.disabled = current.minimum.disabled = current.confirm.disabled = true;
           current.rules.fields.disabled = true;
           current.cancel.textContent = translate("common.close", "Закрыть"); current.cancel.focus({ preventScroll: true });
           return;
@@ -559,6 +561,10 @@
         const commentChanged = String(latest.comment ?? "") !== String(current.base.comment ?? "");
         const rulesStale = rejection?.code === "FOLDER_RULES_STALE";
         const stale = latest.revision !== current.base.revision || ["FOLDER_STALE","FOLDER_ABSENT"].includes(rejection?.code);
+        const draftMinimum = current.minimum.value === "" ? defaultMinimum : Number(current.minimum.value);
+        if (!current.minimum.validity?.badInput && draftMinimum === folderMinimum(current.base)) {
+          current.minimum.value = String(folderMinimum(latest));
+        }
         current.base = { ...latest, comment: String(latest.comment ?? "") };
         if (folderRuleDraft(current) || rulesStale) await loadFolderRules(current, { preserveDraft: true });
         else if (!current.rules.base) await loadFolderRules(current, { preserveDraft: true }).catch(() => {});
@@ -597,6 +603,7 @@
       if (restored || ["FOLDER_STALE","FOLDER_ABSENT","FOLDER_RULES_STALE"].includes(receipt.error.code)) await refreshEditor(current,receipt.error);
       else if (["FOLDER_NAME_REQUIRED","FOLDER_NAME_EXISTS"].includes(receipt.error.code)) current.name.focus({ preventScroll: true });
       else if (receipt.error.code === "FOLDER_COMMENT_INVALID") current.comment.focus({ preventScroll: true });
+      else if (receipt.error.code === "FOLDER_MINIMUM_INVALID") current.minimum.focus({ preventScroll: true });
     }
     function openFolderEditor(id,origin,restored = null) {
       const folder = byId(id) || restored?.base;
@@ -608,10 +615,13 @@
       const close = node("button","",{ type: "button", class: "icon-button", "aria-label": translate("common.close", "Закрыть"), "data-folder-edit-close": "" });
       close.append(window.AgentHubModalOverlays.createPhosphorXIcon(document)); header.append(titleBlock,close);
       const content = node("section","",{ class: "workspace-card-fields" });
-      const nameLabel = node("label"), commentLabel = node("label");
+      const nameLabel = node("label"), commentLabel = node("label"), minimumLabel = node("label");
       const name = node("input","",{ type: "text", required: "", maxlength: "80", "data-folder-edit-name": "" });
       const comment = node("textarea","",{ rows: "4", maxlength: "1000", "data-folder-edit-comment": "" });
+      const minimum = node("input", "", { type: "number", min: "0", step: "1",
+        max: String(Number.MAX_SAFE_INTEGER), "data-folder-edit-minimum": "" });
       nameLabel.append(node("span",translate("workspace.folder.name", "Наименование")),name); commentLabel.append(node("span",translate("workspace.folder.comment", "Комментарий")),comment);
+      minimumLabel.append(node("span", translate("workspace.folder.minimum", "Минимум видимых Workspace")), minimum);
       const summary = node("p","",{ hidden: "" }), helper = node("p","",{ hidden: "" });
       const error = node("p","",{ role: "alert", "aria-atomic": "true", class: "folder-catalog-alert", hidden: "" });
       const fields = node("fieldset", "", { class: "settings-rule-fields", hidden: "", "data-folder-rules": "" });
@@ -621,15 +631,16 @@
       const links = node("div", "", { class: "settings-rule-links", role: "group", "aria-label": translate("workspace.folder.linkedRules", "Подключённые правила") });
       const empty = node("p", translate("workspace.folder.noSharedRules", "Общих правил пока нет."));
       fields.append(node("legend", translate("workspace.folder.rules", "Правила")), rulesLabel, node("p", translate("workspace.folder.linkedRules", "Подключённые правила")), links, empty);
-      content.append(nameLabel,commentLabel,error,summary,helper,fields);
+      content.append(nameLabel,commentLabel,minimumLabel,error,summary,helper,fields);
       const footer = node("footer"), cancel = node("button",translate("common.cancel", "Отмена"),{ type: "button", class: "board-task-quiet" });
       const confirm = node("button",translate("common.save", "Сохранить"),{ type: "submit", class: "board-task-primary" });
       footer.append(cancel,confirm); form.append(header,content,footer); dialog.append(form);
       const base = { ...(restored?.base || folder), comment: String((restored?.base || folder).comment ?? "") };
       name.value = restored?.draft?.name ?? base.name; comment.value = restored?.draft?.comment ?? base.comment;
-      const current = { dialog,form,title,content,summary,helper,error,cancel,confirm,close,name,comment,
+      minimum.value = String(restored?.draft?.minimumVisibleWorkspaces ?? folderMinimum(base));
+      const current = { dialog,form,title,content,summary,helper,error,cancel,confirm,close,name,comment,minimum,
         rules: { fields, input: rulesInput, list: links, empty, checks: new Map(), restored: restored?.draft?.rules },
-        labels: [nameLabel,commentLabel], base,origin,editor: true,mode: "edit",busy: false,record: null };
+        labels: [nameLabel,commentLabel,minimumLabel], base,origin,editor: true,mode: "edit",busy: false,record: null };
       modal = current;
       const closeEditor = () => closeModal();
       cancel.onclick = close.onclick = closeEditor;
@@ -638,6 +649,11 @@
         const rect = dialog.getBoundingClientRect();
         if (event.target === dialog && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) closeEditor();
       });
+      const showMinimumError = () => {
+        errorInModal(translate("workspace.folder.minimumInvalid", "Введите целое число от 0 до 9007199254740991."));
+        minimum.focus();
+      };
+      minimum.addEventListener("invalid", event => { event.preventDefault(); showMinimumError(); });
       form.addEventListener("submit",event => {
         event.preventDefault();
         if (modal !== current || current.busy || current.refreshing || current.mode !== "edit" || current.confirm.disabled) return;
@@ -646,7 +662,11 @@
         const normalizedName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(draft.name);
         if (!normalizedName || draft.name.length > 80) { errorInModal(translate("workspace.folder.nameLength", "Введите наименование длиной не больше 80 символов.")); name.focus(); return; }
         if (draft.comment.length > 1000) { errorInModal(translate("workspace.folder.commentLength", "Комментарий должен содержать не больше 1000 символов.")); comment.focus(); return; }
-        if (!rules && normalizedName === current.base.name && draft.comment.trim() === current.base.comment) { closeEditor(); return; }
+        const count = minimum.value === "" ? defaultMinimum : Number(minimum.value);
+        if (minimum.validity?.badInput || !Number.isSafeInteger(count) || count < 0) { showMinimumError(); return; }
+        if (count !== folderMinimum(current.base)) draft.minimumVisibleWorkspaces = count;
+        if (!rules && !Object.hasOwn(draft, "minimumVisibleWorkspaces") && normalizedName === current.base.name
+          && draft.comment.trim() === current.base.comment) { closeEditor(); return; }
         void submit("update",{ folderId: id, expectedRevision: current.base.revision, ...draft },{
           folderId: id, folderName: current.base.name, origin,keyboard: true,base: { ...current.base },draft,
           retainedRequestId: current.retainedRecord?.input.requestId,
@@ -853,7 +873,10 @@
         if (!value || value.version !== 1 || !Array.isArray(value.folders)) return null;
         if (model?.revision === value.revision) return null;
         const foldersChanged = !model || value.folders.length !== foldersById.size
-          || value.folders.some(folder => foldersById.get(folder.id)?.revision !== folder.revision);
+          || value.folders.some(folder => {
+            const previous = foldersById.get(folder.id);
+            return previous?.revision !== folder.revision || folderMinimum(previous) !== folderMinimum(folder);
+          });
         const previous = folderPlacements;
         const previouslyOrdered = Array.isArray(model?.placements);
         model = value;
@@ -883,6 +906,7 @@
         savePreference("expanded-members", [...expandedMembers]);
       },
       folders: () => model?.folders ?? [],
+      minimumVisibleWorkspaces: name => folderMinimum(byName(name)),
       folder: byName, folderById: byId, blocked, decorate, openRemove, openMove, openFolderEditor,
       hasPendingAction,
       keepClosed: name => heldClosed.has(byName(name)?.id),

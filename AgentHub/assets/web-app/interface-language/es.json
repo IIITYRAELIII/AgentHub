@@ -1140,6 +1140,8 @@
   "workspace.folder.workspacePlural": "Carpeta de espacios de trabajo",
   "workspace.folder.name": "Nombre",
   "workspace.folder.comment": "Comentario",
+  "workspace.folder.minimum": "Mínimo de Workspaces visibles",
+  "workspace.folder.minimumInvalid": "Introduce un número entero entre 0 y 9007199254740991.",
   "workspace.folder.customRules": "Reglas propias",
   "workspace.folder.linkedRules": "Reglas vinculadas",
   "workspace.folder.noSharedRules": "Todavía no hay reglas compartidas.",

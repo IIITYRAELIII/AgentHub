@@ -51,7 +51,8 @@ for (const surface of surfaces) test(`folder editor shared shell and atomic comm
   assert.equal(h.modal().getAttribute("aria-labelledby"),h.modal().querySelector("h2").id);
   await drain(backend);
   assert.deepEqual(h.modal().querySelectorAll("label").map(label => label.querySelector("span").textContent),
-    ["Наименование", "Комментарий", "Собственные правила", "Release workflow", "Spec-Driven Development", "Auto-review"]);
+    ["Наименование", "Комментарий", "Минимум видимых Workspace", "Собственные правила",
+      "Release workflow", "Spec-Driven Development", "Auto-review"]);
   h.field("comment").value = "Комментарий папки"; save(h); await drain(backend);
   assert.equal(h.modal()===null,true);
   assert.equal(backend.raw.workspaceFolderCatalog().folders.find(folder=>folder.id===id).comment,"Комментарий папки");
@@ -63,6 +64,45 @@ for (const surface of surfaces) test(`folder editor shared shell and atomic comm
   h.open(id); assert.equal(h.field("comment").value,"");
   const before=mutations(backend).length; save(h); await drain(backend);
   assert.equal(h.modal()===null,true); assert.equal(mutations(backend).length,before,"unchanged editor closes without mutation");
+});
+
+test("the folder editor saves a whole-number minimum and clearing resets it to three", async t => {
+  const backend = await backendFixture(t);
+  const h = await clientFixture(backend);
+  const id = h.controller.folder("Папка").id;
+  const stored = () => backend.raw.workspaceFolderCatalog().folders.find(folder => folder.id === id);
+  h.open(id);
+  await drain(backend);
+  const minimum = h.field("minimum");
+  assert.equal(minimum.getAttribute("type"), "number");
+  assert.equal(minimum.getAttribute("min"), "0");
+  assert.equal(minimum.getAttribute("step"), "1");
+  assert.equal(minimum.value, "3");
+  h.field("comment").value = "Черновик";
+  for (const invalid of ["-1", "2.5", "9007199254740992"]) {
+    minimum.value = invalid;
+    h.submit();
+    assert.match(h.modal().querySelector('[role="alert"]').textContent, /Введите целое число/u);
+    assert.equal(h.document.activeElement, minimum);
+    assert.equal(h.field("comment").value, "Черновик");
+  }
+  assert.equal(mutations(backend).length, 0);
+  minimum.value = "0";
+  save(h);
+  await drain(backend);
+  assert.equal(stored().minimumVisibleWorkspaces, 0);
+  assert.equal(stored().comment, "Черновик");
+  h.open(id);
+  assert.equal(h.field("minimum").value, "0");
+  h.field("minimum").value = "5";
+  save(h);
+  await drain(backend);
+  h.open(id);
+  assert.equal(h.field("minimum").value, "5");
+  h.field("minimum").value = "";
+  save(h);
+  await drain(backend);
+  assert.equal(stored().minimumVisibleWorkspaces, 3);
 });
 
 for (const surface of surfaces) {
