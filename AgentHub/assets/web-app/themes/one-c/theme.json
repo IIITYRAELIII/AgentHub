@@ -1,6 +1,6 @@
 {
   "id": "one-c",
-  "assets": { "connections": "connections.svg" },
+  "assets": { "connections": "connections.svg", "commands": "commands.svg" },
   "name": "1С",
   "color": "#f4f1dc",
   "order": 210,
