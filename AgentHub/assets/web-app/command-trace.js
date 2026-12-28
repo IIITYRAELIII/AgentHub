@@ -18,6 +18,8 @@
     "context", "devices", "history", "hub", "limits", "message-pin", "message-pins", "message", "queue",
     "selection", "server", "status", "stream", "task", "usage", "workspace-search", "workspace"]);
   const targets = [
+    ["[data-theme-select]", "theme-change"], ["[data-theme-variant-select]", "theme-variant-change"],
+    ["[data-background-select]", "background-change"], ["[data-background-motion-toggle]", "background-motion-change"],
     ["[data-composer]", "composer"], ["[data-view-button]", "navigation"],
     ["[data-mobile-button]", "navigation"], ["[data-workspace-select]", "workspace"], ["[data-stream-task-id]", "stream"],
     ["[data-task-card-modal]", "task-card"], ["[data-task-board]", "task-board"],

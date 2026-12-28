@@ -370,7 +370,13 @@ test("a metadata-only history refresh keeps the first visible chat and reading a
   }
 });
 
-test("cold Workspace selection dispatches history before replacing the chat and finishes the catalog after paint", { timeout: 30_000 }, async t => {
+test("cold Workspace selection dispatches history before replacing the chat and finishes the catalog after paint",
+  { timeout: 30_000 }, t => verifyColdWorkspaceSelection(t));
+
+test("cold Workspace selection dispatches history before rendering its locally available messages",
+  { timeout: 30_000 }, t => verifyColdWorkspaceSelection(t, { localMessages: true }));
+
+async function verifyColdWorkspaceSelection(t, { localMessages = false } = {}) {
   const browser = await launchBrowser();
   const historyArrived = Promise.withResolvers();
   const releaseHistory = Promise.withResolvers();
@@ -435,6 +441,11 @@ test("cold Workspace selection dispatches history before replacing the chat and 
       provider: "codex", threadId: "thread-a", turnId: "active-a", text: "Live reply in A",
     }));
     await live.filter({ hasText: "Live reply in A" }).waitFor();
+    if (localMessages) {
+      await page.evaluate(() => window.AgentHub.setMessages("stream-b", [{
+        id: "local-message-b", role: "user", text: "Locally available message in B",
+      }]));
+    }
     await page.evaluate(() => {
       const viewport = document.querySelector("[data-chat-scroll]");
       const log = document.querySelector("[data-chat-log]");
@@ -472,11 +483,15 @@ test("cold Workspace selection dispatches history before replacing the chat and 
     t.diagnostic(JSON.stringify({ dispatch }));
     assert.equal(dispatch.owner, "stream-a", "history is dispatched while the original chat DOM is still mounted");
     await page.waitForFunction(() => document.querySelector('[data-workspace-select="workspace-2"]').hasAttribute("data-selected"));
-    await page.locator('[data-chat-log][data-message-owner-key="stream-b"] .chat-log-empty').waitFor();
-    assert.equal(await log.locator("[data-message-id]").count(), 0, "the previous Stream must not appear in the loading chat");
+    if (localMessages) {
+      await log.getByText("Locally available message in B", { exact: true }).waitFor();
+    } else {
+      await page.locator('[data-chat-log][data-message-owner-key="stream-b"] .chat-log-empty').waitFor();
+      assert.equal(await log.locator("[data-message-id]").count(), 0, "the previous Stream must not appear in the loading chat");
+      assert.deepEqual(await page.evaluate(() => window.__coldLoadingGeometry), [],
+        "installing the loader must not measure or write the empty viewport");
+    }
     assert.equal(await live.isHidden(), true, "the live reply from the previous Stream must be hidden");
-    assert.deepEqual(await page.evaluate(() => window.__coldLoadingGeometry), [],
-      "installing the loader must not measure or write the empty viewport");
     releaseHistory.resolve();
     await log.locator('[data-turn-id="turn-b-11"]').first().waitFor();
     await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
@@ -499,7 +514,7 @@ test("cold Workspace selection dispatches history before replacing the chat and 
     releaseSelection.resolve();
     await browser.close();
   }
-});
+}
 
 test("cold history replaces provisional order and cursor after terminal recovery", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();

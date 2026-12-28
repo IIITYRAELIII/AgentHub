@@ -7117,8 +7117,12 @@ function selectTaskFromUi(id, {
   const needsColdHistory = shouldReadHistoryBeforeRendering?.(id, saved);
   const missingSavedMessage = saved && !hasSavedMessage;
   const unreadTarget = !saved && target?.unread && fallbackAnswer;
-  if (missingSavedMessage || unreadTarget || (needsColdHistory && !hasLocalTail)) {
+  // Workspace and activity picks can hold a local preview without a canonical page.
+  const coldLocalPreview = needsColdHistory && hasLocalTail
+    && (selectionTrace?.source === "workspace" || selectionTrace?.source === "activity");
+  if (missingSavedMessage || unreadTarget || (needsColdHistory && !hasLocalTail) || coldLocalPreview) {
     detail.presentAfterDispatch = true;
+    detail.presentLocalTail = Boolean(coldLocalPreview);
     detail.preservePane = preservePane;
     return select();
   }

@@ -5327,7 +5327,7 @@ agentHub.setColdHistorySelection((id, saved) => {
 });
 
 function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat,
-  presentAfterDispatch = false, preservePane = false, retainedPresentation = null }) {
+  presentAfterDispatch = false, presentLocalTail = false, preservePane = false, retainedPresentation = null }) {
   const identity = taskIdentity(id);
   const streamRoute = `#/chat/stream/${encodeURIComponent(id)}`;
   const canReuseActiveChat = reuseActiveChat && selectedTaskId === id
@@ -5516,11 +5516,17 @@ function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSourc
       };
       const onDispatch = presentAfterDispatch ? () => {
         // Let the browser send the exact history request before preparing DOM.
-        if (shellFrame === null && !shellShown && stillOpening()) {
+        if (presentLocalTail) {
+          showShell();
+        } else if (shellFrame === null && !shellShown && stillOpening()) {
           shellFrame = window.requestAnimationFrame(showShell);
         }
       } : undefined;
       if (!presentAfterDispatch) showShell();
+      else if (presentLocalTail) {
+        // Keep local messages available if dispatch waits for the connection.
+        shellFrame = window.requestAnimationFrame(showShell);
+      }
       const knownFinal = snapshotTask(lastSnapshot, id)?.latestFinal;
       const signal = historyRead.controller.signal;
       const readLatest = () => control("task-history", {
