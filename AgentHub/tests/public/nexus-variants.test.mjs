@@ -8,6 +8,42 @@ const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../as
 const variants = ["Sapphire", "Graphite", "Aurora"];
 const skyVariants = ["Azure", "Pearl", "Lagoon", "Iris", "Dawn", "Storm"];
 
+test("the variant list closes with settings and cannot move over the logo when its field disappears", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = await openFixture(page, { surface: "web", themeRegistry });
+  const settings = page.locator('.view-settings[data-panel-open="settings"]');
+  const variant = page.locator("[data-theme-variant-select] + button");
+  const menu = page.locator(".themed-select-menu:popover-open");
+  await settings.click();
+  await variant.click();
+  assert.equal(await menu.count(), 1);
+  // Keyboard activation bypasses the document's outside-pointer dismissal.
+  await page.locator("[data-panel-close]").press("Enter");
+  await page.locator("[data-settings-panel]").waitFor({ state: "hidden" });
+  assert.equal(await menu.count(), 0);
+  assert.equal(await variant.getAttribute("aria-expanded"), "false");
+
+  await settings.click();
+  await variant.click();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForFunction(() => {
+    const menu = document.querySelector(".themed-select-menu:popover-open");
+    const button = document.querySelector("[data-theme-variant-select] + button");
+    return menu && menu.getBoundingClientRect().left === button.getBoundingClientRect().left;
+  });
+  await variant.evaluate(button => { button.closest("label").hidden = true; });
+  await page.setViewportSize({ width: 1279, height: 800 });
+  await menu.waitFor({ state: "hidden" });
+  assert.equal(await variant.getAttribute("aria-expanded"), "false");
+  await variant.evaluate(button => { button.closest("label").hidden = false; });
+  await variant.click();
+  await menu.locator('[data-value="Aurora"]').click();
+  assert.equal(await page.locator("[data-theme-variant-select]").inputValue(), "Aurora");
+  assert.deepEqual(errors, []);
+});
+
 test("Variants inherit the previous scene and single-variant themes show their only option", async () => {
   const browser = await launchBrowser();
   try {

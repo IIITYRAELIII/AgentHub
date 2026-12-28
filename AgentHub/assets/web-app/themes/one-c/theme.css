@@ -81,8 +81,12 @@ html[data-theme="one-c"] {
   --shell-stream-tab-radius: 0;
 
   &[data-theme-variant="8.3"] {
-    --caption: #d3d3d3;
-    --dialog-tab-background: var(--toolbar);
+    --caption: linear-gradient(#f9f8ef, #dad7c4);
+    --shell-header-background: linear-gradient(#fffef7, #ede9d3);
+    --shell-view-switch-shadow: inset 0 1px white, inset 0 -1px #b7b39d;
+    --dialog-tab-active-background: linear-gradient(#fffef7, #ffeaa4);
+    --dialog-tab-active-shadow: inset 0 -3px #ecaa28, inset 0 0 0 1px #aa9d73;
+    --dialog-tab-background: var(--shell-header-background);
     --shell-control-shadow: none;
     --shell-view-switch-gap: 0;
     --shell-tab-padding: 3px 8px;
@@ -122,7 +126,18 @@ html[data-theme="one-c"] {
       clip-path: polygon(0 0, 40% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
     }
     .stream-tabs { --dialog-header-fill: var(--bg); }
-    .stream-chat-header { --caption: var(--toolbar); }
+    .stream-chat-header { --caption: linear-gradient(#fffef8, #f3f0da); }
+    .task-list .task-workspace-item {
+      padding-inline-start: 23px;
+      background-image:
+        repeating-linear-gradient(to bottom, #999 0 1px, transparent 1px 3px),
+        repeating-linear-gradient(to right, #999 0 1px, transparent 1px 3px);
+      background-position: 9px center, 9px center;
+      background-size: 1px 100%, 12px 1px;
+      background-repeat: no-repeat;
+    }
+    .settings-head, .activity-section-head { background: var(--caption); }
+    .settings-panel .settings-section-title { color: #355889; }
   }
 
   &[data-theme-variant="7.7"] {
@@ -135,7 +150,8 @@ html[data-theme="one-c"] {
     --text: #090909;
     --accent: #000082;
     --marked: #fffde1;
-    --menu-selected: #fff2bd;
+    --menu-selected: #e4e4e4;
+    --shell-tab-active-background: repeating-conic-gradient(#fff 0 25%, #c6c6c6 0 50%) 0 0 / 2px 2px;
     --highlight: #000082;
     --caption: linear-gradient(90deg, #000082, #1766b4);
     --raised: inset 1px 1px white, inset -1px -1px #222, inset -2px -2px #888;
@@ -153,6 +169,21 @@ html[data-theme="one-c"] {
       outline-offset: -4px;
     }
     .task-list, .activity-rail-content { box-shadow: var(--well); }
+    .app-header, .activity-section-head, .workspace-task-section > header {
+      background: var(--bg);
+      box-shadow: var(--raised);
+    }
+    .task-list .task-workspace-name { font-weight: 400; }
+    .settings-head {
+      background: var(--caption);
+      box-shadow: var(--raised);
+      h2 { color: white; }
+    }
+    .settings-panel .settings-card {
+      border-color: #888 white white #888;
+      box-shadow: inset 1px 1px white, inset -1px -1px #888;
+    }
+    .settings-panel .settings-section-title { color: var(--text); }
     button:not(:disabled):active { box-shadow: var(--well); }
     .stream-tabs { --dialog-header-fill: var(--bg); }
     .task-rail-head :is(button, .task-count), .journal-grouping-tabs {
@@ -178,7 +209,9 @@ html[data-theme="one-c"] {
 
   &[data-theme-variant="Enterprise"] {
     --bg: white;
-    --toolbar: #faeda1;
+    --toolbar: #fff0a6;
+    --shell-header-border: 1px solid #d6bd50;
+    --shell-panel-border: 1px solid #ccc;
     --mobile-navigation-bg: var(--toolbar);
     --caption: white;
     --text: #10254a;
@@ -206,7 +239,31 @@ html[data-theme="one-c"] {
       background: var(--toolbar);
       box-shadow: none;
     }
-    .task-workspace-item[data-selected] { background: white; border-color: transparent; outline: none; }
+    .task-workspace-item[data-selected] {
+      background: white;
+      border-color: transparent;
+      box-shadow: inset 4px 0 #00964a;
+      outline: none;
+      .task-workspace-name { font-weight: 700; }
+    }
+    .task-list .task-workspace-name::before {
+      content: "";
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      margin-inline-end: 8px;
+      vertical-align: -2px;
+      background: linear-gradient(#fff9, #fff9) 50% 3px / 8px 1px no-repeat, #766322;
+      clip-path: polygon(0 0, 40% 0, 55% 18%, 100% 18%, 100% 93%, 0 93%);
+    }
+    .task-list [data-selected] .task-workspace-name::before { background-color: #007844; }
+    .settings-head { background: var(--toolbar); }
+    .settings-panel .settings-card { border: 0; padding-inline: 0; }
+    .settings-panel .settings-section-title {
+      color: #007844;
+      border-bottom: 1px solid #97c5ad;
+      padding-bottom: 4px;
+    }
     .task-workspace-item:not([data-selected]):hover { background: #fff7cd; }
     .task-workspace-name { font-weight: 400; }
     .stream-tabs { --dialog-header-fill: #f1f1f1; }
@@ -381,15 +438,89 @@ html[data-theme="one-c"] {
     .msg-action { border-radius: var(--command-radius); }
   }
   .activity-read-pair { border-radius: var(--command-radius); border-color: transparent; }
-  .setting-switch .switch-track {
+  .settings-panel, .settings-panel .settings-card { background: var(--bg); }
+  .settings-head { padding-block: 0.4rem; }
+  .settings-head h2 { font-size: 0.95rem; }
+  .settings-section-title {
+    font: bold 0.82rem var(--font-body);
+    letter-spacing: normal;
+    text-transform: none;
+  }
+  .setting-switch input ~ .switch-track {
+    width: 1.1rem;
+    height: 1.1rem;
     background: white;
+    border: 0;
     box-shadow: var(--well);
     border-radius: var(--command-radius);
-    &::after { background: var(--command); box-shadow: var(--command-edge); border-radius: var(--command-radius); }
+    &::after { content: none; }
   }
-  .setting-switch input:checked ~ .switch-track {
-    background: var(--accent-soft);
-    &::after { background: var(--accent); box-shadow: inset 0 0 0 1px #0003; }
+  .setting-switch input:checked ~ .switch-track::after {
+    content: "";
+    background: transparent;
+    width: 0.36rem;
+    height: 0.68rem;
+    left: 0.38rem;
+    top: 0.12rem;
+    transform: rotate(45deg);
+    transition: none;
+    border: solid var(--accent);
+    border-width: 0 2px 2px 0;
+    border-radius: 0;
+  }
+
+  /* The field and its drop button form a single keyboard control. */
+  .themed-select-button {
+    background: white;
+    box-shadow: var(--well);
+    color: var(--text);
+    border: 0;
+    border-radius: var(--command-radius);
+    padding: 2px 2px 2px 7px;
+    gap: 4px;
+    &:focus-visible, &[aria-expanded="true"] {
+      outline: 1px solid var(--command-focus);
+      outline-offset: -1px;
+    }
+  }
+  .themed-select-button .themed-select-chevron {
+    display: grid;
+    place-items: center;
+    align-self: stretch;
+    width: 1.45rem;
+    height: auto;
+    background: var(--command);
+    box-shadow: var(--command-edge);
+    border: 0;
+    margin: 0;
+    transform: none;
+    &::after {
+      content: "";
+      border: 4px solid transparent;
+      border-bottom: 0;
+      border-top: 5px solid var(--command-ink);
+    }
+  }
+  .themed-select-button:enabled:hover .themed-select-chevron { background: var(--command-hover); }
+  .themed-select[data-open] .themed-select-chevron {
+    background: var(--command-down);
+    box-shadow: var(--command-down-shadow);
+  }
+  .themed-select-menu {
+    background: white;
+    border: 1px solid var(--command-focus);
+    border-radius: 0;
+    box-shadow: 2px 3px 4px #0003;
+    padding: 1px;
+  }
+  .themed-select-menu[role="listbox"] .themed-select-option {
+    border-radius: 0;
+    &[aria-selected="true"] {
+      background: var(--highlight);
+      border-color: transparent;
+      color: var(--highlight-text);
+    }
+    &:focus-visible { outline: 1px dotted currentColor; outline-offset: -3px; }
   }
 
   /* The desktop toolbar paints Settings through the shell's control tokens. */
