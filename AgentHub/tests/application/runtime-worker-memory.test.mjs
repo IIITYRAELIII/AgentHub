@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter, once } from "node:events";
 import { Worker } from "node:worker_threads";
+import { constants } from "node:perf_hooks";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -165,14 +166,26 @@ test("existing trace persists bounded worker numeric frames without replacing it
     const privateView = { activeWorkers: 1, sampledWorkers: 0, usedHeapBytes: null,
       failedSamples: 1, private: 123, workers: [{ path: "SECRET", threadId: 7, generation: 2,
         cpuUserUs: 15000, cpuSystemUs: 1000, cpuSampleAtMs: 42 }] };
+    let notify, disconnected = false;
     const sampler = createRuntimePerformanceSampler({ trace: trace.service, instanceId: "worker-memory",
+      observePerformance: callback => {
+        notify = callback;
+        return { observe() {}, disconnect() { disconnected = true; } };
+      },
       cpuSample: { start() {}, stop() {} },
       readHealth: () => ({ diagnostics: {
         process: Object.fromEntries(Array.from({ length: 70 }, (_, i) => [`field${i}`, i])),
         workerMemory: { usageSync: privateView, "SECRET": privateView },
       } }),
     });
-    sampler.sample();
+    sampler.start();
+    try {
+      const major = { detail: { kind: constants.NODE_PERFORMANCE_GC_MAJOR }, startTime: 0, duration: 7 };
+      notify({ getEntries: () => [major, { ...major, duration: 9 }] });
+      notify({ getEntries: () => [{ ...major, detail: { kind: constants.NODE_PERFORMANCE_GC_MINOR } }] });
+      sampler.sample();
+    } finally { await sampler.stop(); }
+    assert.equal(disconnected, true);
     await trace.store.readCommandTimeline("runtime:worker-memory");
     await sampleRuntimeWorkerMemory();
   } finally { await trace.store.close(); }
@@ -183,6 +196,10 @@ test("existing trace persists bounded worker numeric frames without replacing it
     assert.equal(rows.length, 2);
     const frames = rows.map(row => JSON.parse(row.metadata_json));
     assert.equal(Object.keys(frames[0].metrics).length, 64);
+    assert.equal(frames[0].majorCount, 2);
+    assert.equal(frames[0].lastMajorGc.durationMs, 9);
+    assert.ok(frames[0].lastMajorGc.heapBytes >= frames[0].lastMajorGc.oldBytes);
+    assert.ok(Object.values(frames[0].lastMajorGc).every(Number.isFinite));
     assert.deepEqual(frames[1].metrics, { "workers.usageSync.activeWorkers": 1,
       "workers.usageSync.sampledWorkers": 0, "workers.usageSync.failedSamples": 1 });
     assert.equal(frames[1].owner, "usageSync");
