@@ -146,6 +146,15 @@ comment changes advance the folder/catalog revision. Checked legacy rename
 preserves the comment and its original receipt identity. There is no second
 comment store, connection, transport route or mutation queue.
 
+Schema 18 adds the folder's visible Workspace minimum, defaulting to 3 while
+preserving existing identities and revisions. The catalog projects the value
+alongside the folder metadata. The existing checked update saves a supplied
+nonnegative safe integer under the same CAS, transaction and receipt. Checked
+rename and updates by clients that omit the field preserve the stored value. A
+changed minimum advances the folder and catalog revisions, including the
+Workspace source revision for Desktop snapshots.
+See [ADR-HUB-836](../decisions/ADR-HUB-836-folder-visible-workspace-minimum.md).
+
 The catalog snapshot carries the shared folder placements as an ordered array of
 folder IDs and nonnegative slots. A slot counts standalone Workspace rows, whose
 relative order continues to follow activity. Slot ties use array order. The

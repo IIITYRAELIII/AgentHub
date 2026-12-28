@@ -4689,7 +4689,7 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
     running ||= hasRunningStream;
     return hasRunningStream || recentWorkspaceIds.has(item.id);
   });
-  let remaining = 3 - requiredItems.length;
+  let remaining = (folderCatalogController?.minimumVisibleWorkspaces(folder.name) ?? 0) - requiredItems.length;
   const compact = remaining > 0 ? items.filter(item => {
     if (requiredItems.includes(item)) return true;
     if (remaining <= 0) return false;
@@ -4712,7 +4712,7 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
     type: "button", "data-folder-members-toggle": folderId,
     "aria-controls": listId, "aria-expanded": String(expanded),
   }), toggleLabel);
-  const members = visible.length
+  const members = items.length
     ? visible.map(item => renderTaskWorkspaceItem(item, selectedWorkspaceId, { folderMember: true }))
     : [priorList?.querySelector(":scope > .task-workspace-folder-empty")
       ?? window.AgentHubInterfaceLanguage.bind(el("li", {

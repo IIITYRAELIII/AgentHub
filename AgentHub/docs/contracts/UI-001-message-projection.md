@@ -6,9 +6,11 @@ Folder editing uses the existing Workspace editor shell/classes, wrapped name
 and optional comment fields and native dialog focus behavior. Desktop menu and
 Mobile pencil/menu open the same editor; the bespoke text/rename layer is gone.
 The editor also shows the owner's folder rules and shared-rule connections.
-One Save submits changed rules with the name and comment through the checked
-folder owner. Cancel/no-change submits nothing. Snapshots cannot replace an
-open draft or steal its focus.
+One Save submits changed rules and the visible Workspace minimum with the name
+and comment through the checked folder owner. The minimum accepts nonnegative
+integers within the exact storage range. Clearing the field restores 3. Invalid
+input shows an inline error and retains the draft. Cancel/no-change submits
+nothing. Snapshots cannot replace an open draft or steal its focus.
 A known stale rejection safely rereads the same folder identity, retains the
 draft and binds the latest revision; only a second explicit Save may submit a
 new identity. Deleted identities cannot be replaced by matching names. UNKNOWN
@@ -39,9 +41,12 @@ order, and other clients receive confirmed positions in the existing snapshot.
 Updates to folder placements alone refresh the Dashboard catalog and preserve
 the board cards and their active gestures. Compact folder disclosure remains a
 local preference. The compact folder includes members with a running turn and
-every member in Recent, then fills to three members when needed. The visible
-members retain their relevance order and appear once. The set follows running
-turns and Recent across chat switches.
+every member in Recent, then fills to the folder's configured minimum when needed.
+The default minimum is 3. At 0, the expand control remains available when the
+folder has hidden members, including when the compact list is empty. The
+visible members retain their relevance order and appear once. The set follows
+running turns and Recent across chat switches.
+See [ADR-HUB-836](../decisions/ADR-HUB-836-folder-visible-workspace-minimum.md).
 
 Folder deletion uses the shared native confirmation shell, exact server member
 list, initial Cancel focus, body-only scroll and a visible footer. No mutation

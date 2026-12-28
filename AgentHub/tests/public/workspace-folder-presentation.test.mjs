@@ -470,7 +470,7 @@ test("Folder drop paints before its receipt and checks the same request after a 
   }
 });
 
-test("A compact folder retains running Workspaces with three Recent members regardless of the open chat", async () => {
+test("A compact folder fills to its minimum and retains running and Recent Workspaces across chats", async () => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
@@ -479,10 +479,10 @@ test("A compact folder retains running Workspaces with three Recent members rega
     const recentIds = ["folder-a-0","folder-a-2","folder-a-3"];
     const withRunning = ["folder-a-0",runningWorkspace,"folder-a-2","folder-a-3"];
     const original = data.tasks;
-    const project = (selectedId, running, completedRecent = false) => original.map(value => {
+    const project = (selectedId, running, completedRecent = false, includeRecent = true) => original.map(value => {
       const isRunningWorkspace = value.workspaceId === runningWorkspace;
       const runs = isRunningWorkspace && running;
-      const relevant = recentIds.includes(value.workspaceId) || isRunningWorkspace && (runs || completedRecent);
+      const relevant = includeRecent && recentIds.includes(value.workspaceId) || isRunningWorkspace && (runs || completedRecent);
       return { ...value, id: value.id ?? value.streamId, selected: (value.id ?? value.streamId) === selectedId, running: runs, unread: false,
         run: runs ? value.run : null,
         ...(relevant ? {} : { lastActivity: new Date(now - 3600_000).toISOString() }) };
@@ -495,12 +495,22 @@ test("A compact folder retains running Workspaces with three Recent members rega
     const recent = page.locator("[data-activity-recent-list]");
     const active = page.locator("[data-activity-stream-list]");
     const toggle = folder.locator("[data-folder-members-toggle]");
-    const publish = (selectedId, running, completedRecent) => page.evaluate(next => {
+    const publish = (selectedId, running, completedRecent, includeRecent) => page.evaluate(next => {
       const target = next.find(task => task.selected);
       Object.assign(window.__agentHubFixture.snapshot, { tasks: next,
         selected: { streamId: target.streamId, threadId: target.threadId, provider: target.provider } });
       window.AgentHub.setTasks(next);
-    }, project(selectedId, running, completedRecent));
+    }, project(selectedId, running, completedRecent, includeRecent));
+    const publishMinimum = (minimum, advanceFolderRevision = true) => {
+      const catalog = data.workspaceFolders;
+      data.workspaceFolders = { ...catalog, revision: `minimum-${minimum}`,
+        folders: catalog.folders.map(entry => entry.name === "Alpha"
+          ? { ...entry, revision: entry.revision + Number(advanceFolderRevision), minimumVisibleWorkspaces: minimum } : entry) };
+      return page.evaluate(({ workspaces, workspaceFolders }) => {
+        window.__agentHubFixture.snapshot.workspaceFolders = workspaceFolders;
+        window.AgentHub.setWorkspaces(workspaces, [], workspaceFolders);
+      }, data);
+    };
     await publish("stream-a", true);
     assert.deepEqual(await ids(), withRunning);
     assert.equal(await folder.locator('[data-workspace-select="folder-a-1"]').getAttribute("aria-pressed"), "false");
@@ -510,6 +520,7 @@ test("A compact folder retains running Workspaces with three Recent members rega
     assert.equal((await ids()).length, 6);
     await toggle.click();
     assert.deepEqual(await ids(), withRunning);
+    await publishMinimum(0);
     await publish("folder-a-4-stream", true);
     assert.deepEqual(await ids(), withRunning);
     await publish("folder-a-1-stream", false, true);
@@ -519,6 +530,16 @@ test("A compact folder retains running Workspaces with three Recent members rega
     await publish("folder-a-1-stream", false);
     assert.equal(await recent.locator('[data-activity-task-id="folder-a-1-stream"]').count(), 0);
     assert.deepEqual(await ids(), recentIds);
+    await publish("stream-a", false, false, false);
+    assert.deepEqual(await ids(), []);
+    assert.equal(await folder.locator(".task-workspace-folder-empty").count(), 0);
+    assert.equal(await toggle.isVisible(), true);
+    await toggle.click();
+    const all = await ids();
+    assert.equal(all.length, 6);
+    await toggle.click();
+    await publishMinimum(5, false); // A catalog read can observe a direct SQLite update.
+    assert.deepEqual(await ids(), all.slice(0, 5));
   } finally { await browser.close(); }
 });
 

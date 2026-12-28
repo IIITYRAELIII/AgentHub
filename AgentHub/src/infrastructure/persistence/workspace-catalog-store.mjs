@@ -47,7 +47,7 @@ import {
 } from "../../domain/workspace-task-workflow.mjs";
 import { workspaceSettingsWithTaskPrefix } from "../../domain/task-number.mjs";
 
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 18;
 export { DEVELOPER_RULES_MAX_BYTES };
 const SOURCES = new Set(["created", "discovered", "migration", "rebirth"]);
 const DEVELOPER_RULE_SCOPES = new Set(["workspace", "stream"]);

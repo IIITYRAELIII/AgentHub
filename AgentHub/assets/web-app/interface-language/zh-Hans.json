@@ -1293,6 +1293,8 @@
   "workspace.folder.workspacePlural": "工作区文件夹",
   "workspace.folder.name": "名称",
   "workspace.folder.comment": "备注",
+  "workspace.folder.minimum": "可见 Workspace 的最少数量",
+  "workspace.folder.minimumInvalid": "请输入 0 到 9007199254740991 之间的整数。",
   "workspace.folder.customRules": "自定义规则",
   "workspace.folder.linkedRules": "已关联规则",
   "workspace.folder.manage": "管理工作区文件夹",
