@@ -2435,6 +2435,59 @@ test("shipped canonical receipt beats stale wait before history across reload an
   } finally { await browser.close(); }
 });
 
+test("unchanged receipts do not project chat again while the active reply advances", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    const initial = snapshot();
+    initial.tasks[0].running = true;
+    initial.tasks[0].run = {
+      id: "live-run", turnId: "live-turn", operationKind: "user-turn", projectionState: "active",
+      responseItemId: "live-item", response: "Active reply version 0",
+    };
+    const receipt = {
+      id: "retained-receipt", provider: "codex", threadId: "thread-a", streamId: "stream-a",
+      clientUserMessageId: "retained-client", displayText: "Earlier user message",
+      accepted: true, providerAccepted: true, steered: true,
+      runId: "earlier-run", turnId: "earlier-turn", nativeMessageId: "earlier-item",
+    };
+    initial.messageReceipts = [receipt];
+    const errors = await openFixture(page, { fixtureSnapshot: initial });
+    const liveBody = page.locator("[data-chat-live] [data-live-body]");
+    await liveBody.getByText("Active reply version 0").waitFor();
+    await page.getByText(receipt.displayText, { exact: true }).waitFor();
+    await page.evaluate(() => {
+      const app = window.AgentHub;
+      window.receiptProjectionCalls = [];
+      for (const name of ["setMessages", "setMessagesPreservingScroll"]) {
+        const project = app[name];
+        app[name] = function (id, messages, ...args) {
+          if (id === "stream-a") window.receiptProjectionCalls.push(messages.map(message => message.clientUserMessageId));
+          return project.call(this, id, messages, ...args);
+        };
+      }
+    });
+    for (let i = 1; i <= 3; i++) {
+      const next = structuredClone(initial);
+      next.version = `live-reply-${i}`;
+      next.tasks[0].run.response = `Active reply version ${i}`;
+      await applyFixtureSnapshot(page, next);
+      await liveBody.getByText(next.tasks[0].run.response).waitFor();
+    }
+    const repeatProjections = await page.evaluate(() => window.receiptProjectionCalls);
+    assert.deepEqual(repeatProjections, []);
+
+    const changed = structuredClone(initial);
+    changed.version = "changed-retained-receipt";
+    changed.tasks[0].run.response = "Active reply with changed receipt";
+    changed.messageReceipts[0].nativeMessageId = "proven-canonical-item";
+    await applyFixtureSnapshot(page, changed);
+    await liveBody.getByText(changed.tasks[0].run.response).waitFor();
+    assert.ok(await page.evaluate(() => window.receiptProjectionCalls.flat().includes("retained-client")));
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("shipped queue keeps the message and controls visible during context maintenance", {
   timeout: 30_000,
 }, async () => {
