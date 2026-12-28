@@ -108,6 +108,7 @@ export function createTelegramControllerComposition({
     queue: interactiveJobs,
     stopping: isStopping,
     sendMessage: sendMessageTo,
+    getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
   });
   const scheduleInteractiveJob = (...args) => interactiveJobService.schedule(...args);
 

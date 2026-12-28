@@ -312,6 +312,7 @@ export function createInteractionShellPhase({
   const runShell = createRunShellComposition({
     presentation: {
       telegramLimit: settings.telegramLimit,
+      getInterfaceLanguage: () => config.interfaceLanguageSetting?.snapshot().language ?? "ru",
       claudeModelLabels: settings.claudeModelLabels,
       codexReasoningLabels: settings.codexReasoningLabels,
       codexModelLabel: settings.codexModelLabel,

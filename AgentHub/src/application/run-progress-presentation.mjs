@@ -1,4 +1,5 @@
 import { visibleCodexAssistantText } from "../domain/codex-response-annotation.mjs";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 
 export class RunProgressPresentation {
   constructor({
@@ -17,6 +18,7 @@ export class RunProgressPresentation {
     currentCodexReasoning,
     currentClaudeReasoning,
     taskExecutionOwners,
+    getInterfaceLanguage = () => "ru",
   }) {
     this.telegramLimit = telegramLimit;
     this.claudeModelLabels = claudeModelLabels;
@@ -33,9 +35,11 @@ export class RunProgressPresentation {
     this.currentCodexReasoning = currentCodexReasoning;
     this.currentClaudeReasoning = currentClaudeReasoning;
     this.taskExecutionOwners = taskExecutionOwners;
+    this.getInterfaceLanguage = getInterfaceLanguage;
   }
 
   heading(run, done = false) {
+    const { text } = interfaceLocalization.forLocale(this.getInterfaceLanguage());
     const fallbackModel = run?.provider === "claude"
       ? this.claudeModelLabels[this.currentClaudeModel()]
       : this.codexModelLabel(this.currentCodexModel());
@@ -51,7 +55,7 @@ export class RunProgressPresentation {
             : this.taskExecutionOwners.HUB
         ))
         : run?.observer
-          ? "Внешний Claude CLI"
+          ? text("telegram.progress.externalClaude")
           : this.taskExecutionRuntimeLabel(this.taskExecutionOwners.HUB)
     );
     return this.formatProgressHeading({
@@ -59,7 +63,7 @@ export class RunProgressPresentation {
       provider: run?.provider === "claude" ? "Claude Code" : "Codex",
       model: run?.observer ? run.model || null : run?.model ?? fallbackModel,
       reasoning: run?.observer
-        ? run.reasoning || "Подключённый ход"
+        ? run.reasoning || text("telegram.progress.connectedTurn")
         : run?.reasoning ?? fallbackReasoning,
       runtime,
       task: this.taskTitle(run),
@@ -68,12 +72,14 @@ export class RunProgressPresentation {
   }
 
   render(run, done = false) {
-    const parts = [this.heading(run, done), run?.progressStage || "Выполняется…"];
+    const { text, activityText } = interfaceLocalization.forLocale(this.getInterfaceLanguage());
+    const parts = [this.heading(run, done), run?.progressStage
+      ? activityText(run.progressStage) : text("telegram.progress.running")];
     if (done) return parts.join("\n\n").slice(0, this.telegramLimit);
     if (Number(run?.activeTurnCount) > 1) {
-      parts.push(`🔀 Активных ходов в этом потоке: ${Number(run.activeTurnCount)}`);
+      parts.push(text("telegram.progress.activeTurns", { count: Number(run.activeTurnCount) }));
     }
-    const heartbeat = this.formatProgressHeartbeat(run);
+    const heartbeat = this.formatProgressHeartbeat(run, { language: this.getInterfaceLanguage() });
     if (heartbeat) parts.push(heartbeat);
     if (run?.progressReasoning?.trim()) {
       const reasoning = run.progressReasoning.trim();
@@ -81,7 +87,7 @@ export class RunProgressPresentation {
     }
     if (run?.responseText?.trim()) {
       const answer = visibleCodexAssistantText(run.responseText).trim();
-      parts.push(`✍️ Ответ формируется:\n${answer.length > 2400 ? `…${answer.slice(-2400)}` : answer}`);
+      parts.push(text("telegram.progress.partialAnswer", { answer: answer.length > 2400 ? `…${answer.slice(-2400)}` : answer }));
     }
     return parts.join("\n\n").slice(0, this.telegramLimit);
   }

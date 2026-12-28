@@ -5,10 +5,20 @@ import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { normalizedResponseAnnotationSource, normalizedResponseAnnotations } from "../../src/domain/response-annotation-source.mjs";
 import { responseAnnotationDetails } from "../../src/domain/response-annotation-prompt.mjs";
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 const files = ["messages/disclosure.js", "messages/reply.js", "messages/composer-draft-reconciliation.js", "messages/lifecycle.js", "queue-composer-transfer.js"];
 const sources = await Promise.all(files.map(file => readFile(new URL(`../../assets/web-app/${file}`, import.meta.url), "utf8")));
 function runtime(crypto = webcrypto) {
-  const window = {};
+  const { text } = interfaceLocalization.forLocale("ru");
+  const window = { AgentHubInterfaceLanguage: {
+    text,
+    bind(node, key, params, attributes = ["textContent"]) {
+      for (const attribute of attributes) {
+        if (attribute === "textContent") node.textContent = text(key, params);
+        else node.setAttribute(attribute, text(key, params));
+      }
+    },
+  } };
   const context = vm.createContext({ window, crypto, TextEncoder, Uint8Array, atob, btoa, setTimeout, clearTimeout });
   window.crypto = crypto;
   for (let i = 0; i < files.length; i++) vm.runInContext(sources[i], context, { filename: files[i] });

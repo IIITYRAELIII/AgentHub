@@ -19,13 +19,18 @@ test("interactive jobs stay serialized by their bounded queue", async () => {
 
 test("queue saturation rejects only the view command and reports it", async () => {
   const messages = [];
+  let language = "ru";
   const service = new InteractiveJobService({
     queue: { enqueue: () => { throw new Error("full"); } },
     stopping: () => false,
     sendMessage: async (...args) => messages.push(args),
+    getInterfaceLanguage: () => language,
     logger: { error() {}, warn() {} },
   });
   assert.equal(service.schedule("Список задач", 7, async () => {}), false);
   await new Promise((resolve) => setImmediate(resolve));
   assert.match(messages[0][1], /Слишком много команд просмотра/u);
+  language = "en";
+  assert.equal(service.schedule("Streams", 7, async () => {}), false);
+  assert.deepEqual(messages[1], [7, "Too many view requests. Try “Streams” again in a moment."]);
 });

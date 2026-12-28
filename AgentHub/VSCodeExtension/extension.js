@@ -271,7 +271,10 @@ class WorkLogViewProvider {
 
   async currentBridge() {
     if (!this.bridge) {
-      this.bridge = new AgentHubBridge({ runtimeRoot: EXTENSION_PROFILE.runtimeRoot });
+      this.bridge = new AgentHubBridge({
+        runtimeRoot: EXTENSION_PROFILE.runtimeRoot,
+        getInterfaceLanguage: () => this.interfaceLanguage,
+      });
       this.unsubscribeJournal = await this.bridge.subscribeJournal(
         () => this.scheduleRefresh(0),
       );

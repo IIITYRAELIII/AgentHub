@@ -1,7 +1,6 @@
 (() => {
   const PREFIX = "\uE200visualize\uE202";
   const END = "\uE201";
-  const UNAVAILABLE = "Визуализация недоступна";
   const LUCIDE = '<script src="https://unpkg.com/lucide@1.17.0/dist/umd/lucide.js"'
     + ' crossorigin="anonymous" integrity="sha384-mB5yN6ht29opTeLuaWk+os1xURIPXV1kaH+TrwgB4vDhbgo4HasARHOtSjMaavQn"></script>';
   const STATIC_SOURCES = [
@@ -85,7 +84,8 @@
       if (input.metadata?.wide) this.classList.add("is-wide");
       this.#status = document.createElement("span");
       this.#status.setAttribute("role", "status");
-      this.#status.textContent = input.metadata && input.load ? "Загрузка визуализации…" : UNAVAILABLE;
+      window.AgentHubInterfaceLanguage.bind(this.#status, input.metadata && input.load
+        ? "visualization.loading" : "visualization.unavailable");
       this.append(this.#status);
     }
 
@@ -140,13 +140,14 @@
         const { marker, metadata, load } = this.#input;
         const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(marker)));
         const html = await load(Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join(""), commandId);
-        if (typeof html !== "string" || !html) throw new Error(UNAVAILABLE);
+        if (typeof html !== "string" || !html) throw new Error("Missing visualization document");
         const shell = document.querySelector('link[rel="agent-hub-visualization-frame"]')?.href;
-        if (!shell) throw new Error(UNAVAILABLE);
+        if (!shell) throw new Error("Missing visualization frame URL");
         const frame = document.createElement("iframe");
         frame.setAttribute("sandbox", "allow-scripts");
         frame.referrerPolicy = "no-referrer";
-        frame.title = metadata.title || "Визуализация";
+        if (metadata.title) frame.title = metadata.title;
+        else window.AgentHubInterfaceLanguage.bind(frame, "visualization.title", null, ["title"]);
         frame.width = "100%";
         frame.height = "180";
         const url = frameDataUrl(html, getComputedStyle(this).color);
@@ -159,7 +160,7 @@
         this.#watchFrame();
         this.replaceChildren(frame);
       } catch (error) {
-        this.#status.textContent = UNAVAILABLE;
+        window.AgentHubInterfaceLanguage.bind(this.#status, "visualization.unavailable");
         trace?.record("ui-render", "visualization-unavailable", performance.now() - started, commandId, {
           decision: error?.name === "TimeoutError" ? "timeout" : "unavailable",
         }, Date.now(), "failed");

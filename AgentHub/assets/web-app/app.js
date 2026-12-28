@@ -2199,9 +2199,7 @@ function draftStorageKey() {
 function reportComposerRecoveryFailure() {
   if (composerRecoveryWarningShown) return;
   composerRecoveryWarningShown = true;
-  showToast(
-    "Браузер не может точно сохранить или инвалидировать восстановленное сообщение. Повтори отправку до перезагрузки; обновление интерфейса заблокировано.",
-  );
+  showToast(window.AgentHubInterfaceLanguage.text("chat.inputs.recoveryUnconfirmed"));
 }
 
 function composerRecoveryAuthorityRequest(request) {
@@ -6444,9 +6442,14 @@ function updateAgentRulesLimit(input, output) {
   if (!input) return true;
   const bytes = agentRulesEncoder.encode(String(input.value ?? "")).byteLength;
   const valid = bytes <= AGENT_RULES_LIMIT_BYTES;
-  input.setCustomValidity(valid ? "" : "Правила не должны превышать 32 КиБ в UTF-8.");
+  const language = window.AgentHubInterfaceLanguage;
+  const limit = AGENT_RULES_LIMIT_BYTES / 1024;
+  input.setCustomValidity(valid ? "" : language.text("context.rules.sizeLimit", { limit }));
   if (output) {
-    output.textContent = `${(bytes / 1024).toLocaleString("ru-RU", { maximumFractionDigits: 1 })} / 32 КиБ`;
+    language.bind(output, () => language.text("context.rules.sizeUsed", {
+      used: language.formatNumber(bytes / 1024, { maximumFractionDigits: 1 }),
+      limit,
+    }));
     output.toggleAttribute("data-limit-exceeded", !valid);
   }
   return valid;
@@ -10063,20 +10066,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
   } else if (liveScope) liveMarkdownPrefixes.delete(target);
 }
 
-const activityCopyKeys = new Map([
-  ["Выполненные действия", "chat.streamList.completedActions"],
-  ["Вызовы инструментов", "chat.activity.toolCalls"],
-  ["Ожидаем обновления от Codex…", "chat.activity.codexWaiting"],
-  ["Codex принял ход. Ожидаем обновления…", "chat.activity.codexAccepted"],
-  ["Анализирую поток…", "chat.activity.codexAnalyzing"],
-  ["Этап анализа завершён; ход продолжается.", "chat.activity.codexAnalysisComplete"],
-  ["Codex прислал обновление.", "chat.activity.codexUpdated"],
-]);
-
-function localizedActivityCopy(value) {
-  const key = activityCopyKeys.get(value);
-  return key ? window.AgentHubInterfaceLanguage.text(key) : value;
-}
+const localizedActivityCopy = value => window.AgentHubInterfaceLanguage.activityText(value);
 
 function activityDisclosureSummary({ label = "Выполненные действия", count = 0, stage = "" } = {}) {
   const heading = el("span", { class: "activity-disclosure-label" });
@@ -10200,7 +10190,8 @@ function activityItemNode(activity) {
       () => window.AgentHubInterfaceLanguage.formatDate(activity.time, { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
       : el("span", { class: "activity-time" }),
     activity.label == null ? localizedTextNode("span", "activity-label", "chat.activity.action")
-      : el("span", { class: "activity-label", text: activity.label }),
+      : window.AgentHubInterfaceLanguage.bind(el("span", { class: "activity-label" }),
+        () => localizedActivityCopy(activity.label)),
     el("span", { class: "activity-detail", text: activity.detail ?? "" }),
   ]);
 }
@@ -12237,13 +12228,15 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   const activeActivity = history?.items.findLast(({ activity }) =>
     activity?.status === "running" || activity?.status === "waiting")?.activity;
   const currentAction = history
-    ? liveStage.detail || [activeActivity?.label, String(activeActivity?.detail ?? "").split(/\r?\n/u, 1)[0]]
-      .filter(Boolean).join(" · ")
+    ? liveStage.detail
     : standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
-  const stageDetailKey = activityCopyKeys.get(currentAction);
-  window.AgentHubInterfaceLanguage.bind(stageDetail, stageDetailKey);
-  if (!stageDetailKey) stageDetail.textContent = currentAction;
-  stageDetail.hidden = !currentAction;
+  window.AgentHubInterfaceLanguage.bind(stageDetail, () => currentAction
+    ? localizedActivityCopy(currentAction)
+    : history && activeActivity
+      ? [localizedActivityCopy(activeActivity.label), String(activeActivity.detail ?? "").split(/\r?\n/u, 1)[0]]
+        .filter(Boolean).join(" · ")
+      : "");
+  stageDetail.hidden = !stageDetail.textContent;
   const reasoning = node.querySelector("[data-live-reasoning]");
   const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
   const fileContext = currentFileLinkContext(task);
@@ -17674,7 +17667,7 @@ const AgentHub = {
       }
       if (result.undoToken && result.removedPin) {
         showToast(window.AgentHubInterfaceLanguage.text("ui.actions.unpinned"), {
-          label: "Отменить",
+          label: window.AgentHubInterfaceLanguage.text("chat.message.undoUnpin"),
           onClick: () => requestMessagePinChange({
             pin: result.removedPin,
             pinned: true,

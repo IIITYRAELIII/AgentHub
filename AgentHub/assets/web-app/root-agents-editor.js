@@ -36,16 +36,20 @@
     const state = editorState({ content: input.value, savedContent, maximumBytes });
     save.disabled = input.disabled || state.saveDisabled;
     discard.disabled = input.disabled || !state.changed;
-    status.textContent = state.tooLarge
-      ? `Превышен лимит: ${state.bytes} / ${maximumBytes} байт`
-      : `${state.bytes} / ${maximumBytes} байт${state.changed ? " · есть изменения" : ""}`;
+    const language = window.AgentHubInterfaceLanguage;
+    const key = state.tooLarge ? "context.instructions.overLimit"
+      : state.changed ? "context.instructions.bytesChanged" : "context.instructions.bytes";
+    language.bind(status, () => language.text(key, {
+      bytes: language.formatNumber(state.bytes),
+      limit: language.formatNumber(maximumBytes),
+    }));
     status.toggleAttribute("data-error", state.tooLarge);
   }
 
   function setLoading(loading) {
     if (!input || !status) return;
     input.disabled = loading;
-    if (loading) status.textContent = "Загрузка…";
+    if (loading) window.AgentHubInterfaceLanguage.bind(status, "common.loading");
     else render();
   }
 
@@ -62,7 +66,8 @@
   function setError(message) {
     if (!input || !status) return;
     input.disabled = !loaded;
-    status.textContent = String(message ?? "Не удалось загрузить AGENTS.md");
+    window.AgentHubInterfaceLanguage.bind(status, message == null
+      ? "context.rootAgents.loadFailed" : () => String(message));
     status.setAttribute("data-error", "");
   }
 

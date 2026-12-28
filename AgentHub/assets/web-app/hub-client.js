@@ -5272,7 +5272,7 @@ async function runAction(operation, onError = null, commandId, traceMetadata) {
   } catch (error) {
     onError?.(error);
     agentHub.toast(error?.agentHubComposerRecoveryFailed === true
-      ? "Сообщение отклонено. Браузер не сохранил вложения; повтори отправку до перезагрузки страницы."
+      ? clientCopy("chat.inputs.recoveryAttachmentsFailed", "Сообщение отклонено. Браузер не сохранил вложения; повтори отправку до перезагрузки страницы.")
       : hubErrorMessage(error));
     return null;
   }
@@ -8130,7 +8130,8 @@ const queueComposerReturn = window.AgentHubQueueComposerReturn.create({
   },
   rollbackDraft: (...args) => agentHub.rollbackQueueComposerTransfer(...args),
   applySnapshot,
-  notify: (message) => agentHub.toast(message),
+  notify: message => agentHub.toast(controlAcknowledgementCopy(message,
+    "chat.queue.returnedToComposer", "Сообщение возвращено в композер")),
 });
 
 agentHub.on("queue:edit", ({ clientTraceId = commandTrace.newId(), ...request }) => runAction(
