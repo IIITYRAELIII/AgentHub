@@ -18,9 +18,11 @@ compact addresses keep their own positions until exact resolution.
 
 The ordinary cold page returns the stored text without the legacy lookup.
 The browser's existing post-paint history refresh resolves the address and
-keeps its selection and reading position. It rechecks the exact stored
-answer after reading the proof. Full and addressed reads still return the
-verified citation in the same response.
+keeps its selection and reading position. It rechecks the exact indexed
+answer after reading the proof and checks the committed terminal revision
+when building the page. A newer committed terminal invalidates the proof
+even while the index still returns the earlier answer. Full and addressed
+reads still return the verified citation in the same response.
 
 The correction is a read projection. Source locators, range hashes and
 durable messages retain their existing owners. No scan or migration rewrites

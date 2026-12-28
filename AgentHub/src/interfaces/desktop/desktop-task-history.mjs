@@ -1753,8 +1753,8 @@ export function createDesktopTaskHistoryFactory({
     // The browser settles the selected history again after painting its cold
     // local page. Keep exact, full and paginated reads on the synchronous path.
     const coldLatestPage = deferProviderRefresh && !params.focusTurnId && !refreshRequested;
+    const recheckTurn = params.preferLocalHistory === true && params.before == null && !params.focusTurnId && !fullHistory;
     if (!coldLatestPage && historyReader.readCodexAnnotationSource) {
-      const recheckTurn = params.preferLocalHistory === true && params.before == null && !params.focusTurnId && !fullHistory;
       await Promise.all(page.flatMap((item, index) => {
         const source = pageSources[index];
         const identity = { provider: source?.provider ?? provider, threadId: source?.threadId ?? selectedThreadId };
@@ -1788,6 +1788,14 @@ export function createDesktopTaskHistoryFactory({
         const source = pageSources[index];
         const itemProvider = source?.provider ?? provider;
         const itemThreadId = source?.threadId ?? selectedThreadId;
+        const nativeProofs = nativeReferences.get(item);
+        // The terminal can supersede an answer before the history index sees it.
+        // Check at projection time, after all asynchronous reads have settled.
+        const proofsSuperseded = nativeProofs && recheckTurn && sync("history-annotation-terminal-revision", () =>
+          historyReader.supersededAnswer?.({
+            provider: itemProvider, threadId: itemThreadId, turnId: item.id,
+            revision: historyTerminalRevision(item) || 1,
+          }));
         const auditedOrigins = new Map();
         const auditedOriginForClientMessage = (clientUserMessageId) => {
           const clientId = String(clientUserMessageId ?? "").trim();
@@ -2004,7 +2012,7 @@ export function createDesktopTaskHistoryFactory({
                 : null;
               const references = role === "agent"
                 ? projectedAnnotationReferences(message, sourceMessages, messageIndex,
-                  { provider: itemProvider, threadId: itemThreadId }, nativeReferences.get(item)?.get(message.itemId)) : [];
+                  { provider: itemProvider, threadId: itemThreadId }, proofsSuperseded ? undefined : nativeProofs?.get(message.itemId)) : [];
               const retainedBatches = references.length
                 ? retainedAnnotationBatches(references, { provider: itemProvider, threadId: itemThreadId, turnId: item.id },
                   sourceMessages.slice(0, messageIndex), annotationBatches)

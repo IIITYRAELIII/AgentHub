@@ -21,6 +21,7 @@ import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/deskt
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { ManagedRunHistoryService } from "../../src/application/managed-run-history-service.mjs";
 import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
 import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
@@ -1592,7 +1593,6 @@ test("Codex recovers the citation changed only by case from the exact original i
 
 test("cold history paints stored text before proving a legacy citation", { timeout: 45_000 }, async () => {
   const browser = await launchBrowser();
-  const local = { ...binding, streamId: "stream-b", threadId: "thread-b" };
   const source = compactCitationInput("~TKlqzzo7THaiVKpt_tNqaQ", "cold-source", "Original selected fragment");
   const distinct = compactCitationInput("~TKlqzzo7ThaIVKpt_tNqaQ", "cold-ambiguous", "Different selected fragment");
   const marker = batchMarker("~TKlqzzo7THAiVKpt_tNqaQ");
@@ -1604,9 +1604,22 @@ test("cold history paints stored text before proving a legacy citation", { timeo
       ({ ...reference, target })),
   };
   try {
-    for (const scenario of ["recovered", "navigation", "superseded", "ambiguous"]) {
+    for (const scenario of ["recovered", "navigation", "superseded", "terminal-superseded", "ambiguous"]) {
       const page = await browser.newPage({ viewport: { width: 1280, height: 760 } });
       page.setDefaultTimeout(7_000);
+      const directory = await mkdtemp(path.join(os.tmpdir(), "hub-cold-citation-terminal-"));
+      const local = { ...binding, streamId: "stream-b", threadId: "thread-b", projectRoot: directory };
+      const store = new LocalTaskSyncStore({ filePath: path.join(directory, "tasks.json") });
+      const terminalStore = new ProviderTurnTerminalStore({ dataDir: directory });
+      const readState = new TaskReadStateStore({ dataDir: directory });
+      const historyProjection = createDesktopHistoryProjection({ taskSyncStore: store, readStateStore: readState, turnEndDelivery: {} });
+      const completedAt = "2026-11-22T10:00:00.000Z";
+      const commit = finalAnswer => terminalStore.commit({
+        ...local, turnId, status: "completed", finalAnswer,
+        lastMessage: { text: finalAnswer, updatedAt: completedAt },
+        payload: { completion: { finalAnswer, completedAt }, history: { responseText: finalAnswer,
+          responseItemId: final.itemId, clientUserMessageId: source.clientUserMessageId, userMessages: [source] } },
+      });
       const held = Promise.withResolvers();
       const started = Promise.withResolvers();
       const followed = Promise.withResolvers();
@@ -1614,14 +1627,15 @@ test("cold history paints stored text before proving a legacy citation", { timeo
       const proofEvents = [];
       let traceId;
       let firstReadAt;
-      let turn = { id: turnId, status: "completed", completed: true, terminalRevision: 1, answer: final.text,
+      const turn = { id: turnId, status: "completed", completed: true, completedAtRevision: 1, answer: final.text,
         messages: scenario === "ambiguous" ? [source, distinct, final] : [source, final] };
       const api = createDesktopTaskHistoryFactory({
         selection: { activeProvider: () => local.provider, threadId: () => local.threadId, chatId: () => 42 },
         catalog: { entries: () => [local] },
         historyReader: {
-          readPage: () => ({ total: 1, start: 0, messageTotal: turn.messages.length, items: [{ ...local, turn }] }),
-          readTurn: () => turn,
+          readPage: (keys, options) => store.readHistoryPage(keys, options),
+          readTurn: key => historyProjection.readExactHistoryTurn(key),
+          supersededAnswer: key => readState.supersedes(key),
           refresh: () => ({ sourceFresh: true }),
           readCodexAnnotationSource: async () => {
             started.resolve();
@@ -1633,6 +1647,10 @@ test("cold history paints stored text before proving a legacy citation", { timeo
         responseBudget: { fit: fitTaskHistoryPayload },
       });
       try {
+        await readState.initialize();
+        await store.load();
+        assert.equal((await commit(final.text)).terminal.terminalRevision, 1);
+        await store.recordHistory(local, [turn]);
         page.on("request", request => {
           if (request.url().endsWith("/api/command-trace/client-events")) clientEvents.push(...request.postDataJSON().events);
         });
@@ -1699,7 +1717,11 @@ test("cold history paints stored text before proving a legacy citation", { timeo
           await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-a");
         } else if (scenario === "superseded") {
           const revised = { ...final, text: final.text.replace("Stored response", "Replacement response") };
-          turn = { ...turn, terminalRevision: 2, answer: revised.text, messages: [source, revised] };
+          await store.recordHistory(local, [{ ...turn, completedAtRevision: 2, answer: revised.text, messages: [source, revised] }]);
+        } else if (scenario === "terminal-superseded") {
+          assert.equal((await commit("Durable replacement without the citation")).terminal.terminalRevision, 2);
+          assert.equal(readState.supersedes({ ...local, turnId, revision: 1 }), true);
+          assert.equal(store.historyTurn({ ...local, turnId }).completedAtRevision, 1);
         }
         held.resolve();
         const refreshed = await followed.promise;
@@ -1723,13 +1745,22 @@ test("cold history paints stored text before proving a legacy citation", { timeo
         } else {
           assert.notEqual(refreshed.items?.[0]?.messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
             source.clientUserMessageId);
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
           assert.equal(await link.count(), 0);
+          if (scenario === "terminal-superseded") {
+            assert.equal(store.historyTurn({ ...local, turnId }).completedAtRevision, 1);
+            await article.locator("[data-citation-unavailable]").waitFor();
+            console.log(JSON.stringify({ traceId, terminalRevision: 2, historyProjectionRevision: 1, staleCitationRendered: false }));
+          }
         }
         assert.deepEqual(errors, []);
       } finally {
         held.resolve();
         await page.unrouteAll({ behavior: "ignoreErrors" });
         await page.close();
+        await store.close();
+        await readState.close();
+        await rm(directory, { recursive: true, force: true });
       }
     }
   } finally { await browser.close(); }
