@@ -481,3 +481,87 @@ test("only a matching submitted receipt closes a question before slow snapshot r
     assert.equal(await blockingNeighbor.isVisible(), true);
   } finally { await browser.close(); }
 });
+
+test("the last submitted question clears its indicators without rendering the open chat again", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  let releaseSnapshot;
+  const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
+  try {
+    const key = "question:" + "c".repeat(64);
+    const initial = snapshot();
+    initial.pendingApprovals = [question(key, "stream-a", { dialog: { title: "Test dialog" } })];
+    const history = {
+      streamId: "stream-a", provider: "codex", threadId: "thread-a",
+      start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "long-history",
+      items: [{ id: "history-turn", completed: true, terminalRevision: 1, messages: [{
+        role: "agent", itemId: "history-item", phase: "final", text: "Retained history.\n\n".repeat(300),
+      }] }],
+    };
+    let responses = 0;
+    const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: history, surface: "web", localWeb: true,
+      beforeNavigation: () => page.route("**/api/control*", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (action === "snapshot" && responses > 0) await snapshotGate;
+        if (action !== "resolve-approval") return route.fallback();
+        assert.equal(params.key, key);
+        responses++;
+        await route.fulfill({ json: { ok: true, result: {
+          decision: "submitted", clientUserMessageId: "question-answer:" + key.slice("question:".length),
+        } } });
+      }) });
+    const card = page.locator('[data-approvals] .approval-dialog');
+    const icon = page.locator('[data-stream-tabs-track] [data-stream-tab-id="stream-a"] [aria-label="Открытый вопрос"]');
+    await icon.waitFor();
+    await page.getByText("Retained history.", { exact: true }).first().waitFor();
+    await card.getByLabel("Второй").check();
+    const composer = page.locator("[data-composer-input]");
+    await composer.fill("Draft during the question");
+    const initialTop = await page.evaluate(async () => {
+      const chat = document.querySelector("[data-chat-scroll]");
+      chat.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      chat.scrollTop = 300;
+      const trace = window.AgentHubCommandTrace;
+      window.dialogRenderSpans = [];
+      trace.bindReporter(async ({ events }) => window.dialogRenderSpans.push(...events));
+      const patchTask = window.AgentHub.patchTask;
+      window.AgentHub.patchTask = function (id, patch) {
+        if (id !== "stream-a" || patch.openQuestion !== false) return patchTask.call(this, id, patch);
+        const startedAt = Date.now();
+        try { return patchTask.call(this, id, patch); }
+        finally { window.questionPatchWindow = { startedAt, finishedAt: Date.now() }; }
+      };
+      await trace.flush();
+      window.dialogRenderSpans.length = 0;
+      return chat.scrollTop;
+    });
+    assert.ok(initialTop >= 100);
+    await card.locator('[data-action="approval-submit"]').click();
+    await card.waitFor({ state: "detached" });
+    await icon.waitFor({ state: "detached" });
+    const renderSpans = await page.evaluate(async () => {
+      const trace = window.AgentHubCommandTrace;
+      for (let frame = 0; frame < 10; frame++) {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        await trace.flush();
+        const spans = window.dialogRenderSpans.filter(span => span.stage === "ui-render" && span.outcome === "succeeded");
+        if (spans.some(span => span.metadata?.action === "approval-answer-paint")) {
+          const { startedAt, finishedAt } = window.questionPatchWindow;
+          return spans.filter(span => span.observedAtMs >= startedAt && span.observedAtMs <= finishedAt)
+            .map(span => span.metadata.action);
+        }
+      }
+      throw new Error("Missing frame after the answer");
+    });
+    assert.ok(!renderSpans.includes("chat"), JSON.stringify(renderSpans));
+    assert.equal(responses, 1);
+    assert.equal(await composer.inputValue(), "Draft during the question");
+    const finalTop = await page.locator("[data-chat-scroll]").evaluate(node => node.scrollTop);
+    assert.ok(Math.abs(finalTop - initialTop) <= 1, JSON.stringify({ initialTop, finalTop }));
+    assert.deepEqual(errors, []);
+  } finally {
+    releaseSnapshot();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await browser.close();
+  }
+});
