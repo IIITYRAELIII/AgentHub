@@ -1089,26 +1089,16 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
           const tab = group.querySelector(".stream-tab");
           const tabBox = tab.getBoundingClientRect();
           const groupBox = group.getBoundingClientRect();
-          const innerRight = getComputedStyle(group, "::after");
-          const innerLeft = group.querySelector(".stream-tab-divider") ?? group;
-          const leftStyle = getComputedStyle(innerLeft, innerLeft === group ? "::before" : null);
-          const left = innerLeft === group ? groupBox.left + parseFloat(leftStyle.left)
-            : innerLeft.getBoundingClientRect().left;
-          const right = groupBox.right - parseFloat(innerRight.right) - parseFloat(innerRight.width);
-          const nextDivider = group.nextElementSibling?.querySelector(".stream-tab-divider");
-          const track = group.parentElement;
-          const sharedRight = nextDivider?.getBoundingClientRect().left
-            ?? groupBox.right + parseFloat(getComputedStyle(track).columnGap);
+          const side = getComputedStyle(tab, "::before");
           return {
             current: tab.hasAttribute("data-current"),
-            rightVisible: innerRight.content !== "none" && innerRight.visibility === "visible",
-            leftVisible: leftStyle.content !== "none" && leftStyle.visibility === "visible",
-            edges: [tabBox.left, tabBox.right, left, right, sharedRight],
-            clearance: [tabBox.left - left - parseFloat(leftStyle.width), sharedRight - tabBox.right],
+            edges: [tabBox.left, tabBox.right],
+            clearance: [tabBox.left - groupBox.left, groupBox.right - tabBox.right],
+            strokes: [side.borderLeftWidth, side.borderRightWidth],
           };
         }),
-        firstExtraVisible: getComputedStyle(document.querySelector(".stream-tabs-controls"), "::after")
-          .visibility === "visible",
+        endStrokes: [".stream-tabs-controls", ".stream-tabs-track"].map(selector =>
+          getComputedStyle(document.querySelector(selector), "::after").width),
       }), { suffix, start }));
     }
     t.diagnostic(JSON.stringify({ coldRequests, evidence, expectedScrollB, errors }));
@@ -1120,19 +1110,16 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
     assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
-    assert.deepEqual(evidence.map(row => row.firstExtraVisible), [false, true],
-      "the extra line beside the add button is only shown when the first tab is inactive");
-    assert.deepEqual(evidence.map(row => row.dividers.map(({ edges, clearance, ...visibility }) => visibility)), [
-      [{ current: true, rightVisible: false, leftVisible: true },
-        { current: false, rightVisible: true, leftVisible: true }],
-      [{ current: false, rightVisible: false, leftVisible: true },
-        { current: true, rightVisible: false, leftVisible: true }],
-    ], "the shared divider stays visible at the same boundary in both selections");
     assert.deepEqual(evidence[0].dividers.map(row => row.edges), evidence[1].dividers.map(row => row.edges),
-      "switching tabs preserves the divider and tab positions");
-    for (const { dividers } of evidence) {
-      assert.deepEqual(dividers.map(row => row.clearance), [[3, 3], [3, 3]],
-        "both strokes are separated from the first and next tab frames by the same gap");
+      "switching tabs preserves both edges");
+    for (const { dividers, endStrokes, suffix } of evidence) {
+      assert.deepEqual(endStrokes, ["1px", "1px"], "the controls and the end of the strip keep their own stroke");
+      assert.deepEqual(dividers.map(row => row.current), [suffix === "a", suffix === "b"]);
+      for (const row of dividers) {
+        assert.deepEqual(row.clearance, [0, 0], "no extra space inside the tab group");
+        assert.deepEqual(row.strokes, row.current ? ["0px", "0px"] : ["1px", "1px"],
+          "only the selected tab replaces its two side strokes with the active frame");
+      }
     }
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");

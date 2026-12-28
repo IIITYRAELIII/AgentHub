@@ -82,7 +82,8 @@ function fitContour(card) {
   const edgeInset = Number.parseFloat(style.getPropertyValue("--stream-run-inset")) || 0;
   const halfStroke = card.hasAttribute("data-interstream-run") ? 1.75 : 1;
   const runInset = Math.max(frame.edge, edgeInset + halfStroke);
-  const innerInset = fitted && card.matches(".stream-tabs-track .stream-tab") ? 1 : 4.5;
+  // Top tabs share a perimeter whether the running effect uses SVG or a sprite.
+  const innerInset = card.matches(".stream-tabs-track .stream-tab") ? Math.max(frame.edge, edgeInset + 1) : 4.5;
   for (const [path, inset] of [[outline, runInset], [layer.querySelector(".stream-frame-inner"), innerInset]]) {
     const transform = `translate(${frame.x} ${frame.y})`;
     const d = contourPath(frame.width, frame.height, corners, frame.cut, inset);

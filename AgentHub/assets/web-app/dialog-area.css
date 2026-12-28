@@ -120,6 +120,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls {
   border-right-color: transparent;
+  position: relative;
 }
 
 .stream-tab-utility {
@@ -188,7 +189,6 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs-track {
   --stream-tab-divider-inset: 6px;
-  --stream-tab-divider-clearance: 3px;
   align-self: center;
   align-items: stretch;
   display: flex;
@@ -276,41 +276,6 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group:first-child::before,
-.stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group::after {
-  background: var(--dialog-hairline);
-  content: "";
-  inset-block: var(--stream-tab-divider-inset);
-  pointer-events: none;
-  position: absolute;
-  width: 1px;
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
-  padding-inline-start: calc(var(--stream-tab-divider-clearance) + 1px);
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-divider {
-  margin-inline-end: var(--stream-tab-divider-clearance);
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group:first-child::before {
-  left: 0;
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group::after {
-  right: -1px;
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls {
-  border-right-color: transparent;
-  position: relative;
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"]
   :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:not([hidden])),
       .stream-tabs-track:has(> .stream-tab-group:not([hidden])))::after {
   background: var(--dialog-hairline);
@@ -330,28 +295,13 @@ html[data-view="chat"][data-surface][data-theme] {
   margin-block: var(--stream-tab-divider-inset, 6px);
 }
 
-/* Keep the following group's leading stroke (or the track's final stroke)
-   fixed. Only the extra stroke disappears when the boundary touches selection. */
-&:not(:is([data-theme="nexus"], [data-theme="nexus-sky"]))
-  .stream-tabs[data-stream-card-gap-mode="on"]
-  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child > .stream-tab[data-current]),
-      .stream-tab-group:has(> .stream-tab[data-current], + .stream-tab-group:not([hidden]) > .stream-tab[data-current]))::after {
-  visibility: hidden;
-}
-
-&:is([data-theme="nexus"], [data-theme="nexus-sky"])
-  .stream-tabs[data-stream-card-gap-mode="on"] {
-  .stream-tab-group:first-child {
-    padding-inline-start: 0;
-  }
-
-  .stream-tab-group::before,
-  .stream-tab-group::after,
+.stream-tabs[data-stream-card-gap-mode="on"] {
   .stream-tab-divider {
     display: none;
   }
 
-  /* The active frame paints the same two edges as the resting side strokes. */
+  /* Both resting strokes belong to the tab, on the same perimeter as
+     hover, selection and status. Only the gap separates adjacent tabs. */
   .stream-tabs-track .stream-tab:not([data-current])::before {
     border-inline: 1px solid var(--dialog-hairline);
     content: "";
