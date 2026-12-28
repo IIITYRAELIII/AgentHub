@@ -160,7 +160,7 @@ html[data-background-override="true"][data-background="lake-watercolor"] {
 }
 
 html[data-theme="lake"] {
-  .app-header, .task-rail, .activity-rail, .stream-tabs, .chat-results-toggle {
+  .app-header, .task-rail, .activity-rail, .stream-tabs {
     background: var(--lake-panel);
     backdrop-filter: blur(14px);
   }

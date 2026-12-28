@@ -78,7 +78,10 @@ function fitContour(card) {
   // A separate painted tile or a bevel needs the exact SVG path.
   const fitted = compositor && ["nexus", "nexus-sky"].includes(document.documentElement.dataset.theme)
     && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
-  const runInset = Math.max(frame.edge, card.hasAttribute("data-interstream-run") ? 1.75 : 1);
+  // The theme insets the painted edge. The SVG path traces the stroke center.
+  const edgeInset = Number.parseFloat(style.getPropertyValue("--stream-run-inset")) || 0;
+  const halfStroke = card.hasAttribute("data-interstream-run") ? 1.75 : 1;
+  const runInset = Math.max(frame.edge, edgeInset + halfStroke);
   const innerInset = fitted && card.matches(".stream-tabs-track .stream-tab") ? 1 : 4.5;
   for (const [path, inset] of [[outline, runInset], [layer.querySelector(".stream-frame-inner"), innerInset]]) {
     const transform = `translate(${frame.x} ${frame.y})`;
@@ -168,7 +171,7 @@ function start() {
     attributeFilter: ["data-interstream-run", "data-stream-card-width-mode", "data-stream-card-gap-mode", "data-current"] });
   // A theme switch can change just the corners without resizing the card.
   new MutationObserver(() => forCards(document, schedule)).observe(document.documentElement, {
-    attributes: true, attributeFilter: ["data-theme", "data-view", "data-surface"],
+    attributes: true, attributeFilter: ["data-theme", "data-theme-variant", "data-view", "data-surface"],
   });
 }
 

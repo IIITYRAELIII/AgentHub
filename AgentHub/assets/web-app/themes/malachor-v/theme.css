@@ -215,7 +215,7 @@ html:root[data-theme="malachor-v"][data-surface][data-view] {
     background: transparent;
     box-shadow: none;
   }
-  .task-rail-head, .activity-rail-head, .stream-chat-header, .activity-section-head,
+  .task-rail-head, .activity-rail-head, .stream-chat-header, .activity-section-head, .workspace-task-section > header,
   .task-board-column-head, .task-board-sidebar-head, .journal-shell-head, .statistics-pager {
     background: var(--mv-metal), var(--mv-header);
     border-color: var(--line);

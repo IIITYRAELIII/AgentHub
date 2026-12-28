@@ -183,7 +183,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
     })).status(), 200);
     await page.goto(url + "#/chat/stream/stream-a");
     await page.locator('[data-chat-log] [data-item-id="answer-16"]').waitFor();
-    await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+    await page.locator("[data-theme-select]").selectOption(theme, { force: true });
     return { context, page, errors };
   };
   const names = (start, end) => Array.from({ length: end - start }, (_, index) => label(start + index));

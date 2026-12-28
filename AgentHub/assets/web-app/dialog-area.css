@@ -952,13 +952,13 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .chat-results-toggle::before {
-  background: color-mix(in srgb, var(--surface-1) 70%, transparent);
-  clip-path: polygon(
-    0 0, 100% 0,
-    calc(100% - 0.8rem) calc(100% - 0.2rem), calc(100% - 0.95rem) calc(100% - 0.05rem),
-    calc(100% - 1.12rem) 100%, 1.12rem 100%,
-    0.95rem calc(100% - 0.05rem), 0.8rem calc(100% - 0.2rem)
-  );
+  background: color-mix(in srgb, var(--bg) 95%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 52%, var(--bg));
+  border-top: 0;
+  border-radius: 0 0 .55rem .55rem;
+  /* Taper the tab and rim together while keeping the label and hit area flat. */
+  transform-origin: top center;
+  transform: perspective(3.1rem) rotateX(-30deg) scaleY(1.56);
   content: "";
   inset: 0;
   pointer-events: none;
@@ -1404,7 +1404,11 @@ html[data-view="chat"][data-surface][data-theme] {
   color: var(--dialog-text);
 }
 
-.turn-input > summary.msg-head { cursor: pointer; }
+.turn-input > summary.msg-head {
+  background: transparent !important;
+  cursor: pointer;
+  max-width: 100%;
+}
 .turn-input > summary::-webkit-details-marker { display: none; }
 .turn-input-arrow { width: 14px; height: 14px; flex: none; }
 .turn-input[open] .turn-input-arrow { transform: rotate(90deg); }
@@ -2150,6 +2154,25 @@ html[data-view="chat"][data-surface][data-theme] {
 .msg-system .msg-body p,
 .msg-maintenance .msg-body p {
   margin: 0;
+}
+
+&:is([data-theme="meadow"], [data-theme="lake"]) {
+  .msg-maintenance[data-message-id^="maintenance:compaction:"] .msg-body,
+  .queue-head {
+    background: var(--surface-1);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    padding: 3px 9px;
+  }
+
+  .queue-head {
+    align-self: flex-start;
+  }
+
+  .queue-item {
+    background: var(--dialog-bubble-user);
+  }
 }
 
 &[data-theme="pulsar"] :is(.chat-log, .live-turn-layout) .msg-agent:not(.msg-live),

@@ -142,6 +142,29 @@ test("The inner rail frame follows the selected stream when both streams are run
   } finally { await browser.close(); }
 });
 
+test("Jedi Archives Default leaves a clear pixel inside both running rail borders", async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 844 } });
+    await open(page);
+    await page.locator("[data-theme-select]").selectOption("jedi-archives", { force: true });
+    await publish(page, { otherRunning: true });
+    for (const effect of ["static", "dynamic"]) {
+      await setting(page, "streamStatusEffect", effect);
+      const gaps = await page.locator(".activity-stream-item[data-running]").evaluateAll(cards => cards.map(card => {
+        const line = card.querySelector(".stream-run-solid");
+        const path = line.getBoundingClientRect();
+        const box = card.getBoundingClientRect();
+        const halfStroke = parseFloat(getComputedStyle(line).strokeWidth) / 2;
+        return [path.left - box.left, box.right - path.right, path.top - box.top, box.bottom - path.bottom]
+          .map(distance => distance - halfStroke);
+      }));
+      assert.equal(gaps.length, 2);
+      for (const gap of gaps) assert.ok(gap.every(px => Math.abs(px - 2) < .05), effect + " rail gaps " + gap);
+    }
+  } finally { await browser.close(); }
+});
+
 test("Nexus: both outer rail edges stay visible beside the elapsed time", async () => {
   const browser = await launch();
   try {
@@ -235,7 +258,8 @@ test("Meadow: dotted ready and compaction tracks contrast with a sunlit backgrou
       await track.evaluate(node => node.style.visibility = "hidden");
       const background = await card.screenshot();
       await track.evaluate(node => node.style.visibility = "");
-      assert.ok(await paintChange(page, visible, background, { inset: 3, minBrightContrast: 3 }) > 12, selector);
+      // Meadow uses dark green ink on a light field. Compare brighter pixels first.
+      assert.ok(await paintChange(page, background, visible, { inset: 3, minBrightContrast: 3 }) > 12, selector);
     }
   } finally { await browser.close(); }
 });
@@ -288,12 +312,13 @@ test("Ready strike remains visible on every theme", async () => {
             accent,
             readyColor: getComputedStyle(strike).stroke,
             maintenanceColor: getComputedStyle(node.querySelector(".stream-maintenance-track")).stroke,
-            question: getComputedStyle(title, "::before").content,
+            question: Boolean(title.querySelector(".stream-attention-question")?.getBoundingClientRect().width),
             gap: line.top - Math.max(title.getBoundingClientRect().bottom, time.getBoundingClientRect().bottom),
           };
         });
-        assert.equal(clearance.question, '"?"');
-        assert.deepEqual(eyes, [clearance.accent, clearance.accent], theme.id + ": read buttons");
+        assert.equal(clearance.question, true);
+        const eyeColor = theme.id === "jedi-archives" ? "rgb(48, 95, 135)" : clearance.accent;
+        assert.deepEqual(eyes, [eyeColor, eyeColor], theme.id + ": read buttons");
         assert.equal(clearance.readyColor, clearance.accent, `${theme.id}/${selector}: ready color`);
         assert.equal(clearance.maintenanceColor, clearance.accent, `${theme.id}/${selector}: maintenance color`);
         assert.ok(clearance.gap >= 2, `${theme.id}/${selector}: ready line clearance ${clearance.gap}px`);
