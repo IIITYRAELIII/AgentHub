@@ -67,3 +67,12 @@ test("render includes live details and removes them from terminal card", () => {
   assert.match(done, /Working/);
   assert.doesNotMatch(done, /heartbeat|Reason|Answer/);
 });
+
+test("the accepted follow-up stage uses the Telegram progress language and keeps the agent text", () => {
+  const run = { provider: "codex", progressStage: "Уточнение принято.",
+    progressReasoning: "Исходный текст" };
+  const rendered = language => presentation({ getInterfaceLanguage: () => language })
+    .render(run).split("\n\n").slice(1);
+  assert.deepEqual(rendered("en"), ["Follow-up accepted.", "heartbeat", "💭 Исходный текст"]);
+  assert.deepEqual(rendered("ru"), ["Уточнение принято.", "heartbeat", "💭 Исходный текст"]);
+});

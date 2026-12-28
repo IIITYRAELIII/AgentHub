@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { serverConfigurationEntries } from "../../src/interfaces/web/server-configuration.mjs";
+import { reduceCodexLiveItemEvent } from "../../src/providers/codex/codex-live-item-reducer.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 test("stream tab tooltip and reopened menu follow the confirmed language", async t => {
@@ -285,6 +286,18 @@ test("Codex live activity labels use the confirmed interface language", { timeou
     await publish(source);
     assert.equal(await detail.textContent(), expected);
   }
+  const command = "echo 'Исходный текст'";
+  const waiting = reduceCodexLiveItemEvent({ liveItems: [{
+    id: "waiting", type: "commandExecution", command, status: "running",
+  }] }, "item/commandExecution/terminalInteraction", { itemId: "waiting", stdin: "answer" });
+  await page.evaluate(activity => window.AgentHub.setLive("stream-a", {
+    provider: "codex", threadId: "thread-a", turnId: "language-live-turn",
+    operationKind: "user-turn", projectionState: "active",
+    stage: "Ход выполняется", activities: [activity], text: "Ответ агента дословно",
+  }), waiting);
+  assert.equal(await detail.textContent(), "Command is waiting for terminal input · " + command);
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 5 }));
+  assert.equal(await detail.textContent(), "Команда ожидает терминальный ввод · " + command);
   assert.equal(await body.innerText(), "Ответ агента дословно");
   assert.deepEqual(diagnostics, []);
 });

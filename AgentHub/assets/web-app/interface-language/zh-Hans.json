@@ -2620,6 +2620,8 @@
   "chat.activity.commandCompleted": "命令已完成",
   "chat.activity.commandFailed": "命令执行失败",
   "chat.activity.commandRunning": "正在执行命令",
+  "chat.activity.commandWaitingForInput": "命令正在等待终端输入",
+  "chat.activity.followUpAccepted": "已接受补充说明。",
   "chat.activity.commandWithDetail": "正在执行命令：{command}",
   "chat.activity.filesCompleted": "文件更改已应用",
   "chat.activity.filesRunning": "正在修改文件…",

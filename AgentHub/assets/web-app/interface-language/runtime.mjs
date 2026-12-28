@@ -37,6 +37,8 @@ export function createInterfaceLocalization(dictionaries) {
     ["Команда выполнена", "chat.activity.commandCompleted"],
     ["Команда завершилась с ошибкой", "chat.activity.commandFailed"],
     ["Выполняется команда", "chat.activity.commandRunning"],
+    ["Команда ожидает терминальный ввод", "chat.activity.commandWaitingForInput"],
+    ["Уточнение принято.", "chat.activity.followUpAccepted"],
     ["Изменения файлов применены", "chat.activity.filesCompleted"],
     ["Изменяются файлы…", "chat.activity.filesRunning"],
     ["Файлы изменены", "chat.activity.filesCompleted"],

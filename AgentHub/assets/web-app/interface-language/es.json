@@ -2648,6 +2648,8 @@
   "chat.activity.commandCompleted": "Comando completado",
   "chat.activity.commandFailed": "Error al ejecutar el comando",
   "chat.activity.commandRunning": "Ejecutando comando",
+  "chat.activity.commandWaitingForInput": "El comando está esperando entrada en la terminal",
+  "chat.activity.followUpAccepted": "Aclaración aceptada.",
   "chat.activity.commandWithDetail": "Ejecutando comando: {command}",
   "chat.activity.filesCompleted": "Cambios en los archivos aplicados",
   "chat.activity.filesRunning": "Modificando archivos…",

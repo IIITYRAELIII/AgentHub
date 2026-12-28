@@ -2634,6 +2634,8 @@
   "chat.activity.commandCompleted": "Befehl abgeschlossen",
   "chat.activity.commandFailed": "Befehl fehlgeschlagen",
   "chat.activity.commandRunning": "Befehl wird ausgeführt",
+  "chat.activity.commandWaitingForInput": "Der Befehl wartet auf eine Eingabe im Terminal",
+  "chat.activity.followUpAccepted": "Ergänzung angenommen.",
   "chat.activity.commandWithDetail": "Befehl wird ausgeführt: {command}",
   "chat.activity.filesCompleted": "Dateiänderungen übernommen",
   "chat.activity.filesRunning": "Dateien werden geändert…",

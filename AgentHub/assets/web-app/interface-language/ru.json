@@ -2662,6 +2662,8 @@
   "chat.activity.commandCompleted": "Команда выполнена",
   "chat.activity.commandFailed": "Команда завершилась с ошибкой",
   "chat.activity.commandRunning": "Выполняется команда",
+  "chat.activity.commandWaitingForInput": "Команда ожидает терминальный ввод",
+  "chat.activity.followUpAccepted": "Уточнение принято.",
   "chat.activity.commandWithDetail": "Выполняется команда: {command}",
   "chat.activity.filesCompleted": "Изменения файлов применены",
   "chat.activity.filesRunning": "Изменяются файлы…",

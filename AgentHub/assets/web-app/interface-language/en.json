@@ -2634,6 +2634,8 @@
   "chat.activity.commandCompleted": "Command completed",
   "chat.activity.commandFailed": "Command failed",
   "chat.activity.commandRunning": "Running command",
+  "chat.activity.commandWaitingForInput": "Command is waiting for terminal input",
+  "chat.activity.followUpAccepted": "Follow-up accepted.",
   "chat.activity.commandWithDetail": "Running command: {command}",
   "chat.activity.filesCompleted": "File changes applied",
   "chat.activity.filesRunning": "Changing files…",
