@@ -1,0 +1,172 @@
+html[data-theme="notebook"] {
+  color-scheme: light;
+  --surface-1: #fffdf5;
+  --surface-2: var(--bg);
+  --surface-3: var(--marked);
+  --sunken: color-mix(in srgb, var(--text) 6%, transparent);
+  --text-soft: color-mix(in srgb, var(--text) 89%, var(--bg));
+  --text-muted: color-mix(in srgb, var(--text) 77%, var(--bg));
+  --text-faint: var(--text-muted);
+  --line: color-mix(in srgb, var(--text) 22%, transparent);
+  --line-strong: color-mix(in srgb, var(--text) 46%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 45%, transparent);
+  --accent-glow: none;
+  --selection: color-mix(in srgb, var(--accent) 24%, transparent);
+  --plate-bg: var(--bg);
+  --plate-shadow: none;
+  --card-bg: var(--surface-1);
+  --card-bg-open: var(--surface-1);
+  --card-texture: none;
+  --card-border: var(--line);
+  --card-border-open: var(--accent-line);
+  --card-shadow: 1px 3px 4px #2c130b32, 1px 7px 13px #32160822;
+  --turn-shadow: none;
+  --space-base: var(--bg);
+  --space-glow-a: transparent;
+  --space-glow-b: transparent;
+  --star-opacity: 0;
+  --provider-tone-lightness: 0.46;
+  --provider-tone-chroma: 0.09;
+  --provider-tone-alpha: 0.14;
+  --ok: #246340;
+  --pending: #935e17;
+  --shell-header-background: var(--bg);
+  --shell-panel-radius: var(--radius-lg);
+  --shell-view-switch-background: transparent;
+  --shell-view-switch-border: 0;
+  --shell-tab-radius: var(--radius-chip);
+  --shell-control-radius: var(--radius-sm);
+  --shell-tab-active-background: var(--marked);
+  --shell-tab-active-color: var(--text);
+  --shell-stream-tabs-background: var(--bg);
+  --shell-stream-tab-active-background: var(--marked);
+  --dialog-header-fill: var(--bg);
+  --dialog-tab-radius: var(--radius-chip);
+  --dialog-tab-active-background: var(--marked);
+  --dialog-bubble-user: var(--marked);
+
+  --bg: #faf6e9;
+  --text: #173c5c;
+  --accent: #215a91;
+  --marked: #d7edfc;
+  --radius-lg: 6px;
+  --radius-md: 6px;
+  --radius-sm: 4px;
+  --radius-chip: 6px;
+  --binding: 32px;
+  --paper: repeating-linear-gradient(0deg, #659aac38 0 1px, transparent 1px 27px);
+  --paper-size: auto;
+  --sheet: var(--paper), #fffdf2;
+  --cover: #fffdf2;
+  --dialog-bubble-user: #fff0a8;
+  --dialog-bubble-agent: transparent;
+  --dialog-tab-radius: 6px 6px 0 0;
+  --dialog-tab-background: #ffdf97;
+  --dialog-tab-active-background: #97d9c8;
+  --shell-tab-active-shadow: inset 3px 0 var(--accent);
+  --shell-stream-tabs-background: #eee9d6;
+  --shell-workspace-gap: 12px;
+  --shell-chat-panel-border-width: 0;
+  --shell-chat-border: 0;
+  --hub-background-color: var(--cover);
+  --hub-background-image: var(--paper);
+  --hub-background-size: var(--paper-size);
+  --hub-background-repeat: repeat;
+
+  &[data-background="notebook-grid"] {
+    --paper: repeating-linear-gradient(0deg, #6197c035 0 1px, transparent 1px 18px),
+      repeating-linear-gradient(90deg, #6197c035 0 1px, transparent 1px 18px);
+  }
+  &[data-background="notebook-dots"] {
+    --paper: radial-gradient(circle, #517a854f 1px, transparent 1.2px);
+    --paper-size: 15px 15px;
+  }
+  &[data-background="notebook-blank"] { --paper: none; }
+
+  body { background: var(--cover); }
+  body::before { content: none; }
+  body::after {
+    background: var(--sheet);
+    background-size: var(--paper-size);
+    mask-image: none;
+    opacity: 1;
+    inset: 0;
+  }
+  &[data-view="chat"]:not([data-chat-surface="transparent"]) { --cover: #325967; }
+
+  .journal-shell-head, .page-settings, .statistics-pager, .task-board-empty, .task-board-matrix-head,
+  .context-rules-view > :is(h1, .context-rules-sections, [role="status"]:not(:empty)) {
+    background: var(--surface-1);
+    border-radius: var(--radius-md);
+    padding: 6px 10px;
+  }
+  .server-card, .statistics-card, .board-task-card, .journal-ledger {
+    background: var(--sheet);
+    background-size: var(--paper-size);
+    box-shadow: var(--card-shadow);
+  }
+  .brand-text, .task-rail-title, h1, h2 { font-family: Georgia, serif; }
+}
+
+html:root[data-theme="notebook"][data-view="chat"][data-surface] {
+  .task-rail, .activity-rail {
+    background: radial-gradient(#517a8528 1px, transparent 1.1px) 0 0 / 14px 14px, #f6f3e7;
+    box-shadow: var(--card-shadow);
+  }
+  .chat {
+    position: relative;
+    padding-left: var(--binding);
+    background: var(--sheet);
+    background-size: var(--paper-size);
+    box-shadow: 1px 2px #b6b19e, 2px 5px #faf8ea, 4px 7px #b3b09e;
+  }
+  .chat::after {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 calc(var(--binding) + 10px);
+    border-left: 1px solid #ce786d80;
+    pointer-events: none;
+  }
+  .chat::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: var(--binding);
+    background:
+      repeating-linear-gradient(0deg, transparent 0 13px, #242830 13px, #cbd3d9 15px,
+        white 16px, #667682 18px, #162432 19px, transparent 19px 32px)
+        left center / 68% 32px repeat-y,
+      radial-gradient(circle at 68% 50%, #132431 0 5px, #dfd8ca 6px, transparent 7px)
+        left center / 100% 32px repeat-y;
+    pointer-events: none;
+    z-index: 1;
+  }
+  .stream-chat-columns, .chat-pane, .chat-scroll, .chat-log { background: transparent; }
+  .task-workspace-item { background: #ffdf97; }
+  .task-workspace-item[data-selected], .activity-stream-item[data-current] {
+    --shell-stream-card-background: #97d9c8;
+    background: #97d9c8;
+    box-shadow: inset 3px 0 var(--accent);
+  }
+  .msg-user-bubble, .composer { box-shadow: var(--card-shadow); }
+  .msg-user .msg-head { background: var(--marked); width: max-content; padding: 0 6px; }
+  .msg-head, .msg-body { font-family: Georgia, serif; }
+  .msg-body { font-size: 1.03rem; line-height: 1.62; }
+  .msg-agent .msg-body strong {
+    font-style: italic;
+    text-decoration: underline #fcce61 3px;
+    text-underline-offset: 3px;
+  }
+  .msg-agent .msg-head .msg-author { color: var(--accent); }
+  .chat-log .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  .composer { border-color: #8da6b6; }
+  &[data-surface="mobile"] {
+    --binding: 17px;
+    .chat { padding-left: var(--binding); }
+  }
+}

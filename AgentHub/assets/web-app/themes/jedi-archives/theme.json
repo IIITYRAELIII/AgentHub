@@ -3,7 +3,8 @@
   "name": "Jedi Archives",
   "color": "#f3efe7",
   "order": 180,
-  "styles": "theme.css",
+  "styles": ["theme.css", "variants.css"],
+  "variants": ["Default", "Kyber", "Living Force", "Astrolabe"],
   "assets": {
     "panel-frame": "jedi-archives-panel-frame.webp",
     "message-frame": "jedi-archives-message-frame.webp",
@@ -12,10 +13,10 @@
   },
   "backgrounds": [
     { "id": "jedi-archives", "name": "Высший архив", "asset": "jedi-archives-high-council.webp", "preload": true },
-    { "id": "jedi-archives-hall", "name": "Светлый зал", "asset": "jedi-archives-hall.webp" },
+    { "id": "jedi-archives-hall", "name": "Светлый зал", "defaultForVariant": "Kyber", "asset": "jedi-archives-hall.webp" },
     { "id": "jedi-archives-holocron", "name": "Холокронная читальня", "asset": "jedi-archives-holocron.webp" },
     { "id": "jedi-archives-temple", "name": "Древний храм", "asset": "jedi-archives-temple.webp" },
-    { "id": "jedi-archives-observatory", "name": "Небесная обсерватория", "asset": "jedi-archives-observatory.webp" },
-    { "id": "jedi-archives-conservatory", "name": "Атриум Живой Силы", "asset": "jedi-archives-conservatory.webp" }
+    { "id": "jedi-archives-observatory", "name": "Небесная обсерватория", "defaultForVariant": "Astrolabe", "asset": "jedi-archives-observatory.webp" },
+    { "id": "jedi-archives-conservatory", "name": "Атриум Живой Силы", "defaultForVariant": "Living Force", "asset": "jedi-archives-conservatory.webp" }
   ]
 }

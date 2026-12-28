@@ -1,0 +1,28 @@
+{
+  "id": "notebook",
+  "name": "Записная книжка",
+  "color": "#faf6e9",
+  "order": 200,
+  "styles": "theme.css",
+  "variants": [
+    "Spiral"
+  ],
+  "backgrounds": [
+    {
+      "id": "notebook",
+      "name": "В линейку"
+    },
+    {
+      "id": "notebook-grid",
+      "name": "В клетку"
+    },
+    {
+      "id": "notebook-dots",
+      "name": "В точку"
+    },
+    {
+      "id": "notebook-blank",
+      "name": "Чистый лист"
+    }
+  ]
+}
