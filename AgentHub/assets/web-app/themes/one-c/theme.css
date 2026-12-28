@@ -210,7 +210,7 @@ html[data-theme="one-c"] {
     .task-workspace-item:not([data-selected]):hover { background: #fff7cd; }
     .task-workspace-name { font-weight: 400; }
     .stream-tabs { --dialog-header-fill: #f1f1f1; }
-    .activity-section-head, .activity-section-head button, .settings-section-title,
+    .activity-section-head, .workspace-task-section > header, .activity-section-head button, .settings-section-title,
     .task-board-column-head, .server-card h2, .statistics-card h2 { color: #007844; }
     a[href] { color: #064ca3; }
     .chip-button, .option-chip {

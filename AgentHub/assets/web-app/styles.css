@@ -3443,7 +3443,13 @@ html[data-surface="mobile"]
 
 .activity-section-head,
 .workspace-task-section > header {
+  color: var(--text-muted);
   min-height: var(--activity-heading-height);
+  padding-inline: .375rem;
+}
+
+html[data-activity-task-column="separate"] .activity-streams:first-child > .activity-section-head {
+  margin-top: var(--task-section-inset);
 }
 
 .workspace-task-panel {
@@ -3526,7 +3532,7 @@ html[data-surface="mobile"]
 }
 
 .workspace-task-section > header strong {
-  color: var(--text-muted);
+  color: inherit;
   font-size: 0.68rem;
   letter-spacing: var(--label-spacing);
   overflow: hidden;
@@ -3648,13 +3654,11 @@ html[data-surface="mobile"]
 
 .activity-section-head {
   align-items: center;
-  color: var(--text-muted);
   display: flex;
   flex: 0 0 auto;
   font-size: 0.68rem;
   justify-content: space-between;
   letter-spacing: var(--label-spacing);
-  padding: 0 0.75rem;
   text-transform: uppercase;
 }
 
@@ -3705,13 +3709,16 @@ html:is([data-theme="lake"], [data-theme="meadow"])[data-view="chat"]:not([data-
     background: var(--rail-plate);
   }
 
-  .workspace-task-section > header, .workspace-task-empty, .activity-stream-empty {
+  .activity-section-head, .workspace-task-section > header, .workspace-task-empty, .activity-stream-empty {
     border-radius: var(--radius-sm);
   }
 
+  .activity-section-head {
+    margin-inline: calc(var(--task-section-inset) - .375rem);
+  }
+
   .workspace-task-section > header {
-    margin-inline: -.4rem;
-    padding-inline: .4rem;
+    margin-inline: -.375rem;
   }
 
   .task-workspace-folder {

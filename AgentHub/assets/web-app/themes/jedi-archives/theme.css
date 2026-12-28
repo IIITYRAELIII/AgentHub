@@ -178,7 +178,7 @@ html[data-theme="jedi-archives"][data-theme-variant="Default"] {
     --shell-stream-card-background: transparent;
     --shell-stream-card-shadow: none;
 
-    .activity-run-frame-inner { display: none; }
+    .activity-run-frame > use { display: none; }
 
     &[data-current] {
       --shell-stream-tab-border: 1px solid var(--accent);

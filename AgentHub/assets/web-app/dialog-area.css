@@ -1404,7 +1404,11 @@ html[data-view="chat"][data-surface][data-theme] {
   color: var(--dialog-text);
 }
 
-.turn-input > summary.msg-head { cursor: pointer; }
+.turn-input > summary.msg-head {
+  background: transparent !important;
+  cursor: pointer;
+  max-width: 100%;
+}
 .turn-input > summary::-webkit-details-marker { display: none; }
 .turn-input-arrow { width: 14px; height: 14px; flex: none; }
 .turn-input[open] .turn-input-arrow { transform: rotate(90deg); }
@@ -2150,6 +2154,25 @@ html[data-view="chat"][data-surface][data-theme] {
 .msg-system .msg-body p,
 .msg-maintenance .msg-body p {
   margin: 0;
+}
+
+&:is([data-theme="meadow"], [data-theme="lake"]) {
+  .msg-maintenance[data-message-id^="maintenance:compaction:"] .msg-body,
+  .queue-head {
+    background: var(--surface-1);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    padding: 3px 9px;
+  }
+
+  .queue-head {
+    align-self: flex-start;
+  }
+
+  .queue-item {
+    background: var(--dialog-bubble-user);
+  }
 }
 
 &[data-theme="pulsar"] :is(.chat-log, .live-turn-layout) .msg-agent:not(.msg-live),
