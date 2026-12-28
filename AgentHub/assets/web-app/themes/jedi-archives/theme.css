@@ -163,6 +163,29 @@ html[data-theme="jedi-archives"] {
 html[data-theme="jedi-archives"][data-theme-variant="Default"] {
   --shell-panel-border-image: var(--jedi-archives-gold-frame-asset, url("./gold-frame.svg")) 22 / 22px stretch;
   --shell-chat-border-image: var(--shell-panel-border-image);
+
+  .activity-read-button {
+    background: rgb(from var(--surface-1) r g b / 1);
+    color: #305f87;
+  }
+
+  /* Keep the ornamental frame on top tabs. Use the outer rim in the right rail. */
+  &:not([data-surface="mobile"]) .activity-stream-item {
+    --shell-stream-tab-background: var(--jedi-archives-control);
+    --shell-stream-tab-border: 1px solid #c8b38b;
+    --shell-stream-card-border: 0;
+    --shell-stream-card-border-image: none;
+    --shell-stream-card-background: transparent;
+    --shell-stream-card-shadow: none;
+
+    .activity-run-frame-inner { display: none; }
+
+    &[data-current] {
+      --shell-stream-tab-border: 1px solid var(--accent);
+      --shell-stream-tab-background: #e8f3fc;
+      --shell-stream-tab-active-background: #e8f3fc;
+    }
+  }
 }
 
 html[data-theme="jedi-archives"] body::after {

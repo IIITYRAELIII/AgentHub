@@ -151,7 +151,7 @@ html[data-theme="bespin"] .app-header-inner {
 }
 
 html[data-theme="bespin"] {
-  .app-header, .task-rail, .activity-rail, .stream-tabs, .chat-results-toggle {
+  .app-header, .task-rail, .activity-rail, .stream-tabs {
     background: var(--bespin-panel);
     backdrop-filter: blur(14px);
   }

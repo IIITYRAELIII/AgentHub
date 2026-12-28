@@ -415,6 +415,11 @@ html[data-theme="one-c"] {
         box-shadow: var(--command-edge);
         border-color: transparent;
         color: var(--command-ink);
+
+        &.activity-read-button {
+          background-color: var(--bg);
+          color: var(--accent);
+        }
       }
       &:is(.stream-tab-create, .mobile-conversation-create) {
         background: transparent;

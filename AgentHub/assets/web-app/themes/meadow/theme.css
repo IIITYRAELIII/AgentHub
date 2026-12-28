@@ -112,7 +112,7 @@ html[data-background-override="true"][data-background="meadow-goldenhour"] {
 }
 
 html[data-theme="meadow"] {
-  .app-header, .task-rail, .activity-rail, .stream-tabs, .chat-results-toggle {
+  .app-header, .task-rail, .activity-rail, .stream-tabs {
     background: var(--meadow-panel);
     backdrop-filter: blur(14px);
   }

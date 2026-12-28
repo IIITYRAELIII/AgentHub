@@ -3692,6 +3692,38 @@ html[data-view="chat"]:not([data-surface="mobile"])
   margin-top: auto;
 }
 
+html:is([data-theme="lake"], [data-theme="meadow"])[data-view="chat"]:not([data-surface="mobile"]) {
+  .task-rail, .activity-rail {
+    --rail-plate: color-mix(in srgb, var(--surface-1) 95%, transparent);
+    background: transparent;
+    backdrop-filter: none;
+  }
+
+  .task-rail-head, .activity-rail-head, .activity-section-head,
+  .workspace-task-section > header, .workspace-task-empty, .activity-stream-empty,
+  .task-workspace-folder-details, .task-workspace-item:not([data-selected], :hover, :focus-visible) {
+    background: var(--rail-plate);
+  }
+
+  .workspace-task-section > header, .workspace-task-empty, .activity-stream-empty {
+    border-radius: var(--radius-sm);
+  }
+
+  .workspace-task-section > header {
+    margin-inline: -.4rem;
+    padding-inline: .4rem;
+  }
+
+  .task-workspace-folder {
+    --workspace-folder-heading-background: var(--rail-plate);
+  }
+
+  .activity-stream-item:not([data-current]) {
+    --shell-stream-tab-background: var(--rail-plate);
+    --shell-stream-card-background: transparent;
+  }
+}
+
 /* ======================================================= Task board === */
 .task-board-view {
   --task-board-detail-width: 0px;
@@ -6919,6 +6951,11 @@ html[data-surface="mobile"]
 
   html:not([data-surface="mobile"]) .brand-text {
     inline-size: 4.75rem;
+  }
+
+  html:not([data-surface="mobile"]) .brand-text > .eyebrow {
+    white-space: nowrap;
+    letter-spacing: min(var(--label-spacing), 0.1em);
   }
 
   html:not([data-surface="mobile"]) .view-switch {
