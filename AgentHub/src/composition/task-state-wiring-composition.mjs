@@ -57,9 +57,11 @@ export function createTaskStateWiring({
         change,
       });
       if (changed) {
-        if (change.activityOnly && active && taskRuns.forTask(run) === run
-          && taskCatalogService.applyRunActivity(run)) return;
-        invalidateTaskCatalog();
+        if (change.activityOnly && active) {
+          if (taskRuns.forTask(run) !== run) change.cause = "run-replaced";
+          else if (taskCatalogService.applyRunActivity(run, change)) return;
+        }
+        taskCatalogService.invalidate(active ? change.cause ?? "metadata" : "finished");
       }
     } catch (error) {
       logger.error("Cannot save local task sync:", error.message);

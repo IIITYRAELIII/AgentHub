@@ -31,6 +31,7 @@ export class TaskCatalogService {
   #refreshInFlight = null;
   #revision = 0;
   #invalidationRevision = 0;
+  #invalidationCause = null;
   #builtInvalidationRevision = -1;
   #pendingTerminalReads = null;
 
@@ -56,20 +57,29 @@ export class TaskCatalogService {
     return !this.#entries.length || this.now() - this.#refreshedAt >= this.cacheMs;
   }
 
-  invalidate() {
+  invalidate(cause = "external") {
+    this.#invalidationCause = cause;
     this.#invalidationRevision += 1;
     this.#refreshedAt = 0;
   }
 
-  applyRunActivity(run) {
+  applyRunActivity(run, change = {}) {
     // Match mergeTaskCatalog's clock without extending the provider cache
     // deadline. A concurrent build must still be invalidated and retried.
-    if (this.refreshing || !run.turnId || !taskRunIsActive(run) || run.observer) return false;
+    const missed = cause => {
+      change.cause = cause;
+      return false;
+    };
+    if (this.refreshing) return missed("building");
+    if (!run.turnId) return missed("missing-turn");
+    if (!taskRunIsActive(run) || run.observer) return missed("not-managed");
     const lastActivityAtMs = Date.parse(run.lastMeaningfulProgressAt ?? run.startedAt ?? "");
-    if (!lastActivityAtMs) return false;
+    if (!lastActivityAtMs) return missed("missing-progress");
     const index = this.#entries.findIndex(entry => sameCatalogTurn(entry, run));
     const entry = this.#entries[index];
-    if (!entry?.running || entry.activityUnknown || entry.catalogTerminal) return false;
+    if (!entry) return missed("turn-not-in-catalog");
+    if (!entry.running || entry.catalogTerminal) return missed("inactive");
+    if (entry.activityUnknown) return missed("unknown-activity");
     if (entry.lastActivityAtMs !== lastActivityAtMs) {
       this.#entries[index] = { ...entry, lastActivityAtMs };
       this.#revision += 1;
@@ -120,6 +130,7 @@ export class TaskCatalogService {
       return this.#entries;
     }
     const buildInvalidationRevision = this.#invalidationRevision;
+    const refreshCause = this.#invalidationCause ?? (force ? "forced" : this.#entries.length ? "expired" : "empty");
     const context = { traceCommandId: this.commandTrace ? `task-catalog:${randomUUID()}` : "" };
     const operation = Promise.resolve()
       .then(() => this.build(context))
@@ -162,13 +173,15 @@ export class TaskCatalogService {
         // Preserve the array identity used by already constructed controllers.
         this.#entries.splice(0, this.#entries.length, ...next);
         this.#builtInvalidationRevision = buildInvalidationRevision;
+        this.#invalidationCause = null;
         this.#refreshedAt = buildInvalidationRevision === this.#invalidationRevision
           ? this.now()
           : 0;
         this.#revision += 1;
         this.commandTrace?.recordBestEffort?.({
           commandId: context.traceCommandId, stage: "task-catalog-published", transport: "server-runtime",
-          outcome: "succeeded", metadata: { entryCount: next.length, revision: this.#revision, terminalReads: context.catalogTerminalReads ?? 0 },
+          outcome: "succeeded", metadata: { entryCount: next.length, revision: this.#revision,
+            terminalReads: context.catalogTerminalReads ?? 0, refreshCause, forced: force },
         });
         this.onPublished(this.#entries, context);
         return this.#entries;

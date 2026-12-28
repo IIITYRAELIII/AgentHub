@@ -33,8 +33,10 @@ test("live activity preserves the catalog deadline but new metadata still invali
     model: "original", executionOwner: "hub",
   };
   let builds = 0;
+  const published = [];
   const catalog = new TaskCatalogService({
     now: () => now, cacheMs: 30_000,
+    commandTrace: new CommandTraceService({ store: { appendBestEffort: row => published.push(row.metadata) } }),
     build() { builds++; return mergeTaskCatalog([], [run]); },
   });
   const { syncTaskRun } = createTaskStateWiring({
@@ -57,12 +59,18 @@ test("live activity preserves the catalog deadline but new metadata still invali
   assert.equal(catalog.stale, true);
   await catalog.refresh();
   assert.equal(catalog.entries[0].model, run.model);
+  assert.match(published[0].refreshCause, /^metadata:/u);
+  assert.deepEqual(published.slice(1).map(row => row.refreshCause), ["expired", "metadata:model"]);
   assert.equal(catalog.applyRunActivity({ ...run, turnId: "another" }), false);
   const pending = catalog.refresh({ force: true });
   assert.equal(catalog.applyRunActivity(run), false);
   await pending;
+  assert.equal(published.at(-1).refreshCause, "forced");
+  assert.equal(published.at(-1).forced, true);
   await syncTaskRun(run, { active: false });
   assert.equal(catalog.stale, true);
+  await catalog.refresh();
+  assert.equal(published.at(-1).refreshCause, "finished");
 });
 
 function fixture({ synchronize, recordCatalog } = {}) {
