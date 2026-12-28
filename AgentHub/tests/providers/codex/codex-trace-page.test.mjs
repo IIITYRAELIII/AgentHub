@@ -337,7 +337,10 @@ test("a tool detail is read by exact call without putting arguments in the ordin
   assert.doesNotMatch(JSON.stringify(summary), /git diff|git status|foreign/);
   const detail = await readCodexTracePageInWorker(file, { ...identity, activityId: "item:second-call" });
   assert.equal(detail.activityId, "item:second-call");
-  assert.deepEqual(detail.activityDetail, { toolCommand: "git status --short" });
+  assert.deepEqual(detail.activityDetail, {
+    toolCommand: "git status --short",
+    execInput: 'await tools.exec_command({ cmd: "git status --short" })',
+  });
   assert.equal(detail.groups, undefined);
   assert.doesNotMatch(JSON.stringify(summary), /SYNTHETIC_|mode = phrase/u);
   const search = await readCodexTracePageInWorker(file, { ...identity, activityId: "item:search" });
@@ -354,7 +357,11 @@ test("a literal is not the exact command when a dynamic argument can replace it"
     type: "custom_tool_call", id, name: "exec", input,
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
   } });
+  const loadInput = 'text([load("first"), !!load("second")]);';
+  const shellInput = 'const args = load("args"); await tools.exec_command(args);';
   await writeFile(file, jsonl([meta, started(turnId),
+    call("load-data", loadInput),
+    call("shell-from-storage", shellInput),
     call("literal", 'await tools.exec_command({ cmd: "echo literal" })'),
     call("constant", 'const cmd = "echo exact"; await tools.exec_command({ cmd })'),
     call("constant-template", 'const name = "fixture"; const cmd = `echo ${name}`; await tools.exec_command({ cmd })'),
@@ -382,6 +389,8 @@ test("a literal is not the exact command when a dynamic argument can replace it"
   const read = activityId => readCodexTracePageInWorker(file, {
     turnId, expectedSessionId: meta.payload.id, sourceProof: "turn-range-v1", activityId: "item:" + activityId,
   });
+  assert.deepEqual((await read("load-data")).activityDetail, { execInput: loadInput });
+  assert.deepEqual((await read("shell-from-storage")).activityDetail, { execInput: shellInput });
   assert.equal((await read("literal")).activityDetail.toolCommand, "echo literal");
   assert.equal((await read("constant")).activityDetail.toolCommand, "echo exact");
   assert.equal((await read("constant-template")).activityDetail.toolCommand, "echo fixture");

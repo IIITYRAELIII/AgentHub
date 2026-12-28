@@ -1,6 +1,6 @@
 import { receiptHasAttachmentCaption, receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { redactSecrets } from "../../infrastructure/diagnostics/secret-redaction.mjs";
+import { redactExecInput, redactSecrets } from "../../infrastructure/diagnostics/secret-redaction.mjs";
 import {
   applyTerminalFailureFields, normalizeTerminalFailureDetail, retainedTerminalFailure, terminalFailureRevision,
 } from "../../domain/provider-terminal-failure.mjs";
@@ -105,7 +105,9 @@ function activityDetailEntry(activity, nativeDetail) {
   const value = nativeDetail?.toolCommand ?? nativeDetail?.toolParameters
     ?? (legacyCommand || (activity.type === "file" ? activity.detail : ""));
   const failure = normalizeTerminalFailureDetail(nativeDetail?.failure, activity.status);
+  const execInput = typeof nativeDetail?.execInput === "string" ? redactExecInput(nativeDetail.execInput) : "";
   return { ...summary, parameters: redactSecrets(String(value ?? "")).slice(0, 4_000),
+    ...(execInput ? { execInput } : {}),
     ...(failure ? { failure: redactSecrets(failure) } : {}) };
 }
 

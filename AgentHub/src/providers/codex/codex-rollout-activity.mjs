@@ -1039,7 +1039,10 @@ export function codexTraceActivityDetails(entry, activityId) {
   if (type !== "response_item") return null;
   const activity = rolloutToolActivity(entry);
   if (activity?.id !== activityId) return null;
-  return rolloutToolDetails(activity.toolName, String(payload.input ?? payload.arguments ?? ""), payload.name === "exec");
+  const input = String(payload.input ?? payload.arguments ?? "");
+  const wrapped = payload.name === "exec";
+  const detail = rolloutToolDetails(activity.toolName, input, wrapped);
+  return wrapped && input ? { ...detail, execInput: input } : detail;
 }
 
 function codexActivityGroupIndex(metadata, turnId, groups) {

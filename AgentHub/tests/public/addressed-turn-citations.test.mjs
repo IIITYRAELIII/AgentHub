@@ -710,6 +710,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   const search = { ...first, id: "search-tool", detail: "mcp__agent_hub__hub_messages_search",
     action: "searchMessages", parameters: "mode = phrase" };
   const wrapper = { ...first, id: "code-wrapper", detail: "exec", action: "code" };
+  const wrapperInput = 'const args = load("args"); await tools.exec_command(args);';
   const missing = { ...first, id: "missing-command" };
   const calls = [first, second, search, wrapper, missing];
   const activityGroups = [{ id: "tool-series-group", activities: calls }];
@@ -728,6 +729,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
       const call = calls.find(({ id }) => id === activityPage.activityId);
       const entries = call ? [{ ...summarize(call),
         parameters: call === first ? "git diff" : call === second ? "git status --short" : call.parameters,
+        ...(call === wrapper ? { execInput: wrapperInput } : {}),
       }] : calls.map(summarize);
       return { ...identity, activityPage: { ...activityPage, generation: "tools-generation", entries, nextOffset: null } };
     },
@@ -768,7 +770,10 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   await searchRow.getByText("mode = phrase", { exact: true }).waitFor();
   const wrapperRow = rows.nth(3);
   await wrapperRow.locator("summary").click();
-  await wrapperRow.getByText("No details available for this call", { exact: true }).waitFor();
+  await wrapperRow.getByText("Code sent to exec", { exact: true }).waitFor();
+  assert.equal(await wrapperRow.locator("pre").textContent(), wrapperInput);
+  await wrapperRow.locator("summary").click();
+  await wrapperRow.locator("pre").waitFor({ state: "detached" });
   const missingRow = rows.nth(4);
   await missingRow.locator("summary").evaluate(node => node.scrollIntoView({ block: "center" }));
   await missingRow.locator("summary").click();
