@@ -8,7 +8,7 @@ const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../as
 const variants = ["Sapphire", "Graphite", "Aurora"];
 const skyVariants = ["Azure", "Pearl", "Lagoon", "Iris", "Dawn", "Storm"];
 
-test("Variants inherit their theme's old scene until individually changed, themes without variants show <Default>", async () => {
+test("Variants inherit the previous scene and single-variant themes select Default", async () => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
@@ -42,9 +42,10 @@ test("Variants inherit their theme's old scene until individually changed, theme
     await variant.selectOption("Dawn", { force: true });
     await painted("nexus-sky-refraction");
     for (const id of await theme.evaluate(node => Array.from(node.options, option => option.value))) {
-      if (themeRegistry.themes.find(item => item.id === id)?.variants.length) continue;
+      if (themeRegistry.themes.find(item => item.id === id).variants.length > 1) continue;
       await theme.selectOption(id, { force: true });
-      assert.equal(await page.locator("html").getAttribute("data-theme-variant"), null, id);
+      assert.equal(await page.locator("html").getAttribute("data-theme-variant"), "Default", id);
+      assert.equal(await variant.inputValue(), "Default", id);
       assert.deepEqual(await variant.locator("option").allTextContents(), ["<Default>"], id);
       assert.ok(await variant.isDisabled(), id);
       assert.equal(await page.locator('button[aria-label="Вариант"] .themed-select-value').textContent(), "<Default>", id);
@@ -71,6 +72,49 @@ test("Variants inherit their theme's old scene until individually changed, theme
     assert.equal(await background.inputValue(), "nexus-sky-field");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
+});
+
+test("Changing the interface language repaints appearance labels without changing the saved selection", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors = await openFixture(page, { themeRegistry });
+  const theme = page.locator("[data-theme-select]");
+  const variant = page.locator("[data-theme-variant-select]");
+  const background = page.locator("[data-background-select]");
+  const labels = () => Promise.all([theme, variant, background].map(select =>
+    select.evaluate(node => node.parentElement.querySelector(".themed-select-value").textContent)));
+  let revision = 10;
+  const switchTo = language => page.evaluate(setting => window.AgentHubInterfaceLanguage.accept(setting),
+    { value: language, language, revision: revision++ });
+  await page.evaluate(() => localStorage.setItem("agent-hub-background:lake", "lake-summer"));
+  await theme.selectOption("lake", { force: true });
+  assert.deepEqual(await labels(), ["Озеро", "<Default>", "Летний вечер"]);
+  await background.selectOption("lake-watercolor", { force: true });
+  for (const [language, ...expected] of [
+    ["en", "Lake", "<Default>", "Watercolor"],
+    ["es", "Lago", "<Predeterminado>", "Acuarela"],
+    ["fr", "Lac", "<Par défaut>", "Aquarelle"],
+    ["zh-Hans", "湖泊", "<默认>", "水彩"],
+    ["de", "See", "<Standard>", "Aquarell"],
+    ["ru", "Озеро", "<Default>", "Акварель"],
+  ]) {
+    await switchTo(language);
+    assert.deepEqual(await labels(), expected);
+    assert.equal(await background.inputValue(), "lake-watercolor");
+  }
+  await page.reload();
+  await page.waitForFunction(() => document.documentElement.dataset.background === "lake-watercolor");
+  assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:lake:Default")), "lake-watercolor");
+  await theme.selectOption("nexus-sky", { force: true });
+  await variant.selectOption("Dawn", { force: true });
+  await background.selectOption("nexus-sky-field", { force: true });
+  await switchTo("fr");
+  assert.deepEqual(await labels(), ["Nexus Sky", "Aube", "Champ"]);
+  assert.equal(await variant.inputValue(), "Dawn");
+  await switchTo("ru");
+  assert.deepEqual(await labels(), ["Nexus Sky", "Dawn", "Поле"]);
+  assert.deepEqual(errors, []);
 });
 
 test("Malachor V starts with the concept scenes even on upgrade, then restores a custom scene per variant", async (t) => {
