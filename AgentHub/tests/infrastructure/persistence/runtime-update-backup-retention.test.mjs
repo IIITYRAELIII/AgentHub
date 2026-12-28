@@ -59,10 +59,10 @@ async function fixture(t, { states = [], copies = 6 } = {}) {
     readReady: () => true, readBusy: () => false, isStopping: () => false,
     health: { setDiagnosticSource() {} },
     environment: { LOCALAPPDATA: base, AGENT_HUB_RUNTIME_ROOT: root, AGENT_HUB_RELEASE_ID: "fixture-release" }, ...overrides });
-  const make = async options => {
+  const make = async (options, now) => {
     const { RuntimeUpdateBackupRetention } = await import("../../../src/infrastructure/persistence/runtime-update-backup-retention.mjs");
     const owner = new RuntimeUpdateBackupRetention({ runtimeRoot: root, store, ...options });
-    const service = new StorageRetentionService({ store, owners: [owner], logger: quiet,
+    const service = new StorageRetentionService({ store, owners: [owner], logger: quiet, now,
       readContext: () => ({ ready: true, busy: false, isolated: false, releaseId: "fixture-release" }),
       withLease: fn => fn(lease) });
     return { owner, service };
@@ -670,7 +670,10 @@ test("reopen compacts a legacy final cursor only under its exact absent root and
 
 test("failed delete with existing entry stays UNKNOWN and is not blindly retried", async t => {
   const f = await fixture(t); let calls = 0;
-  const { owner, service } = await f.make({ deleteEntry: async () => { calls++; throw new Error("failure before native receipt"); } });
+  let time = Date.UTC(2026, 11, 28, 5, 58);
+  const { owner, service } = await f.make({
+    deleteEntry: async () => { calls++; throw new Error("failure before native receipt"); },
+  }, () => new Date(time));
   await service.runOnce(); await service.runOnce();
   assert.equal(calls, 1); assert.equal(await f.count(), 6);
   assert.equal(owner.status().limitMet, false);
@@ -680,7 +683,12 @@ test("failed delete with existing entry stays UNKNOWN and is not blindly retried
   const entry = original.metadata.updateBackupPrune.proof.entries[0];
   await rename(entry.file, entry.file + "-kept");
   await writeFile(entry.file, "replacement");
+  time += 6 * 60 * 60_000 - 1;
   await service.runOnce();
+  assert.deepEqual(f.store.getReadonly(original.operationId).metadata.lastObservation, original.metadata.lastObservation);
+  time++;
+  const result = await service.runOnce();
+  assert.equal(result.sleepingBackups, 1);
   assert.equal(calls, 1);
   assert.equal(f.store.getReadonly(original.operationId).metadata.lastObservation.observation, "entry-changed");
   assert.equal(await readFile(entry.file, "utf8"), "replacement");

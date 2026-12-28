@@ -214,7 +214,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
     { role: "user", itemId: "root", turnUserSlot: "root", clientUserMessageId: answer.clientUserMessageId, text: answer.displayText },
     steer,
   ];
-  const turns = [sent[0], { clientUserMessageId: "question-answer:" + "f".repeat(64), displayText: "Старый ответ" },
+  const turns = [sent[0], { clientUserMessageId: "question-answer:" + "f".repeat(64), displayText: "Ответ на диалог [legacy]\nСтарый ответ" },
     { clientUserMessageId: "other", displayText: "Ответ на диалог [dialog]" }];
   function history() {
     return { ...target, start: 0, end: turns.length, total: turns.length, messageTotal: turns.length * 2 + Number(turns.length === 4),
@@ -318,7 +318,8 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
     assert.match(await dialog.innerText(), /Нужны подробности/);
     assert.deepEqual(await dialog.locator(".approval-choice").allTextContents(), ["✓Сегодня", "Завтра", "Ответ: После обеда"]);
     assert.equal(await chat.locator("[data-answer-kind] :is(input,textarea,[data-action=approval-submit]), .msg-stack:has([data-answer-kind]) [data-message-edit]").count(), 0);
-    assert.match(await chat.innerText(), /Старый ответ/);
+    assert.equal(await legacy.locator(".turn-input-loading").count(), 0);
+    assert.match(await legacy.innerText(), /Старый ответ/);
     assert.match(await chat.innerText(), /Ответ на диалог \[dialog\]/);
     const toggle = dialog.locator(".dialog-passage");
     await toggle.waitFor();
@@ -340,6 +341,10 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   const firstAnswer = chat.locator('.live-turn-layout [data-item-id="steer"]');
   await firstAnswer.locator(".turn-input").waitFor();
   await firstFormRead.promise;
+  const legacy = chat.locator('[data-chat-log] [data-item-id="user-1"]');
+  await legacy.locator(".turn-input-loading").waitFor();
+  assert.equal(await legacy.locator(".msg-user-bubble").isVisible(), false);
+  assert.doesNotMatch(await chat.innerText(), /Старый ответ/);
   const height = await firstAnswer.evaluate(node => node.offsetHeight);
   assert.match(await firstAnswer.locator("summary").innerText(), /Только замечания/u);
   assert.equal(await firstAnswer.locator("summary .msg-author").isVisible(), false);

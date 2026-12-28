@@ -51,6 +51,37 @@ test("after-ready work is bounded, durable before effect, and has no restart pro
   assert.equal(f.store.activeFor({ kind: "restart", streamId: "agent-hub-runtime", threadId: "agent-hub-runtime" }), null);
 });
 
+test("stalled update backups keep their original intents until the ordinary cycle across restart", async t => {
+  let time = Date.UTC(2026, 11, 28, 5, 58);
+  const f = await setup(t, { now: () => new Date(time) });
+  const calls = [];
+  f.owner.id = "runtime-update-backup";
+  f.owner.list = async () => ({ items: ["a", "b"].map(id => ({ id, cursor: id })), done: true });
+  f.owner.prune = async ({ candidate, operationId }) => {
+    calls.push(operationId);
+    return candidate.id === "a"
+      ? { status: "unknown", reason: "backup-retirement-no-longer-eligible" }
+      : { status: "unknown", reason: "backup-delete-unconfirmed", observation: "entry-present" };
+  };
+  f.owner.reconcile = async ({ operationId }) => {
+    calls.push(operationId);
+    return { status: "unknown", reason: "backup-delete-unconfirmed", observation: "entry-changed" };
+  };
+  const initial = await f.make().runOnce();
+  assert.equal(initial.sleepingBackups, 2);
+  const original = [...calls];
+  const service = f.make();
+  for (let i = 0; i < 10; i++) {
+    time += 60_000;
+    await service.runOnce();
+  }
+  assert.deepEqual(calls, original);
+  time = initial.nextBackupAt;
+  await service.runOnce();
+  await service.runOnce();
+  assert.deepEqual(calls, [...original, ...original]);
+});
+
 test("eight admitted originals leave room for new work while the same originals keep reconciling", async t => {
   const f = await setup(t);
   const installed = ["runtime-update-backup", "native-merge-transport", "runtime-release"];

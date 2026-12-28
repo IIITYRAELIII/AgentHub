@@ -119,6 +119,8 @@ export class TaskReadStateStore {
   #indexRevision;
   #dataVersion;
   #compactRevisionStatement;
+  #threadChanges;
+  #threadEpoch = 0;
   #readyStatement;
   #readyWithPending;
   #legacyReadyFailure;
@@ -494,6 +496,37 @@ export class TaskReadStateStore {
     }
   }
 
+  compactThreadRevisions(version) {
+    if (!version || !this.#database) return null;
+    const previous = this.#threadChanges;
+    if (previous?.version === version) return previous.values;
+    const schema = this.#database.prepare("PRAGMA schema_version").get().schema_version;
+    if (schema !== previous?.schema) {
+      // Older and partially upgraded readers still use the global revision.
+      const count = this.#database.prepare(`SELECT count(*) AS n FROM sqlite_schema
+        WHERE type='trigger' AND name GLOB 'hub_ready_thread_*'`).get().n;
+      // Index, title, terminal, outbox, stale record and cursor each have three triggers.
+      if (count !== 6 * 3) {
+        this.#threadChanges = null;
+        return null;
+      }
+    }
+    if (schema !== previous?.schema) this.#threadEpoch += 1;
+    const changes = schema === previous?.schema ? previous
+      : { schema, latest: 0, values: new Map(), read: this.#database.prepare(
+        "SELECT revision, provider, thread_id FROM hub_ready_thread_revisions WHERE revision > ? ORDER BY revision",
+      ) };
+    for (const row of changes.read.all(changes.latest)) {
+      changes.latest = row.revision;
+      changes.values.set(row.provider + "\0" + row.thread_id, row.revision);
+    }
+    changes.version = version;
+    this.#threadChanges = changes;
+    return changes.values;
+  }
+
+  get compactThreadEpoch() { return this.#threadEpoch; }
+
   get readyAnswerRevision() {
     if (!this.#database) return 0;
     this.#indexRevision ??= this.#database.prepare("SELECT revision FROM ready_answer_revision WHERE singleton=1");
@@ -633,6 +666,8 @@ export class TaskReadStateStore {
     this.#indexRevision = null;
     this.#dataVersion = null;
     this.#compactRevisionStatement = null;
+    this.#threadChanges = null;
+    this.#threadEpoch += 1;
     this.#revision += 1;
     this.#readyStatement = null;
     this.#readyWithPending = null;

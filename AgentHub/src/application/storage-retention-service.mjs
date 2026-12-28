@@ -84,10 +84,12 @@ export class StorageRetentionService {
         this.#last = { state: "deferred", reason: "owner-unavailable", retry: true };
         this.logger.warn?.("Storage retention deferred; original owner intents are retained.");
       }).finally(() => {
-        const pending = (this.#last.pending ?? 0) - (this.#last.retainedPending ?? 0);
+        const pending = (this.#last.pending ?? 0) - (this.#last.retainedPending ?? 0) - (this.#last.sleepingBackups ?? 0);
+        const idleDelay = this.#last.nextBackupAt
+          ? Math.min(this.intervalMs, Math.max(0, this.#last.nextBackupAt - this.now().getTime())) : this.intervalMs;
         const runnable = this.#last.more && this.#last.reason !== "active-turns";
         this.#schedule(this.#last.backupProgress || this.#last.runtimeReleaseProgress ? PRODUCTIVE_CONTINUE_MS
-          : runnable ? 10_000 : pending || this.#last.retry ? 60_000 : this.intervalMs);
+          : runnable ? 10_000 : pending || this.#last.retry ? 60_000 : idleDelay);
       });
     }, delay);
   }
@@ -323,7 +325,9 @@ export class StorageRetentionService {
       state.retainedHistoricalPending = state.pending.map(record => record.operationId);
     }
     const retained = new Set(state.retainedHistoricalPending ?? []);
-    const canContinue = record => !retained.has(record.operationId) && (!installedSubset || ownerIds.includes(record.owner));
+    const passTime = this.now().getTime();
+    const sleeping = record => record.owner === "runtime-update-backup" && record.retryAfter > passTime;
+    const canContinue = record => !sleeping(record) && !retained.has(record.operationId) && (!installedSubset || ownerIds.includes(record.owner));
     state.policyVersion = STORAGE_RETENTION_POLICY_VERSION;
     const cycle = `${context.releaseId}:${Math.floor(this.now().getTime() / this.intervalMs)}`;
     if (!approved && state.cycle !== cycle) {
@@ -358,7 +362,7 @@ export class StorageRetentionService {
       used += 1;
       const fresh = await this.#during("context", () => this.readContext(), { owner: owner.id });
       if (!available(fresh, owner)) return false;
-      if (!approved && state.pending.some(p => retained.has(p.operationId) && p.owner === owner.id && p.candidate.id === candidate.id)) {
+      if (!approved && state.pending.some(p => (retained.has(p.operationId) || sleeping(p)) && p.owner === owner.id && p.candidate.id === candidate.id)) {
         return true;
       }
       if (key !== null) attemptedBatches.add(key);
@@ -434,6 +438,17 @@ export class StorageRetentionService {
         }
       }
       account(result);
+      if (step.child && owner.id === "runtime-update-backup") {
+        const original = state.pending.find(p => p.operationId === step.child.operationId);
+        if (original) {
+          // A failed observation or checkpoint can still confirm absence on the next pass.
+          const entryRemains = result.reason === "backup-delete-unconfirmed"
+            && (result.observation === "entry-present" || result.observation === "entry-changed");
+          if (result.status === "unknown" && (result.reason === "backup-retirement-no-longer-eligible" || entryRemains)) {
+            original.retryAfter = this.now().getTime() + this.intervalMs;
+          } else delete original.retryAfter;
+        }
+      }
       if (step.child && !approved && owner.id === "runtime-update-backup") {
         const { operationId } = step.child;
         if (result.status === "partial" && result.logicalBytes > 0) productiveBackups.add(operationId);
@@ -569,7 +584,10 @@ export class StorageRetentionService {
     if (blockedByActiveTurns && index >= this.owners.length) return deferForActiveTurns();
     const more = state.ownerIndex < this.owners.length;
     if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
+    const sleepingBackups = state.pending.filter(p => !retained.has(p.operationId) && sleeping(p));
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
+      ...(sleepingBackups.length ? { sleepingBackups: sleepingBackups.length,
+        nextBackupAt: Math.min(...sleepingBackups.map(p => p.retryAfter)) } : {}),
       more, retry, backupProgress: productiveBackups.size > 0, runtimeReleaseProgress,
       pending: state.pending.length, retainedPending: retained.size, ...state.summary };
     return this.status();

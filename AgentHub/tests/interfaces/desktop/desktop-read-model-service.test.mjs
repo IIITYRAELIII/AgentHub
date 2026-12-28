@@ -309,6 +309,33 @@ async function sqliteSnapshotFixture(t, { beforeProject, afterProject, beforeRes
   return { store, service, tasks, terminal, openExternal: () => (external ??= openRuntimeDatabase(dataDir)) };
 }
 
+test("a change from another connection refreshes only the affected compact threads", async t => {
+  const { store, service, tasks, openExternal } = await sqliteSnapshotFixture(t);
+  const external = openExternal();
+  const list = [...tasks, ...Array.from({ length: 545 }, (_, i) => ({ provider: "codex", threadId: "extra" + i }))];
+  const snapshot = () => service.snapshot({ tasks: list, snapshotProtocol: 4, readyAnswerSummary: true });
+  const read = t.mock.method(store, "tryCompactRead", store.tryCompactRead.bind(store));
+  const initial = await snapshot();
+  assert.equal(read.mock.callCount(), 35);
+  const update = external.prepare("UPDATE ready_answer_title SET prefix=? WHERE provider='codex' AND thread_id=?");
+  for (const [index, title] of [[0, "One"], [0, "Two"], [1, "Other"]]) {
+    read.mock.resetCalls();
+    update.run(title, tasks[index].threadId);
+    assert.equal((await snapshot())[index].latestFinal.title, title);
+    assert.equal(read.mock.callCount(), 1);
+  }
+  assert.equal((await snapshot())[0].latestFinal.title, "Two");
+  assert.equal(read.mock.callCount(), 1);
+  assert.notEqual(initial[0].latestFinal.title, "Two");
+
+  // A reader opening an older schema must keep the original global fallback.
+  external.exec("DROP TRIGGER hub_ready_thread_ready_answer_title_update");
+  read.mock.resetCalls();
+  update.run("Earlier writer", "a");
+  assert.equal((await snapshot())[0].latestFinal.title, "Earlier writer");
+  assert.equal(read.mock.callCount(), 35);
+});
+
 test("compact snapshot answers survive unrelated writes and follow committed answer and cursor changes", async t => {
   const { store, service, terminal, tasks: [task], openExternal } = await sqliteSnapshotFixture(t);
   const external = openExternal();
@@ -369,7 +396,7 @@ test("identical compact snapshot reads share work, preserve caller state and rec
   await store.markRead({ ...task, accountId: "local", answerTurnId: "turn-" + task.threadId,
     answerRevision: 1, answerAt: "2026-08-05T10:00:00.000Z" });
   const [read, unread] = await Promise.all([select(tasks, "local"), select(tasks, "remote")]);
-  assert.equal(compact.mock.callCount(), 10, "different accounts read their own three batches");
+  assert.equal(compact.mock.callCount(), 8, "one changed local batch and three uncached remote batches");
   assert.equal(read[0].unread, false);
   assert.equal(unread[0].unread, true);
 

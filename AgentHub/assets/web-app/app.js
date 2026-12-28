@@ -11171,6 +11171,7 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
   const restoreOpen = liveAnswers?.open.has(article.dataset.messageKey);
   function resolve(answer, wasOpen = article.querySelector(":scope > .turn-input")?.open) {
     article.querySelector(":scope > .turn-input-loading")?.remove();
+    delete article.dataset.answerLoading;
     const author = article.querySelector(":scope > .turn-input > summary .msg-author");
     if (author) author.hidden = false;
     delete article.dataset.answerPreview;
@@ -11219,6 +11220,7 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
       article.querySelector(":scope > .turn-input > summary .msg-author").hidden = true;
       if (restoreOpen) openTurnInput(article);
     } else {
+      article.dataset.answerLoading = "";
       article.append(el("div", { class: "turn-input-loading", "aria-busy": "true" }));
     }
   }
