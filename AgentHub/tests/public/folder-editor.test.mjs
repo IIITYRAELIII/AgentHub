@@ -79,11 +79,12 @@ test("the folder editor saves a whole-number minimum and clearing resets it to t
   assert.equal(minimum.getAttribute("step"), "1");
   assert.equal(minimum.value, "3");
   h.field("comment").value = "Черновик";
-  for (const invalid of ["-1", "2.5", "9007199254740992"]) {
+  for (const invalid of ["-1", "2.5", "2.0000000000000001", "9007199254740992"]) {
     minimum.value = invalid;
     h.submit();
     assert.match(h.modal().querySelector('[role="alert"]').textContent, /Введите целое число/u);
     assert.equal(h.document.activeElement, minimum);
+    assert.equal(minimum.value, invalid);
     assert.equal(h.field("comment").value, "Черновик");
   }
   assert.equal(mutations(backend).length, 0);
@@ -94,7 +95,7 @@ test("the folder editor saves a whole-number minimum and clearing resets it to t
   assert.equal(stored().comment, "Черновик");
   h.open(id);
   assert.equal(h.field("minimum").value, "0");
-  h.field("minimum").value = "5";
+  h.field("minimum").value = "5.0";
   save(h);
   await drain(backend);
   h.open(id);

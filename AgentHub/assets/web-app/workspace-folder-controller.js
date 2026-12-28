@@ -3,6 +3,23 @@
   const translate = (key, fallback, parameters) => window.AgentHubInterfaceLanguage?.text(key, parameters) ?? fallback;
   const defaultMinimum = 3;
   const folderMinimum = folder => folder?.minimumVisibleWorkspaces ?? defaultMinimum;
+  function readFolderMinimum(input) {
+    if (input.validity?.badInput) return null;
+    const { value } = input;
+    if (value === "") return defaultMinimum;
+    const decimal = /^[+-]?(\d*)(?:\.(\d+))?(?:e([+-]?\d+))?$/iu.exec(value);
+    if (!decimal) return null;
+    const [, whole, fraction = "", exponent = "0"] = decimal;
+    const digits = whole + fraction;
+    if (!digits) return null;
+    const tail = /[1-9]0*$/u.exec(digits);
+    if (!tail) return 0;
+    // The decimal shift must leave only trailing zeros after the decimal point.
+    const trailingZeros = tail[0].length - 1;
+    if (Number(exponent) < fraction.length - trailingZeros) return null;
+    const count = Number(value);
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  }
   const pendingTitle = action => {
     if (action === "remove") return translate("workspace.folder.removeResult", "Результат удаления пока не подтверждён");
     if (action === "move") return translate("workspace.folder.moveResult", "Результат перемещения пока не подтверждён");
@@ -561,8 +578,8 @@
         const commentChanged = String(latest.comment ?? "") !== String(current.base.comment ?? "");
         const rulesStale = rejection?.code === "FOLDER_RULES_STALE";
         const stale = latest.revision !== current.base.revision || ["FOLDER_STALE","FOLDER_ABSENT"].includes(rejection?.code);
-        const draftMinimum = current.minimum.value === "" ? defaultMinimum : Number(current.minimum.value);
-        if (!current.minimum.validity?.badInput && draftMinimum === folderMinimum(current.base)) {
+        const draftMinimum = readFolderMinimum(current.minimum);
+        if (draftMinimum === folderMinimum(current.base)) {
           current.minimum.value = String(folderMinimum(latest));
         }
         current.base = { ...latest, comment: String(latest.comment ?? "") };
@@ -662,8 +679,8 @@
         const normalizedName = window.AgentHubStreamTabs.normalizeWorkspaceFolderName(draft.name);
         if (!normalizedName || draft.name.length > 80) { errorInModal(translate("workspace.folder.nameLength", "Введите наименование длиной не больше 80 символов.")); name.focus(); return; }
         if (draft.comment.length > 1000) { errorInModal(translate("workspace.folder.commentLength", "Комментарий должен содержать не больше 1000 символов.")); comment.focus(); return; }
-        const count = minimum.value === "" ? defaultMinimum : Number(minimum.value);
-        if (minimum.validity?.badInput || !Number.isSafeInteger(count) || count < 0) { showMinimumError(); return; }
+        const count = readFolderMinimum(minimum);
+        if (count === null) { showMinimumError(); return; }
         if (count !== folderMinimum(current.base)) draft.minimumVisibleWorkspaces = count;
         if (!rules && !Object.hasOwn(draft, "minimumVisibleWorkspaces") && normalizedName === current.base.name
           && draft.comment.trim() === current.base.comment) { closeEditor(); return; }
