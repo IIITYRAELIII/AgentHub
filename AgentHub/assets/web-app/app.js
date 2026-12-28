@@ -1740,13 +1740,13 @@ function cardAnswerIdentity(tasks) {
   return JSON.stringify(identities.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
 }
 
-function indexRenderedCards(container, selector, attribute) {
+function indexRenderedCards(container, selector, attribute, captureAnimations = true) {
   const index = new Map();
   for (const node of container?.querySelectorAll(selector) ?? []) {
     const key = node.getAttribute(attribute);
     if (key && !index.has(key)) index.set(key, {
       node,
-      ...statusAnimationSnapshot(node),
+      ...(captureAnimations ? statusAnimationSnapshot(node) : {}),
       answerIdentity: renderedCardAnswerIdentities.get(node) ?? "",
     });
   }
@@ -4473,13 +4473,13 @@ function modelTier(value) {
 let pendingHistoryCatalogSelection = null;
 let shouldReadHistoryBeforeRendering = null;
 
-function renderTasks(activity) {
+function renderTasks(activity, { questionOnly = false } = {}) {
   pendingHistoryCatalogSelection = null;
   return window.AgentHubCommandTrace.measure("ui-render", "task-list",
-    () => renderTasksContent(activity ?? projectActivityRail()));
+    () => renderTasksContent(activity ?? projectActivityRail(), questionOnly));
 }
 
-function renderTasksContent(activity) {
+function renderTasksContent(activity, questionOnly) {
   const folderRenderFocus = folderCatalogController?.beforeRender();
   const filter = (taskFilter.value ?? "").trim().toLowerCase();
   const selectedWorkspaceId = workspaceKey(currentTask());
@@ -4555,13 +4555,13 @@ function renderTasksContent(activity) {
   taskCount.textContent = String(visibleCount);
   reusableWorkspaceCards = new Map();
   resumeAdoptedCardAnimations();
-  renderActivityRail(activity);
+  renderActivityRail(activity, { questionOnly });
   mobileDialogs?.sync();
   folderCatalogController?.decorate();
   folderCatalogController?.afterRender(folderRenderFocus);
 }
 
-function reconcileStreamList(container, rows, end = null) {
+function reconcileStreamList(container, rows, end = null, beforeMove) {
   const retained = new Set(rows);
   const positions = new Map();
   for (const child of [...container.children]) {
@@ -4587,7 +4587,14 @@ function reconcileStreamList(container, rows, end = null) {
       next = first;
       additions = null;
     }
-    if (!stationary.has(row) && row.nextElementSibling !== next) container.insertBefore(row, next);
+    if (!stationary.has(row) && row.nextElementSibling !== next) {
+      if (beforeMove && typeof container.moveBefore === "function" && row.isConnected) {
+        container.moveBefore(row, next);
+      } else {
+        beforeMove?.(row);
+        container.insertBefore(row, next);
+      }
+    }
     next = row;
   }
   if (additions) container.insertBefore(additions, next);
@@ -4808,9 +4815,12 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId,
   const time = formatRelativeTime(lastActivity);
   const openQuestion = tasks.some(task => task.openQuestion);
   const answerIdentity = cardAnswerIdentity(tasks);
-  const presentation = JSON.stringify([attributes, time, lastActivity, openQuestion, answerIdentity, root.lang]);
+  const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity, root.lang]);
   const previous = reusableWorkspaceCards.get(id);
-  if (previous && renderedWorkspacePresentation.get(previous.node) === presentation) return previous.node;
+  if (previous && renderedWorkspacePresentation.get(previous.node) === presentation) {
+    syncOpenQuestionIcon(previous.node.querySelector(".task-workspace-name"), openQuestion);
+    return previous.node;
+  }
   const row = adoptRenderedCard(reusableWorkspaceCards, id, el("li", attributes, [
     ...streamEffectLayers(previous),
     el("span", { class: "task-workspace-name" }, [
@@ -4916,6 +4926,14 @@ function openQuestionIcon() {
     svgEl("path", { d: "M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5" }),
     svgEl("path", { d: "M12 17h.01" }),
   ]);
+}
+
+function syncOpenQuestionIcon(title, openQuestion) {
+  if (!title) return;
+  const first = title.firstElementChild;
+  const icon = first?.classList.contains("stream-attention-question") ? first : null;
+  if (openQuestion && !icon) title.prepend(openQuestionIcon());
+  else if (!openQuestion) icon?.remove();
 }
 
 function streamAttentionTitle(title, task) {
@@ -5091,7 +5109,7 @@ function applyActivityRailState({ persist = false } = {}) {
 let lastRecentWorkspaceIds = new Set();
 let lastActivityWorkspaceOrder = [];
 const renderedActivityPresentation = new WeakMap();
-function renderActivityRail(activity) {
+function renderActivityRail(activity, { questionOnly = false } = {}) {
   if (
     !activityStreamList
     || !activityRailCount
@@ -5117,17 +5135,18 @@ function renderActivityRail(activity) {
   }
   const selectedTask = currentTask();
   selectActivityContext(selectedTask);
-  const reusableActivityCards = indexRenderedCards(activityRail, ".activity-stream-item", "data-activity-task-id");
+  const reusableActivityCards = indexRenderedCards(activityRail, ".activity-stream-item", "data-activity-task-id", !questionOnly);
   const sections = activity;
-  activityRailCount.textContent = (window.AgentHubInterfaceLanguage?.text("ui.active") ?? "Активно");
-  if (activityStreamHeading) {
+  const activeLabel = window.AgentHubInterfaceLanguage?.text("ui.active") ?? "Активно";
+  if (activityRailCount.textContent !== activeLabel) activityRailCount.textContent = activeLabel;
+  if (activityStreamHeading && (!questionOnly || activityStreamList.children.length !== sections.active.length)) {
     const { bind, text } = window.AgentHubInterfaceLanguage;
     bind(activityStreamHeading, () => window.AgentHubActivityRailLayout.countedActivityHeading(
       text("chat.streamList.streams"), sections.active.length,
     ));
   }
-  activityStreamEmpty.hidden = sections.active.length > 0;
-  activityRecentEmpty.hidden = sections.recent.length > 0;
+  if (activityStreamEmpty.hidden !== Boolean(sections.active.length)) activityStreamEmpty.hidden = Boolean(sections.active.length);
+  if (activityRecentEmpty.hidden !== Boolean(sections.recent.length)) activityRecentEmpty.hidden = Boolean(sections.recent.length);
   const renderEntry = (task) => {
     const presentation = streamPresentation(task);
     const streamName = String(task.streamName || task.streamDisplayName || "").trim()
@@ -5156,7 +5175,6 @@ function renderActivityRail(activity) {
       ...streamEffectAttributes([task]),
       "data-answer-ready": presentation.answerReady ? "" : null,
       "data-answer-arrived": transientAnswerArrivalTaskIds.has(task.id) ? "" : null,
-      "data-recent": streamAttentionKind(task) === "recent" ? "" : null,
       "data-maintenance": streamMaintenanceKind(task) || null,
       "aria-pressed": String(isCurrentStream),
       "aria-label": [workspaceName, streamName, presentation.agentLabel, presentation.statusLabel]
@@ -5165,12 +5183,19 @@ function renderActivityRail(activity) {
     };
     const answerIdentity = cardAnswerIdentity([task]);
     const signature = JSON.stringify([attributes, presentation.time, task.lastActivity, task.startedAt,
-      Boolean(task.activityUnknown), Boolean(task.openQuestion), window.AgentHubStreamTabs.streamHasFailedTurn(task),
+      Boolean(task.activityUnknown), window.AgentHubStreamTabs.streamHasFailedTurn(task),
       task.runtimeLabel, task.runtimeTitle, answerIdentity, root.lang]);
     const previous = reusableActivityCards.get(task.id);
+    const recent = streamAttentionKind(task) === "recent";
     if (previous && renderedActivityPresentation.get(previous.node) === signature
-      && previous.node.hasAttribute("data-current") === isCurrentStream) return previous.node;
+      && previous.node.hasAttribute("data-current") === isCurrentStream) {
+      syncOpenQuestionIcon(previous.node.querySelector(".stream-tab-title"), task.openQuestion);
+      previous.node.toggleAttribute("data-recent", recent);
+      return previous.node;
+    }
     const retainedContent = previous?.node.querySelector(":scope > .stream-tab-card");
+    if (previous && questionOnly) Object.assign(previous, statusAnimationSnapshot(previous.node));
+    attributes["data-recent"] = recent ? "" : null;
     const row = adoptRenderedCard(reusableActivityCards, task.id, el("button", attributes, [
       ...(retainedContent ? [] : streamEffectLayers(previous, { activityRail: true })),
       renderStreamStatusCard(task, activityTitle, presentation),
@@ -5178,15 +5203,56 @@ function renderActivityRail(activity) {
     renderedActivityPresentation.set(row, signature);
     return row;
   };
-  reconcileStreamList(activityStreamList, sections.active.map(renderEntry));
-  reconcileStreamList(activityRecentList, sections.recent.map(renderEntry));
+  const activeRows = sections.active.map(renderEntry);
+  const recentRows = sections.recent.map(renderEntry);
+  // The keyed renderer retains connected cards. Only a card that moves needs
+  // its CSS animation clock carried across the DOM operation.
+  const rememberMove = questionOnly ? node => {
+    const { times } = statusAnimationSnapshot(node);
+    if (times.size) adoptedCardAnimations.push({ node, times });
+  } : undefined;
+  if (rememberMove) {
+    for (const [list, rows] of [[activityStreamList, activeRows], [activityRecentList, recentRows]]) {
+      let next = null;
+      for (let index = rows.length - 1; index >= 0; index--) {
+        const row = rows[index];
+        if (!row.isConnected || !list.isConnected) continue;
+        if (row.parentElement !== list) {
+          if (typeof list.moveBefore === "function") list.moveBefore(row, next);
+          else rememberMove(row);
+        }
+        if (row.parentElement === list) next = row;
+      }
+    }
+  }
+  reconcileStreamList(activityStreamList, activeRows, null, rememberMove);
+  reconcileStreamList(activityRecentList, recentRows, null, rememberMove);
   trackDurationNodes(activityRail, activityRail.querySelectorAll(taskDurationSelector), refreshTaskDuration);
   window.AgentHubCommandTrace.countStreamCardRenders({
     activity: sections.active.length + sections.recent.length,
   });
   traceActivityRail();
   resumeAdoptedCardAnimations();
-  applyActivityRailState();
+  if (!questionOnly) applyActivityRailState();
+}
+
+function renderQuestionIndicators(task) {
+  const activity = projectActivityRail();
+  const recent = activity.recentWorkspaceIds;
+  const hasFolders = Boolean(taskList.querySelector("[data-workspace-folder]"));
+  const folderMembershipChanged = hasFolders
+    && (recent.size !== lastRecentWorkspaceIds.size || [...recent].some(id => !lastRecentWorkspaceIds.has(id)));
+  const orderCanChange = hasFolders || taskList.querySelectorAll(":scope > .task-workspace-item").length > 1;
+  const orderChanged = orderCanChange && !sameData(activity.workspaceOrder, lastActivityWorkspaceOrder);
+  if (taskFilter.value.trim() || folderMembershipChanged || orderChanged) {
+    renderTasks(activity, { questionOnly: true });
+  } else {
+    const workspaceId = workspaceKey(task);
+    const title = taskList.querySelector(`[data-workspace-id="${CSS.escape(workspaceId)}"] .task-workspace-name`);
+    syncOpenQuestionIcon(title, state.tasks.some(item => workspaceKey(item) === workspaceId && item.openQuestion));
+    renderActivityRail(activity, { questionOnly: true });
+  }
+  renderStreamTabs();
 }
 
 function selectActivityContext(task) {
@@ -5416,14 +5482,17 @@ function renderStreamTabs() {
     const answerIdentity = cardAnswerIdentity(task ? [task] : []);
     // These values affect visible text, icons or font metrics. Status effects
     // and assistive labels can change without invalidating the tab widths.
-    tabGeometry.push([streamName, time, pinned, Boolean(task?.openQuestion),
+    tabGeometry.push([streamName, time, pinned, streamTabs.dataset.streamCardWidthMode !== "fixed" && Boolean(task?.openQuestion),
       window.AgentHubStreamTabs.streamHasFailedTurn(task), statusState === "failed",
       attributes["data-current"] !== null, open.has(stream.id)]);
-    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity,
-      Boolean(task?.openQuestion), root.lang]);
+    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity, root.lang]);
     const oldGroup = retainLayout ? existingTrack.children[index] : null;
     const oldButton = oldGroup?.querySelector(".stream-tab");
-    if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
+    if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) {
+      syncOpenQuestionIcon(oldButton.querySelector(".stream-tab-title"), task?.openQuestion);
+      syncOpenQuestionIcon(existingMenu.children[index]?.querySelector(".stream-tab-title"), task?.openQuestion);
+      return oldGroup;
+    }
     const retainedContent = oldButton?.querySelector(":scope > .stream-tab-card");
     if (oldButton) reusableStreamTabs.set(stream.id, {
       node: oldButton,
@@ -17025,11 +17094,14 @@ const AgentHub = {
       observedAnswerFinalIdentityByTaskId,
     );
     try {
-      renderTasks();
-      if (id === state.selectedId && !questionOnly) renderChat();
+      if (questionOnly) renderQuestionIndicators(task);
       else {
-        renderStreamTabs();
-        if (!questionOnly && state.visibleStreamTaskIds.includes(id)) renderStreamChatDeck({ force: true });
+        renderTasks();
+        if (id === state.selectedId) renderChat();
+        else {
+          renderStreamTabs();
+          if (state.visibleStreamTaskIds.includes(id)) renderStreamChatDeck({ force: true });
+        }
       }
     } finally {
       transientAnswerArrivalTaskIds = new Set();

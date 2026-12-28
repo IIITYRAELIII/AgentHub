@@ -482,7 +482,7 @@ test("only a matching submitted receipt closes a question before slow snapshot r
   } finally { await browser.close(); }
 });
 
-test("the last submitted question clears its indicators without rendering the open chat again", { timeout: 30_000 }, async () => {
+test("the last submitted question updates existing indicators and moves its activity card", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   let releaseSnapshot;
@@ -490,6 +490,23 @@ test("the last submitted question clears its indicators without rendering the op
   try {
     const key = "question:" + "c".repeat(64);
     const initial = snapshot();
+    initial.settings.interfaceLanguage = { value: "ru", language: "ru", revision: 1 };
+    initial.tasks[0].lastAnswerAt = new Date().toISOString();
+    const workspace = initial.workspaces[0];
+    for (let i = 0; i < 16; i++) {
+      const id = "extra-" + i;
+      const stream = { id, name: "Extra stream " + i, ordinal: i + 3, threads: [{ id: "thread-" + id }] };
+      workspace.streams.push(stream);
+      initial.tasks.push({ ...initial.tasks[1], streamId: id, threadId: "thread-" + id, streamName: stream.name,
+        streamDisplayName: stream.name, streamOrdinal: stream.ordinal });
+    }
+    for (let i = 0; i < 36; i++) {
+      const id = "workspace-" + (i + 2);
+      const stream = { id: id + "-stream", name: "Other stream", ordinal: 1, threads: [{ id: id + "-thread" }] };
+      initial.workspaces.push({ id, name: "Workspace " + (i + 2), kind: "user", streams: [stream] });
+      initial.tasks.push({ ...initial.tasks[1], workspaceId: id, workspaceName: "Workspace " + (i + 2),
+        streamId: stream.id, threadId: stream.threads[0].id });
+    }
     initial.pendingApprovals = [question(key, "stream-a", { dialog: { title: "Test dialog" } })];
     const history = {
       streamId: "stream-a", provider: "codex", threadId: "thread-a",
@@ -503,6 +520,13 @@ test("the last submitted question clears its indicators without rendering the op
       beforeNavigation: () => page.route("**/api/control*", async route => {
         const { action, params } = route.request().postDataJSON();
         if (action === "snapshot" && responses > 0) await snapshotGate;
+        if (action === "update-setting" && params.name === "interfaceLanguage") {
+          const saved = { value: params.value, language: params.value, revision: 2 };
+          initial.settings.interfaceLanguage = saved;
+          return route.fulfill({ json: { ok: true, result: {
+            ...initial, version: "language-after-dialog", setting: { name: "interfaceLanguage", interfaceLanguage: saved },
+          } } });
+        }
         if (action !== "resolve-approval") return route.fallback();
         assert.equal(params.key, key);
         responses++;
@@ -511,16 +535,33 @@ test("the last submitted question clears its indicators without rendering the op
         } } });
       }) });
     const card = page.locator('[data-approvals] .approval-dialog');
-    const icon = page.locator('[data-stream-tabs-track] [data-stream-tab-id="stream-a"] [aria-label="Открытый вопрос"]');
+    const tab = page.locator('[data-stream-tabs-track] [data-stream-tab-id="stream-a"]');
+    const icon = tab.locator(".stream-attention-question");
+    const workspaceRow = page.locator('[data-task-list] [data-workspace-id="workspace-1"]');
+    const activityCard = page.locator('[data-activity-task-id="stream-a"]');
     await icon.waitFor();
+    assert.equal(await workspaceRow.locator(".stream-attention-question").count(), 1);
+    await page.locator('[data-activity-stream-list] [data-activity-task-id="stream-a"]').waitFor();
+    await page.locator("[data-stream-overflow-toggle]").waitFor();
     await page.getByText("Retained history.", { exact: true }).first().waitFor();
     await card.getByLabel("Второй").check();
     const composer = page.locator("[data-composer-input]");
     await composer.fill("Draft during the question");
-    const initialTop = await page.evaluate(async () => {
+    const scrollBefore = await page.evaluate(async () => {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(`@keyframes test-stream-clock { from { opacity: .98 } to { opacity: 1 } }
+        [data-activity-task-id="stream-a"] > .stream-tab-card { animation: test-stream-clock 20s linear infinite }`);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      const railCard = document.querySelector('[data-activity-task-id="stream-a"]');
+      const animation = railCard.getAnimations({ subtree: true }).find(item => item.animationName === "test-stream-clock");
+      animation.currentTime = 5000;
+      window.questionElements = [document.querySelector('[data-workspace-id="workspace-1"]'),
+        document.querySelector('[data-stream-tabs-track] [data-stream-tab-id="stream-a"]'), railCard];
       const chat = document.querySelector("[data-chat-scroll]");
       chat.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
       chat.scrollTop = 300;
+      const sidebar = document.querySelector("[data-task-list]");
+      sidebar.scrollTop = 150;
       const trace = window.AgentHubCommandTrace;
       window.dialogRenderSpans = [];
       trace.bindReporter(async ({ events }) => window.dialogRenderSpans.push(...events));
@@ -533,12 +574,21 @@ test("the last submitted question clears its indicators without rendering the op
       };
       await trace.flush();
       window.dialogRenderSpans.length = 0;
-      return chat.scrollTop;
+      return { chat: chat.scrollTop, sidebar: sidebar.scrollTop };
     });
-    assert.ok(initialTop >= 100);
+    assert.ok(scrollBefore.chat >= 100 && scrollBefore.sidebar >= 100, JSON.stringify(scrollBefore));
     await card.locator('[data-action="approval-submit"]').click();
     await card.waitFor({ state: "detached" });
     await icon.waitFor({ state: "detached" });
+    await page.locator('[data-activity-recent-list] [data-activity-task-id="stream-a"]').waitFor();
+    assert.equal(await workspaceRow.locator(".stream-attention-question").count(), 0);
+    assert.equal(await activityCard.locator(".stream-attention-question").count(), 0);
+    const reused = await page.evaluate(() => {
+      const [workspace, tab, activity] = window.questionElements;
+      const clock = activity.getAnimations({ subtree: true }).find(item => item.animationName === "test-stream-clock");
+      return { workspace: workspace.isConnected, tab: tab.isConnected, activity: activity.isConnected, time: clock?.currentTime };
+    });
+    assert.ok(reused.workspace && reused.tab && reused.activity && reused.time >= 5000, JSON.stringify(reused));
     const renderSpans = await page.evaluate(async () => {
       const trace = window.AgentHubCommandTrace;
       for (let frame = 0; frame < 10; frame++) {
@@ -554,10 +604,31 @@ test("the last submitted question clears its indicators without rendering the op
       throw new Error("Missing frame after the answer");
     });
     assert.ok(!renderSpans.includes("chat"), JSON.stringify(renderSpans));
+    assert.ok(!renderSpans.includes("task-list"), JSON.stringify(renderSpans));
     assert.equal(responses, 1);
     assert.equal(await composer.inputValue(), "Draft during the question");
     const finalTop = await page.locator("[data-chat-scroll]").evaluate(node => node.scrollTop);
-    assert.ok(Math.abs(finalTop - initialTop) <= 1, JSON.stringify({ initialTop, finalTop }));
+    assert.ok(Math.abs(finalTop - scrollBefore.chat) <= 1, JSON.stringify({ scrollBefore, finalTop }));
+    assert.equal(await page.locator("[data-task-list]").evaluate(node => node.scrollTop), scrollBefore.sidebar);
+
+    await page.evaluate(() => { document.documentElement.style.zoom = "1.2"; });
+    await page.setViewportSize({ width: 1100, height: 900 });
+    await page.locator("[data-interface-language]").evaluate(select => {
+      select.value = "de";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForFunction(() => document.documentElement.lang === "de");
+    const geometry = await page.evaluate(() => {
+      const track = document.querySelector("[data-stream-tabs-track]");
+      const groups = [...track.querySelectorAll(".stream-tab-group")];
+      const overflow = document.querySelector("[data-stream-tabs-overflow]");
+      const visible = groups.filter(group => !group.hidden);
+      return { hidden: groups.length - visible.length, count: Number(overflow.querySelector("[data-stream-tabs-overflow-count]").textContent),
+        right: visible.at(-1)?.getBoundingClientRect().right ?? 0, trackRight: track.getBoundingClientRect().right };
+    });
+    assert.ok(geometry.hidden > 0 && geometry.hidden === geometry.count && geometry.right <= geometry.trackRight + 2,
+      JSON.stringify(geometry));
+    assert.equal(await composer.inputValue(), "Draft during the question");
     assert.deepEqual(errors, []);
   } finally {
     releaseSnapshot();
