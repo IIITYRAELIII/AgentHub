@@ -1,4 +1,4 @@
-import { parseResponseAnnotationEnvelope } from "./response-annotation-prompt.mjs";
+import { parseResponseAnnotationPromptEnvelope } from "./response-annotation-prompt.mjs";
 
 export const CONTEXT_MAINTENANCE_ACTIVE_ERROR_CODE = "ERR_CONTEXT_MAINTENANCE_ACTIVE";
 export const RUNTIME_RESTART_PENDING_ERROR_CODE = "ERR_RUNTIME_RESTART_PENDING";
@@ -74,7 +74,7 @@ export function deferredInputMatchesRun(item, run) {
 }
 
 function deferredAnnotationEnvelope(text) {
-  const envelope = parseResponseAnnotationEnvelope(text);
+  const envelope = parseResponseAnnotationPromptEnvelope(text);
   if (!envelope) return null;
   const heading = /^##\s*My request(?: for Codex)?:[ \t]*$/imu.exec(envelope.tail);
   if (!heading) return null;
@@ -101,7 +101,8 @@ export function replaceDeferredInputText(input, text) {
     const source = String(value ?? "");
     const envelope = deferredAnnotationEnvelope(source);
     if (!envelope) return replacement;
-    return `${source.slice(0, envelope.requestStart)}\n${replacement}`;
+    const lineBreak = /^(?:\r\n?|\n)/u.exec(source.slice(envelope.requestStart))?.[0] ?? "\n";
+    return `${source.slice(0, envelope.requestStart)}${lineBreak}${replacement}`;
   };
   if (typeof input === "string") return replace(input);
   let replaced = false;

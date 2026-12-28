@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
+import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
+
 import {
   deferredEditableText,
   deferredInputMatchesRun,
@@ -43,6 +46,35 @@ for (const heading of ["My request", "My request for Codex"]) {
     ]);
   });
 }
+
+test("editing queued annotations keeps the Task reference and text attachment together", () => {
+  const annotations = [{ text: "selected text", annotation: "comment" }];
+  const original = [
+    "# Response annotations:",
+    "<response-annotations>",
+    JSON.stringify(annotations),
+    "</response-annotations>",
+    "",
+    "## My request:",
+    "Original request",
+  ].join("\n");
+  const withTask = messageWithTaskReferences(original, [{
+    taskId: "example-task", taskNumber: "HUB-1", title: "Example", workflowStatus: "testing", intent: "context",
+  }]);
+  const input = messageInputWithAttachments(withTask, ["example.txt"], [{
+    name: "example.txt", type: "text/plain", isImage: false,
+  }]);
+  input[0].text = input[0].text.replaceAll("\n", "\r\n");
+
+  assert.deepEqual(deferredResponseAnnotations(input), { annotations, request: "Original request" });
+  assert.equal(deferredEditableText(input), "Original request");
+  const edited = replaceDeferredInputText(input, "Revised request");
+  assert.deepEqual(edited, [
+    { ...input[0], text: input[0].text.replace(/Original request$/u, "Revised request") },
+    input[1],
+  ]);
+  assert.deepEqual(deferredResponseAnnotations(edited), { annotations, request: "Revised request" });
+});
 
 test("a fenced annotation example stays literal when reading and editing a queued message", () => {
   const text = [

@@ -52,11 +52,17 @@ export function parseResponseAnnotationEnvelope(value) {
   return Array.isArray(items) ? { items, tail } : null;
 }
 
-export function responseAnnotationDetails(value) {
-  // The outer Task container keeps its existing parser/owner; the annotation
-  // codec itself never admits arbitrary prose before its opening frame.
+function responseAnnotationPromptRequest(value, options) {
   const unwrapped = attachmentPromptRequest(value);
-  const text = taskReferencePromptDetails(unwrapped)?.request ?? unwrapped;
+  return taskReferencePromptDetails(unwrapped, options)?.request ?? unwrapped;
+}
+
+export function parseResponseAnnotationPromptEnvelope(value) {
+  return parseResponseAnnotationEnvelope(responseAnnotationPromptRequest(value, { preserveRequestText: true }));
+}
+
+export function responseAnnotationDetails(value) {
+  const text = responseAnnotationPromptRequest(value);
   const envelope = parseResponseAnnotationEnvelope(text);
   if (!envelope) {
     // Retain the old readable request-only projection of damaged legacy input;
