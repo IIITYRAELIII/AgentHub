@@ -1,7 +1,7 @@
 {
   "id": "meadow",
   "name": "Луг",
-  "color": "#070d08",
+  "color": "#edf0dd",
   "order": 100,
   "styles": "theme.css",
   "backgrounds": [

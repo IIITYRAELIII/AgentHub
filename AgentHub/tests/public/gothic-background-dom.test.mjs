@@ -114,7 +114,7 @@ test("Gothic commits the fallback only after the harbor has loaded", { timeout: 
     assert.equal(pending.loading, true);
     assert.equal(pending.scene, null);
     assert.ok(!pending.image.includes(harbor));
-    assert.equal(await page.locator("[data-background-select]").inputValue(), "gothic");
+    assert.equal(await page.locator("[data-background-select]").inputValue(), "gothic-old-camp");
     assert.ok(active.image.includes(harbor));
     assert.deepEqual(requests.map(({ file }) => file), [oldCamp, harbor]);
     assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic")), "gothic-old-camp");
@@ -167,7 +167,7 @@ test("a late fallback cannot replace a newer Gothic selection", { timeout: 30000
     const active = await activeBackground(page);
     assert.equal(active.scene, "gothic-new-camp");
     assert.ok(active.image.includes(newCamp));
-    assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic")), "gothic-new-camp");
+    assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic:Default")), "gothic-new-camp");
     assert.deepEqual(requests.map(({ file }) => file), [oldCamp, harbor, newCamp]);
   } finally {
     held.gate.resolve();
@@ -175,17 +175,18 @@ test("a late fallback cannot replace a newer Gothic selection", { timeout: 30000
   }
 });
 
-test("Gothic switches via the selected image, keeps the latest choice and falls back on failure", {
+test("Gothic keeps the previous image during a failure and retries the chosen scene on return", {
   timeout: 30000,
 }, async () => {
   const browser = await launchBrowser();
   const slow = { started: Promise.withResolvers(), gate: Promise.withResolvers(), completed: Promise.withResolvers() };
   try {
     const page = await browser.newPage();
+    const conditions = new Map([[swamp, slow], [retry, { fail: true }]]);
     const { load, requests } = start(page, {
       "agent-hub-theme": "classic",
       "agent-hub-background:gothic": "gothic-old-camp",
-    }, new Map([[swamp, slow], [retry, { fail: true }]]));
+    }, conditions);
     assert.deepEqual(await load, []);
     await shown(page, "classic");
     assert.deepEqual(requests, []);
@@ -203,13 +204,15 @@ test("Gothic switches via the selected image, keeps the latest choice and falls 
     await page.waitForFunction(file => performance.getEntriesByType("resource").some(entry => entry.name.endsWith(file)), swamp);
     await selector.selectOption("gothic-sun-circle", { force: true });
     await shown(page, "gothic-new-camp");
-    assert.equal(await selector.inputValue(), "gothic-new-camp");
+    assert.equal(await selector.inputValue(), "gothic-sun-circle");
     assert.ok((await activeBackground(page)).image.includes(newCamp));
-    assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic")), "gothic-new-camp");
+    assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:gothic:Default")), "gothic-sun-circle");
+    conditions.delete(retry);
     await page.locator("[data-theme-select]").selectOption("classic", { force: true });
     await page.locator("[data-theme-select]").selectOption("gothic", { force: true });
-    await shown(page, "gothic-new-camp");
-    assert.deepEqual(requests.map(({ file }) => file), [oldCamp, swamp, newCamp, retry]);
+    await shown(page, "gothic-sun-circle");
+    assert.ok((await activeBackground(page)).image.includes(retry));
+    assert.deepEqual(requests.map(({ file }) => file), [oldCamp, swamp, newCamp, retry, retry]);
   } finally {
     slow.gate.resolve();
     await browser.close();

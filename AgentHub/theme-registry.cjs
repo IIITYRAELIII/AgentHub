@@ -121,7 +121,7 @@ function loadThemeRegistry(assetsDirectory) {
       fail(id, "shellLayout must be shared or custom");
     }
     const styles = fileList(id, manifest.styles ?? "theme.css", "style", ".css");
-    const variants = (manifest.variants ?? []).map(String);
+    const variants = manifest.variants?.length ? manifest.variants.map(String) : ["Default"];
     const scripts = fileList(id, manifest.scripts, "script", ".js");
     const markup = fileList(id, manifest.markup, "markup", ".html");
     const assets = Object.entries(manifest.assets ?? {}).map(([assetId, value]) => {
