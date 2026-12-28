@@ -261,6 +261,10 @@ export function normalizedLedger(value = {}, { defaultProjectRoot = "" } = {}) {
   const turns = {};
   const invalidRecords = [];
   for (const [key, record] of Object.entries(value?.turns ?? {})) {
+    if (record?.[publishedLeaf]) {
+      turns[key] = record;
+      continue;
+    }
     try {
       const keyParts = key.split("\0");
       const provider = keyParts.length >= 3
@@ -1597,6 +1601,59 @@ function changedDiffLineCount(value) {
   ).length;
 }
 
+function turnProfile(record) {
+  const profileAttributes = [
+    `data-work-log-turn-file-count="${escapeHtmlAttribute(String(
+      Array.isArray(record?.changedFiles) ? record.changedFiles.length : 0
+    ))}"`,
+    `data-work-log-turn-change-lines="${escapeHtmlAttribute(String(
+      changedDiffLineCount(record?.diff)
+    ))}"`,
+    `data-work-log-turn-subagent="${record?.aggregateOnly === true ? "1" : "0"}"`,
+  ].join(" ");
+  const toolProfileAttributes = record?.toolMetricsKnown === true
+    ? " "
+      + `data-work-log-turn-skills="${escapeHtmlAttribute(JSON.stringify(
+        normalizedSkillsUsed(record?.skillsUsed)
+      ))}" `
+      + `data-work-log-turn-mcp-calls="${escapeHtmlAttribute(String(
+        normalizedMcpCalls(record?.mcpCalls).length
+      ))}" `
+      + `data-work-log-turn-mcp-tools="${escapeHtmlAttribute(JSON.stringify(
+        [...new Set(normalizedMcpCalls(record?.mcpCalls).map((call) => (
+          [call.server, call.tool].filter(Boolean).join("/")
+        )).filter(Boolean))]
+      ))}" `
+      + `data-work-log-turn-mcp-failures="${escapeHtmlAttribute(String(
+        normalizedMcpCalls(record?.mcpCalls).filter((call) => call.status === "failed").length
+      ))}"`
+    : "";
+  return profileAttributes + toolProfileAttributes;
+}
+
+// Private to this process. Only previously published leaf turns can reuse
+// their expanded content. Shares, ordering and workspace labels stay live.
+const publishedLeaf = Symbol("published journal leaf");
+export function publishedJournalLeaves(turns, fragments, date) {
+  const leaves = new Map();
+  const parents = new Set(Object.values(turns).map(turn => turn.parentThreadId).filter(Boolean));
+  for (const [key, record] of Object.entries(turns)) {
+    if (parents.has(record.threadId) || recordLocalDate(record.completedAt) !== date) continue;
+    if (record[publishedLeaf]) {
+      leaves.set(key, record);
+      continue;
+    }
+    const ref = Buffer.from(JSON.stringify([record.provider, record.threadId, record.turnId])).toString("base64url");
+    if (!Object.hasOwn(fragments, ref)) continue;
+    const { body, prompt, changedFiles, diff, skillsUsed, mcpCalls, ...header } = record;
+    // Detach a body-derived title from the potentially large source string.
+    const title = structuredClone(escapeHtmlText(turnTitle(record)));
+    header[publishedLeaf] = { ref, profile: turnProfile(record), title };
+    leaves.set(key, header);
+  }
+  return leaves;
+}
+
 function formatTurnEntry(
   record,
   _legacyFiles = "",
@@ -1646,7 +1703,8 @@ function formatTurnEntry(
   const share = taskCredits > 0 && displayedTotal > 0
     ? `${Math.round(displayedTotal / taskCredits * 100)}%`
     : "";
-  const title = escapeHtmlText(turnTitle(record));
+  const prepared = record[publishedLeaf];
+  const title = prepared?.title ?? escapeHtmlText(turnTitle(record));
   const stream = String(record?.workLogStreamDisplayName ?? "").trim();
   const streamTitle = stream
     ? `<span data-work-log-turn-stream>${escapeHtmlText(stream)}</span>`
@@ -1691,39 +1749,14 @@ function formatTurnEntry(
   const totalCreditsAttribute = treeCreditsKnown
     ? ` data-work-log-turn-total-credits="${escapeHtmlAttribute(String(displayedTotal))}"`
     : "";
-  const profileAttributes = [
-    `data-work-log-turn-file-count="${escapeHtmlAttribute(String(
-      Array.isArray(record?.changedFiles) ? record.changedFiles.length : 0
-    ))}"`,
-    `data-work-log-turn-change-lines="${escapeHtmlAttribute(String(
-      changedDiffLineCount(record?.diff)
-    ))}"`,
-    `data-work-log-turn-subagent="${record?.aggregateOnly === true ? "1" : "0"}"`,
-  ].join(" ");
-  const toolProfileAttributes = record?.toolMetricsKnown === true
-    ? " "
-      + `data-work-log-turn-skills="${escapeHtmlAttribute(JSON.stringify(
-        normalizedSkillsUsed(record?.skillsUsed)
-      ))}" `
-      + `data-work-log-turn-mcp-calls="${escapeHtmlAttribute(String(
-        normalizedMcpCalls(record?.mcpCalls).length
-      ))}" `
-      + `data-work-log-turn-mcp-tools="${escapeHtmlAttribute(JSON.stringify(
-        [...new Set(normalizedMcpCalls(record?.mcpCalls).map((call) => (
-          [call.server, call.tool].filter(Boolean).join("/")
-        )).filter(Boolean))]
-      ))}" `
-      + `data-work-log-turn-mcp-failures="${escapeHtmlAttribute(String(
-        normalizedMcpCalls(record?.mcpCalls).filter((call) => call.status === "failed").length
-      ))}"`
-    : "";
+  const profile = prepared?.profile ?? turnProfile(record);
   return `<div data-work-log-turn-entry data-work-log-turn-provider="${provider}" `
     + `data-work-log-turn-thread-id="${turnThread}" data-work-log-task-thread-id="${rootThread}" `
     + `data-work-log-turn-parent-thread-id="${parentThread}" data-work-log-turn-parent-turn-id="${parentTurn}" `
     + `data-work-log-turn-depth="${escapeHtmlAttribute(String(depth))}" `
-    + `data-work-log-turn-id="${escapeHtmlAttribute(record?.turnId)}" ${profileAttributes}${toolProfileAttributes}`
+    + `data-work-log-turn-id="${escapeHtmlAttribute(record?.turnId)}" ${profile}`
     + `${timingAttributes}${completedAtAttribute}${creditsAttribute}${totalCreditsAttribute} data-work-log-turn-quota-units="${escapeHtmlAttribute(String(quota.total))}" data-work-log-turn-quota-incomplete="${quota.uncalibrated ? "1" : "0"}">`
-    + "<details data-work-log-turn-details>"
+    + (prepared ? `<details data-work-log-turn-details data-lazy-turn-id="${prepared.ref}">` : "<details data-work-log-turn-details>")
     + "<summary>"
     + '<span data-work-log-turn-meta>'
     + `<span data-work-log-turn-measure>${formatCompletedAt(record?.completedAt)} — ${credits}</span>`
@@ -1758,10 +1791,10 @@ function formatTurnEntry(
     + ' stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></path>'
     + '</svg></button>'
     + "</summary>"
-    + '<div data-work-log-turn-expanded>'
+    + (prepared ? '<div data-lazy-turn-content></div></details>' : '<div data-work-log-turn-expanded>'
     + `<div data-work-log-turn-meta-details>${metaDetails}</div>`
     + `<div data-work-log-turn-body-details>${bodyDetails}</div>`
-    + "</div></details>"
+    + "</div></details>")
     + (children
       ? "<details data-work-log-turn-children-details><summary>"
         + `<span data-work-log-turn-children-closed>Показать субагентов (${descendantCount})</span>`

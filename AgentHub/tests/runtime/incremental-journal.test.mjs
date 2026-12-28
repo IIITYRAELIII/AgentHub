@@ -493,3 +493,39 @@ test('scope changes and existing workspace rebindings rebuild once with canonica
     assert.equal((await worker.projectJournal({...options,projectRoots:[root,other]},resolver)).reason,'unchanged');
   } finally {await worker.close();journal.close();await rm(root,{recursive:true,force:true});}
 });
+
+test("an edit reuses only unchanged published leaves and preserves full output across moves and new children", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "ah-journal-leaves-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile });
+  t.after(async () => { await worker.close(); journal.close(); await rm(root, { recursive: true, force: true }); });
+  const now = Date.parse("2026-09-29T12:00:00Z");
+  const options = { projectRoots: [root], defaultProjectRoot: root, now, includeClaudeUsage: true };
+  const records = Array.from({ length: 5 }, (_, i) => ({
+    provider: "codex", threadId: i < 2 ? "same" : "t-" + i, turnId: "turn-" + i, projectRoot: root,
+    startedAt: new Date(now - 1000).toISOString(), completedAt: new Date(now + i).toISOString(),
+    body: "Answer " + i + ". More here.", prompt: "User " + i, changedFiles: ["file"], diff: "+line",
+    toolMetricsKnown: true, estimatedCredits: i + 1, usageReported: true,
+  }));
+  const publish = async changes => {
+    await journal.upsertRecords(changes);
+    const result = await worker.projectJournal(options);
+    const expected = buildLazyJournalPayload(projectWorkLogUsage("# Глобальный журнал работ\n",
+      normalizePersistedWorkLog(await journal.loadLedger(), { defaultProjectRoot: root }).ledger.turns,
+      { ...options, accountCatalog: await journal.accountCatalog(), syncedUsageEvents: await worker.facts() }));
+    const actual = await journal.snapshot();
+    for (const key of ["html", "days", "turns", "summary"]) assert.deepEqual(actual[key], expected[key], key);
+    return result;
+  };
+  await publish(records);
+  await publish([{ ...records[0], body: "first correction" }]);
+  const changed = await publish([{ ...records[0], body: "next", estimatedCredits: 91, completedAt: new Date(now + 12).toISOString() }]);
+  assert.equal(changed.reusedTurnCount, 4);
+  const child = { ...records[4], threadId: "child", turnId: "new", parentThreadId: "same", parentTurnId: "turn-1",
+    taskThreadId: "same", aggregateOnly: true };
+  await publish([child]);
+  await publish([{ ...records[3], completedAt: new Date(now - 86400000).toISOString() }]);
+  await journal.deleteRecords([child]);
+  await publish([]);
+});

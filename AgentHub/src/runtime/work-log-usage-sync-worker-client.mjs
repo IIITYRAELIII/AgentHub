@@ -16,7 +16,7 @@ const TRACE_MEASUREMENTS = [
   "indexedHistory", "historyColumnRows", "historyMigrationBatches", "historyMigrationComplete",
   "historyMigrationReadMs", "historyMigrationConflicts", "historyFactCacheHit",
   "legacyAccountIndexMs", "legacyAccountUpdateMs", "legacyAccountRowsUpdated",
-  "workerThreadId", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
+  "workerThreadId", "reusedTurnCount", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
   "metadataReadMs", "recordReadMs", "fullTurnReadMs", "fullTurnSqlMs", "fullTurnDecodeMs", "fullTurnRowsRead",
   "mutationOwnerWaitMs", "titleMetadataPointReads", "titleMetadataBatchReads", "titleMetadataDeltaReads", "titleMetadataRows",
   "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "factsPrepareMs", "accountCatalogReadMs", "renderMs",

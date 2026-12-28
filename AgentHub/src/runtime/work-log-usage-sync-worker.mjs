@@ -6,6 +6,7 @@ import { parentPort, threadId, workerData } from "node:worker_threads";
 import {
   normalizePersistedWorkLog,
   normalizedLedger,
+  publishedJournalLeaves,
   normalizeProjectRoot,
   projectWorkLogAccountUsage,
   sameProjectRoot,
@@ -33,6 +34,7 @@ const mutationRequests = new Map();
 // retains only hashes/scalars, not HTML/facts/records; SQLite remains authority.
 // Restart, a failed rendering or any changed dependency requires reconstruction.
 let journalReuse = null;
+let publishedDay = null;
 const preparedUsageFacts = new WeakMap();
 // Titles are derived metadata. Keep the journal write lock short even when a
 // whole task's history needs renaming, and yield between committed slices.
@@ -194,7 +196,7 @@ async function projectJournal(payload, id) {
   const accountingProjector = record => accountingRecord(record, payload.defaultProjectRoot);
   // Render filters and workspace bindings change which days to publish. Only
   // the default root changes how accountingRecord normalizes a retained row.
-  const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
+  const inputOptions = { scope, publishedDay, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
     selectRecord, accountingProjector, deferFullTurns: true, expectedRevision: requestedRevision,
     compactAccountingProjector: (record, supplement) => ({
       ...record,
@@ -396,6 +398,7 @@ async function projectJournal(payload, id) {
     invalidRecordReasonCounts[reason] = (invalidRecordReasonCounts[reason] ?? 0) + 1;
   }
   const turns = select(normalized.ledger.turns);
+  if (input.reusedTurnCount) phases.reusedTurnCount = input.reusedTurnCount;
   const factsSnapshot = await measure("factsReadMs", () => store.projectionFacts({
     excludedDeviceId: options.localDeviceId,
   }));
@@ -441,6 +444,15 @@ async function projectJournal(payload, id) {
     })));
   }
   try {
+    if (result.projected && (full || input.dirtyDates.length)) {
+      // Retain only the active edit day, never the source bodies or expanded HTML.
+      const date = full || input.dirtyDates.includes(input.openDate) ? input.openDate : input.dirtyDates[0];
+      publishedDay = { date, revision: result.revision, version: result.version,
+        leaves: publishedJournalLeaves(turns, lazyPayload.turns, date) };
+    } else if (result.projected && publishedDay && publishedDay.version === current?.version) {
+      // Account-only publication leaves every day intact.
+      publishedDay = { ...publishedDay, revision: result.revision, version: result.version };
+    }
     if (!result.conflict && factsSnapshot.revision && factsSnapshot.generation) {
       const window = await measure("reuseWindowMs", () => workLogAccountUsageWindow(accounting, options));
       if (window && await journal.projectionReuseFence({
@@ -458,6 +470,10 @@ async function projectJournal(payload, id) {
     // failure. No proof means no reuse; the next request reconstructs normally.
     journalReuse = null;
     phases.reuseReceiptFailed = 1;
+  }
+  // Keep the worker receipt compact, including when reuse counters are present.
+  for (const key of Object.keys(phases)) {
+    if (key.endsWith("Ms") && Number.isFinite(phases[key])) phases[key] = Number(phases[key].toFixed(4));
   }
   return {
     ...result,

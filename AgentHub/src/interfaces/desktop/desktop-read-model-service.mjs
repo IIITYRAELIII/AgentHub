@@ -207,12 +207,16 @@ export class DesktopReadModelService {
     reader.assertOpen();
     const revision = this.readStateStore.projectionRevision;
     const compactRevision = summary ? this.readStateStore.compactProjectionRevision ?? null : null;
+    const revisions = compactRevision && this.readStateStore.compactThreadRevisions?.(compactRevision);
     const entries = tasks.map(task => {
       if (task.backgroundThread) return { task };
       const source = this.#answerSource(task);
       const base = this.#answerKey(accountId, source, revision);
       const key = base && summary ? `summary:${base}` : base;
-      return { task, source, key, cached: this.#cachedAnswers(key, revision, compactRevision) };
+      const identity = String(source.provider ?? "").trim().toLowerCase() + "\0" + String(source.threadId ?? "").trim();
+      const stamp = revisions
+        ? `thread:${this.readStateStore.compactThreadEpoch}:${revisions.get(identity) ?? 0}` : compactRevision;
+      return { task, source, key, stamp, cached: this.#cachedAnswers(key, revision, stamp) };
     });
     let missing = entries.filter(entry => entry.source && !entry.cached);
     let compactCount = 0;
@@ -227,14 +231,14 @@ export class DesktopReadModelService {
       const currentCompactRevision = this.readStateStore.compactProjectionRevision ?? null;
       for (const entry of entries) {
         if (entry.cached && entry.cached.revision !== currentRevision
-          && entry.cached.revision !== currentCompactRevision) entry.cached = null;
+          && (compactRevision !== currentCompactRevision || entry.cached.revision !== entry.stamp)) entry.cached = null;
       }
       const version = compactRevision ?? revision;
       if (compact.answers && version === (compactRevision == null ? currentRevision : currentCompactRevision)) {
         missing.forEach((entry, index) => {
           const answers = compact.answers[index];
           if (!answers) return;
-          entry.cached = this.#cacheAnswers(entry.key, answers, version);
+          entry.cached = this.#cacheAnswers(entry.key, answers, entry.stamp ?? version);
           compactCount += 1;
         });
       }

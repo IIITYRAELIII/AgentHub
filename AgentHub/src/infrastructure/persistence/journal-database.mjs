@@ -552,28 +552,44 @@ function writeProjection(database, payload, {
       .map((match) => match[1])
       .filter((date) => !Object.hasOwn(days, date)),
   );
+  if (!virtualComplete && virtualDates.length) {
+    // Older unbound turns may have no virtual index row. Include their IDs
+    // from the old shallow day before replacing it. Keep moved turns intact.
+    const retained = new Set(Object.keys(turns));
+    const lazyIds = day => day.matchAll(/data-lazy-turn-id="([^"]+)"/gu);
+    for (const day of Object.values(days)) {
+      for (const match of lazyIds(day)) retained.add(match[1]);
+    }
+    const dates = JSON.stringify(virtualDates);
+    if (preserved.size) {
+      const readDay = database.prepare("SELECT html FROM journal_days WHERE date = ?");
+      const drop = database.prepare("DELETE FROM journal_turns WHERE id = ?");
+      for (const date of virtualDates) {
+        for (const match of lazyIds(readDay.get(date)?.html ?? "")) {
+          if (!retained.has(match[1])) drop.run(match[1]);
+        }
+      }
+      database.prepare(`DELETE FROM journal_turns WHERE id IN (
+        SELECT turn_ref FROM journal_turn_index WHERE date IN (SELECT value FROM json_each(?)))
+        AND id NOT IN (SELECT value FROM json_each(?))`).run(dates, JSON.stringify([...retained]));
+    } else {
+      database.prepare("DELETE FROM journal_turns WHERE id NOT IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify([...retained]));
+    }
+    database.prepare(`DELETE FROM journal_turn_index WHERE date IN (SELECT value FROM json_each(?))
+      AND turn_ref NOT IN (SELECT value FROM json_each(?))`)
+      .run(dates, JSON.stringify(entries.map(entry => entry.turnRef)));
+  }
   if (preserved.size) {
     const keep = [...preserved].map(() => "?").join(", ");
     database.prepare(`DELETE FROM journal_days WHERE date NOT IN (${keep})`).run(...preserved);
-    const dropTurn = database.prepare("DELETE FROM journal_turns WHERE id = ?");
-    for (const id of Object.keys(turns)) dropTurn.run(id);
-  } else if (virtualComplete) {
+  } else {
     database.prepare("DELETE FROM journal_days WHERE date NOT IN (SELECT value FROM json_each(?))")
       .run(JSON.stringify(Object.keys(days)));
-    database.prepare("DELETE FROM journal_turns WHERE id NOT IN (SELECT value FROM json_each(?))")
-      .run(JSON.stringify(Object.keys(turns)));
-  } else {
-    database.exec("DELETE FROM journal_days; DELETE FROM journal_turns;");
-  }
-  if (!virtualComplete && virtualDates.length) {
-    const placeholders = virtualDates.map(() => "?").join(", ");
-    // Removed or moved turns must not retain stale lazy bodies after a partial
-    // day replacement. Other dates' bodies remain byte-for-byte unchanged.
-    database.prepare(`DELETE FROM journal_turns WHERE id IN (
-      SELECT turn_ref FROM journal_turn_index WHERE date IN (${placeholders}))`)
-      .run(...virtualDates);
-    database.prepare(`DELETE FROM journal_turn_index WHERE date IN (${placeholders})`)
-      .run(...virtualDates);
+    if (virtualComplete || !virtualDates.length) {
+      database.prepare("DELETE FROM journal_turns WHERE id NOT IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify(Object.keys(turns)));
+    }
   }
   const insertDay = database.prepare(
     `INSERT INTO journal_days (date, html) VALUES (?, ?) ON CONFLICT(date) DO UPDATE SET html = excluded.html
@@ -1090,6 +1106,7 @@ export class JournalDatabase {
   async projectionInput({
     full = false, scope = null, accountingScope = scope, deferFullTurns = false, selectRecord = () => true,
     accountingProjector = record => record, compactAccountingProjector = null, expectedRevision = null,
+    publishedDay = null,
   } = {}) {
     const database = await this.#open();
     database.exec("BEGIN");
@@ -1109,6 +1126,7 @@ export class JournalDatabase {
         if (Number.isFinite(date.getTime())) dirtyDates.add(date.toLocaleDateString("ru-RU"));
       }
       const turns = {};
+      let reusedTurnCount = 0;
       const insert = (row, target) => {
         try {
           const record = normalizedRecord(JSON.parse(row.record_json), ledgerKey({
@@ -1190,7 +1208,30 @@ export class JournalDatabase {
           WHERE completed_at_ms >= ? AND completed_at_ms < ? ORDER BY provider, thread_id, turn_id`);
         for (const date of dirtyDates) {
           const [day, month, year] = date.split(".").map(Number);
-          for (const row of readDay.iterate(new Date(year, month - 1, day).getTime(), new Date(year, month - 1, day + 1).getTime())) insert(row, turns);
+          const bounds = [new Date(year, month - 1, day).getTime(), new Date(year, month - 1, day + 1).getTime()];
+          if (!readDelta || publishedDay?.revision !== prior.revision || publishedDay.date !== date
+            || publishedDay.version !== current?.version) {
+            for (const row of readDay.iterate(...bounds)) insert(row, turns);
+            continue;
+          }
+          // The completed-time index covers the primary key. Seek a body only
+          // when its ledger input changed or no published fragment is available.
+          const keys = database.prepare(`SELECT provider, thread_id, turn_id FROM journal_records
+            INDEXED BY journal_records_completed_idx WHERE completed_at_ms >= ? AND completed_at_ms < ?
+            ORDER BY provider, thread_id, turn_id`);
+          const read = database.prepare(`SELECT record_json FROM journal_records
+            WHERE provider=? AND thread_id=? AND turn_id=?`);
+          const parents = new Set([...updates.values()].map(row => row?.parentThreadId).filter(Boolean));
+          for (const row of keys.iterate(...bounds)) {
+            const key = ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id });
+            const header = publishedDay.leaves.get(key);
+            if (header && !updates.has(key) && !parents.has(row.thread_id)) {
+              turns[key] = header;
+              reusedTurnCount++;
+            } else {
+              insert({ ...row, ...read.get(row.provider, row.thread_id, row.turn_id) }, turns);
+            }
+          }
         }
       }
       database.exec("COMMIT");
@@ -1198,7 +1239,7 @@ export class JournalDatabase {
         for (const [key, record] of updates) records.set(key, record);
       }
       this.#projectionAccounting = { records, order, scope: accountingScope, revision, reset, schemaVersion, supportsDelta };
-      return { revision, dirtyDates: [...dirtyDates], turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
+      return { revision, dirtyDates: [...dirtyDates], reusedTurnCount, turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
         accountingPointReads, accountingBulkRead, accountingIdentityScans: Number(accountingBulkRead),
         accountingDeltaReads: Number(readDelta), accountingCompactRows, source, current, full, openDate };
     } catch (error) {
