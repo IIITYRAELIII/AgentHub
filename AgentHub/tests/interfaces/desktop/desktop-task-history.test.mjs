@@ -3889,6 +3889,11 @@ test("tool summaries omit parameters and exact detail returns only the addressed
       detailReads.push([source.threadId, tracePage.turnId, tracePage.activityId]);
       return { ...tracePage, activityDetail: {
         toolCommand: tracePage.activityId === "first-tool" ? "git status --short" : "api_key=SYNTHETIC_PRIVATE value",
+        ...(tracePage.activityId === "first-tool" ? {
+          execInput: 'const auth = "eyJSYNTHETIC_CONTEXT.signature"; await tools.exec_command({ cmd: "git status --short" });',
+        } : {
+          execInput: 'tools.example({ "context_token": `SYNTHETIC_PRIVATE`, "apiKey": "SYNTHETIC_PRIVATE" });',
+        }),
       } };
     } });
   state.entries = [{ ...state.entries[0], streamId: "tools-stream" }];
@@ -3897,13 +3902,16 @@ test("tool summaries omit parameters and exact detail returns only the addressed
   const read = activityPage => desktopTaskHistory({ ...identity, activityPage }).then(result => result.activityPage);
   const list = await read(request);
   assert.deepEqual(list.entries.map(entry => entry.action), ["command", "command", "searchMessages"]);
-  assert.doesNotMatch(JSON.stringify(list), /git status|SYNTHETIC_PRIVATE/);
+  assert.doesNotMatch(JSON.stringify(list), /git status|SYNTHETIC_PRIVATE|execInput/);
   assert.deepEqual(detailReads, []);
   const first = await read({ ...request, activityId: "first-tool" });
   assert.equal(first.entries.length, 1);
   assert.equal(first.entries[0].parameters, "git status --short");
+  assert.match(first.entries[0].execInput, /tools\.exec_command/);
+  assert.doesNotMatch(first.entries[0].execInput, /SYNTHETIC_CONTEXT|signature/);
   const other = await read({ ...request, activityId: "other-tool" });
   assert.equal(other.entries[0].status, "failed");
+  assert.match(other.entries[0].execInput, /tools\.example/);
   assert.doesNotMatch(JSON.stringify(other), /SYNTHETIC_PRIVATE|git status/);
   await assert.rejects(() => read({ ...request, activityId: "missing-tool" }), /недоступен/u);
   assert.deepEqual(detailReads, [["thread-1", turn.id, "first-tool"], ["thread-1", turn.id, "other-tool"]]);
