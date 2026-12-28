@@ -121,11 +121,18 @@ html[data-theme="one-c"] {
       height: 13px;
       margin-right: 6px;
       vertical-align: -2px;
-      background: linear-gradient(155deg, #fff4a8 40%, #ecc960 60%, #c99323);
+      background:
+        linear-gradient(#fff5b4, #ffdb65 50%, #ecb447) 0 4px / 100% 100% no-repeat,
+        linear-gradient(#ffe080 3px, #b27b20 3px);
       box-shadow: inset 0 0 0 1px #947c36;
       clip-path: polygon(0 0, 40% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
     }
     .stream-tabs { --dialog-header-fill: var(--bg); }
+    .task-list [data-selected] .task-workspace-name::before {
+      transform: skewX(-12deg);
+      background: linear-gradient(170deg, transparent 37%, #9f771e 38% 43%, #ffe994 44%, #f5bb48),
+        linear-gradient(#f7c959 30%, #fffef1 30%);
+    }
     .stream-chat-header { --caption: linear-gradient(#fffef8, #f3f0da); }
     .task-list .task-workspace-item {
       padding-inline-start: 23px;
@@ -137,7 +144,21 @@ html[data-theme="one-c"] {
       background-repeat: no-repeat;
     }
     .settings-head, .activity-section-head { background: var(--caption); }
-    .settings-panel .settings-section-title { color: #355889; }
+    .settings-panel .settings-section-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: #355889;
+      &::after {
+        content: "";
+        flex: 1;
+        height: 1px;
+        background: #afa98a;
+        box-shadow: 0 1px white;
+      }
+    }
+    .settings-panel .settings-card { border: 0; padding-inline: 5px; }
+    .settings-panel .settings-disclosure > summary { color: #355889; }
   }
 
   &[data-theme-variant="7.7"] {
@@ -173,7 +194,23 @@ html[data-theme="one-c"] {
       background: var(--bg);
       box-shadow: var(--raised);
     }
-    .task-list .task-workspace-name { font-weight: 400; }
+    .task-list .task-workspace-name {
+      font-weight: 400;
+      &::before {
+        content: "";
+        display: inline-block;
+        width: 14px;
+        height: 13px;
+        margin-right: 6px;
+        vertical-align: -2px;
+        border: 1px solid black;
+        background:
+          linear-gradient(#000082, #000082) 0 0 / 100% 3px no-repeat,
+          linear-gradient(90deg, #ffdc53 3px, #777 3px 4px, transparent 4px),
+          repeating-linear-gradient(white 0 2px, #999 2px 3px);
+        box-shadow: 1px 1px #888;
+      }
+    }
     .settings-head {
       background: var(--caption);
       box-shadow: var(--raised);
@@ -183,7 +220,20 @@ html[data-theme="one-c"] {
       border-color: #888 white white #888;
       box-shadow: inset 1px 1px white, inset -1px -1px #888;
     }
-    .settings-panel .settings-section-title { color: var(--text); }
+    .settings-panel .settings-section-title:has(+ .settings-card) {
+      align-self: flex-start;
+      background: var(--bg);
+      color: var(--text);
+      font-weight: 400;
+      margin: 0 0 -0.95rem 9px;
+      padding-inline: 4px;
+      z-index: 1;
+    }
+    .settings-section-title + .settings-card { padding-top: 6px; }
+    .settings-panel .stream-preference-segment button[aria-pressed="true"] {
+      outline: 1px dotted currentColor;
+      outline-offset: -4px;
+    }
     button:not(:disabled):active { box-shadow: var(--well); }
     .stream-tabs { --dialog-header-fill: var(--bg); }
     .task-rail-head :is(button, .task-count), .journal-grouping-tabs {
@@ -261,8 +311,26 @@ html[data-theme="one-c"] {
     .settings-panel .settings-card { border: 0; padding-inline: 0; }
     .settings-panel .settings-section-title {
       color: #007844;
-      border-bottom: 1px solid #97c5ad;
+      font-size: 0.94rem;
+      border-bottom: 2px solid #a9d2b9;
       padding-bottom: 4px;
+    }
+    .settings-panel .settings-disclosure > summary { color: #006944; }
+    .settings-panel .themed-select-button {
+      box-shadow: inset 0 0 0 1px #aaa;
+      &:is(:focus-visible, [aria-expanded="true"]) {
+        background: #fffce0;
+        outline: 2px solid #f1bd13;
+        outline-offset: -2px;
+      }
+      .themed-select-chevron {
+        background: transparent;
+        box-shadow: inset 1px 0 #ccc;
+      }
+    }
+    .settings-panel .stream-preference-segment {
+      --command-down: var(--primary-command);
+      --command-down-shadow: var(--primary-edge);
     }
     .task-workspace-item:not([data-selected]):hover { background: #fff7cd; }
     .task-workspace-name { font-weight: 400; }
@@ -441,6 +509,29 @@ html[data-theme="one-c"] {
   .settings-panel, .settings-panel .settings-card { background: var(--bg); }
   .settings-head { padding-block: 0.4rem; }
   .settings-head h2 { font-size: 0.95rem; }
+  &:is([data-theme-variant="7.7"], [data-theme-variant="Enterprise"])
+    .settings-panel .settings-card > :is(.setting-row, .setting-switch, .setting-with-hint) { border-top: 0; }
+  .settings-panel .settings-disclosure {
+    > summary {
+      list-style: none;
+      &::-webkit-details-marker { display: none; }
+      &::before {
+        content: "";
+        display: inline-block;
+        box-sizing: border-box;
+        width: 13px;
+        height: 13px;
+        margin-inline-end: 6px;
+        vertical-align: -1px;
+        border: 1px solid currentColor;
+        background:
+          linear-gradient(currentColor 0 0) center / 7px 1px no-repeat,
+          linear-gradient(currentColor 0 0) center / 1px 7px no-repeat, white;
+        background-clip: padding-box;
+      }
+    }
+    &[open] > summary::before { background-size: 7px 1px, 0 0; }
+  }
   .settings-section-title {
     font: bold 0.82rem var(--font-body);
     letter-spacing: normal;
