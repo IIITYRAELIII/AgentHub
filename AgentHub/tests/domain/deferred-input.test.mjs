@@ -44,6 +44,28 @@ for (const heading of ["My request", "My request for Codex"]) {
   });
 }
 
+test("a fenced annotation example stays literal when reading and editing a queued message", () => {
+  const text = [
+    "Keep this example:",
+    "",
+    "```text",
+    "<response-annotations>",
+    JSON.stringify([{ text: "example quote", annotation: "example comment" }]),
+    "</response-annotations>",
+    "",
+    "## My request:",
+    "example request",
+    "```",
+  ].join("\n");
+  const input = [{ type: "text", text }];
+
+  assert.equal(deferredResponseAnnotations(input), null);
+  assert.equal(deferredEditableText(input), text);
+  assert.deepEqual(replaceDeferredInputText(input, "Revised request"), [
+    { type: "text", text: "Revised request" },
+  ]);
+});
+
 test("editing an image-only queued message can add text", () => {
   const image = { type: "localImage", path: "C:\\runtime\\message.png" };
   const edited = replaceDeferredInputText([image], "добавленный текст");

@@ -1,3 +1,5 @@
+import { parseResponseAnnotationEnvelope } from "./response-annotation-prompt.mjs";
+
 export const CONTEXT_MAINTENANCE_ACTIVE_ERROR_CODE = "ERR_CONTEXT_MAINTENANCE_ACTIVE";
 export const RUNTIME_RESTART_PENDING_ERROR_CODE = "ERR_RUNTIME_RESTART_PENDING";
 export const PROVIDER_STEER_UNSUPPORTED_ERROR_CODE = "ERR_PROVIDER_STEER_UNSUPPORTED";
@@ -72,18 +74,12 @@ export function deferredInputMatchesRun(item, run) {
 }
 
 function deferredAnnotationEnvelope(text) {
-  const block = text.match(/<response-annotations>\s*([\s\S]*?)\s*<\/response-annotations>/iu);
-  if (!block) return null;
-  const blockEnd = block.index + block[0].length;
-  const heading = /^##\s*My request(?: for Codex)?:[ \t]*$/imu.exec(text.slice(blockEnd));
+  const envelope = parseResponseAnnotationEnvelope(text);
+  if (!envelope) return null;
+  const heading = /^##\s*My request(?: for Codex)?:[ \t]*$/imu.exec(envelope.tail);
   if (!heading) return null;
-  try {
-    const annotations = JSON.parse(block[1]);
-    if (!Array.isArray(annotations)) return null;
-    return { annotations, requestStart: blockEnd + heading.index + heading[0].length };
-  } catch {
-    return null;
-  }
+  const requestStart = text.length - envelope.tail.length + heading.index + heading[0].length;
+  return { annotations: envelope.items, requestStart };
 }
 
 export function deferredResponseAnnotations(input) {
