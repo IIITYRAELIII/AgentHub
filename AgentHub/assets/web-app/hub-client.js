@@ -9166,19 +9166,19 @@ if (repositoryGitLocks) {
         const result = await control("recover-git-guard", { original, clientTraceId: commandId });
         if (result?.guardId !== original.guardId
           || !["git-guard-released", "git-guard-recovery-refused"].includes(result.state)) {
-          throw new Error("Снятие выбранной блокировки не подтверждено");
+          throw new Error(clientCopy("server.gitLockReleaseUnconfirmed", "Снятие выбранной блокировки не подтверждено"));
         }
         pendingRecoveries.delete(original.selection);
         if (result.state === "git-guard-recovery-refused") throw new Error(result.error);
         row.remove();
-        return `Блокировка ${original.guardId} снята`;
+        return clientCopy("server.gitLockReleased", `Блокировка ${original.guardId} снята`, { id: original.guardId });
       }));
       row.append(resource, identity, recover);
       return row;
     }));
     commandTrace.afterPaint("ui-render", "repository-git-lock-list-paint", renderStarted, commandId,
       { count: locks.length }, null, () => repositoryGitLocks.open);
-    return locks.length ? "" : "Блокировок Git нет";
+    return locks.length ? "" : clientCopy("server.gitLocksEmpty", "Блокировок Git нет");
   }
   async function update(operation) {
     if (busy) return;
