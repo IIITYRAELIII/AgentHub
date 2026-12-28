@@ -1704,6 +1704,49 @@ test("Status card surfaces survive theme overrides for open, started and complet
 });
 
 
+test("Chat rail keeps only headings and controls when its four lists are empty", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchTestChromium(chromium, { headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 840 } });
+    await openFixture(page);
+    const update = rows => page.evaluate(({ rows, workspaces }) => {
+      document.documentElement.dataset.view = "chat";
+      const current = { id: "stream", streamId: "stream", threadId: "stream", workspaceId: "one",
+        streamName: "Nova", provider: "codex", selected: true };
+      window.AgentHub.setTasks(rows.length ? [
+        { ...current, running: true, startedAt: new Date().toISOString() },
+        { ...current, id: "other", streamId: "other", threadId: "other", streamName: "Other",
+          selected: false, lastActivity: new Date().toISOString() },
+      ] : [current]);
+      window.AgentHubTaskBoard.setSnapshot({
+        tasks: rows, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream",
+      });
+    }, { rows, workspaces });
+    const assertEmpty = async () => {
+      const sections = page.locator("[data-activity-stream-column] section, [data-workspace-task-panel] section");
+      assert.equal(await sections.count(), 4);
+      for (const section of await sections.all()) {
+        const header = section.locator("header");
+        assert.ok(await header.locator("strong").isVisible());
+        assert.ok(await header.locator("button").first().isVisible());
+        assert.equal((await section.innerText()).trim(), (await header.innerText()).trim());
+      }
+    };
+    await update([]);
+    await assertEmpty();
+    await update([task("1", { streamId: "stream" }), task("2")]);
+    assert.ok(await page.locator('[data-activity-stream-list] [data-activity-task-id="stream"]').isVisible());
+    assert.ok(await page.locator('[data-activity-recent-list] [data-activity-task-id="other"]').isVisible());
+    assert.ok(await page.locator('[data-stream-task-list] [data-board-task-id="1"]').isVisible());
+    assert.ok(await page.locator('[data-workspace-task-list] [data-board-task-id="2"]').isVisible());
+    await update([]);
+    await assertEmpty();
+  } finally {
+    await browser.close();
+  }
+});
+
 test("activity rail keeps running effects and drags compact Tasks into the composer", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchTestChromium(chromium, { headless: true });

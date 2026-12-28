@@ -3401,19 +3401,10 @@
     });
     const destination = `workspace:${state.selectedWorkspaceId}`;
     pointerPanelTaskDrag.cancelForRerender();
-    for (const list of [streamPanelList, workspacePanelList]) {
+    for (const [list, tasks] of [[streamPanelList, sections.streamTasks], [workspacePanelList, sections.workspaceTasks]]) {
       list.dataset.boardDestination = destination;
       list.replaceChildren();
-    }
-    if (!sections.streamTasks.length) {
-      streamPanelList.append(node("p", { class: "workspace-task-empty", text: t("board.view.noStreamTasks", "Нет задач потока") }));
-    } else {
-      for (const task of sections.streamTasks) streamPanelList.append(taskCard(task, { compact: true, panel: true }));
-    }
-    if (!sections.workspaceTasks.length) {
-      workspacePanelList.append(node("p", { class: "workspace-task-empty", text: t("board.view.noWorkspaceTasks", "Нет задач Workspace") }));
-    } else {
-      for (const task of sections.workspaceTasks) workspacePanelList.append(taskCard(task, { compact: true, panel: true }));
+      for (const task of tasks) list.append(taskCard(task, { compact: true, panel: true }));
     }
   }
 
