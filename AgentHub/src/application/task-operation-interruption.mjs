@@ -68,7 +68,7 @@ export class TaskOperationInterruption {
     }
   }
   assertTaskAvailable(taskId) {
-    if (this.catalog.taskOperationExecutions(taskId).some(row => row.taskExecution.cancellation?.phase === "requested")) {
+    if (this.catalog.hasRequestedTaskCancellation(taskId)) {
       throw Object.assign(new Error("Task operation stop is not confirmed; continue its cancellation first"), { code: "TASK_OPERATION_STOP_PENDING" });
     }
   }

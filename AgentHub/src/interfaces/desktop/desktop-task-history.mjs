@@ -1,3 +1,4 @@
+import { addAnswerIdentity, includeQuestionAnswers } from "./desktop-question-answers.mjs";
 import { receiptHasAttachmentCaption, receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { redactExecInput, redactSecrets } from "../../infrastructure/diagnostics/secret-redaction.mjs";
@@ -653,31 +654,14 @@ function includeHistoryAnswers(page, maxBytes, itemsJson, read) {
   const identities = new Map();
   for (const turn of [...page.items, page.focusedItem]) {
     for (const { role, clientUserMessageId } of turn?.messages ?? []) {
-      if (role !== "user" || !/^question-answer:[a-f0-9]{64}$/.test(clientUserMessageId)) continue;
-      const { provider, threadId } = turn;
-      const identity = { provider, threadId, ...(page.streamId ? { streamId: page.streamId } : {}), clientUserMessageId };
-      identities.set(JSON.stringify(identity), identity);
+      if (role === "user") addAnswerIdentity(identities, { provider: turn.provider,
+        threadId: turn.threadId, streamId: page.streamId }, clientUserMessageId);
     }
   }
   if (!identities.size) return;
   // Reuse the version input. Only the envelope still needs measuring.
   const envelopeBytes = Buffer.byteLength(JSON.stringify({ ...page, items: [] })) - 2;
-  let remaining = maxBytes - envelopeBytes - Buffer.byteLength(itemsJson) - Buffer.byteLength(',"questionAnswers":[]');
-  const pending = [...identities.values()].reverse();
-  const entries = [];
-  for (let i = 0; i < pending.length && remaining > 0; i += 8) {
-    const messages = pending.slice(i, i + 8);
-    const answers = read({ messages });
-    for (const [index, identity] of messages.entries()) {
-      if (!answers[index]) continue;
-      const entry = { ...identity, answer: answers[index] };
-      const size = Buffer.byteLength(JSON.stringify(entry)) + Number(entries.length > 0);
-      if (size > remaining) continue;
-      entries.push(entry);
-      remaining -= size;
-    }
-  }
-  if (entries.length) page.questionAnswers = entries;
+  includeQuestionAnswers(page, identities, maxBytes - envelopeBytes - Buffer.byteLength(itemsJson), read);
 }
 
 export function createDesktopTaskHistoryFactory({

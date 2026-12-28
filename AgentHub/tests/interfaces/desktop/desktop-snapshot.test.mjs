@@ -399,6 +399,43 @@ function blockedRestartOperation(blockingCount = 6) {
   });
 }
 
+test("live snapshots carry only the addressed frozen answers that fit and skip repeats", async () => {
+  const calls = [];
+  const answer = { dialog: true, text: "Details", questions: [], answers: {} };
+  const setup = fixture({ readAnswers: ({ messages }) => {
+    calls.push(messages);
+    return messages.map(() => answer);
+  } });
+  const root = "question-answer:" + "a".repeat(64);
+  const steer = "question-answer:" + "b".repeat(64);
+  setup.run.clientUserMessageId = root;
+  setup.run.userMessages[0].clientUserMessageId = root;
+  setup.run.userMessages.push({ role: "user", itemId: "user-2", clientUserMessageId: steer,
+    turnUserSlot: "steer", text: "Reply" });
+  const options = { snapshotProtocol: 4, compactSnapshot: true, includeQuestionAnswers: true };
+  const legacy = await setup.desktopSnapshot({ ...options, includeQuestionAnswers: false });
+  assert.equal(legacy.questionAnswers, undefined);
+  const full = await setup.desktopSnapshot(options);
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-1" };
+  assert.deepEqual(full.questionAnswers, [steer, root].map(clientUserMessageId => ({
+    ...identity, clientUserMessageId, answer,
+  })));
+  assert.equal(full.version, legacy.version);
+  assert.ok(full.snapshotTiming.liveAnswersMs >= 0);
+  assert.ok(full.snapshotTiming.totalMs >= full.snapshotTiming.liveAnswersMs);
+  assert.equal(calls.length, 1);
+  setup.run.responseText += " more";
+  const delta = await setup.desktopSnapshot({ ...options, conversationsVersion: full.collectionDeltas.conversations.version });
+  assert.equal(delta.questionAnswers, undefined);
+  assert.equal(calls.length, 1);
+  assert.deepEqual((await setup.desktopSnapshot(options)).questionAnswers, full.questionAnswers);
+  const small = await setup.desktopSnapshot({ ...options, maxResponseBytes: 64 });
+  assert.equal(small.questionAnswers, undefined);
+  assert.equal(small.collectionDeltas.conversations.reset[0].run.clientUserMessageId, root);
+  const fresh = await setup.desktopSnapshot({ includeQuestionAnswers: true });
+  assert.deepEqual(fresh.questionAnswers, full.questionAnswers);
+});
+
 function fixture(overrides = {}) {
   const selected = {
     provider: "codex",
@@ -623,6 +660,7 @@ function fixture(overrides = {}) {
       snapshot: () => state.messagePins,
     },
     approvals: {
+      readAnswers: overrides.readAnswers,
       snapshot: () => [{ id: "approval-1" }],
     },
     restart: {

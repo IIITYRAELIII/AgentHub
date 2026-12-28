@@ -2764,6 +2764,7 @@ function snapshotQuery(params = {}) {
     compactSnapshot: params?.compactSnapshot === true ? "1" : "0",
     snapshotProtocol: String(params?.snapshotProtocol ?? 3),
     readyAnswerSummary: params?.readyAnswerSummary === true ? "1" : "0",
+    includeQuestionAnswers: "1",
     conversationsVersion: String(params?.conversationsVersion ?? ""),
     workspacesVersion: String(params?.workspacesVersion ?? ""),
     boardTasksVersion: String(params?.boardTasksVersion ?? ""),
@@ -3189,7 +3190,7 @@ async function control(action, params = {}, { signal, onDispatch } = {}) {
     ? params.operationId || commandTrace.newId() : null;
   const started = performance.now();
   const traceMetadata = action === "board-task-move" ? boardMoveTrace : undefined;
-  const wantsAnswers = ["task-history", "open-task", "open-turn", "workspace-message-open"].includes(action);
+  const wantsAnswers = ["snapshot", "task-history", "open-task", "open-turn", "workspace-message-open"].includes(action);
   const tracedParams = { ...params, ...(wantsAnswers ? { includeQuestionAnswers: true } : {}), ...(taskOperationId ? { operationId: taskOperationId } : {}), clientTraceId: commandId, clientTiming: params.clientTiming ?? {
     submittedAtMs: Date.now(), submittedMonotonicMs: started,
     controlStartedAtMs: Date.now(), controlStartedMonotonicMs: started,
@@ -4037,6 +4038,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   if (!snapshot) return;
   if (!materialized) snapshot = materializeSnapshot(lastSnapshot, snapshot);
   if (observeServerIdentity(snapshot)) return;
+  for (const entry of snapshot.questionAnswers ?? []) rememberAnswer(entry, entry.answer);
   window.AgentHubInterfaceLanguage?.accept(snapshot.settings?.interfaceLanguage);
   settleCatalogReadbacks(snapshot, false);
   const priorSnapshotForTrace = lastSnapshot;

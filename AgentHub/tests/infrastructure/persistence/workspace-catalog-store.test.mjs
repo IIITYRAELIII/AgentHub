@@ -982,7 +982,7 @@ test("Task execution reads seek live and interrupted receipts after upgrade and 
     writer.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   });
-  writer.exec("DROP INDEX IF EXISTS hub_task_execution_pending_idx");
+  writer.exec("DROP INDEX IF EXISTS hub_task_execution_pending_idx; DROP INDEX IF EXISTS hub_task_cancel_requested_idx");
   const insert = writer.prepare(`INSERT INTO hub_mcp_operations
     (request_id, actor_kind, tool_name, arguments_hash, status, receipt_state, created_at_ms, task_execution_json)
     VALUES (?, 'authenticated-user', 'hub_task_status_update', 'hash', ?, ?, ?, ?)`);
@@ -992,7 +992,7 @@ test("Task execution reads seek live and interrupted receipts after upgrade and 
   }
   add("done", "succeeded", 1);
   add("failure", "failed", 2);
-  add("other", "pending", 3, "other");
+  add("other", "pending", 3, "other", { phase: "requested" });
   add("stopped", "failed", 4, "target", { phase: "stopped" });
   add("unknown", "unknown", 3);
   add("recovering", "reconciling", 3);
@@ -1011,10 +1011,15 @@ test("Task execution reads seek live and interrupted receipts after upgrade and 
         return prepare.call(this, sql);
       });
       let rows;
-      try { rows = catalog.taskOperationExecutions("target"); }
+      try {
+        rows = catalog.taskOperationExecutions("target");
+        assert.equal(catalog.hasRequestedTaskCancellation("target"), phase === "reopen");
+        assert.equal(catalog.hasRequestedTaskCancellation("other"), true);
+      }
       finally { capture.mock.restore(); }
       assert.deepEqual(rows.map(row => row.requestId), expected, phase);
       if (readOnly) continue;
+      assert.ok(plans.some(({ detail }) => detail.includes("hub_task_cancel_requested_idx")), JSON.stringify(plans));
       assert.ok(plans.some(({ detail }) => detail.includes("SEARCH hub_mcp_operations USING INDEX hub_task_execution_pending_idx")),
         JSON.stringify(plans));
       if (phase === "upgrade") {
@@ -1024,6 +1029,7 @@ test("Task execution reads seek live and interrupted receipts after upgrade and 
         expected.pop();
         expected.unshift("failure");
       }
+      assert.equal(catalog.hasRequestedTaskCancellation("target"), true);
       const updated = catalog.taskOperationExecutions("target");
       assert.deepEqual(updated.map(row => row.requestId), expected);
       assert.equal(updated[0].taskExecution.cancellation.phase, "requested");

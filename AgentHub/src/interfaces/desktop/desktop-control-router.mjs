@@ -310,7 +310,7 @@ export function createDesktopControlRouter({
         const phases = {};
         for (const key of [
           "revisionBeforeMs", "boardReadMs", "boardWorkerMs", "taskProjectionMs", "answerWorkerMs", "telemetryMs", "serverStateMs",
-          "messageReceiptProjectionMs", "stateAssemblyMs", "versioningMs", "revisionAfterMs",
+          "messageReceiptProjectionMs", "liveAnswersMs", "stateAssemblyMs", "versioningMs", "revisionAfterMs",
           "catalogTerminalReads", "conversationItems", "conversationSerializations",
           "readyAnswerCompactCards", "readyAnswerWorkerCards", "readyAnswerCompactBatches", "readyAnswerSharedRead",
         ]) {

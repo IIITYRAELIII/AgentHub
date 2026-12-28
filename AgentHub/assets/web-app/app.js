@@ -11180,6 +11180,9 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
   const restoreOpen = liveAnswers?.open.has(article.dataset.messageKey);
   function resolve(answer, wasOpen = article.querySelector(":scope > .turn-input")?.open) {
     article.querySelector(":scope > .turn-input-loading")?.remove();
+    const author = article.querySelector(":scope > .turn-input > summary .msg-author");
+    if (author) author.hidden = false;
+    delete article.dataset.answerPreview;
     // A cached Stream can be detached while its read completes. Update the
     // original article only, never a lookalike in the newly selected chat.
     if (!answer || article.dataset.threadId !== threadId || article.dataset.provider !== provider
@@ -11194,7 +11197,6 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
       (target, source) => renderMarkdown(target, source, currentFileLinkContext(task)));
     const kind = answer.dialog ? "dialog" : "question";
     article.dataset.answerKind = kind;
-    delete article.dataset.answerPreview;
     edit?.remove();
     const attachments = bubble.querySelector(":scope > .attachment-strip");
     bubble.replaceWith(card);
@@ -11220,15 +11222,13 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
     if (readable) {
       article.dataset.answerPreview = "";
       if (!article.querySelector(":scope > .turn-input")) {
-        compactTurnInput(article, preview.split(/\r?\n/u, 1)[0], "chat.approval.answer");
+        compactTurnInput(article, preview.split(/\r?\n/u, 1)[0]);
       }
+      // A legacy or oversized reply is still readable while the form loads.
+      article.querySelector(":scope > .turn-input > summary .msg-author").hidden = true;
       if (restoreOpen) openTurnInput(article);
     } else {
-      article.append(el("div", { class: "turn-input-loading", role: "status" }, [
-        el("div", { class: "msg-head" }, [
-          localizedTextNode("span", "turn-input-preview", "chat.approval.loadingAnswer"),
-        ]),
-      ]));
+      article.append(el("div", { class: "turn-input-loading", "aria-busy": "true" }));
     }
   }
 }

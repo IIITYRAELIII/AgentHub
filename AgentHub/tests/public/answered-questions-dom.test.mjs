@@ -7,8 +7,9 @@ import { AsyncUserQuestionService } from "../../src/application/async-user-quest
 import { AsyncUserQuestionStore } from "../../src/infrastructure/persistence/async-user-question-store.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
-for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
-  " keeps a typed label distinct from the chosen button after retry and reload", { timeout: 30000 }, async t => {
+for (const [dialog, liveFirst] of [[true, false], [false, false], [true, true], [false, true]]) test(
+  (dialog ? "dialog" : "question") + (liveFirst ? " renders before ACK and in a new document with lookup held"
+    : " keeps a typed label distinct from the chosen button after retry and reload"), { timeout: 30000 }, async t => {
   await mkdir("WIP", { recursive: true });
   const dataDir = await mkdtemp(path.resolve("WIP", "answer-origin-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -31,6 +32,10 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1280, height: 844 }, isMobile: mobile, hasTouch: mobile });
   page.setDefaultTimeout(5000);
   let lookups = 0;
+  const accepted = Promise.withResolvers();
+  const ack = Promise.withResolvers();
+  const lookup = Promise.withResolvers();
+  t.after(() => { ack.resolve(); lookup.resolve(); });
   const observePreview = () => {
     window.answerPreviewSeen = false;
     new MutationObserver(() => {
@@ -45,11 +50,14 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
       const { action, params } = route.request().postDataJSON();
       if (action === "read-question-answers") {
         lookups++;
+        if (liveFirst) await lookup.promise;
         return route.fulfill({ json: { ok: true, result: service.readAnswers(params) } });
       }
       if (action !== "resolve-approval") return route.fallback();
       try {
         const result = await service.resolve(params.key, params.decision, params);
+        accepted.resolve();
+        if (liveFirst) await ack.promise;
         await route.fulfill({ json: { ok: true, result } });
       } catch (error) {
         await route.fulfill({ json: { ok: false, error: error.message } });
@@ -77,7 +85,8 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   assert.equal(await own.inputValue(), "Курьером");
   assert.ok(await fields.last().locator("input[type=radio]").last().isChecked());
   await retry.click();
-  await form.waitFor({ state: "detached" });
+  await accepted.promise;
+  if (!liveFirst) await form.waitFor({ state: "detached" });
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[1], sent[0]);
   service = await reopen();
@@ -85,6 +94,9 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   const { clientUserMessageId, displayText } = sent[0];
   const live = snapshot();
   live.version = "live-submitted";
+  const identity = { ...target, clientUserMessageId };
+  const [answer] = service.readAnswers({ messages: [identity] });
+  if (liveFirst) live.questionAnswers = [{ ...identity, answer }];
   Object.assign(live.tasks[0], { running: true, run: { turnId: "live", clientUserMessageId,
     operationKind: "user-turn", projectionState: "active", stage: "working", prompt: displayText,
     userMessages: [{ role: "user", itemId: "root", turnUserSlot: "root", clientUserMessageId, text: displayText }] } });
@@ -95,8 +107,21 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   await page.locator("[data-answer-kind] .turn-input-pair").first().waitFor();
   const livePreview = await page.evaluate(() => window.answerPreviewSeen);
   const liveLookups = lookups;
-  const identity = { ...target, clientUserMessageId };
-  const [answer] = service.readAnswers({ messages: [identity] });
+  if (liveFirst) {
+    assert.equal(livePreview, false);
+    assert.equal(liveLookups, 0);
+    const kind = dialog ? "dialog" : "question";
+    assert.equal(await page.locator("[data-answer-kind]").getAttribute("data-answer-kind"), kind);
+    ack.resolve();
+    await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)), live);
+    await page.reload();
+    if (mobile) await chat.click();
+    await page.locator('[data-answer-kind="' + kind + '"] .turn-input-pair').first().waitFor();
+    assert.equal(await page.evaluate(() => window.answerPreviewSeen), false);
+    assert.equal(lookups, 0);
+    assert.deepEqual(errors, []);
+    return;
+  }
   await page.addInitScript(stored => document.addEventListener("DOMContentLoaded", () => {
     window.__agentHubFixture.history = stored;
   }), { ...target, start: 0, end: 1, total: 1, messageTotal: 2, nextBefore: null, version: "origin",
@@ -310,6 +335,7 @@ for (const width of [1280, 390]) test("read-only answers in live chat and retain
   await firstFormRead.promise;
   const height = await firstAnswer.evaluate(node => node.offsetHeight);
   assert.match(await firstAnswer.locator("summary").innerText(), /Только замечания/u);
+  assert.equal(await firstAnswer.locator("summary .msg-author").isVisible(), false);
   assert.equal(await firstAnswer.locator(".turn-input-loading").count(), 0);
   await firstAnswer.locator("summary").click();
   assert.match(await firstAnswer.innerText(), /Надо доработать/u);
