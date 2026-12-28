@@ -123,7 +123,6 @@ html[data-theme="one-c"] {
     }
     .stream-tabs { --dialog-header-fill: var(--bg); }
     .stream-chat-header { --caption: var(--toolbar); }
-    .stream-chat-header button { border-radius: 1px; box-shadow: none; }
   }
 
   &[data-theme-variant="7.7"] {
@@ -146,6 +145,7 @@ html[data-theme="one-c"] {
     --dialog-tab-active-background: white;
     --dialog-tab-active-shadow: var(--raised);
     --shell-control-radius: 0;
+    --shell-view-switch-radius: 0;
     --radius-sm: 0px;
     --radius-chip: 0px;
     .view-tab[aria-pressed="true"], button:focus-visible {
@@ -153,12 +153,6 @@ html[data-theme="one-c"] {
       outline-offset: -4px;
     }
     .task-list, .activity-rail-content { box-shadow: var(--well); }
-    .task-rail-head button, .composer button:not(:disabled) {
-      background: var(--bg);
-      color: #111;
-      border-radius: 0;
-      box-shadow: var(--raised);
-    }
     button:not(:disabled):active { box-shadow: var(--well); }
     .stream-tabs { --dialog-header-fill: var(--bg); }
     .task-rail-head :is(button, .task-count), .journal-grouping-tabs {
@@ -219,7 +213,7 @@ html[data-theme="one-c"] {
     .activity-section-head, .activity-section-head button, .settings-section-title,
     .task-board-column-head, .server-card h2, .statistics-card h2 { color: #007844; }
     a[href] { color: #064ca3; }
-    .chip-button, .option-chip, .task-rail-actions button {
+    .chip-button, .option-chip {
       background: var(--command);
       box-shadow: var(--raised);
       border-radius: 2px;
@@ -301,12 +295,6 @@ html:root[data-theme="one-c"][data-view="chat"][data-surface] {
     .task-workspace-item { min-height: 28px; margin: 0; padding-block: 3px; }
     .task-rail-actions button, .stream-chat-header button { width: 25px; height: 25px; }
     .stream-chat-header { min-height: 48px; padding-block: 3px; row-gap: 1px; }
-    &[data-theme-variant="7.7"] .stream-chat-header button {
-      color: #111;
-      background: var(--bg);
-      border-radius: 0;
-      box-shadow: var(--raised);
-    }
   }
   .chat, .stream-chat-columns { background: var(--field); box-shadow: var(--well); }
   .stream-chat-header { background: var(--caption); box-shadow: var(--raised); }
@@ -323,10 +311,127 @@ html:root[data-theme="one-c"][data-view="chat"][data-surface] {
   .msg-body pre, .msg-body code { font-family: Consolas, monospace; color: #14367a; }
   .composer { border-radius: 0; background: var(--bg); box-shadow: var(--raised); }
   .composer-input { background: white; box-shadow: var(--well); border-radius: 0; }
-  .composer-send:not(:disabled) {
-    background: var(--primary-command, var(--menu-selected));
-    color: var(--text);
-    box-shadow: var(--primary-edge, var(--raised));
-    border-radius: var(--radius-sm);
+}
+
+html[data-theme="one-c"] {
+  /* Six command glyphs per row, one row per platform. Keep the existing
+     SVG viewport, its accessible name and its parent button's hit area. */
+  &[data-theme-variant="8.3"] { --icon-row: 0%; }
+  &[data-theme-variant="7.7"] { --icon-row: 50%; }
+  &[data-theme-variant="Enterprise"] { --icon-row: 100%; }
+
+  :is([data-workspace-message-search-toggle], .task-folder-new, .task-new,
+      .stream-tab-create, .mobile-conversation-create,
+      [data-view-button="journal"], [data-mobile-button="journal"], [data-mobile-dialogs-tab="journal"],
+      [data-view-button="chat"], [data-mobile-button="chat"], [data-mobile-dialogs-tab="chat"],
+      .view-settings, [data-dialog-settings-toggle]) {
+    --icon-column: 0%;
+    &.task-folder-new { --icon-column: 20%; }
+    &:is(.task-new, .stream-tab-create, .mobile-conversation-create) { --icon-column: 40%; }
+    &:is([data-view-button="journal"], [data-mobile-button="journal"], [data-mobile-dialogs-tab="journal"]) { --icon-column: 60%; }
+    &:is([data-view-button="chat"], [data-mobile-button="chat"], [data-mobile-dialogs-tab="chat"]) { --icon-column: 80%; }
+    &:is(.view-settings, [data-dialog-settings-toggle]) { --icon-column: 100%; }
+    > svg {
+      background: var(--one-c-commands-asset, url("./commands.svg")) var(--icon-column) var(--icon-row) / 600% 300% no-repeat;
+      > * { opacity: 0; }
+    }
+    &:disabled > svg { filter: grayscale(1); }
+  }
+
+  --command: linear-gradient(#fffef4, #ede9cf);
+  --command-edge: inset 0 0 0 1px #b4a978;
+  --command-hover: #e2edff;
+  --command-down: #c6dbfb;
+  --command-ink: #1a2a42;
+  --command-focus: #4774be;
+  --command-radius: 1px;
+
+  &[data-theme-variant="7.7"] {
+    --command: var(--bg);
+    --command-edge: var(--raised);
+    --command-hover: #dadada;
+    --command-down: #e4e4e4;
+    --command-ink: #111;
+    --command-focus: #000082;
+    --command-radius: 0;
+    --primary-command: var(--bg);
+    --primary-edge: var(--raised);
+    --shell-stream-card-radius: 0;
+    --radius-md: 0;
+    button, [role="button"], .switch-track, .switch-track::after,
+    .stream-preference-segment, .activity-read-pair {
+      border-radius: 0;
+    }
+  }
+
+  &[data-theme-variant="Enterprise"] {
+    --command-edge: inset 0 0 0 1px #afafaf, inset 0 -2px #dbdbdb;
+    --command-hover: linear-gradient(#fffceb, #ffedaa);
+    --command-down: #ffe487;
+    --command-ink: #333;
+    --command-focus: #ba8600;
+    --command-radius: 2px;
+  }
+
+  /* Match the dialog's fixed utility radius rule without changing the hit area. */
+  &[data-view="chat"][data-surface][data-theme-variant] {
+    .stream-tabs-controls .stream-tab-utility { border-radius: var(--command-radius) !important; }
+    .msg-action { border-radius: var(--command-radius); }
+  }
+  .activity-read-pair { border-radius: var(--command-radius); border-color: transparent; }
+  .setting-switch .switch-track {
+    background: white;
+    box-shadow: var(--well);
+    border-radius: var(--command-radius);
+    &::after { background: var(--command); box-shadow: var(--command-edge); border-radius: var(--command-radius); }
+  }
+  .setting-switch input:checked ~ .switch-track {
+    background: var(--accent-soft);
+    &::after { background: var(--accent); box-shadow: inset 0 0 0 1px #0003; }
+  }
+
+  &:root[data-surface][data-theme-variant] {
+    :is(.view-settings, .task-rail-actions button, .chat-overlay-actions button,
+        .activity-read-button, .settings-panel .icon-button, .stream-preference-segment button,
+        .stream-tab-create, .mobile-conversation-create, .dialog-settings-close,
+        .composer-slash, .composer-attach, .composer-emoji, .composer-voice, .composer-send) {
+      border-radius: var(--command-radius);
+      &:where(:not(.composer-voice[aria-pressed="true"])) {
+        background: var(--command);
+        box-shadow: var(--command-edge);
+        border-color: transparent;
+        color: var(--command-ink);
+      }
+      &:is(.stream-tab-create, .mobile-conversation-create) {
+        background: transparent;
+        box-shadow: none;
+      }
+      &.composer-send:enabled {
+        background: var(--primary-command, var(--menu-selected));
+        box-shadow: var(--primary-edge, inset 0 0 0 1px #7392bb);
+      }
+      &:enabled:where(:not(.composer-voice[aria-pressed="true"])) {
+        &:hover { background: var(--command-hover); box-shadow: var(--command-edge), inset 0 0 0 2px #ffffff80; }
+        &:is(:active, [aria-pressed="true"], [aria-expanded="true"]) {
+          background: var(--command-down);
+          box-shadow: var(--well), inset 0 0 0 1px var(--command-focus);
+        }
+      }
+      &:focus-visible { outline: 1px dotted currentColor; outline-offset: -4px; }
+      &:disabled { color: #858585; opacity: 1; background: var(--command); box-shadow: var(--command-edge); }
+    }
+    &[data-theme-variant="8.3"] :is(.view-settings, .chat-overlay-actions button, .composer-attach,
+        .composer-slash, .composer-emoji, .composer-voice, .task-rail-actions button):enabled:where(:not(:hover, :active, [aria-pressed="true"], [aria-expanded="true"])) {
+      background: var(--toolbar);
+      box-shadow: none;
+    }
+    &[data-theme-variant="7.7"] :is(.mobile-conversation-create, .stream-tab-create):where(:not(:hover, :active)) {
+      background: var(--bg);
+      box-shadow: var(--raised);
+    }
+    &[data-theme-variant="Enterprise"] .composer-send:enabled:hover:not(:active) {
+      background: linear-gradient(#fff997, #ffe016);
+      box-shadow: var(--primary-edge);
+    }
   }
 }

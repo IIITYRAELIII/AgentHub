@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48" viewBox="0 0 96 48" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="glass" x2="0.35" y2="1">
+      <stop stop-color="#fff"/><stop offset=".5" stop-color="#e0f6ff"/><stop offset="1" stop-color="#76b2db"/>
+    </linearGradient>
+    <linearGradient id="gold" x2="0" y2="1">
+      <stop stop-color="#fffad0"/><stop offset=".5" stop-color="#ffd353"/><stop offset="1" stop-color="#e29423"/>
+    </linearGradient>
+    <path id="plus" d="M11 8h2v3h3v2h-3v3h-2v-3H8v-2h3Z"/>
+    <path id="gear" fill-rule="evenodd" d="M6.5 1h3l.4 1.9 1.2.5 1.6-1.1 2 2.1-1 1.6.5 1.1 1.3.3v2.2l-1.8.4-.5 1.1 1 1.6-2 2-1.6-1-1.1.5-.3 1.3H6.7l-.4-1.7-1.2-.5-1.6 1-2-2 1-1.6L2 9.5.5 9.2V6.8L2.3 6l.5-1.1-1-1.6 2-2 1.6 1.1.8-.2ZM11 8a3 3 0 1 0-6 0 3 3 0 1 0 6 0Z"/>
+  </defs>
+  <!-- Search, new folder, new document, journal, conversation, settings -->
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <g stroke="#97601e">
+      <path d="m9 10 5 5 1-2-5-4Z" fill="url(#gold)"/>
+      <circle cx="6.5" cy="6.5" r="5" fill="url(#glass)"/>
+      <path d="M3.5 6q.4-2 2.5-2.6" stroke="white" fill="none" stroke-width="1.5"/>
+    </g>
+    <g transform="translate(16)" stroke="#936627">
+      <path d="M1 13V3h5l2 2h6v8Z" fill="url(#gold)"/>
+      <path d="M1 13 3 7h12l-2 6Z" fill="url(#gold)"/>
+      <use href="#plus" fill="#2879ba" stroke="white" stroke-width=".6"/>
+    </g>
+    <g transform="translate(32)" stroke="#507da1">
+      <path d="M2.5 1.5h7l4 4v9h-11Z" fill="url(#glass)"/>
+      <path d="M9.5 1.5v4h4" fill="white"/>
+      <path d="M4.5 8h5m-5 2h4" stroke="#77a6c4"/>
+    </g>
+    <g transform="translate(48)">
+      <path d="M2.5 2.5h11v12h-11Z" fill="url(#gold)" stroke="#915225"/>
+      <path d="M5 3v11" stroke="#a1572c"/>
+      <path d="M6.5 5.5h6v4h-6Z" fill="white" stroke="#be944b"/>
+      <path d="M8 7.5h3" stroke="#4874a0"/>
+      <path d="M10 1h2v3l-1-1-1 1Z" fill="#c94a27"/>
+    </g>
+    <g transform="translate(64)" stroke="#3b7397">
+      <path d="M1.5 2.5h10v7h-5l-3 3v-3h-2Z" fill="url(#glass)"/>
+      <path d="M6.5 7.5h8v5h-2v2l-3-2h-3Z" fill="url(#gold)" stroke="#9c6427"/>
+    </g>
+    <use href="#gear" x="80" fill="url(#glass)" stroke="#425f7d" stroke-width=".8"/>
+  </g>
+  <g transform="translate(0 16)" stroke="#141414" shape-rendering="crispEdges">
+    <path d="m9 10 5 5 1-2-5-4Z" fill="#404040"/>
+    <circle cx="6" cy="6" r="5" fill="#83d8ff"/>
+    <path d="M3 7V4h1V3h3" stroke="white" fill="none"/>
+    <path d="M17 13V3h5l2 2h6v8Z" fill="#e6bc21"/>
+    <path d="m17 13 2-6h12l-2 6Z" fill="#fff774"/>
+    <use href="#plus" x="16" stroke="none" fill="#000099"/>
+    <path d="M34.5 1.5h8l3 3v10h-11Z" fill="#fff"/>
+    <path d="M42 2v3h3" fill="none"/>
+    <path d="M37 7h6m-6 2h6m-6 2h4" stroke="#000094"/>
+    <path d="M51 2h11v12H51Z" fill="#02877d"/>
+    <path d="M53 2v12M50 5h3m-3 3h3m-3 3h3"/>
+    <path d="M55 4h6v4h-6Z" fill="#fff"/>
+    <path d="M65 2h11v7h-5l-4 3V9h-2Z" fill="#ffffa1"/>
+    <path d="M71 7h8v5h-2v3l-3-3h-3Z" fill="#77dfff"/>
+    <use href="#gear" x="80" fill="#55bece"/>
+  </g>
+  <g transform="translate(0 32)" fill="none" stroke="#414141" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="6.5" cy="6.5" r="5.25"/>
+    <path d="m10.5 10.5 4 4"/>
+    <path d="M23 13.5h-5.5v-11h5l2 2h6V8M17.5 6.5h13M28 9v6m-3-3h6"/>
+    <path d="M40 14.5h-5.5v-13h7l4 4V8m-4-6v3.5h4M44 9v6m-3-3h6"/>
+    <path d="M49 3v3h3m-3 0a6.6 6.6 0 1 1 .6 5M56 4v4l3 2"/>
+    <path d="M68.5 9.5h-1v3l-2-3v-8h10v2M69.5 5.5h10v7h-2v2l-3-2h-5Z"/>
+    <use href="#gear" x="80" stroke-width="1"/>
+  </g>
+</svg>
