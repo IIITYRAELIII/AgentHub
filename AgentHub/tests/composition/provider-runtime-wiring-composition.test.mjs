@@ -118,6 +118,100 @@ test("terminal audit catches up only while making progress and backs off on fail
   assert.equal(scheduler.schedule(), false);
 });
 
+test("terminal audit schedules fast retries only for available backlog and resumes a returning file", async () => {
+  const thread = { id: "returning", path: "returning.jsonl", cwd: "project" };
+  const scans = [];
+  let available = false;
+  let probes = 0;
+  let now = Date.parse("2026-12-01T10:00:00Z");
+  const options = {
+    now: () => now,
+    discoverHistoricalThreads: async () => [],
+    resolveProject: () => ({ path: thread.cwd }),
+    statFile: async () => {
+      probes += 1;
+      if (!available) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      return { size: 300, mtimeMs: now };
+    },
+    scanFile: async (_, { startOffset }) => {
+      scans.push(startOffset);
+      return { terminals: [], activeTurns: [], nextOffset: startOffset + 100 };
+    },
+    reconcile: async () => true,
+    auditThreadsPerRun: 1,
+  };
+  let audit = new CodexTerminalAudit(options);
+  audit.restore({
+    ...audit.snapshot(),
+    completedThrough: new Date(now - 1000).toISOString(),
+    positions: [
+      ["gone", { path: "gone.jsonl", offset: 25, backlog: true }],
+      [thread.id, { path: thread.path, offset: 100, backlog: true }],
+    ],
+    pendingTurns: [[thread.id, { thread, turns: [{ turnId: "pending" }] }]],
+  });
+  const delays = [];
+  let next;
+  const schedule = () => createCodexTerminalAuditScheduler({
+    codexTerminalAudit: audit,
+    codexTransport: { running: true },
+    isStopping: () => false,
+    saveState: async () => {},
+    runtimeTimers: { schedule(_name, fn, delay) { next = fn; delays.push(delay); return true; } },
+  }).schedule(0);
+  schedule();
+  await next();
+  const saved = audit.snapshot();
+  assert.equal(delays.at(-1), 30_000);
+  assert.ok(probes > 0);
+  assert.equal(saved.pendingTurns.length, 1);
+  assert.equal(saved.positions.length, 2);
+  assert.equal(new Map(saved.positions).get(thread.id).offset, 100);
+  audit = new CodexTerminalAudit(options);
+  audit.restore(saved);
+  schedule();
+  now += 30_000;
+  available = true;
+  await next();
+  assert.deepEqual(scans, [100]);
+  assert.equal(delays.at(-1), 1_000);
+  now += 1000;
+  await next();
+  assert.deepEqual(scans, [100, 200]);
+  assert.equal(delays.at(-1), 30_000);
+});
+
+test("terminal audit keeps the fast retry for discovered backlog beyond the scan budget", async () => {
+  const now = Date.parse("2026-12-01T10:00:00Z");
+  const threads = ["first", "waiting"].map((id) => ({ id, path: id + ".jsonl", cwd: "project" }));
+  const scans = [];
+  const audit = new CodexTerminalAudit({
+    now: () => now,
+    discoverHistoricalThreads: async () => threads,
+    resolveProject: () => ({ path: "project" }),
+    statFile: async () => ({ size: 200, mtimeMs: now }),
+    scanFile: async (path, { startOffset }) => {
+      scans.push([path, startOffset]);
+      return { terminals: [], activeTurns: [], nextOffset: 200 };
+    },
+    reconcile: async () => true,
+    auditThreadsPerRun: 1,
+  });
+  audit.restore({
+    ...audit.snapshot(),
+    completedThrough: new Date(now - 1000).toISOString(),
+    priorityTurn: false,
+    nextThreadId: "first",
+    positions: [["waiting", { path: "waiting.jsonl", offset: 100, backlog: true }]],
+  });
+  assert.equal(await audit.run(), true);
+  assert.deepEqual(scans, [["first.jsonl", 0]]);
+  assert.equal(audit.lastRun.backlog, true);
+  await audit.run();
+  assert.deepEqual(scans, [["first.jsonl", 0], ["waiting.jsonl", 100]]);
+  assert.equal(audit.lastRun.backlog, false);
+});
+
 test("offline production audit repairs a subagent migration without provider RPC", async () => {
   let providerRpc = 0;
   let repairs = 0;
