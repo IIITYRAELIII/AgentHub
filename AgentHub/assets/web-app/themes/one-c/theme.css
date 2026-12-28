@@ -345,6 +345,8 @@ html[data-theme="one-c"] {
   --command-ink: #1a2a42;
   --command-focus: #4774be;
   --command-radius: 1px;
+  --command-hover-shadow: var(--command-edge), inset 0 0 0 2px #ffffff80;
+  --command-down-shadow: var(--well), inset 0 0 0 1px var(--command-focus);
 
   &[data-theme-variant="7.7"] {
     --command: var(--bg);
@@ -390,6 +392,18 @@ html[data-theme="one-c"] {
     &::after { background: var(--accent); box-shadow: inset 0 0 0 1px #0003; }
   }
 
+  /* The desktop toolbar paints Settings through the shell's control tokens. */
+  &:not([data-surface="mobile"]) .toolbar .view-settings:enabled {
+    &:hover {
+      --shell-control-background: var(--command-hover);
+      --shell-control-shadow: var(--command-hover-shadow);
+    }
+    &:active {
+      --shell-control-background: var(--command-down);
+      --shell-control-shadow: var(--command-down-shadow);
+    }
+  }
+
   &:root[data-surface][data-theme-variant] {
     :is(.view-settings, .task-rail-actions button, .chat-overlay-actions button,
         .activity-read-button, .settings-panel .icon-button, .stream-preference-segment button,
@@ -411,10 +425,10 @@ html[data-theme="one-c"] {
         box-shadow: var(--primary-edge, inset 0 0 0 1px #7392bb);
       }
       &:enabled:where(:not(.composer-voice[aria-pressed="true"])) {
-        &:hover { background: var(--command-hover); box-shadow: var(--command-edge), inset 0 0 0 2px #ffffff80; }
+        &:hover { background: var(--command-hover); box-shadow: var(--command-hover-shadow); }
         &:is(:active, [aria-pressed="true"], [aria-expanded="true"]) {
           background: var(--command-down);
-          box-shadow: var(--well), inset 0 0 0 1px var(--command-focus);
+          box-shadow: var(--command-down-shadow);
         }
       }
       &:focus-visible { outline: 1px dotted currentColor; outline-offset: -4px; }
