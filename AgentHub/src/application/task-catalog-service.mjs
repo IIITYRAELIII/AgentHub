@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { providerRunTerminalStatusSupported } from "../domain/provider-run-terminal.mjs";
 import { providerThreadKey } from "../domain/workspace-stream-identity.mjs";
 
@@ -58,6 +59,22 @@ export class TaskCatalogService {
   invalidate() {
     this.#invalidationRevision += 1;
     this.#refreshedAt = 0;
+  }
+
+  applyRunActivity(run) {
+    // Match mergeTaskCatalog's clock without extending the provider cache
+    // deadline. A concurrent build must still be invalidated and retried.
+    if (this.refreshing || !run.turnId || !taskRunIsActive(run) || run.observer) return false;
+    const lastActivityAtMs = Date.parse(run.lastMeaningfulProgressAt ?? run.startedAt ?? "");
+    if (!lastActivityAtMs) return false;
+    const index = this.#entries.findIndex(entry => sameCatalogTurn(entry, run));
+    const entry = this.#entries[index];
+    if (!entry?.running || entry.activityUnknown || entry.catalogTerminal) return false;
+    if (entry.lastActivityAtMs !== lastActivityAtMs) {
+      this.#entries[index] = { ...entry, lastActivityAtMs };
+      this.#revision += 1;
+    }
+    return true;
   }
 
   applyCommittedTerminal(terminal) {

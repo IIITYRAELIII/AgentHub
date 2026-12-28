@@ -8,6 +8,7 @@ import { markProviderTurnRequested } from "../../../src/domain/task-runs.mjs";
 
 import {
   configureRuntimeDatabase,
+  migrateRuntimeStateForFullWrite,
   readRuntimeState,
   runtimeDatabasePath,
   RuntimeStateStore,
@@ -47,6 +48,66 @@ test("runtime state migrates from JSON to SQLite and archives both legacy copies
   await assert.rejects(readFile(stateFile, "utf8"), /ENOENT/u);
   await assert.rejects(readFile(backupFile, "utf8"), /ENOENT/u);
   assert.deepEqual(await readRuntimeState(dataDir), expected);
+});
+
+test("legacy runtime layout migrates atomically on full save and remains readable by the previous writer", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-runtime-layout-"));
+  const db = new DatabaseSync(runtimeDatabasePath(dataDir));
+  let store;
+  t.after(async () => { await store?.close(); db.close(); await rm(dataDir, { recursive: true, force: true }); });
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE runtime_state (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+  `);
+  const previous = db.prepare(`INSERT INTO runtime_state (key, value_json, updated_at)
+    VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`);
+  const layout = () => db.prepare("SELECT wr FROM pragma_table_list WHERE name = 'runtime_state'").get().wr;
+  const rows = () => db.prepare("SELECT * FROM runtime_state ORDER BY key").all();
+  previous.run("main", '{"sequence":1}', "2026-01-01");
+  previous.run("provider-model-default:codex", '{"model":"original","revision":4}', "2026-01-02");
+  const before = rows();
+  db.exec("BEGIN IMMEDIATE");
+  migrateRuntimeStateForFullWrite(db);
+  assert.equal(layout(), 0);
+  assert.deepEqual(rows(), before);
+  db.exec("ROLLBACK");
+  assert.equal(layout(), 1);
+  assert.deepEqual(rows(), before);
+
+  store = new RuntimeStateStore({ dataDir });
+  await store.saveTaskSelection({ streamId: "pending" });
+  assert.equal(layout(), 1);
+  assert.equal(store.read().streamId, "pending");
+  await store.save({ sequence: 2 });
+  assert.equal(layout(), 0);
+  assert.deepEqual(rows().slice(1), before.slice(1));
+  assert.deepEqual(store.read(), { sequence: 2 });
+  previous.run("main", '{"sequence":3}', "2026-01-03");
+  assert.equal(store.read().sequence, 3);
+  await store.close();
+  store = new RuntimeStateStore({ dataDir });
+  const version = db.prepare("PRAGMA schema_version").get().schema_version;
+  await store.save({ sequence: 4 });
+  assert.equal(db.prepare("PRAGMA schema_version").get().schema_version, version);
+  assert.equal(store.read().sequence, 4);
+});
+
+test("legacy runtime tables with a trigger retain its write semantics", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-runtime-custom-"));
+  const db = new DatabaseSync(runtimeDatabasePath(dataDir));
+  db.exec(`
+    CREATE TABLE runtime_state ( key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL ) WITHOUT ROWID;
+    CREATE TRIGGER reject_snapshot BEFORE INSERT ON runtime_state
+      BEGIN SELECT RAISE(FAIL, 'test rejection'); END;
+  `);
+  const store = new RuntimeStateStore({ dataDir });
+  t.after(async () => { await store.close(); db.close(); await rm(dataDir, { recursive: true, force: true }); });
+  await assert.rejects(store.save({ sequence: 2 }), /test rejection/u);
+  assert.equal(db.prepare("SELECT wr FROM pragma_table_list WHERE name = 'runtime_state'").get().wr, 1);
 });
 
 test("runtime state updates one durable SQLite row", async (context) => {

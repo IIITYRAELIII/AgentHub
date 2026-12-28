@@ -9,6 +9,8 @@ import { Worker } from "node:worker_threads";
 
 import { createTaskCatalogFinalizationComposition } from "../../src/composition/task-catalog-finalization-composition.mjs";
 import { TaskCatalogService } from "../../src/application/task-catalog-service.mjs";
+import { mergeTaskCatalog } from "../../src/application/task-catalog-projection.mjs";
+import { createTaskStateWiring } from "../../src/composition/task-state-wiring-composition.mjs";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
 import { createWorkLogUsageStore } from "../../src/application/work-log-usage-store.mjs";
@@ -18,6 +20,50 @@ import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sy
 import { WorkLogUsageRepository } from "../../src/infrastructure/persistence/work-log-usage-repository.mjs";
 import { WorkLogUsageSyncWorkerStore } from "../../src/runtime/work-log-usage-sync-worker-client.mjs";
 import { claimCustodyFixture } from "../fixtures/claim-custody-public-fixture.mjs";
+
+test("live activity preserves the catalog deadline but new metadata still invalidates it", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "hub-activity-"));
+  const store = new LocalTaskSyncStore({ filePath: path.join(dir, "sync.json") });
+  t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
+  await store.load();
+  let now = Date.now();
+  const run = {
+    provider: "codex", threadId: "thread", turnId: "turn", status: "running",
+    projectRoot: dir, taskTitle: "Activity", startedAt: new Date(now).toISOString(),
+    model: "original", executionOwner: "hub",
+  };
+  let builds = 0;
+  const catalog = new TaskCatalogService({
+    now: () => now, cacheMs: 30_000,
+    build() { builds++; return mergeTaskCatalog([], [run]); },
+  });
+  const { syncTaskRun } = createTaskStateWiring({
+    taskCatalogService: catalog, taskSyncStore: store, taskCatalog: catalog.entries,
+    taskRuns: { forTask: () => run }, logger: { error: assert.fail },
+  });
+  await syncTaskRun(run);
+  await catalog.refresh();
+  for (let i = 1; i <= 6; i++) {
+    now += 5_000;
+    run.lastMeaningfulProgressAt = new Date(now).toISOString();
+    await syncTaskRun(run, { activityAtMs: now - 100 });
+    assert.equal(store.catalog({ nowMs: now })[0].lastActivityAtMs, now - 100);
+    await catalog.refresh();
+    assert.deepEqual(catalog.entries, mergeTaskCatalog([], [run]));
+    assert.equal(builds, i === 6 ? 2 : 1);
+  }
+  run.model = "changed";
+  await syncTaskRun(run);
+  assert.equal(catalog.stale, true);
+  await catalog.refresh();
+  assert.equal(catalog.entries[0].model, run.model);
+  assert.equal(catalog.applyRunActivity({ ...run, turnId: "another" }), false);
+  const pending = catalog.refresh({ force: true });
+  assert.equal(catalog.applyRunActivity(run), false);
+  await pending;
+  await syncTaskRun(run, { active: false });
+  assert.equal(catalog.stale, true);
+});
 
 function fixture({ synchronize, recordCatalog } = {}) {
   const events = [];
