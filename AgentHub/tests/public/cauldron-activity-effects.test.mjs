@@ -664,12 +664,13 @@ test("A new unread final restarts only the tab flash while a previous flash is a
         await setting(page, "streamStatusEffect", "dynamic");
         const tab = page.locator(TAB);
         await publish(page, { tick: 1, unread: true, revision: 101 });
-        await tab.evaluate(node => {
+        await tab.evaluate(async node => {
           const animations = node.getAnimations({ subtree: true });
           window.firstAnswerFlash = animations.find(a => a.animationName === "stream-answer-arrival");
           window.runningHighlight = animations.find(a => a.animationName === "stream-sprite-clockwise");
-          window.firstAnswerFlash.currentTime = 890;
           window.firstAnswerFlash.pause();
+          await window.firstAnswerFlash.ready;
+          window.firstAnswerFlash.currentTime = 890;
         });
         await publish(page, { tick: 2, unread: true, revision: 101 });
         const repeat = await tab.evaluate(node => {
