@@ -903,6 +903,7 @@ export function syncedUsageRecords(values) {
 }
 
 export function buildWorkLogAccountUsageSummary(turns = {}, {
+  usageByRecord,
   normalized = false,
   accountCatalog = [],
   syncedUsageEvents = [],
@@ -927,12 +928,20 @@ export function buildWorkLogAccountUsageSummary(turns = {}, {
       source: "sync",
       deviceId: String(record?.syncDeviceId ?? "").trim(),
     })),
-  ].map((entry) => ({
-      ...entry,
-      timestamp: Date.parse(entry.record?.completedAt || entry.record?.startedAt || ""),
-      credits: recordCredits(entry.record),
-      quota: recordQuotaBreakdown(entry.record),
-    }))
+  ].map((entry) => {
+      const { record } = entry;
+      let usage = usageByRecord?.get(record);
+      if (!usage) {
+        const { total, uncalibrated } = recordQuotaBreakdown(record);
+        usage = {
+          timestamp: Date.parse(record?.completedAt || record?.startedAt || ""),
+          credits: recordCredits(record),
+          quota: { total, uncalibrated },
+        };
+        usageByRecord?.set(record, usage);
+      }
+      return { ...entry, ...usage };
+    })
     .filter((entry) => Number.isFinite(entry.timestamp) && entry.timestamp <= nowMs);
   const rangeSet = new Set(ranges.map((range) => String(range)));
   return ACCOUNT_USAGE_RANGES
@@ -3059,6 +3068,7 @@ export function* projectWorkLogUsageByDay(workLogText, turns = {}, {
 }
 
 export function projectWorkLogAccountUsage(workLogText, turns = {}, {
+  usageByRecord,
   normalized = false,
   accountCatalog = [],
   syncedUsageEvents = [],
@@ -3071,6 +3081,7 @@ export function projectWorkLogAccountUsage(workLogText, turns = {}, {
   return insertAccountUsagePanel(
     String(workLogText ?? ""),
     formatAccountUsagePanel(buildWorkLogAccountUsageSummary(normalizedTurns, {
+      usageByRecord,
       normalized,
       accountCatalog,
       syncedUsageEvents,

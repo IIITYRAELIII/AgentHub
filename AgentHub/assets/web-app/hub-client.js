@@ -10235,10 +10235,12 @@ function selectedAnswerAwaitingStart() {
   const receipt = lastSnapshot?.messageReceipts?.find(matches);
   const projection = receipt && queueHistoryReceiptProjection(receipt);
   const entry = lastSnapshot?.deferredInputs?.find(matches);
-  const busy = task?.running && (task.run?.clientUserMessageId !== answer.clientUserMessageId
-    || runHasAuthoritativeProviderAcceptance(task.run));
-  if (answer.startObservationDeadline <= commandTrace.now() || !sameIdentity(task, answer) || busy
-    || projection?.providerAccepted || ["failed", "cancelled", "completed"].includes(projection?.projectionState)
+  // A receipt can be newer than the running task in the same snapshot.
+  const started = task?.running && task.run?.clientUserMessageId === answer.clientUserMessageId
+    && (runHasAuthoritativeProviderAcceptance(task.run)
+      || (projection?.providerAccepted && task.run.turnId && task.run.turnId === receipt.turnId));
+  if (answer.startObservationDeadline <= commandTrace.now() || !sameIdentity(task, answer) || started
+    || ["failed", "cancelled", "completed"].includes(projection?.projectionState)
     || entry?.waitReason || entry?.state === "paused" || (entry?.conflictKind && entry.conflictKind !== "message-intake")) {
     answerStartObservation = null;
   }
@@ -10321,6 +10323,7 @@ async function refresh({
   const signal = flight.controller?.signal;
   const observedMessage = startObservationId || afterSend ? selectedMessageAwaitingStart() : null;
   let observeStart = false;
+  let pendingAnswer = null;
   try {
     await composerRecoveryBarrier;
     const previousSnapshot = lastSnapshot;
@@ -10328,7 +10331,7 @@ async function refresh({
     signal?.throwIfAborted();
     const readStartedAt = performance.now();
     const snapshotParams = window.AgentHubSnapshotTransport.requestParams(lastSnapshot);
-    const pendingAnswer = selectedAnswerAwaitingStart();
+    pendingAnswer = selectedAnswerAwaitingStart();
     if (pendingAnswer) {
       snapshotParams.messageReceiptIds = [...(snapshotParams.messageReceiptIds ?? []), pendingAnswer.clientUserMessageId];
     }
@@ -10419,7 +10422,8 @@ async function refresh({
     });
   } catch (error) {
     if (refreshFlight === flight) {
-      observeStart = Boolean(observedMessage && observedMessage !== answerStartObservation && !signal?.aborted
+      if (pendingAnswer && answerStartObservation === pendingAnswer) answerStartObservation = null;
+      observeStart = Boolean(observedMessage && observedMessage !== pendingAnswer && !signal?.aborted
         && (!startObservationId || observedMessage.clientUserMessageId === startObservationId)
         && selectedMessageAwaitingStart() === observedMessage
         && (isConnectionFailure(error) || [502, 503, 504].includes(error?.statusCode)));

@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { launchBrowser, openFixture, snapshot, submit } from "./composer-production.fixture.mjs";
 
-async function setup(page, { queued = false, start = true, holdFirst = null, failRead = 0, form = "" } = {}) {
+async function setup(page, { queued = false, start = true, holdFirst = null, failRead = 0, form = "",
+  receiptBeforeRun = false, failingRead = null } = {}) {
   const idle = snapshot();
   for (const task of idle.tasks) task.lastAnswerAt = null;
   const digest = "d".repeat(64);
@@ -54,13 +55,17 @@ async function setup(page, { queued = false, start = true, holdFirst = null, fai
     }
     reads.push({ at: performance.now(), traceId: request.params.clientTraceId, ids: request.params.messageReceiptIds });
     if (reads.length === failRead) {
+      if (failingRead) {
+        failingRead.reached.resolve();
+        await failingRead.resume.promise;
+      }
       return route.fulfill({ status: 503, json: { ok: false, error: "fixture transient" } });
     }
     const first = reads.length === 1;
     const awaiting = first || !start;
-    const result = awaiting ? idle : {
+    const result = awaiting && !(first && receiptBeforeRun) ? idle : {
       ...idle, version: "fixture-started", deferredInputs: [],
-      tasks: idle.tasks.map(task => task.streamId === "stream-a" ? {
+      tasks: idle.tasks.map(task => !awaiting && task.streamId === "stream-a" ? {
         ...task, running: true, canStop: true, run: {
           id: "run", turnId: "turn", clientUserMessageId: commandId, operationKind: "user-turn",
           projectionState: "active", providerAccepted: true, startedAt: new Date().toISOString(),
@@ -251,4 +256,40 @@ test("switching Streams during the idle read keeps the previous command off fast
   assert.equal(await page.locator("[data-chat-stop]:visible").isVisible(), false);
   assert.equal(state.sends(), 1);
   assert.deepEqual(state.diagnostics, []);
+});
+
+test("accepted receipt ahead of the task must not leave the visible run on the idle cadence", { timeout: 15_000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const state = await setup(page, { form: "dialog", receiptBeforeRun: true });
+  await answerForm(page);
+  await state.firstRead;
+  const stop = page.locator("[data-chat-stop]:visible");
+  assert.equal(await stop.isVisible(), false);
+  await stop.waitFor({ timeout: 8000 });
+  const gap = Math.round(state.reads[1].at - state.reads[0].at);
+  t.diagnostic(JSON.stringify({ acceptedReceiptBeforeRunningTask: true, gap, reads: state.reads.map(read => read.ids ?? []) }));
+  assert.ok(gap < 1800, `confirmed receipt left the idle poll interval: ${gap} ms`);
+  assert.ok(state.reads[1].ids.includes(state.command()));
+  assert.equal(state.sends(), 1);
+});
+
+test("a coalesced refresh after a gateway failure does not restart polling the form", { timeout: 15_000 }, async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const failingRead = { reached: Promise.withResolvers(), resume: Promise.withResolvers() };
+  const state = await setup(page, { form: "dialog", start: false, failRead: 2, failingRead });
+  await answerForm(page);
+  await failingRead.reached.promise;
+  await page.evaluate(() => document.querySelector("[data-provider-connection-retry]").click());
+  failingRead.resume.resolve();
+  await page.waitForTimeout(1000);
+  const receipts = state.reads.map(read => read.ids ?? []);
+  t.diagnostic(JSON.stringify({ receipts }));
+  assert.equal(receipts.length, 3);
+  assert.deepEqual(receipts[2], []);
+  assert.equal(await page.locator('.queue-item[data-queue-id="intake"]').isVisible(), true);
+  assert.equal(state.sends(), 1);
 });

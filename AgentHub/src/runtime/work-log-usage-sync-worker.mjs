@@ -36,6 +36,8 @@ const mutationRequests = new Map();
 let journalReuse = null;
 let publishedDay = null;
 const preparedUsageFacts = new WeakMap();
+// Accounting and sync rows are replaced on correction. Keep costs only for their lifetime.
+const usageByRecord = new WeakMap();
 // Titles are derived metadata. Keep the journal write lock short even when a
 // whole task's history needs renaming, and yield between committed slices.
 const TASK_TITLE_WRITE_BATCH = 16;
@@ -190,9 +192,12 @@ async function projectJournal(payload, id) {
     payload.defaultProjectRoot, Intl.DateTimeFormat().resolvedOptions().timeZone,
     ...(dashBotThreadIds.size ? [[...dashBotThreadIds]] : [])]);
   const scoped = roots.some(Boolean);
-  const selectProjectRoot = candidate => roots.some(root => sameProjectRoot(candidate, root));
-  const selectRecord = record => !scoped
-    || selectProjectRoot(normalizeProjectRoot(record.projectRoot, payload.defaultProjectRoot));
+  const rootMatches = new Map();
+  const selectProjectRoot = candidate => {
+    if (!rootMatches.has(candidate)) rootMatches.set(candidate, roots.some(root => sameProjectRoot(candidate, root)));
+    return rootMatches.get(candidate);
+  };
+  const selectRecord = record => !scoped || selectProjectRoot(record.projectRoot ?? payload.defaultProjectRoot);
   const accountingProjector = record => accountingRecord(record, payload.defaultProjectRoot);
   // Render filters and workspace bindings change which days to publish. Only
   // the default root changes how accountingRecord normalizes a retained row.
@@ -321,6 +326,7 @@ async function projectJournal(payload, id) {
   const accountCatalog = await measure("accountCatalogReadMs", () => journal.accountCatalog());
   const now = payload.now === undefined ? Date.now() : Number(payload.now);
   const options = {
+    usageByRecord,
     preferredOpenDate: input.openDate,
     includeClaudeUsage: payload.includeClaudeUsage,
     isBackgroundThread: record => record?.provider === "codex" &&

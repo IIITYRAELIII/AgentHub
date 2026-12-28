@@ -525,7 +525,9 @@ test("an edit reuses only unchanged published leaves and preserves full output a
   const child = { ...records[4], threadId: "child", turnId: "new", parentThreadId: "same", parentTurnId: "turn-1",
     taskThreadId: "same", aggregateOnly: true };
   await publish([child]);
-  await publish([{ ...records[3], completedAt: new Date(now - 86400000).toISOString() }]);
+  const older = { ...records[3], completedAt: new Date(now - 86400000).toISOString() };
+  await publish([older]);
+  await publish([{ ...older, estimatedCredits: 127, model: "gpt-5.4", usage: { inputTokens: 32000, outputTokens: 800 } }]);
   await journal.deleteRecords([child]);
   await publish([]);
 });
