@@ -71,21 +71,28 @@ export function deferredInputMatchesRun(item, run) {
     && clientUserMessageId === String(run.clientUserMessageId ?? "").trim());
 }
 
-export function deferredResponseAnnotations(input) {
-  const text = deferredInputText(input);
+function deferredAnnotationEnvelope(text) {
   const block = text.match(/<response-annotations>\s*([\s\S]*?)\s*<\/response-annotations>/iu);
-  const marker = /^##\s*My request for Codex:\s*$/imu;
-  if (!block || !marker.test(text)) return null;
+  if (!block) return null;
+  const blockEnd = block.index + block[0].length;
+  const heading = /^##\s*My request(?: for Codex)?:[ \t]*$/imu.exec(text.slice(blockEnd));
+  if (!heading) return null;
   try {
     const annotations = JSON.parse(block[1]);
     if (!Array.isArray(annotations)) return null;
-    return {
-      annotations,
-      request: text.split(marker).slice(1).join("\n").trim(),
-    };
+    return { annotations, requestStart: blockEnd + heading.index + heading[0].length };
   } catch {
     return null;
   }
+}
+
+export function deferredResponseAnnotations(input) {
+  const text = deferredInputText(input);
+  const envelope = deferredAnnotationEnvelope(text);
+  return envelope && {
+    annotations: envelope.annotations,
+    request: text.slice(envelope.requestStart).trim(),
+  };
 }
 
 export function deferredEditableText(input) {
@@ -96,10 +103,9 @@ export function replaceDeferredInputText(input, text) {
   const replacement = String(text ?? "").trim();
   const replace = (value) => {
     const source = String(value ?? "");
-    const marker = /^##\s*My request for Codex:\s*$/imu;
-    if (!deferredResponseAnnotations(source) || !marker.test(source)) return replacement;
-    const match = marker.exec(source);
-    return `${source.slice(0, match.index + match[0].length)}\n${replacement}`;
+    const envelope = deferredAnnotationEnvelope(source);
+    if (!envelope) return replacement;
+    return `${source.slice(0, envelope.requestStart)}\n${replacement}`;
   };
   if (typeof input === "string") return replace(input);
   let replaced = false;
