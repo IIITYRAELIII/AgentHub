@@ -24,6 +24,122 @@ test("cold legacy archive lookup observes absent optional maintenance schema wit
   finally { verify.close(); }
 });
 
+async function legacyMaintenance(t) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-legacy-maintenance-"));
+  const file = path.join(dataDir, "runtime.sqlite");
+  const database = new DatabaseSync(file);
+  t.after(async () => { database.close(); await rm(dataDir, { recursive: true, force: true }); });
+  database.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE maintenance_operations (
+      operation_id TEXT PRIMARY KEY, kind TEXT NOT NULL, stream_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL, provider_turn_id TEXT, status TEXT NOT NULL,
+      revision INTEGER NOT NULL, operation_json TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX maintenance_operations_provider_turn_idx
+      ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC);
+  `);
+  const store = new MaintenanceOperationStore({ dataDir });
+  const scope = { streamId: "agent-hub-runtime", threadId: "thread" };
+  store.create({ ...scope, operationId: "a", kind: "restart", metadata: { packageBackup: {} } });
+  store.create({ ...scope, operationId: "b", kind: "storage-retention", metadata: { installerStorageEvidence: {} } });
+  store.create({ ...scope, operationId: "c", kind: "restart" });
+  database.exec("UPDATE maintenance_operations SET operation_json='{', revision=77 WHERE operation_id='c'");
+  const rows = () => database.prepare("SELECT * FROM maintenance_operations ORDER BY operation_id").all();
+  const layout = () => database.prepare("SELECT wr FROM pragma_table_list WHERE name='maintenance_operations'").get().wr;
+  return { database, dataDir, store, rows, layout };
+}
+
+test("maintenance storage keeps original bytes, invalid evidence, indexes and concurrent WAL readers", async t => {
+  const { database, dataDir, store, rows, layout } = await legacyMaintenance(t);
+  const pages = owner => [
+    owner.listPackageBackupOriginsReadonly({ limit: 1 }),
+    owner.listPackageBackupOriginsReadonly({ after: "a" }),
+    owner.listInstallerStorageEvidenceReadonly(),
+  ];
+  const indexes = () => database.prepare(`
+    SELECT name, sql FROM sqlite_schema WHERE tbl_name='maintenance_operations' AND type='index'
+      AND sql IS NOT NULL ORDER BY name
+  `).all();
+  const prior = pages(store), originals = rows(), definitions = indexes();
+  database.exec("BEGIN");
+  assert.equal(layout(), 1);
+  assert.equal(store.migrateOperationStorage(), true);
+  assert.equal(layout(), 1);
+  assert.deepEqual(rows(), originals);
+  database.exec("COMMIT");
+  assert.equal(layout(), 0);
+  assert.deepEqual(rows(), originals);
+  assert.deepEqual(indexes().map(row => row.name), definitions.map(row => row.name));
+  const reopened = new MaintenanceOperationStore({ dataDir });
+  assert.equal(reopened.migrateOperationStorage(), false);
+  assert.deepEqual(pages(reopened), prior);
+  assert.equal(database.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  assert.throws(() => database.exec("UPDATE maintenance_operations SET operation_id=NULL WHERE operation_id='a'"), /NOT NULL/u);
+});
+
+test("maintenance layout leaves dependent schemas alone and retries after a failed migration", async t => {
+  const { store, database, rows, layout } = await legacyMaintenance(t);
+  const originals = rows();
+  database.exec("CREATE VIEW custom_operations AS SELECT * FROM maintenance_operations");
+  assert.equal(store.migrateOperationStorage(), false);
+  database.exec("DROP VIEW custom_operations; CREATE INDEX custom_idx ON maintenance_operations(thread_id)");
+  assert.equal(store.migrateOperationStorage(), false);
+  database.exec("DROP INDEX custom_idx; BEGIN IMMEDIATE");
+  assert.throws(() => store.migrateOperationStorage(), /locked/u);
+  database.exec("ROLLBACK");
+  // An unrelated broken view prevents SQLite from renaming the replacement
+  // after the old table has been dropped inside the transaction.
+  database.exec("CREATE VIEW unrelated AS SELECT * FROM missing_source");
+  assert.throws(() => store.migrateOperationStorage(), /missing_source/u);
+  assert.equal(layout(), 1);
+  assert.deepEqual(rows(), originals);
+  database.exec("DROP VIEW unrelated");
+  assert.equal(store.migrateOperationStorage(), true);
+  assert.equal(layout(), 0);
+  assert.deepEqual(rows(), originals);
+});
+
+test("skipping a custom provider turn index preserves its tie order for compaction", async t => {
+  const { store, database } = await legacyMaintenance(t);
+  database.exec(`
+    DROP INDEX maintenance_operations_provider_turn_idx;
+    CREATE INDEX maintenance_operations_provider_turn_idx
+      ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC, operation_id DESC);
+  `);
+  const target = { threadId: "thread", kind: "context-compaction", providerTurnId: "same" };
+  for (const operationId of ["tie-z", "tie-b"]) {
+    store.create({
+      ...target, operationId, streamId: "stream", createdAt: "2026-01-02T03:04:05Z",
+      metadata: { dedicatedProviderTurn: operationId === "tie-z" },
+    });
+  }
+  assert.equal(store.migrateOperationStorage(), false);
+  assert.equal(store.forProviderTurn(target).operationId, "tie-z");
+  assert.equal(store.forProviderTurn(target).metadata.dedicatedProviderTurn, true);
+});
+
+test("provider turn ties keep the legacy operation ID order after migration", async t => {
+  const { store, database } = await legacyMaintenance(t);
+  const target = { threadId: "thread", kind: "context-compaction", providerTurnId: "same" };
+  const add = operationId => store.create({
+    ...target, operationId, streamId: "stream", createdAt: "2026-01-02T03:04:05Z",
+  });
+  add("tie-z");
+  add("tie-b");
+  assert.equal(store.forProviderTurn(target).operationId, "tie-b");
+  assert.equal(store.migrateOperationStorage(), true);
+  add("tie-a");
+  assert.equal(store.forProviderTurn(target).operationId, "tie-a");
+  const legacyQuery = database.prepare(`
+    SELECT operation_json FROM maintenance_operations
+    WHERE kind = ? AND thread_id = ? AND provider_turn_id = ?
+    ORDER BY updated_at DESC LIMIT 1
+  `);
+  assert.equal(JSON.parse(legacyQuery.get(target.kind, target.threadId, target.providerTurnId).operation_json).operationId, "tie-a");
+});
+
 test("receipt metadata filtering only examines the newest exact child", async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub471-receipt-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

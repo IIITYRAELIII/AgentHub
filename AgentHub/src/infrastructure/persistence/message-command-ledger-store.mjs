@@ -982,13 +982,24 @@ export class MessageCommandLedgerStore {
     }
     if (timing) timing.matchingRecords = records.length;
     if (!records.length) return { scanned: 0, changed: 0 };
+    // A snapshot can confirm the same running command on every save. Compare
+    // stored values in SQLite so an unchanged run does not invalidate readers.
+    // Addressed writes still return their original affected-row result.
     const update = this.#database.prepare(`
       UPDATE message_commands
-      SET state = ?, destination = ?, item_json = ?, receipt_json = ?, result_json = ?,
-          dispatch_run_json = CASE WHEN ? IN ('dispatching', 'started') THEN dispatch_run_json ELSE NULL END,
-          occupancy_key = ?, occupancy_binding = ?, queue_order = ?,
-          terminal_at_ms = ?, updated_at_ms = ?, revision = revision + 1
-      WHERE client_user_message_id = ? AND state = ? AND revision = ?
+      SET state = :nextState, destination = :destination, item_json = :item,
+          receipt_json = :receipt, result_json = :result,
+          dispatch_run_json = CASE WHEN :nextState IN ('dispatching', 'started') THEN dispatch_run_json ELSE NULL END,
+          occupancy_key = :occupancyKey, occupancy_binding = :binding, queue_order = :queueOrder,
+          terminal_at_ms = :terminalAt, updated_at_ms = :now, revision = revision + 1
+      WHERE client_user_message_id = :id AND state = :state AND revision = :revision
+        AND NOT (
+          :snapshot = 1 AND state = 'started' AND :nextState = 'started'
+          AND destination IS :destination AND item_json IS :item
+          AND receipt_json IS :receipt AND result_json IS :result
+          AND occupancy_key IS :occupancyKey AND occupancy_binding IS :binding
+          AND queue_order IS :queueOrder AND terminal_at_ms IS :terminalAt
+        )
     `);
     const now = this.#now();
     let changed = 0;
@@ -1067,22 +1078,22 @@ export class MessageCommandLedgerStore {
         const resultJson = resultValue ? JSON.stringify(resultValue) : null;
         if (timing) timing.encodeMs = performance.now() - encodeStarted;
         const writeStarted = timing ? performance.now() : 0;
-        const updated = update.run(
+        const updated = update.run({
+          snapshot: exactRecord ? 0 : 1,
           nextState,
           destination,
-          durableItemJson,
-          receiptJson,
-          resultJson,
-          nextState,
-          occupancy?.key ?? null,
-          occupancy?.binding ?? null,
-          occupancy ? queueOrder : null,
-          terminal ? now : record.terminalAtMs,
+          item: durableItemJson,
+          receipt: receiptJson,
+          result: resultJson,
+          occupancyKey: occupancy?.key ?? null,
+          binding: occupancy?.binding ?? null,
+          queueOrder: occupancy ? queueOrder : null,
+          terminalAt: terminal ? now : record.terminalAtMs,
           now,
           id,
-          record.state,
-          record.revision,
-        );
+          state: record.state,
+          revision: record.revision,
+        });
         if (timing) timing.writeMs = performance.now() - writeStarted;
         terminalChanged ||= terminal && updated.changes > 0;
         changed += Number(updated.changes ?? 0);
