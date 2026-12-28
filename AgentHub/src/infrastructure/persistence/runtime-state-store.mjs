@@ -59,16 +59,42 @@ export function runtimeDatabasePath(dataDir) {
   return path.join(path.resolve(dataDir), "runtime.sqlite");
 }
 
+const RUNTIME_STATE_SCHEMA = `CREATE TABLE IF NOT EXISTS runtime_state (
+  key TEXT NOT NULL PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`;
+
+// Called only by the full snapshot writer inside BEGIN IMMEDIATE. In the
+// legacy index B-tree, even locating a small key can read the overflow pages
+// of the multi-MiB main value. Keep the primary key in a separate index.
+export function migrateRuntimeStateForFullWrite(database) {
+  const definitions = database.prepare(`
+    SELECT sql FROM main.sqlite_schema WHERE instr(lower(sql), 'runtime_state') > 0
+      OR tbl_name = 'runtime_state'
+  `).all();
+  if (definitions.length !== 1) return;
+  const legacy = "CREATE TABLE runtime_state ( key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL ) WITHOUT ROWID";
+  if (definitions[0].sql?.replace(/\s+/gu, " ").trim() !== legacy) return;
+  // Keep the original values and timestamps, including defaults owned by
+  // other SQLite connections. DDL and snapshot updates roll back together.
+  database.exec(`
+    CREATE TEMP TABLE saved_runtime_keys AS
+      SELECT key, value_json, updated_at FROM main.runtime_state;
+    DROP TABLE main.runtime_state;
+    ${RUNTIME_STATE_SCHEMA};
+    INSERT INTO main.runtime_state (key, value_json, updated_at)
+      SELECT key, value_json, updated_at FROM temp.saved_runtime_keys;
+    DROP TABLE temp.saved_runtime_keys;
+  `);
+}
+
 export function configureRuntimeDatabase(database) {
   database.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
     PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
-    CREATE TABLE IF NOT EXISTS runtime_state (
-      key TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    ) WITHOUT ROWID;
+    ${RUNTIME_STATE_SCHEMA};
     CREATE TABLE IF NOT EXISTS runtime_codex_audit_identity_batches (
       id INTEGER PRIMARY KEY,
       identities_json TEXT NOT NULL

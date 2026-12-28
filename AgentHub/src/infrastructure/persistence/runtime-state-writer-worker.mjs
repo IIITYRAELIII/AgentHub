@@ -1,6 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 
-import { openRuntimeDatabase, TASK_SELECTION_STATE_KEY } from "./runtime-state-store.mjs";
+import { migrateRuntimeStateForFullWrite, openRuntimeDatabase, TASK_SELECTION_STATE_KEY } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
 const RETRY_TIMEOUT_MS = 5_000;
@@ -73,6 +73,7 @@ async function saveState({ content, codexAuditIdentities }, timing) {
     if (matchesPrevious && committedSnapshot.dataVersion === dataVersion) {
       return { dataVersion, written: false };
     }
+    if (!committedSnapshot) migrateRuntimeStateForFullWrite(database);
     const stored = padding ? content + " ".repeat(padding) : content;
     writeSnapshot.run(stored, new Date().toISOString());
     return { dataVersion, written: true };
