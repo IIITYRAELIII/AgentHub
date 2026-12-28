@@ -52,6 +52,7 @@ export function createDesktopSnapshotRevision({
       messages: lastTaskMessageRevision(),
       readState: taskReadStateStore.revision,
       readyAnswers: taskReadStateStore.readyAnswerRevision,
+      compactReadyAnswers: taskReadStateStore.compactProjectionRevision,
       receipts: desktopMessageReceipts.revision,
       messageCommands: messageCommandRevision(),
       messagePins: messagePins.revision, taskHistory: taskSyncStore.revision,

@@ -13,7 +13,7 @@ export function configureDesktopSnapshotRevision(database, scope, sources) {
       const changed = fields.map(field => "OLD.\"" + field + "\" IS NOT NEW.\"" + field + "\"").join(" OR ");
       const condition = {
         INSERT: includes && includes("NEW"),
-        UPDATE: [includes && "(" + includes("OLD") + " OR " + includes("NEW") + ")", "(" + changed + ")"]
+        UPDATE: [includes && "(" + includes("OLD") + " OR " + includes("NEW") + ")", changed && "(" + changed + ")"]
           .filter(Boolean).join(" AND "),
         DELETE: includes && includes("OLD"),
       };

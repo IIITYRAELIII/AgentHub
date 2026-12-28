@@ -2,6 +2,7 @@ import { readyAnswerTitle } from "../../application/turn-title.mjs";
 import { normalizeTerminalFailureCode } from "../../domain/provider-terminal-failure.mjs";
 import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes,
   legacyReadyFailureCodeSql, readyAnswerFields } from "./ready-answer-index.mjs";
+import { configureDesktopSnapshotRevision } from "./desktop-snapshot-source-revision.mjs";
 import { createReadyAnswerSnapshotReader } from "./ready-answer-snapshot-reader.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
@@ -117,6 +118,7 @@ export class TaskReadStateStore {
   #database;
   #indexRevision;
   #dataVersion;
+  #compactRevisionStatement;
   #readyStatement;
   #readyWithPending;
   #legacyReadyFailure;
@@ -195,6 +197,10 @@ export class TaskReadStateStore {
         if (!columns.has("answer_revision")) {
           database.exec("ALTER TABLE task_read_state ADD COLUMN answer_revision INTEGER NOT NULL DEFAULT 0");
         }
+        configureDesktopSnapshotRevision(database, "ready_answer_cursors", [{
+          table: "task_read_state",
+          columns: ["account_id", "provider", "thread_id", "answer_at_ms", "answer_turn_id", "answer_revision"],
+        }]);
         database.exec("COMMIT");
         transaction = false;
         this.#database = database;
@@ -468,6 +474,26 @@ export class TaskReadStateStore {
     return `${this.#revision}:${this.#dataVersion.get().data_version}`;
   }
 
+  // Indexed summaries only use these inputs. The general reader can still
+  // consult legacy terminal bodies and their originating Workspace.
+  get compactProjectionRevision() {
+    if (!this.#database) return null;
+    try {
+      this.#compactRevisionStatement ??= this.#database.prepare(`
+        SELECT
+          (SELECT revision FROM hub_desktop_snapshot_revisions WHERE scope='ready_answer_index') AS answers,
+          (SELECT revision FROM hub_desktop_snapshot_revisions WHERE scope='ready_answer_cursors') AS cursors,
+          (SELECT revision FROM hub_desktop_snapshot_revisions WHERE scope='ready_answer_terminals') AS terminals
+      `);
+      const { answers, cursors, terminals } = this.#compactRevisionStatement.get();
+      return answers == null || cursors == null || terminals == null
+        ? null : `compact:${this.#revision}:${answers}:${cursors}:${terminals}`;
+    } catch (error) {
+      if (!/no such table: hub_desktop_snapshot_revisions$/u.test(error.message)) throw error;
+      return null;
+    }
+  }
+
   get readyAnswerRevision() {
     if (!this.#database) return 0;
     this.#indexRevision ??= this.#database.prepare("SELECT revision FROM ready_answer_revision WHERE singleton=1");
@@ -606,6 +632,7 @@ export class TaskReadStateStore {
     this.#database = null;
     this.#indexRevision = null;
     this.#dataVersion = null;
+    this.#compactRevisionStatement = null;
     this.#revision += 1;
     this.#readyStatement = null;
     this.#readyWithPending = null;

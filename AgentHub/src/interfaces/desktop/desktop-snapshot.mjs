@@ -1019,6 +1019,8 @@ export function createDesktopSnapshotFactory({
     if (readyAnswerSummary && projected) {
       snapshotTiming.readyAnswerCompactCards = projected.compactCount;
       snapshotTiming.readyAnswerWorkerCards = projected.workerCount;
+      snapshotTiming.readyAnswerCompactBatches = projected.compactBatches;
+      snapshotTiming.readyAnswerSharedRead = projected.sharedCompactRead;
     }
     const taskSnapshots = projected?.tasks ?? rawTasks;
     snapshotTiming.taskProjectionMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
