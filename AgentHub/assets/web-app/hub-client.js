@@ -243,6 +243,9 @@ const queueActionsInFlight = new Set();
 const acknowledgedQueueRemovals = new Set();
 const answeredAsyncQuestions = new Set();
 const answeringAsyncQuestions = new Set();
+// A submitted form has no optimistic composer message. Track only its readback,
+// never infer acceptance or remove its queue entry from the submission ACK.
+let answerStartObservation = null;
 const optimisticQueueSteerIds = new Set();
 const optimisticDeferredClientUserMessageIds = new Set();
 const requestedContextCompactions = new Set();
@@ -648,7 +651,10 @@ function readSelectedTaskId() {
 
 function rememberSelectedTaskId(id) {
   const nextId = String(id ?? "").trim();
-  if (selectedTaskId !== nextId) clearSelectedFinalPaint();
+  if (selectedTaskId !== nextId) {
+    clearSelectedFinalPaint();
+    answerStartObservation = null;
+  }
   selectedTaskId = nextId;
   const page = historyPageByTask.get(selectedTaskId);
   if (page && sameIdentity(page.identity, taskIdentity(selectedTaskId))) {
@@ -7954,6 +7960,12 @@ agentHub.on("approval:respond", ({ id, decision, answers, clientTraceId }) => ru
     const task = snapshotTask(lastSnapshot, question.streamId);
     if (task) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
+      if (stableTaskId === selectedTaskId && !task.running && target && sameIdentity(target, task)) {
+        answerStartObservation = {
+          ...target, clientUserMessageId: receipt.clientUserMessageId,
+          startObservationDeadline: commandTrace.now() + MESSAGE_START_OBSERVATION_MS,
+        };
+      }
       const approvals = projectedTaskApprovals(lastSnapshot, task, stableTaskId === snapshotServerSelectedId(lastSnapshot));
       commandTrace.measure("ui-render", "approval-close-form",
         () => agentHub.setApprovals(stableTaskId, approvals), traceId);
@@ -10216,8 +10228,30 @@ function refreshConnectionLatency() {
   return connectionLatencyProbe;
 }
 
+function selectedAnswerAwaitingStart() {
+  const answer = answerStartObservation;
+  if (!answer) return null;
+  const task = snapshotTask(lastSnapshot, selectedTaskId);
+  const matches = item => item.clientUserMessageId === answer.clientUserMessageId && sameIdentity(item, answer);
+  const receipt = lastSnapshot?.messageReceipts?.find(matches);
+  const projection = receipt && queueHistoryReceiptProjection(receipt);
+  const entry = lastSnapshot?.deferredInputs?.find(matches);
+  // A receipt can be newer than the running task in the same snapshot.
+  const started = task?.running && task.run?.clientUserMessageId === answer.clientUserMessageId
+    && (runHasAuthoritativeProviderAcceptance(task.run)
+      || (projection?.providerAccepted && task.run.turnId && task.run.turnId === receipt.turnId));
+  if (answer.startObservationDeadline <= commandTrace.now() || !sameIdentity(task, answer) || started
+    || ["failed", "cancelled", "completed"].includes(projection?.projectionState)
+    || entry?.waitReason || entry?.state === "paused" || (entry?.conflictKind && entry.conflictKind !== "message-intake")) {
+    answerStartObservation = null;
+  }
+  return answerStartObservation;
+}
+
 function selectedMessageAwaitingStart() {
   if (document.hidden || document.documentElement.dataset.view !== "chat") return null;
+  const answer = selectedAnswerAwaitingStart();
+  if (answer) return answer;
   const messages = outgoingByTask.get(selectedTaskId);
   if (!messages?.size) return null;
   const now = commandTrace.now();
@@ -10290,6 +10324,7 @@ async function refresh({
   const signal = flight.controller?.signal;
   const observedMessage = startObservationId || afterSend ? selectedMessageAwaitingStart() : null;
   let observeStart = false;
+  let pendingAnswer = null;
   try {
     await composerRecoveryBarrier;
     const previousSnapshot = lastSnapshot;
@@ -10297,6 +10332,10 @@ async function refresh({
     signal?.throwIfAborted();
     const readStartedAt = performance.now();
     const snapshotParams = window.AgentHubSnapshotTransport.requestParams(lastSnapshot);
+    pendingAnswer = selectedAnswerAwaitingStart();
+    if (pendingAnswer) {
+      snapshotParams.messageReceiptIds = [...(snapshotParams.messageReceiptIds ?? []), pendingAnswer.clientUserMessageId];
+    }
     flight.queueReadbackTraces = [...pendingQueueReadbackTraces];
     pendingQueueReadbackTraces.clear();
     const catalogReadbacks = [...pendingCatalogReadbacks];
@@ -10384,7 +10423,8 @@ async function refresh({
     });
   } catch (error) {
     if (refreshFlight === flight) {
-      observeStart = Boolean(observedMessage && !signal?.aborted
+      if (pendingAnswer && answerStartObservation === pendingAnswer) answerStartObservation = null;
+      observeStart = Boolean(observedMessage && observedMessage !== pendingAnswer && !signal?.aborted
         && (!startObservationId || observedMessage.clientUserMessageId === startObservationId)
         && selectedMessageAwaitingStart() === observedMessage
         && (isConnectionFailure(error) || [502, 503, 504].includes(error?.statusCode)));

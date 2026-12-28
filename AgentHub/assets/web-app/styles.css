@@ -3101,7 +3101,7 @@ html[data-theme="gothic"][data-view="chat"]:not([data-surface="mobile"])
 }
 
 html[data-view="chat"]:not([data-surface="mobile"])
-  body > .workspace:has(.stream-chat-columns[data-multi-stream]) {
+  body > .workspace:has(> * > .stream-chat-columns[data-multi-stream]) {
   margin-left: 0 !important;
   margin-right: 0 !important;
   max-width: none !important;
@@ -3111,7 +3111,7 @@ html[data-view="chat"]:not([data-surface="mobile"])
 }
 
 @media (min-width: 1120px) {
-  html:not([data-surface="mobile"]) .workspace:has(.stream-chat-columns[data-multi-stream]) {
+  html:not([data-surface="mobile"]) .workspace:has(> * > .stream-chat-columns[data-multi-stream]) {
     --task-rail-width: clamp(232px, 15vw, 280px);
   }
 }
