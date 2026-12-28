@@ -811,13 +811,21 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   page.setDefaultTimeout(4_000);
   const turnId = "lazy-tool-turn";
   const first = { id: "first-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", status: "completed" };
-  const second = { id: "second-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", status: "completed" };
+  const second = { ...first, id: "second-tool",
+    execInput: 'await tools.exec_command({ cmd: "git status --short" });' };
   const search = { ...first, id: "search-tool", detail: "mcp__agent_hub__hub_messages_search",
-    action: "searchMessages", parameters: "mode = phrase" };
-  const wrapper = { ...first, id: "code-wrapper", detail: "exec_command", action: "command" };
-  const wrapperInput = 'const args = load("args"); await tools.exec_command(args);';
+    action: "searchMessages", parameters: "mode = phrase",
+    execInput: 'await tools.mcp__agent_hub__hub_messages_search({ mode: "phrase" });' };
+  const wrapper = { ...first, id: "code-wrapper", detail: "exec", action: "code",
+    execInput: 'const summary = { status: "ready" };\ntext(summary);' };
+  const mcp = { ...first, id: "mcp-wrapper", detail: "mcp__agent_hub__hub_tasks_list", action: "tool",
+    execInput: 'const tasks = await tools.mcp__agent_hub__hub_tasks_list({ limit: 3 });\ntext(tasks);' };
+  const shell = { ...first, id: "shell-wrapper", type: "command", detail: "shell_command", action: "command",
+    execInput: 'await tools.shell_command(load("args"));' };
+  const patch = { ...first, id: "patch-wrapper", type: "file", detail: "apply_patch", action: "changeFiles",
+    execInput: 'await tools.apply_patch(load("args"));' };
   const missing = { ...first, id: "missing-command" };
-  const calls = [first, second, search, wrapper, missing];
+  const calls = [first, second, search, wrapper, mcp, shell, patch, missing];
   const activityGroups = [{ id: "tool-series-group", activities: calls }];
   const held = Promise.withResolvers();
   const requests = [];
@@ -834,7 +842,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
       const call = calls.find(({ id }) => id === activityPage.activityId);
       const entries = call ? [{ ...summarize(call),
         parameters: call === first ? "git diff" : call === second ? "git status --short" : call.parameters,
-        ...(call === wrapper ? { execInput: wrapperInput } : {}),
+        execInput: call.execInput,
       }] : calls.map(summarize);
       return { ...identity, activityPage: { ...activityPage, generation: "tools-generation", entries, nextOffset: null } };
     },
@@ -859,11 +867,13 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   await rows.nth(0).locator("summary").click();
   await rows.nth(1).locator("summary").click();
   await rows.nth(1).getByText("git status --short", { exact: true }).waitFor();
+  assert.deepEqual(await rows.nth(1).locator(".activity-tool-detail > *").allTextContents(),
+    ["git status --short", second.execInput]);
   assert.deepEqual(requests, [undefined, first.id, second.id]);
   await rows.nth(0).locator("summary").click();
   held.resolve();
   await rows.nth(1).locator("summary").click();
-  await rows.nth(1).locator("pre").waitFor({ state: "detached" });
+  await rows.nth(1).locator("pre").first().waitFor({ state: "detached" });
   assert.doesNotMatch(await group.textContent(), /git diff|git status/);
   await rows.nth(1).locator("summary").click();
   await rows.nth(1).getByText("git status --short", { exact: true }).waitFor();
@@ -873,14 +883,21 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   assert.doesNotMatch(await searchRow.textContent(), /mode = phrase|mcp__agent_hub/u);
   await searchRow.locator("summary").click();
   await searchRow.getByText("mode = phrase", { exact: true }).waitFor();
-  const wrapperRow = rows.nth(3);
-  await wrapperRow.locator("summary").click();
-  await wrapperRow.getByText("Code sent to exec", { exact: true }).waitFor();
-  assert.equal(await wrapperRow.locator("pre").textContent(), wrapperInput);
-  assert.equal(await wrapperRow.getByText("The call record does not identify the command.", { exact: true }).count(), 0);
-  await wrapperRow.locator("summary").click();
-  await wrapperRow.locator("pre").waitFor({ state: "detached" });
-  const missingRow = rows.nth(4);
+  assert.deepEqual(await searchRow.locator(".activity-tool-detail > *").allTextContents(), [search.execInput, search.parameters]);
+  for (const [index, title, input] of [
+    [3, "Ran code", wrapper.execInput], [4, mcp.detail, mcp.execInput],
+    [5, "Ran a command", shell.execInput], [6, "Changed files", patch.execInput],
+  ]) {
+    const row = rows.nth(index);
+    assert.equal(await row.locator(".activity-tool-title").textContent(), title);
+    await row.locator("summary").click();
+    await row.locator(".activity-tool-detail > pre").waitFor();
+    assert.deepEqual(await row.locator(".activity-tool-detail > *").evaluateAll(nodes =>
+      nodes.map(node => [node.tagName, node.textContent])), [["PRE", input]]);
+    await row.locator("summary").click();
+    await row.locator("pre").waitFor({ state: "detached" });
+  }
+  const missingRow = rows.nth(7);
   await missingRow.locator("summary").evaluate(node => node.scrollIntoView({ block: "center" }));
   await missingRow.locator("summary").click();
   await missingRow.getByText("Could not load the tool call", { exact: true }).waitFor();
@@ -898,6 +915,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
     assert.ok(spans.some(span => span.commandId === id && span.stage === "ui-render"
       && span.metadata.action === "tool-detail-paint" && span.metadata.decision === decision && span.outcome === outcome));
   }
-  assert.deepEqual(requests, [undefined, first.id, second.id, second.id, search.id, wrapper.id, missing.id, missing.id]);
+  assert.deepEqual(requests, [undefined, first.id, second.id, second.id,
+    search.id, wrapper.id, mcp.id, shell.id, patch.id, missing.id, missing.id]);
   assert.deepEqual(errors, []);
 });
