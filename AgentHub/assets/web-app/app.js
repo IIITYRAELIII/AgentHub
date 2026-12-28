@@ -238,9 +238,7 @@ const activityRailToggle = document.querySelector("[data-activity-rail-toggle]")
 const activityRailCount = document.querySelector("[data-activity-rail-count]");
 const activityStreamHeading = document.querySelector("[data-activity-stream-heading]");
 const activityStreamList = document.querySelector("[data-activity-stream-list]");
-const activityStreamEmpty = document.querySelector("[data-activity-stream-empty]");
 const activityRecentList = document.querySelector("[data-activity-recent-list]");
-const activityRecentEmpty = document.querySelector("[data-activity-recent-empty]");
 const workspaceCardModal = document.querySelector("[data-workspace-card-modal]");
 const workspaceCardForm = document.querySelector("[data-workspace-card-form]");
 const workspaceCardTitle = document.querySelector("[data-workspace-card-title]");
@@ -5131,13 +5129,7 @@ let lastRecentWorkspaceIds = new Set();
 let lastActivityWorkspaceOrder = [];
 const renderedActivityPresentation = new WeakMap();
 function renderActivityRail(activity, { questionOnly = false } = {}) {
-  if (
-    !activityStreamList
-    || !activityRailCount
-    || !activityStreamEmpty
-    || !activityRecentList
-    || !activityRecentEmpty
-  ) return;
+  if (!activityStreamList || !activityRailCount || !activityRecentList) return;
   const cameFromCatalog = Boolean(activity);
   activity ??= projectActivityRail();
   const orderChanged = activity.workspaceOrder.length !== lastActivityWorkspaceOrder.length
@@ -5166,8 +5158,6 @@ function renderActivityRail(activity, { questionOnly = false } = {}) {
       text("chat.streamList.streams"), sections.active.length,
     ));
   }
-  if (activityStreamEmpty.hidden !== Boolean(sections.active.length)) activityStreamEmpty.hidden = Boolean(sections.active.length);
-  if (activityRecentEmpty.hidden !== Boolean(sections.recent.length)) activityRecentEmpty.hidden = Boolean(sections.recent.length);
   const renderEntry = (task) => {
     const presentation = streamPresentation(task);
     const streamName = String(task.streamName || task.streamDisplayName || "").trim()
