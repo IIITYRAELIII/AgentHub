@@ -709,7 +709,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   const second = { id: "second-tool", type: "tool", label: "Инструмент завершён", detail: "exec_command", status: "completed" };
   const search = { ...first, id: "search-tool", detail: "mcp__agent_hub__hub_messages_search",
     action: "searchMessages", parameters: "mode = phrase" };
-  const wrapper = { ...first, id: "code-wrapper", detail: "exec", action: "code" };
+  const wrapper = { ...first, id: "code-wrapper", detail: "exec_command", action: "command" };
   const wrapperInput = 'const args = load("args"); await tools.exec_command(args);';
   const missing = { ...first, id: "missing-command" };
   const calls = [first, second, search, wrapper, missing];
@@ -772,6 +772,7 @@ test("tool parameters load on row open and are discarded on close", { timeout: 2
   await wrapperRow.locator("summary").click();
   await wrapperRow.getByText("Code sent to exec", { exact: true }).waitFor();
   assert.equal(await wrapperRow.locator("pre").textContent(), wrapperInput);
+  assert.equal(await wrapperRow.getByText("The call record does not identify the command.", { exact: true }).count(), 0);
   await wrapperRow.locator("summary").click();
   await wrapperRow.locator("pre").waitFor({ state: "detached" });
   const missingRow = rows.nth(4);
