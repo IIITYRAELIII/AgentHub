@@ -1,5 +1,6 @@
 {
   "id": "notebook",
+  "assets": { "ring": "ring.svg" },
   "name": "Записная книжка",
   "color": "#faf6e9",
   "order": 200,

@@ -160,6 +160,11 @@ html[data-theme="jedi-archives"] {
   --shell-stream-tab-max-width: 20rem;
 }
 
+html[data-theme="jedi-archives"][data-theme-variant="Default"] {
+  --shell-panel-border-image: var(--jedi-archives-gold-frame-asset, url("./gold-frame.svg")) 22 / 22px stretch;
+  --shell-chat-border-image: var(--shell-panel-border-image);
+}
+
 html[data-theme="jedi-archives"] body::after {
   background-color: #e9e5dd;
   background-image:

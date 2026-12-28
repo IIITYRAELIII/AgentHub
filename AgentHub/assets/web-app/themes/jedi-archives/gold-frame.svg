@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <path fill="#fffdf7" fill-rule="evenodd" d="M0 0H64V64H0ZM10 10V54H54V10Z"/>
+  <path fill="none" stroke="#bea373" d="M4.5 4.5H59.5V59.5H4.5Z"/>
+  <path fill="none" stroke="#e1cfad" d="M8.5 8.5H55.5V55.5H8.5Z"/>
+  <g id="corner">
+    <path d="M1 7 7 1 13 7 7 13Z" fill="#fffdf7"/>
+    <path d="M2.5 7 7 2.5 11.5 7 7 11.5Z" fill="none" stroke="#aa864f"/>
+    <path d="M5 7 7 5 9 7 7 9Z" fill="#b38b51"/>
+  </g>
+  <use href="#corner" x="50"/><use href="#corner" y="50"/><use href="#corner" x="50" y="50"/>
+</svg>

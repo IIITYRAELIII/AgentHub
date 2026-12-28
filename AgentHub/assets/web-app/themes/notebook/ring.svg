@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="steel" x1="0" y1="0" x2="0.9" y2="0.45">
+      <stop stop-color="#29333c"/>
+      <stop offset=".18" stop-color="#929da6"/>
+      <stop offset=".38" stop-color="#fafcfe"/>
+      <stop offset=".58" stop-color="#97a4ad"/>
+      <stop offset=".84" stop-color="#505d69"/>
+      <stop offset="1" stop-color="#97a8b0"/>
+    </linearGradient>
+    <linearGradient id="hole" x2="0" y2="1">
+      <stop stop-color="#151b1e"/>
+      <stop offset="1" stop-color="#544d40"/>
+    </linearGradient>
+    <path id="loop" d="M5 22C1 20 1 11 8 10C14 9 21 12 23 17"/>
+  </defs>
+  <ellipse cx="22.5" cy="17.5" rx="6" ry="5.8" fill="#fff" stroke="#ded7c6"/>
+  <circle cx="22.5" cy="17" r="5" fill="url(#hole)"/>
+  <g fill="none" stroke-linecap="round">
+    <use href="#loop" stroke="#493520" stroke-opacity=".14" stroke-width="5" transform="translate(.5 2.4)"/>
+    <use href="#loop" stroke="#303a42" stroke-width="4.3"/>
+    <use href="#loop" stroke="url(#steel)" stroke-width="3.1" transform="translate(0 -.22)"/>
+    <path d="M3.3 14.5Q6 6.6 18 11.6" stroke="white" stroke-opacity=".9" stroke-width=".95"/>
+  </g>
+</svg>

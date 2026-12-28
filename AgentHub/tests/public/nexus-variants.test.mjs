@@ -106,6 +106,10 @@ test("Notebook paper, 1C desktops and Jedi Archives scenes follow the selected v
   await scene("7.7", "one-c-gray");
   await choose("theme-variant", "Enterprise");
   await scene("Enterprise", "one-c-white");
+  await choose("background", "one-c-connections");
+  await scene("Enterprise", "one-c-connections");
+  await page.reload();
+  await scene("Enterprise", "one-c-connections");
   await choose("theme-variant", "8.3");
   await scene("8.3", "one-c-white");
   await choose("theme", "notebook");
@@ -170,6 +174,8 @@ test("Changing the interface language repaints appearance labels without changin
   await variant.selectOption("Enterprise", { force: true });
   await switchTo("en");
   assert.deepEqual(await labels(), ["1C", "Enterprise", "White form"]);
+  await background.selectOption("one-c-connections", { force: true });
+  assert.deepEqual(await labels(), ["1C", "Enterprise", "Connections"]);
   await theme.selectOption("notebook", { force: true });
   assert.deepEqual(await labels(), ["Notebook", "Spiral Bound", "Ruled"]);
   await background.selectOption("notebook-grid", { force: true });

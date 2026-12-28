@@ -6,6 +6,7 @@
   "styles": ["theme.css", "variants.css"],
   "variants": ["Default", "Kyber", "Living Force", "Astrolabe"],
   "assets": {
+    "gold-frame": "gold-frame.svg",
     "panel-frame": "jedi-archives-panel-frame.webp",
     "message-frame": "jedi-archives-message-frame.webp",
     "stream-frame": "jedi-archives-stream-frame.webp",

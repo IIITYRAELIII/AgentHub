@@ -30,6 +30,7 @@ function contentType(pathname) {
   if (/\.css$/u.test(pathname)) return "text/css; charset=utf-8";
   if (/\.(?:js|mjs)$/u.test(pathname)) return "text/javascript; charset=utf-8";
   if (/\.png$/u.test(pathname)) return "image/png";
+  if (/\.svg$/u.test(pathname)) return "image/svg+xml";
   return "application/octet-stream";
 }
 

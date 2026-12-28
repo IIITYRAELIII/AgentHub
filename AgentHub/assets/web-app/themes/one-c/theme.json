@@ -1,5 +1,6 @@
 {
   "id": "one-c",
+  "assets": { "connections": "connections.svg" },
   "name": "1С",
   "color": "#f4f1dc",
   "order": 210,
@@ -24,6 +25,10 @@
       "id": "one-c-white",
       "name": "Белая форма",
       "defaultForVariant": "Enterprise"
+    },
+    {
+      "id": "one-c-connections",
+      "name": "Связи"
     }
   ]
 }

@@ -133,12 +133,7 @@ html:root[data-theme="notebook"][data-view="chat"][data-surface] {
     position: absolute;
     inset: 0 auto 0 0;
     width: var(--binding);
-    background:
-      repeating-linear-gradient(0deg, transparent 0 13px, #242830 13px, #cbd3d9 15px,
-        white 16px, #667682 18px, #162432 19px, transparent 19px 32px)
-        left center / 68% 32px repeat-y,
-      radial-gradient(circle at 68% 50%, #132431 0 5px, #dfd8ca 6px, transparent 7px)
-        left center / 100% 32px repeat-y;
+    background: var(--notebook-ring-asset, url("./ring.svg")) left top / 100% 32px no-repeat round;
     pointer-events: none;
     z-index: 1;
   }
@@ -167,6 +162,7 @@ html:root[data-theme="notebook"][data-view="chat"][data-surface] {
   .composer { border-color: #8da6b6; }
   &[data-surface="mobile"] {
     --binding: 17px;
+    .chat::before { background-size: 100% 23px; }
     .chat { padding-left: var(--binding); }
   }
 }
