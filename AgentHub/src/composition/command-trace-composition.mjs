@@ -1,5 +1,6 @@
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { unlinkSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { CommandTraceService } from "../application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../infrastructure/persistence/command-trace-worker-store.mjs";
@@ -79,6 +80,18 @@ export async function measureStartupBeforeTrace(stage, operation, {
   } };
 }
 
+// Match the release identity built by prepareLocalBranch. Only a dev process
+// can consume the local one-shot request, even if a release starts first.
+function takeDevHeapRequest(dataDir, releaseId) {
+  if (!dataDir || !/^local-branch-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{16}$/u.test(releaseId)) return false;
+  const devKey = createHash("sha256").update("Dev").digest("hex").slice(0, 16);
+  if (!releaseId.endsWith("-" + devKey)) return false;
+  try {
+    unlinkSync(path.join(dataDir, "dev-heap-sample.once"));
+    return true;
+  } catch { return false; }
+}
+
 export function createCommandTraceComposition({
   dataDir,
   instanceId,
@@ -121,7 +134,8 @@ export function createCommandTraceComposition({
     logger,
   });
   const sampler = readHealth && instanceId
-    ? createRuntimePerformanceSampler({ trace: service, readHealth, instanceId }) : null;
+    ? createRuntimePerformanceSampler({ trace: service, readHealth, instanceId,
+      takeHeapRequest: () => takeDevHeapRequest(dataDir, releaseId) }) : null;
   return Object.freeze({
     store,
     service,
