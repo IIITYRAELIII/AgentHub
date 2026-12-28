@@ -47,6 +47,53 @@ test("addressed and batch receipts skip dispatch payloads and retain legacy item
   assert.deepEqual(store.get(receipt.clientUserMessageId).dispatchRun, parse(dispatch));
 });
 
+test("a repeated started snapshot preserves the revision and the receipt cache until actual changes", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-started-snapshot-"));
+  let now = 100;
+  const store = new MessageCommandLedgerStore({ dataDir, now: () => now });
+  const reader = new MessageCommandLedgerStore({ dataDir, readOnly: true });
+  t.after(async () => { reader.close(); store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const { item, receipt } = accept(store, "running");
+  const id = item.clientUserMessageId;
+  const run = { ...item, turnId: "turn", providerStart: { state: "observed", turnId: "turn" } };
+  const snapshot = { activeRuns: [run] };
+  assert.deepEqual(store.projectSnapshot(snapshot), { scanned: 1, changed: 1 });
+  const started = reader.get(id);
+  assert.equal(started.state, "started");
+  const local = store.revision;
+  const external = reader.revision;
+  now++;
+  assert.deepEqual(store.projectSnapshot(snapshot), { scanned: 1, changed: 0 });
+  assert.equal(store.revision, local);
+  assert.equal(reader.revision, external);
+  assert.deepEqual(reader.get(id), started);
+
+  const corrected = { ...receipt, result: { accepted: true, displayText: "corrected" } };
+  snapshot.desktopMessageReceipts = [corrected];
+  assert.equal(store.projectSnapshot(snapshot).changed, 1);
+  assert.deepEqual(reader.get(id).receipt, corrected);
+  assert.equal(reader.get(id).revision, started.revision + 1);
+  assert.equal(store.projectSnapshot(snapshot).changed, 0);
+  run.taskTitle = "new title";
+  run.streamId = "other-stream";
+  assert.equal(store.projectSnapshot(snapshot).changed, 0);
+  delete run.streamId;
+  assert.equal(store.projectSnapshot(snapshot).changed, 1);
+  const updated = reader.get(id);
+  assert.equal(updated.item.taskTitle, run.taskTitle);
+  assert.equal(updated.updatedAtMs, now);
+  assert.equal(store.projectSnapshot(snapshot).changed, 0);
+  const reopened = new MessageCommandLedgerStore({ dataDir });
+  try {
+    assert.deepEqual(reopened.get(id), updated);
+    assert.equal(reopened.projectSnapshot(snapshot).changed, 0);
+    const cancelled = { ...corrected, result: { cancelled: true } };
+    assert.equal(reopened.projectSnapshot({ desktopMessageReceipts: [cancelled] }).changed, 1);
+    assert.equal(store.projectSnapshot(snapshot).scanned, 0);
+    assert.equal(store.get(id).state, "cancelled");
+  } finally { reopened.close(); }
+});
+
 test("unchanged projections reuse SQLite reads without retaining caller data or stale ownership", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-receipt-reuse-"));
   const store = new MessageCommandLedgerStore({ dataDir });
