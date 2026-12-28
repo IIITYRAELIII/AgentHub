@@ -55,6 +55,7 @@ html[data-theme="notebook"] {
   --radius-sm: 4px;
   --radius-chip: 6px;
   --binding: 32px;
+  --binding-pitch: 22px;
   --paper: repeating-linear-gradient(0deg, #659aac38 0 1px, transparent 1px 27px);
   --paper-size: auto;
   --sheet: var(--paper), #fffdf2;
@@ -133,7 +134,10 @@ html:root[data-theme="notebook"][data-view="chat"][data-surface] {
     position: absolute;
     inset: 0 auto 0 0;
     width: var(--binding);
-    background: var(--notebook-ring-asset, url("./ring.svg")) left top / 100% 32px no-repeat round;
+    background:
+      var(--notebook-ring-asset, url("./ring.svg")) left top / 100% var(--binding-pitch) no-repeat round,
+      linear-gradient(90deg, #e6e5df 0 22%, #867e71 22% 24%, #ddd7c6 24% 29%,
+        #b1aa99 29% 31%, #f3eddd 31%, transparent 42%);
     pointer-events: none;
     z-index: 1;
   }
@@ -162,7 +166,7 @@ html:root[data-theme="notebook"][data-view="chat"][data-surface] {
   .composer { border-color: #8da6b6; }
   &[data-surface="mobile"] {
     --binding: 17px;
-    .chat::before { background-size: 100% 23px; }
+    --binding-pitch: 16px;
     .chat { padding-left: var(--binding); }
   }
 }
