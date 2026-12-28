@@ -365,7 +365,7 @@ export class MaintenanceOperationStore {
     return readRuntimeTable(this.dataDir, "maintenance_operations", (database) => operationFromRow(database.prepare(`
       SELECT operation_json FROM maintenance_operations
       WHERE kind = ? AND thread_id = ? AND provider_turn_id = ?
-      ORDER BY updated_at DESC, operation_id ASC LIMIT 1
+      ORDER BY updated_at DESC LIMIT 1
     `).get(exactKind, exactThreadId, exactTurnId)));
   }
 

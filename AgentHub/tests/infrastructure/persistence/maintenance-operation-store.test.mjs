@@ -101,6 +101,25 @@ test("maintenance layout leaves dependent schemas alone and retries after a fail
   assert.deepEqual(rows(), originals);
 });
 
+test("skipping a custom provider turn index preserves its tie order for compaction", async t => {
+  const { store, database } = await legacyMaintenance(t);
+  database.exec(`
+    DROP INDEX maintenance_operations_provider_turn_idx;
+    CREATE INDEX maintenance_operations_provider_turn_idx
+      ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC, operation_id DESC);
+  `);
+  const target = { threadId: "thread", kind: "context-compaction", providerTurnId: "same" };
+  for (const operationId of ["tie-z", "tie-b"]) {
+    store.create({
+      ...target, operationId, streamId: "stream", createdAt: "2026-01-02T03:04:05Z",
+      metadata: { dedicatedProviderTurn: operationId === "tie-z" },
+    });
+  }
+  assert.equal(store.migrateOperationStorage(), false);
+  assert.equal(store.forProviderTurn(target).operationId, "tie-z");
+  assert.equal(store.forProviderTurn(target).metadata.dedicatedProviderTurn, true);
+});
+
 test("provider turn ties keep the legacy operation ID order after migration", async t => {
   const { store, database } = await legacyMaintenance(t);
   const target = { threadId: "thread", kind: "context-compaction", providerTurnId: "same" };
