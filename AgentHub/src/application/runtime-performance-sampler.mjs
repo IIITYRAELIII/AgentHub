@@ -1,13 +1,30 @@
+import { constants, PerformanceObserver } from "node:perf_hooks";
+import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { scheduleRuntimeWorkerMemory, RUNTIME_WORKER_MEMORY_OWNERS, RUNTIME_WORKER_MEMORY_METRICS } from "./runtime-worker-memory.mjs";
 import { createRuntimeCpuSample } from "./runtime-cpu-sample.mjs";
 
-// Publish existing health counters into the common trace owner; no second
-// event-loop monitor, database or lifecycle state is created here.
+// Observe natural major collections only. The callback runs later, so keep
+// the lag with the reading. No heap dump, forced collection or extra timer.
+function majorGcSample(entry) {
+  const lagMs = Math.max(0, performance.now() - entry.startTime - entry.duration);
+  const heap = getHeapStatistics();
+  const spaces = getHeapSpaceStatistics();
+  const used = name => spaces.find(space => space.space_name === name)?.space_used_size;
+  return {
+    lagMs, durationMs: entry.duration, heapBytes: heap.used_heap_size,
+    oldBytes: used("old_space"), largeObjectBytes: used("large_object_space"),
+    newBytes: used("new_space"), codeBytes: used("code_space"),
+    nativeContexts: heap.number_of_native_contexts, detachedContexts: heap.number_of_detached_contexts,
+  };
+}
+
 export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
   cpuSample = createRuntimeCpuSample({ trace, instanceId }),
+  observePerformance = callback => new PerformanceObserver(callback),
   setIntervalImpl = setInterval, clearIntervalImpl = clearInterval, intervalMs = 10_000,
   clock = Date.now, monotonicClock = () => performance.now() }) {
-  let timer, previousTick;
+  let timer, previousTick, observer, lastMajorGc;
+  let majorCount = 0;
   function sample(window = {}, tickMonotonicMs) {
     try {
       const diagnostics = readHealth()?.diagnostics ?? {};
@@ -26,7 +43,8 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
       if (backlog) visit(backlog, "trace", 1);
       visit(diagnostics, "", 0);
       trace.recordBestEffort({ commandId: `runtime:${instanceId}`, stage: "runtime-health",
-        transport: "runtime", outcome: "succeeded", metadata: { metrics, sampleIntervalMs: intervalMs, ...window } });
+        transport: "runtime", outcome: "succeeded", metadata: { metrics, sampleIntervalMs: intervalMs, ...window,
+          ...(lastMajorGc ? { lastMajorGc, majorCount } : {}) } });
       void cpuSample.start({ eventLoopDelayP95Ms: diagnostics.process?.eventLoopDelayP95Ms,
         ...window, tickMonotonicMs })?.catch?.(() => {});
       // Reuse the existing sampler/trace stage; no timer or new profiler.
@@ -62,11 +80,29 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
   return {
     start() {
       if (timer) return;
+      try {
+        observer = observePerformance(list => {
+          try {
+            const major = list.getEntries().filter(entry => entry.detail.kind === constants.NODE_PERFORMANCE_GC_MAJOR);
+            if (!major.length) return;
+            lastMajorGc = majorGcSample(major.at(-1));
+            majorCount += major.length;
+          } catch { /* Leave the preceding sample intact. */ }
+        });
+        observer.observe({ entryTypes: ["gc"] });
+      } catch { /* Existing process and worker samples remain available. */ }
       previousTick = { atMs: clock(), monotonicMs: monotonicClock() };
       timer = setIntervalImpl(takeIntervalSample, intervalMs);
       timer.unref?.();
     },
-    stop() { if (timer) clearIntervalImpl(timer); timer = null; return cpuSample.stop(); },
+    stop() {
+      if (timer) clearIntervalImpl(timer);
+      timer = null;
+      observer?.disconnect();
+      observer = lastMajorGc = undefined;
+      majorCount = 0;
+      return cpuSample.stop();
+    },
     sample,
   };
 }
