@@ -431,8 +431,6 @@ export function createHubRuntimeSnapshot(context) {
     ...context.taskMetadata.snapshot(),
     ...context.preferences.snapshot(),
     updateOffset: context.updateOffset,
-    activeRuns: (context.taskRuns.retainedValues?.() ?? context.taskRuns.values())
-      .map(context.serializableTaskRun),
     dismissedExternalTasks: context.dismissedExternalTasks.values(),
     cancelledManagedClaudeTasks: [...context.cancelledManagedClaudeTasks.entries()],
     pendingInputs: [...context.pendingInputs.values()],
@@ -446,6 +444,10 @@ export function createHubRuntimeSnapshot(context) {
     lastTaskMessages: context.runJournal.lastMessageSnapshot(),
     lastSeenTaskTurnIds: [...context.lastSeenTaskTurnIds.entries()].slice(-500),
     contextCompactions: context.contextCompactions.snapshot(),
+    // A live progress string can change length on every save. Keep previous
+    // messages and compaction history ahead of it so their pages stay stable.
+    activeRuns: (context.taskRuns.retainedValues?.() ?? context.taskRuns.values())
+      .map(context.serializableTaskRun),
     ...context.codexUsageTracker.snapshot(),
     codexTurnStarts: [...context.codexTurnStarts.entries()].slice(-500),
     codexHookReceipts: context.codexHookReceipts,

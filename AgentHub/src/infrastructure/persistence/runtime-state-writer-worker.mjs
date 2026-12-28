@@ -8,7 +8,9 @@ const LARGE_SNAPSHOT_MIN_CODE_UNITS = 1_048_576;
 const SNAPSHOT_SIZE_INCREMENT_BYTES = 65_536;
 const mutations = new AsyncSqliteMutationQueue();
 const database = openRuntimeDatabase(workerData.dataDir);
-database.exec("PRAGMA busy_timeout = 0;");
+// Keep a multi-megabyte snapshot in this writer's private page cache between
+// saves. SQLite still invalidates pages when another connection commits.
+database.exec("PRAGMA busy_timeout = 0; PRAGMA cache_size = -10240;");
 
 const readDataVersion = database.prepare("PRAGMA data_version");
 const writeSnapshot = database.prepare(`

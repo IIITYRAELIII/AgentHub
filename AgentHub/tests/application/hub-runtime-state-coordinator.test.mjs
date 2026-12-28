@@ -3,6 +3,7 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 
 import {
   createHubRuntimeSnapshot,
@@ -12,7 +13,7 @@ import {
 import { TaskSelectionStore } from "../../src/application/task-selection-store.mjs";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
-import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { RuntimeStateStore, runtimeDatabasePath } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { DeferredComposerTransferRegistry } from "../../src/application/deferred-composer-transfer-registry.mjs";
 import { createRuntimeStateRestorationComposition } from "../../src/composition/runtime-state-restoration-composition.mjs";
 import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
@@ -547,14 +548,14 @@ test("retrying the shutdown write fence saves current state without replaying a 
   await coordinator.flush();
 });
 
-test("runtime snapshot keeps task identity and provider preferences separate", () => {
+function runtimeSnapshotContext() {
   const selectionStore = new TaskSelectionStore({
     activeProvider: "codex",
     activeProjectRoot: "D:/Work",
     threadId: "thread-1",
     activeThreadTitle: "Task",
   });
-  const snapshot = createHubRuntimeSnapshot({
+  return {
     chatId: 42,
     getClientTaskSelections: () => [["telegram:42", { provider: "codex", threadId: "thread-telegram" }]],
     selectionStore,
@@ -580,7 +581,11 @@ test("runtime snapshot keeps task identity and provider preferences separate", (
     turnEndNotifications: { snapshot: () => ({}) },
     statusMediaFileIds: new Map(),
     restartRequest: null,
-  });
+  };
+}
+
+test("runtime snapshot keeps task identity and provider preferences separate", () => {
+  const snapshot = createHubRuntimeSnapshot(runtimeSnapshotContext());
   assert.equal(Object.keys(snapshot)[0], "turnEndNotifications");
   assert.equal(snapshot.activeProvider, "codex");
   assert.equal(snapshot.threadIds.codex, "thread-1");
@@ -591,4 +596,34 @@ test("runtime snapshot keeps task identity and provider preferences separate", (
     "telegram:42",
     { provider: "codex", threadId: "thread-telegram" },
   ]]);
+});
+
+test("live progress retains the SQLite pages of previous messages and preserves every saved run", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-progress-pages-"));
+  const file = runtimeDatabasePath(dataDir);
+  const store = new RuntimeStateStore({ dataDir });
+  const reader = new DatabaseSync(file);
+  t.after(async () => {
+    reader.close();
+    await store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const history = [["thread-1", { text: "previous message 🦊".repeat(90_000) }]];
+  const runs = [{ id: "retained", localAdmissionReleased: true }, { id: "live", progressStage: "one" }];
+  const context = runtimeSnapshotContext();
+  context.runJournal.lastMessageSnapshot = () => history;
+  context.taskRuns.retainedValues = () => runs;
+  const snapshot = () => createHubRuntimeSnapshot(context);
+  await store.save(snapshot());
+  reader.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  runs[1].progressStage = "longer progress";
+  const updated = snapshot();
+  await store.save(updated);
+  const walBytes = (await stat(`${file}-wal`)).size;
+  assert.ok(walBytes < Buffer.byteLength(history[0][1].text) / 8, `rewrote ${walBytes} bytes`);
+  const raw = JSON.parse(reader.prepare("SELECT value_json FROM runtime_state WHERE key = 'main'").get().value_json);
+  assert.deepEqual(raw.activeRuns, runs);
+  assert.deepEqual(raw.lastTaskMessages, history);
+  assert.deepEqual(raw.turnTokenUsage, updated.turnTokenUsage);
+  assert.deepEqual(raw.codexTerminalAudit, updated.codexTerminalAudit);
 });
