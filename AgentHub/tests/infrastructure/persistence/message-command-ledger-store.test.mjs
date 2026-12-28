@@ -172,6 +172,25 @@ test("steer reservation can refine a provisional lane only within the known bind
   assert.equal(record.revision, original.revision + 1);
 });
 
+for (const encoding of ["UTF-16le", "UTF-16be"]) {
+  test(`multi-ID snapshot applies cancellation to the exact command in ${encoding}`, async t => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-command-encoding-"));
+    const db = new DatabaseSync(messageCommandLedgerPath(dataDir));
+    db.exec(`PRAGMA encoding='${encoding}'; CREATE TABLE seed (id INTEGER)`);
+    db.close();
+    const store = new MessageCommandLedgerStore({ dataDir });
+    t.after(async () => { store.close(); await rm(dataDir, { recursive: true, force: true }); });
+    const { receipt } = accept(store, "отмена-🌍");
+    const snapshot = {
+      desktopMessageReceipts: [{ ...receipt, result: { cancelled: true } }],
+      activeRuns: [{ clientUserMessageId: "retired" }],
+    };
+    assert.deepEqual(store.projectSnapshot(snapshot), { scanned: 1, changed: 1 });
+    assert.equal(store.get(receipt.clientUserMessageId).state, "cancelled");
+    assert.equal(store.projectSnapshot(snapshot).changed, 0);
+  });
+}
+
 test("snapshot prefilter rechecks active IDs across connections and skips unrelated commands", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-active-ids-"));
   const store = new MessageCommandLedgerStore({ dataDir });

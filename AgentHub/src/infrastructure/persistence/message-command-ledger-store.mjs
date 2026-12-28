@@ -962,7 +962,9 @@ export class MessageCommandLedgerStore {
       // index once, keeping evidence order and the exact state check at lookup.
       const placeholders = ACTIVE_STATES.map(() => "?").join(", ");
       let candidates = [...evidenceIds];
-      if (candidates.length > 1) {
+      // CAST AS BLOB uses the database encoding. For UTF-16 keep the original
+      // bound lookups, including SQLite's handling of arbitrary string IDs.
+      if (candidates.length > 1 && this.#database.prepare("PRAGMA encoding").get().encoding === "UTF-8") {
         // SQLite TEXT returned by Node can truncate at NUL. Compare full UTF-8
         // keys, normalizing lone surrogates as SQLite parameter binding does.
         const rows = this.#database.prepare(`
