@@ -162,19 +162,20 @@
     frame = 0;
     const enabled = ["nexus", "nexus-sky"].includes(root.dataset.theme) && !document.hidden
       && window.AgentHubBackgroundMotionPreference.enabled(root, reducedMotion);
-    // Keep the current scene while a new image is loading. A temporary
-    // scene would invalidate styles and be rebuilt again at image commit.
-    if (enabled && root.dataset.backgroundLoading === "true") return;
+    const backgroundLoading = root.dataset.backgroundLoading === "true";
     const panelScene = desktop.matches && root.dataset.view === "chat"
       && root.dataset.surface === "desktop";
     const background = root.dataset.background?.replace(/^nexus-sky/u, "nexus");
     const scene = Object.hasOwn(contours, background) ? background : "nexus";
     const scale = Math.max(innerWidth / 1672, innerHeight / 941);
-    const targets = enabled
+    let targets = enabled
       ? [...document.querySelectorAll(panelScene
         ? ".app-header, .task-rail, .chat, .activity-rail"
         : ".app-header"), ...(panelScene ? [] : [document.body])]
       : [];
+    // Keep the visible contours aligned with the current image during decode.
+    // Wait for the image commit before creating any new scenes.
+    if (backgroundLoading) targets = targets.filter(target => layers.has(target));
     for (const [target, { layer, animations }] of layers) {
       if (!targets.includes(target)) {
         retireAnimations(animations);
@@ -200,7 +201,7 @@
         layers.set(target, record);
       }
       const { layer } = record;
-      if (layer.dataset.scene !== scene) {
+      if (!backgroundLoading && layer.dataset.scene !== scene) {
         retireAnimations(record.animations);
         const { node, animations } = createScene(scene);
         layer.replaceChildren(node);

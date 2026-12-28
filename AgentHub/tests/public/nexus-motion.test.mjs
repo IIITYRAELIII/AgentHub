@@ -57,8 +57,32 @@ test("Nexus light follows panel geometry and retires with motion, visibility or 
     await count(4);
     assert.deepEqual(await page.locator(".nexus-contour-light").evaluateAll(nodes => nodes.map(n => n.dataset.scene)),
       Array(4).fill("nexus-refraction"));
-    await page.evaluate(() => document.querySelector(".task-rail").style.width = "380px");
+    await page.evaluate(() => {
+      window.pendingBackgroundScenes = [...document.querySelectorAll(".nexus-contour-scene")];
+      window.pendingBackgroundAnimations = window.pendingBackgroundScenes.map(scene =>
+        [...scene.querySelectorAll(".nexus-edge-glint")].flatMap(glint => glint.getAnimations()));
+      document.documentElement.dataset.backgroundLoading = "true";
+      document.querySelector(".task-rail").style.width = "380px";
+    });
     await page.setViewportSize({ width: 1500, height: 900 });
+    const resizedWhileLoading = await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const scenes = [...document.querySelectorAll(".nexus-contour-scene")];
+      return scenes.map((scene, index) => {
+        const { x, y, width, height } = scene.getBoundingClientRect();
+        const animations = [...scene.querySelectorAll(".nexus-edge-glint")].flatMap(glint => glint.getAnimations());
+        const original = window.pendingBackgroundAnimations[index];
+        return {
+          aligned: width >= innerWidth - 1 && height >= innerHeight - 1
+            && Math.abs(2 * x + width - innerWidth) < 2 && Math.abs(2 * y + height - innerHeight) < 2,
+          sameScene: scene === window.pendingBackgroundScenes[index],
+          sameAnimations: animations.length === original.length
+            && animations.every((animation, i) => animation === original[i]),
+        };
+      });
+    });
+    assert.deepEqual(resizedWhileLoading, Array(4).fill({ aligned: true, sameScene: true, sameAnimations: true }));
+    await page.evaluate(() => { delete document.documentElement.dataset.backgroundLoading; });
     await page.waitForFunction(() => [...document.querySelectorAll(".nexus-contour-light")].every(n => {
       const style = getComputedStyle(n), box = n.getBoundingClientRect();
       return Math.abs(box.left - parseFloat(style.getPropertyValue("--nexus-left"))) < 1
