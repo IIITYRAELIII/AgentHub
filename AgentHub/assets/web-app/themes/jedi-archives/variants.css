@@ -1,0 +1,139 @@
+html[data-theme="jedi-archives"][data-theme-variant="Kyber"] {
+  --bg: #f1f8fd;
+  --surface-1: white;
+  --surface-3: #d9f1fb;
+  --text: #15344b;
+  --accent: #0c6493;
+  --archive-radius: 4px 14px;
+  --archive-active: #bcf4ff;
+  --archive-active-ink: #15344b;
+  --archive-edge: inset 0 -2px #00a7d2, inset 0 0 8px white;
+  --archive-motif: linear-gradient(120deg, #fff8, transparent);
+  --archive-shadow: inset 4px 0 #53c3e6, inset 8px 0 #a6eafd, 0 1px 9px #00598526;
+  .task-rail, .activity-rail, .chat, .composer, .msg-agent, .msg-user-bubble, .stream-tab, .view-tab {
+    corner-shape: bevel;
+  }
+  .stream-chat-header { border-bottom: 2px solid #79d3f0; }
+}
+
+html[data-theme="jedi-archives"][data-theme-variant="Living Force"] {
+  --bg: #f8f6e8;
+  --surface-1: #fffef6;
+  --surface-3: #e0eee3;
+  --text: #233c33;
+  --accent: #23604c;
+  --archive-radius: 22px;
+  --archive-active: linear-gradient(120deg, #135949, #28745f);
+  --archive-active-ink: white;
+  --archive-edge: inset 0 0 0 1px #ba9551, inset 0 -2px #b88d55;
+  --archive-motif: linear-gradient(130deg, #fff8, transparent, #beedd955);
+  --archive-shadow: inset 4px 0 #537964, 0 4px 12px #26412020;
+  --archive-answer: 4px 30px;
+  --archive-input: 26px 4px;
+  --archive-frame: 3px double #968352;
+  --archive-width: 3px;
+  body::after { filter: saturate(1.3); }
+}
+
+html[data-theme="jedi-archives"][data-theme-variant="Astrolabe"] {
+  --bg: #f4f3fc;
+  --surface-1: #fffdf8;
+  --surface-3: #e4e7fd;
+  --text: #212846;
+  --accent: #414e89;
+  --archive-radius: 5px;
+  --archive-active: #394375;
+  --archive-active-ink: white;
+  --archive-edge: inset 0 0 0 1px #b7975a;
+  --archive-motif: repeating-radial-gradient(circle at 88% 110%, transparent 0 33px, #b4924c42 33.5px 34.5px, transparent 35px 52px);
+  --archive-shadow: inset 0 2px #ba954d, 0 4px 14px #21284624;
+  --archive-input: 8px 32px;
+  --archive-frame: 4px double #b29964;
+  --archive-width: 4px;
+}
+
+html:root[data-theme="jedi-archives"][data-theme-variant]:not([data-theme-variant="Default"]) {
+  --surface-2: color-mix(in srgb, var(--surface-1) 60%, var(--surface-3));
+  --text-soft: color-mix(in srgb, var(--text) 88%, white);
+  --text-muted: color-mix(in srgb, var(--text) 75%, white);
+  --text-faint: var(--text-muted);
+  --line: color-mix(in srgb, var(--text) 20%, transparent);
+  --line-strong: #ac935d99;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 47%, transparent);
+  --archive-fill: color-mix(in srgb, var(--bg) 94%, transparent);
+  --jedi-archives-panel: var(--archive-motif), var(--archive-fill);
+  --card-bg: var(--archive-fill);
+  --card-bg-open: var(--surface-1);
+  --plate-bg: var(--surface-1);
+  --shell-header-background: var(--archive-fill);
+  --shell-header-rule: #b59964;
+  --shell-tab-radius: var(--archive-radius);
+  --shell-tab-active-background: var(--archive-active);
+  --shell-tab-active-color: var(--archive-active-ink);
+  --shell-tab-active-shadow: var(--archive-edge);
+  --shell-panel-border: var(--archive-frame, 1px solid var(--line));
+  --shell-panel-border-width: var(--archive-width, 1px);
+  --shell-panel-border-image: none;
+  --shell-panel-radius: var(--archive-radius);
+  --shell-chat-border: var(--shell-panel-border);
+  --shell-chat-panel-border-width: var(--shell-panel-border-width);
+  --shell-chat-border-image: none;
+  --shell-chat-radius: var(--archive-radius);
+  --shell-stream-tabs-border-image: none;
+  --shell-stream-tabs-border: 1px solid var(--line);
+  --shell-stream-tabs-border-bottom: 1px solid var(--line);
+  --shell-stream-card-border-image: none;
+  --shell-stream-card-border: 1px solid var(--line);
+  --shell-stream-card-background: transparent;
+  --shell-stream-tab-active-background: var(--archive-active);
+  --dialog-canvas: transparent;
+  --dialog-header-fill: var(--jedi-archives-panel);
+  --dialog-tab-radius: var(--archive-radius);
+  --dialog-tab-active-background: var(--archive-active);
+  --dialog-tab-active-shadow: var(--archive-edge);
+  --dialog-bubble-user: var(--surface-3);
+  --dialog-bubble-agent: var(--surface-1);
+
+  .app-header-inner, .stream-chat-header, .statistics-pager, .journal-shell-head, .page-settings,
+  .task-board-matrix-head, .task-board-empty, .context-rules-view > :is(h1, .context-rules-sections, [role="status"]:not(:empty)) {
+    background: var(--jedi-archives-panel);
+    border-image: none;
+  }
+  .statistics-pager, .journal-shell-head, .context-rules-view > :is(h1, .context-rules-sections, [role="status"]:not(:empty)) {
+    padding: 6px 12px;
+    border-radius: var(--archive-radius);
+  }
+  .server-card, .statistics-card, .board-task-card, .journal-ledger {
+    border: var(--shell-panel-border);
+    border-radius: var(--archive-radius);
+    background: var(--jedi-archives-panel);
+  }
+  .task-workspace-item[data-selected], .activity-stream-item[data-current], .stream-tab[data-current],
+  .statistics-pager-tab[aria-selected="true"], .context-rules-sections button[aria-pressed="true"],
+  .journal-grouping-tabs button[aria-pressed="true"], .composer-send:not(:disabled) {
+    --text: var(--archive-active-ink);
+    --text-soft: var(--archive-active-ink);
+    --text-muted: var(--archive-active-ink);
+    --text-faint: var(--archive-active-ink);
+    --dialog-text: var(--archive-active-ink);
+    --dialog-text-2: var(--archive-active-ink);
+    --dialog-text-3: var(--archive-active-ink);
+    --shell-stream-tab-hover-background: var(--archive-active);
+    background: var(--archive-active);
+    color: var(--archive-active-ink);
+    box-shadow: var(--archive-edge);
+  }
+  .msg-user .msg-head { background: var(--archive-fill); width: max-content; padding: 0 6px; }
+  .msg-agent .msg-head .msg-author { color: var(--accent); }
+  .msg-body strong, .task-rail-title, .brand-text { font-family: Georgia, serif; }
+  .msg-body strong { color: var(--accent); font-size: 1.15em; }
+  .msg-user-bubble { background: var(--surface-3); border-radius: var(--archive-radius); }
+  .chat-log .msg-agent:not(.msg-live), .chat-scroll > .live-turn-layout > .msg-live, .composer {
+    background: var(--surface-1);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--archive-answer, var(--archive-radius));
+    box-shadow: var(--archive-shadow);
+  }
+  .composer { border-radius: var(--archive-input, var(--archive-radius)); }
+}

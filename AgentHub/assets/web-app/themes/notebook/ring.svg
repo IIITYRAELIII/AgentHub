@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="22" viewBox="0 0 32 22" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="hole" x2="0" y2="1">
+      <stop stop-color="#161b21"/>
+      <stop offset="1" stop-color="#505251"/>
+    </linearGradient>
+    <linearGradient id="wire">
+      <stop stop-color="#282729"/>
+      <stop offset=".14" stop-color="#42464a"/>
+      <stop offset=".22" stop-color="#121313"/>
+      <stop offset=".42" stop-color="#242528"/>
+      <stop offset=".64" stop-color="#616468"/>
+      <stop offset=".82" stop-color="#292b2e"/>
+      <stop offset="1" stop-color="#080d12"/>
+    </linearGradient>
+    <path id="loop" d="M23 8.5Q20 7 11 7.3Q3 7 3 10V12Q3 15 11 14.7Q20 15 23 13.5"/>
+  </defs>
+  <rect x="18.5" y="5" width="9.4" height="13" rx="2.2" fill="#fffdf5" stroke="#d7ccbb"/>
+  <rect x="19.3" y="5.2" width="8" height="11.4" rx="1.45" fill="url(#hole)"/>
+  <path d="M7.6 9.2H4.4V12.8H7.6" fill="none" stroke="#131a1d" stroke-width="1.5"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#loop" transform="translate(.65 1.65)" stroke="#4c3824" stroke-opacity=".19" stroke-width="3.35"/>
+    <use href="#loop" stroke="#12181b" stroke-width="2.35"/>
+    <use href="#loop" transform="translate(0 -.2)" stroke="url(#wire)" stroke-width="1.6"/>
+    <use href="#loop" transform="translate(0 -.517)" stroke="white" opacity=".18" stroke-width=".55"/>
+  </g>
+</svg>

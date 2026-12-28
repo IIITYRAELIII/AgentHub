@@ -1,0 +1,34 @@
+{
+  "id": "one-c",
+  "assets": { "connections": "connections.svg" },
+  "name": "1С",
+  "color": "#f4f1dc",
+  "order": 210,
+  "styles": "theme.css",
+  "variants": [
+    "8.3",
+    "7.7",
+    "Enterprise"
+  ],
+  "backgrounds": [
+    {
+      "id": "one-c",
+      "name": "Рабочее поле",
+      "defaultForVariant": "8.3"
+    },
+    {
+      "id": "one-c-gray",
+      "name": "Серый рабочий стол",
+      "defaultForVariant": "7.7"
+    },
+    {
+      "id": "one-c-white",
+      "name": "Белая форма",
+      "defaultForVariant": "Enterprise"
+    },
+    {
+      "id": "one-c-connections",
+      "name": "Связи"
+    }
+  ]
+}

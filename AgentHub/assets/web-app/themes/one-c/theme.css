@@ -1,0 +1,332 @@
+html[data-theme="one-c"] {
+  color-scheme: light;
+  --surface-1: #fff;
+  --surface-2: var(--bg);
+  --surface-3: var(--marked);
+  --sunken: color-mix(in srgb, var(--text) 6%, transparent);
+  --text-soft: color-mix(in srgb, var(--text) 89%, var(--bg));
+  --text-muted: color-mix(in srgb, var(--text) 77%, var(--bg));
+  --text-faint: var(--text-muted);
+  --line: color-mix(in srgb, var(--text) 22%, transparent);
+  --line-strong: color-mix(in srgb, var(--text) 46%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 45%, transparent);
+  --accent-glow: none;
+  --selection: color-mix(in srgb, var(--accent) 24%, transparent);
+  --plate-bg: var(--bg);
+  --plate-shadow: none;
+  --card-bg: var(--surface-1);
+  --card-bg-open: var(--surface-1);
+  --card-texture: none;
+  --card-border: var(--line);
+  --card-border-open: var(--accent-line);
+  --card-shadow: var(--raised);
+  --turn-shadow: none;
+  --space-base: var(--bg);
+  --space-glow-a: transparent;
+  --space-glow-b: transparent;
+  --star-opacity: 0;
+  --provider-tone-lightness: 0.46;
+  --provider-tone-chroma: 0.09;
+  --provider-tone-alpha: 0.14;
+  --ok: #246340;
+  --pending: #935e17;
+  --shell-header-background: var(--toolbar);
+  --shell-panel-radius: var(--radius-lg);
+  --shell-view-switch-background: transparent;
+  --shell-view-switch-border: 0;
+  --shell-tab-radius: var(--radius-chip);
+  --shell-control-radius: var(--radius-sm);
+  --shell-tab-active-background: var(--menu-selected);
+  --shell-tab-active-color: var(--text);
+  --shell-stream-tabs-background: var(--bg);
+  --shell-stream-tab-active-background: var(--marked);
+  --dialog-header-fill: var(--caption);
+  --dialog-bubble-user: var(--marked);
+
+  --font-body: Tahoma, "Segoe UI", sans-serif;
+  --font-title: var(--font-body);
+  --font-display: var(--font-body);
+  --display-spacing: 0;
+  --label-spacing: 0;
+  --radius-lg: 0px;
+  --radius-md: 1px;
+  --radius-sm: 2px;
+  --radius-chip: 2px;
+  --bg: #f5f2dd;
+  --toolbar: var(--bg);
+  --text: #152341;
+  --accent: #244eaa;
+  --marked: #fff3bb;
+  --menu-selected: #e6effc;
+  --highlight: #4a64bb;
+  --highlight-text: white;
+  --caption: #d3d2c2;
+  --raised: inset 1px 1px white, inset -1px -1px #918e7c;
+  --well: inset 1px 1px #737373, inset -1px -1px white;
+  --field: #d6d3be;
+  --hub-background-color: var(--field);
+  --hub-background-image: none;
+  --dialog-canvas: var(--field);
+  --dialog-tab-radius: 0 0 5px 5px;
+  --dialog-tab-active-background: #fffce9;
+  --dialog-tab-active-shadow: inset 0 0 0 1px #bbaa66;
+  --shell-header-border: 1px solid #878787;
+  --shell-control-shadow: var(--raised);
+  --shell-tab-active-shadow: inset 0 0 0 1px #96b5dc;
+  --shell-control-background: var(--bg);
+  --shell-panel-border: 1px solid #a6a18b;
+  --shell-workspace-gap: 4px;
+  --shell-stream-card-radius: 1px;
+  --shell-stream-tab-radius: 0;
+
+  &[data-theme-variant="8.3"] {
+    --caption: #d3d3d3;
+    --dialog-tab-background: var(--toolbar);
+    --shell-control-shadow: none;
+    --shell-view-switch-gap: 0;
+    --shell-tab-padding: 3px 8px;
+    --shell-tab-radius: 0;
+    --shell-tab-shadow: inset -1px 0 #d6cfad;
+    .app-header .view-tab svg, .task-rail-actions svg {
+      color: #286294;
+      fill: #deedfb;
+      filter: drop-shadow(0 1px white);
+    }
+    .view-tab:is([data-view-button="context"], [data-view-button="statistics"]) svg { color: #367344; fill: #b2df90; }
+    .view-tab:is([data-view-button="journal"], [data-view-button="background"]) svg { color: #94632c; fill: #ffdd78; }
+    .task-workspace-item[data-selected] {
+      --text: #152341;
+      --text-muted: #434343;
+      color: var(--text);
+      background: white;
+      border-color: transparent;
+      outline: none;
+    }
+    .task-workspace-name { flex: 0 1 auto; font-weight: 400; line-height: 1.5; padding-right: 3px; }
+    .task-workspace-item[data-selected] .task-workspace-name {
+      color: white;
+      background: linear-gradient(to right, transparent 21px, #4969ce 21px);
+      outline: 1px dotted #4a64bb;
+    }
+    .task-workspace-time { margin-left: auto; }
+    .task-workspace-name::before {
+      content: "";
+      display: inline-block;
+      width: 15px;
+      height: 13px;
+      margin-right: 6px;
+      vertical-align: -2px;
+      background: linear-gradient(155deg, #fff4a8 40%, #ecc960 60%, #c99323);
+      box-shadow: inset 0 0 0 1px #947c36;
+      clip-path: polygon(0 0, 40% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
+    }
+    .stream-tabs { --dialog-header-fill: var(--bg); }
+    .stream-chat-header { --caption: var(--toolbar); }
+    .stream-chat-header button { border-radius: 1px; box-shadow: none; }
+  }
+
+  &[data-theme-variant="7.7"] {
+    --bg: #c6c6c6;
+    --mobile-navigation-bg: #000082;
+    --mobile-navigation-text: white;
+    --mobile-navigation-soft: white;
+    --mobile-navigation-muted: white;
+    --mobile-navigation-accent: white;
+    --text: #090909;
+    --accent: #000082;
+    --marked: #fffde1;
+    --menu-selected: #fff2bd;
+    --highlight: #000082;
+    --caption: linear-gradient(90deg, #000082, #1766b4);
+    --raised: inset 1px 1px white, inset -1px -1px #222, inset -2px -2px #888;
+    --well: inset 1px 1px #444, inset 2px 2px #888, inset -1px -1px white;
+    --shell-tab-active-shadow: var(--well);
+    --dialog-tab-radius: 0;
+    --dialog-tab-active-background: white;
+    --dialog-tab-active-shadow: var(--raised);
+    --shell-control-radius: 0;
+    --radius-sm: 0px;
+    --radius-chip: 0px;
+    .view-tab[aria-pressed="true"], button:focus-visible {
+      outline: 1px dotted currentColor;
+      outline-offset: -4px;
+    }
+    .task-list, .activity-rail-content { box-shadow: var(--well); }
+    .task-rail-head button, .composer button:not(:disabled) {
+      background: var(--bg);
+      color: #111;
+      border-radius: 0;
+      box-shadow: var(--raised);
+    }
+    button:not(:disabled):active { box-shadow: var(--well); }
+    .stream-tabs { --dialog-header-fill: var(--bg); }
+    .task-rail-head :is(button, .task-count), .journal-grouping-tabs {
+      --text: #090909;
+      --text-soft: #161616;
+      --text-muted: #222;
+      color: #090909;
+      background: var(--bg);
+    }
+    .task-rail-head, .activity-rail-head, .stream-chat-header, .journal-shell-head {
+      --text: white;
+      --text-soft: white;
+      --text-muted: #fff;
+      --text-faint: #fff;
+      --dialog-text: white;
+      --dialog-text-2: white;
+      --dialog-text-3: white;
+      --dialog-text-4: white;
+      --dialog-header-fill: var(--caption);
+      color: white;
+    }
+  }
+
+  &[data-theme-variant="Enterprise"] {
+    --bg: white;
+    --toolbar: #faeda1;
+    --mobile-navigation-bg: var(--toolbar);
+    --caption: white;
+    --text: #10254a;
+    --accent: #006944;
+    --marked: #fff2c6;
+    --menu-selected: white;
+    --highlight: #fff2c6;
+    --highlight-text: #152341;
+    --raised: inset 0 0 0 1px #b6b6b6;
+    --well: inset 0 0 0 1px #b0b0b0;
+    --dialog-tab-radius: 3px 3px 0 0;
+    --dialog-tab-background: #ececec;
+    --dialog-tab-active-background: white;
+    --dialog-tab-active-shadow: inset 0 -2px #00974c, inset 0 0 0 1px #bbb;
+    --shell-tab-active-shadow: inset 0 -2px #00974c;
+    --command: linear-gradient(white 30%, #ededed);
+    --shell-view-switch-shadow: none;
+    --shell-view-switch-gap: 4px;
+    --shell-tab-active-border: 1px solid transparent;
+    --primary-command: linear-gradient(#fff349, #ffdb00);
+    --primary-edge: inset 0 0 0 1px #c09000, inset 0 -2px #ccab00;
+    .view-tab svg { width: 20px; height: 20px; }
+    .task-rail, .task-board-sidebar, .task-rail-head, .task-workspace-item {
+      --dialog-header-fill: var(--toolbar);
+      background: var(--toolbar);
+      box-shadow: none;
+    }
+    .task-workspace-item[data-selected] { background: white; border-color: transparent; outline: none; }
+    .task-workspace-item:not([data-selected]):hover { background: #fff7cd; }
+    .task-workspace-name { font-weight: 400; }
+    .stream-tabs { --dialog-header-fill: #f1f1f1; }
+    .activity-section-head, .activity-section-head button, .settings-section-title,
+    .task-board-column-head, .server-card h2, .statistics-card h2 { color: #007844; }
+    a[href] { color: #064ca3; }
+    .chip-button, .option-chip, .task-rail-actions button {
+      background: var(--command);
+      box-shadow: var(--raised);
+      border-radius: 2px;
+    }
+    :is(.chip-button.primary, .board-task-primary):not(:disabled) {
+      background: var(--primary-command);
+      box-shadow: var(--primary-edge);
+      color: #151515;
+      border-radius: 2px;
+    }
+    table :is(th, td) { border: 1px solid #d2d2d2; }
+    table th { background: #f1f1f1; }
+    .app-header .view-tab svg { color: #785806; filter: drop-shadow(0 1px white); }
+    .view-tab:is([data-view-button="chat"], [data-view-button="server"]) svg { color: #225d97; }
+    .view-tab:is([data-view-button="statistics"], [data-view-button="context"]) svg { color: #31702c; }
+    .composer:focus-within { outline: 2px solid #f6c600; }
+    .msg-agent .msg-body strong { color: #007337; }
+    .server-card, .board-task-card, .statistics-card { border-left: 2px solid #1b9768; }
+  }
+
+  &[data-background="one-c-gray"] { --field: #898989; }
+  &[data-background="one-c-white"] { --field: white; }
+  &[data-background="one-c-connections"] {
+    --field: white;
+    --hub-background-image: var(--one-c-connections-asset, url("./connections.svg"));
+    --hub-background-size: 100% auto;
+    --hub-background-repeat: no-repeat;
+    --hub-background-position: center;
+  }
+  body { background: var(--field); }
+  body::after, body::before { content: none; }
+  .app-header { background: var(--toolbar); }
+  .task-rail, .activity-rail, .task-board-sidebar, .task-board-empty, .task-workspace-item,
+  .activity-stream-item, .server-card, .statistics-card, .settings-panel, .context-rules-view {
+    background: white;
+    border-radius: 0;
+    box-shadow: var(--well);
+  }
+  .statistics-pager, .journal-shell-head, .page-settings, .task-board-matrix-head, .task-board-toolbar {
+    background: var(--bg);
+    box-shadow: var(--raised);
+    padding: 6px;
+  }
+  .task-board-column-head {
+    background: var(--bg);
+    box-shadow: var(--raised);
+  }
+  .task-rail-head, .activity-rail-head, .journal-shell-head {
+    background: var(--caption);
+    box-shadow: var(--raised);
+  }
+  .context-rules-view { padding-inline: 1rem; }
+  .statistics-pager-tab[aria-selected="true"], .view-tab[aria-pressed="true"], .chip-button, .option-chip {
+    background: var(--menu-selected);
+    box-shadow: var(--raised);
+  }
+  .task-workspace-item, .activity-stream-item { box-shadow: none; }
+  .task-workspace-item[data-selected], .activity-stream-item[data-current] {
+    --shell-stream-card-background: var(--highlight);
+    --shell-stream-tab-active-background: var(--highlight);
+    --text: var(--highlight-text);
+    --text-soft: var(--highlight-text);
+    --text-muted: var(--highlight-text);
+    --text-faint: var(--highlight-text);
+    --dialog-text: var(--highlight-text);
+    --dialog-text-2: var(--highlight-text);
+    --dialog-text-3: var(--highlight-text);
+    background: var(--highlight);
+    color: var(--highlight-text);
+    outline: 1px dotted currentColor;
+    outline-offset: -2px;
+  }
+}
+
+html:root[data-theme="one-c"][data-view="chat"][data-surface] {
+  &:not([data-surface="mobile"]) {
+    --dialog-stream-tabs-height: 33px;
+    --dialog-stream-tabs-inset-top: 1px;
+    .task-workspace-item { min-height: 28px; margin: 0; padding-block: 3px; }
+    .task-rail-actions button, .stream-chat-header button { width: 25px; height: 25px; }
+    .stream-chat-header { min-height: 48px; padding-block: 3px; row-gap: 1px; }
+    &[data-theme-variant="7.7"] .stream-chat-header button {
+      color: #111;
+      background: var(--bg);
+      border-radius: 0;
+      box-shadow: var(--raised);
+    }
+  }
+  .chat, .stream-chat-columns { background: var(--field); box-shadow: var(--well); }
+  .stream-chat-header { background: var(--caption); box-shadow: var(--raised); }
+  &[data-mobile-dialogs-enabled] .stream-chat-header { background: var(--mobile-navigation-bg); }
+  .chat-scroll {
+    background-image: var(--hub-background-image);
+    background-size: var(--hub-background-size, auto);
+    background-position: center;
+    background-repeat: no-repeat;
+  }
+  .msg-user .msg-head { background: var(--bg); width: max-content; padding-inline: 5px; }
+  .msg-user-bubble { border-radius: 1px; box-shadow: var(--raised); }
+  .msg-agent .msg-head .msg-author { color: var(--accent); }
+  .msg-body pre, .msg-body code { font-family: Consolas, monospace; color: #14367a; }
+  .composer { border-radius: 0; background: var(--bg); box-shadow: var(--raised); }
+  .composer-input { background: white; box-shadow: var(--well); border-radius: 0; }
+  .composer-send:not(:disabled) {
+    background: var(--primary-command, var(--menu-selected));
+    color: var(--text);
+    box-shadow: var(--primary-edge, var(--raised));
+    border-radius: var(--radius-sm);
+  }
+}

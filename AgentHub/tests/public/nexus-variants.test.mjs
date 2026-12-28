@@ -8,7 +8,7 @@ const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../as
 const variants = ["Sapphire", "Graphite", "Aurora"];
 const skyVariants = ["Azure", "Pearl", "Lagoon", "Iris", "Dawn", "Storm"];
 
-test("Variants inherit the previous scene and single-variant themes select Default", async () => {
+test("Variants inherit the previous scene and single-variant themes show their only option", async () => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
@@ -42,13 +42,15 @@ test("Variants inherit the previous scene and single-variant themes select Defau
     await variant.selectOption("Dawn", { force: true });
     await painted("nexus-sky-refraction");
     for (const id of await theme.evaluate(node => Array.from(node.options, option => option.value))) {
-      if (themeRegistry.themes.find(item => item.id === id).variants.length > 1) continue;
+      const { variants } = themeRegistry.themes.find(item => item.id === id);
+      if (variants.length > 1) continue;
+      const label = id === "notebook" ? "На пружине" : "<Default>";
       await theme.selectOption(id, { force: true });
-      assert.equal(await page.locator("html").getAttribute("data-theme-variant"), "Default", id);
-      assert.equal(await variant.inputValue(), "Default", id);
-      assert.deepEqual(await variant.locator("option").allTextContents(), ["<Default>"], id);
+      assert.equal(await page.locator("html").getAttribute("data-theme-variant"), variants[0], id);
+      assert.equal(await variant.inputValue(), variants[0], id);
+      assert.deepEqual(await variant.locator("option").allTextContents(), [label], id);
       assert.ok(await variant.isDisabled(), id);
-      assert.equal(await page.locator('button[aria-label="Вариант"] .themed-select-value').textContent(), "<Default>", id);
+      assert.equal(await page.locator('button[aria-label="Вариант"] .themed-select-value').textContent(), label, id);
     }
     await theme.selectOption("nexus", { force: true });
     assert.equal(await variant.inputValue(), "Aurora");
@@ -72,6 +74,59 @@ test("Variants inherit the previous scene and single-variant themes select Defau
     assert.equal(await background.inputValue(), "nexus-sky-field");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
+});
+
+test("Notebook paper, 1C desktops and Jedi Archives scenes follow the selected variant", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors = await openFixture(page, { themeRegistry });
+  const choose = (field, id) => page.locator("[data-" + field + "-select]").selectOption(id, { force: true });
+  const scene = async (variant, background) => {
+    await page.waitForFunction(([v, b]) => document.documentElement.dataset.themeVariant === v
+      && document.documentElement.dataset.background === b, [variant, background]);
+    assert.equal(await page.locator("[data-background-select]").inputValue(), background);
+  };
+  await page.evaluate(() => localStorage.setItem("agent-hub-background:jedi-archives", "jedi-archives-temple"));
+  await choose("theme", "jedi-archives");
+  await scene("Default", "jedi-archives-temple");
+  await choose("theme-variant", "Kyber");
+  await scene("Kyber", "jedi-archives-hall");
+  await choose("background", "jedi-archives-holocron");
+  await choose("theme-variant", "Living Force");
+  await scene("Living Force", "jedi-archives-conservatory");
+  await choose("theme-variant", "Astrolabe");
+  await scene("Astrolabe", "jedi-archives-observatory");
+  await choose("theme-variant", "Kyber");
+  await scene("Kyber", "jedi-archives-holocron");
+  await choose("theme", "one-c");
+  await scene("8.3", "one-c");
+  await choose("background", "one-c-white");
+  await choose("theme-variant", "7.7");
+  await scene("7.7", "one-c-gray");
+  await choose("theme-variant", "Enterprise");
+  await scene("Enterprise", "one-c-white");
+  await choose("background", "one-c-connections");
+  await scene("Enterprise", "one-c-connections");
+  await page.reload();
+  await scene("Enterprise", "one-c-connections");
+  await choose("theme-variant", "8.3");
+  await scene("8.3", "one-c-white");
+  await choose("theme", "notebook");
+  await scene("Spiral", "notebook");
+  for (const paper of ["notebook-grid", "notebook-blank", "notebook-dots"]) {
+    await choose("background", paper);
+    await scene("Spiral", paper);
+  }
+  await page.reload();
+  await scene("Spiral", "notebook-dots");
+  await choose("theme", "one-c");
+  await scene("8.3", "one-c-white");
+  await choose("theme", "jedi-archives");
+  await scene("Kyber", "jedi-archives-holocron");
+  await choose("theme-variant", "Default");
+  await scene("Default", "jedi-archives-temple");
+  assert.deepEqual(errors, []);
 });
 
 test("Changing the interface language repaints appearance labels without changing the saved selection", async t => {
@@ -114,6 +169,21 @@ test("Changing the interface language repaints appearance labels without changin
   assert.equal(await variant.inputValue(), "Dawn");
   await switchTo("ru");
   assert.deepEqual(await labels(), ["Nexus Sky", "Dawn", "Поле"]);
+  await theme.selectOption("one-c", { force: true });
+  assert.deepEqual(await labels(), ["1С", "8.3", "Рабочее поле"]);
+  await variant.selectOption("Enterprise", { force: true });
+  await switchTo("en");
+  assert.deepEqual(await labels(), ["1C", "Enterprise", "White form"]);
+  await background.selectOption("one-c-connections", { force: true });
+  assert.deepEqual(await labels(), ["1C", "Enterprise", "Connections"]);
+  await theme.selectOption("notebook", { force: true });
+  assert.deepEqual(await labels(), ["Notebook", "Spiral Bound", "Ruled"]);
+  await background.selectOption("notebook-grid", { force: true });
+  await switchTo("ru");
+  assert.deepEqual(await labels(), ["Записная книжка", "На пружине", "В клетку"]);
+  await theme.selectOption("jedi-archives", { force: true });
+  await variant.selectOption("Living Force", { force: true });
+  assert.deepEqual(await labels(), ["Jedi Archives", "Живая Сила", "Атриум Живой Силы"]);
   assert.deepEqual(errors, []);
 });
 
