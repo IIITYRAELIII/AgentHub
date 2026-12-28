@@ -40,6 +40,23 @@ test("Nexus light follows panel geometry and retires with motion, visibility or 
       }
     }
     assert.equal(new Set(paths).size, 3, "Each image has its own edge routes");
+    await page.evaluate(() => { document.documentElement.dataset.theme = "orbit"; });
+    await count(0);
+    const loadingLayers = await page.evaluate(async () => {
+      const root = document.documentElement;
+      root.dataset.theme = "nexus-sky";
+      root.dataset.backgroundLoading = "true";
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return document.querySelectorAll(".nexus-contour-light").length;
+    });
+    assert.equal(loadingLayers, 0, "the previous background must not construct an animation for the new theme");
+    await page.evaluate(() => {
+      document.documentElement.dataset.background = "nexus-sky-refraction";
+      delete document.documentElement.dataset.backgroundLoading;
+    });
+    await count(4);
+    assert.deepEqual(await page.locator(".nexus-contour-light").evaluateAll(nodes => nodes.map(n => n.dataset.scene)),
+      Array(4).fill("nexus-refraction"));
     await page.evaluate(() => document.querySelector(".task-rail").style.width = "380px");
     await page.setViewportSize({ width: 1500, height: 900 });
     await page.waitForFunction(() => [...document.querySelectorAll(".nexus-contour-light")].every(n => {

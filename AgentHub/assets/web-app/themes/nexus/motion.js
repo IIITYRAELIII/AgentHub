@@ -5,6 +5,7 @@
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const desktop = matchMedia("(min-width: 860px)");
   const layers = new Map();
+  const routes = new Map();
   let frame = 0;
 
   // Smoothed highlight segments in the original 1672 x 941 image coordinates.
@@ -94,6 +95,27 @@
     scene.append(track);
   }
 
+  function motionRoute(route) {
+    const cached = routes.get(route);
+    if (cached) return cached;
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", route);
+    const length = path.getTotalLength();
+    const steps = Math.ceil(length / 12);
+    const points = Array.from({ length: steps + 1 }, (_, step) => path.getPointAtLength(step / steps * length));
+    const keyframes = points.map((point, step) => {
+      const progress = step / steps;
+      return {
+        transform: `translate3d(${point.x - 120}px, ${point.y - 120}px, 0)`,
+        opacity: Math.min(1, progress / .08, (1 - progress) / .12),
+      };
+    });
+    const duration = Math.max(6000, Math.min(18000, length / 65 * 1000));
+    const plan = { points, keyframes, duration };
+    routes.set(route, plan);
+    return plan;
+  }
+
   function createScene(scene) {
     const node = document.createElement("span");
     node.className = "nexus-contour-scene";
@@ -104,30 +126,19 @@
       node.style.maskImage = "var(--nexus-panel-image)";
       node.style.maskMode = "luminance";
     }
+    const animations = [];
     let lightIndex = 0;
     for (const route of paths) {
       const glint = document.createElement("span");
       glint.className = "nexus-edge-glint";
-      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      path.setAttribute("d", route);
-      const length = path.getTotalLength();
-      const steps = Math.ceil(length / 12);
-      const points = Array.from({ length: steps + 1 }, (_, step) => path.getPointAtLength(step / steps * length));
-      const keyframes = points.map((point, step) => {
-        const progress = step / steps;
-        return {
-          transform: `translate3d(${point.x - 120}px, ${point.y - 120}px, 0)`,
-          opacity: Math.min(1, progress / .08, (1 - progress) / .12),
-        };
-      });
-      const duration = Math.max(6000, Math.min(18000, length / 65 * 1000));
+      const { points, keyframes, duration } = motionRoute(route);
       if (scene === "nexus") appendRibbonGlint(node, glint, route, points);
       else node.append(glint);
       const phase = performance.now() + lightIndex * 4100;
-      const animate = (light, offset) => light.animate(keyframes, {
+      const animate = (light, offset) => animations.push(light.animate(keyframes, {
         duration, iterations: Infinity,
         delay: -((phase + offset) % duration),
-      });
+      }));
       animate(glint, 0);
       lightIndex++;
       if (route === upperRibbon) {
@@ -138,11 +149,11 @@
         lightIndex++;
       }
     }
-    return node;
+    return { node, animations };
   }
 
-  function retireAnimations(layer) {
-    for (const animation of layer.getAnimations({ subtree: true })) animation.cancel();
+  function retireAnimations(animations) {
+    for (const animation of animations) animation.cancel();
   }
 
   // The route is sampled once per scene; transform/opacity animation runs on
@@ -151,6 +162,9 @@
     frame = 0;
     const enabled = ["nexus", "nexus-sky"].includes(root.dataset.theme) && !document.hidden
       && window.AgentHubBackgroundMotionPreference.enabled(root, reducedMotion);
+    // Keep the current scene while a new image is loading. A temporary
+    // scene would invalidate styles and be rebuilt again at image commit.
+    if (enabled && root.dataset.backgroundLoading === "true") return;
     const panelScene = desktop.matches && root.dataset.view === "chat"
       && root.dataset.surface === "desktop";
     const background = root.dataset.background?.replace(/^nexus-sky/u, "nexus");
@@ -161,9 +175,9 @@
         ? ".app-header, .task-rail, .chat, .activity-rail"
         : ".app-header"), ...(panelScene ? [] : [document.body])]
       : [];
-    for (const [target, layer] of layers) {
+    for (const [target, { layer, animations }] of layers) {
       if (!targets.includes(target)) {
-        retireAnimations(layer);
+        retireAnimations(animations);
         layer.remove();
         layers.delete(target);
       }
@@ -176,17 +190,21 @@
         target === document.body ? 0 : box.top + target.clientTop];
     });
     for (const [target, left, top] of boxes) {
-      let layer = layers.get(target);
-      if (!layer) {
-        layer = document.createElement("span");
+      let record = layers.get(target);
+      if (!record) {
+        const layer = document.createElement("span");
         layer.className = "nexus-contour-light";
         layer.setAttribute("aria-hidden", "true");
         target.prepend(layer);
-        layers.set(target, layer);
+        record = { layer, animations: [] };
+        layers.set(target, record);
       }
+      const { layer } = record;
       if (layer.dataset.scene !== scene) {
-        retireAnimations(layer);
-        layer.replaceChildren(createScene(scene));
+        retireAnimations(record.animations);
+        const { node, animations } = createScene(scene);
+        layer.replaceChildren(node);
+        record.animations = animations;
         layer.dataset.scene = scene;
       }
       layer.style.setProperty("--nexus-left", `${left}px`);
@@ -206,7 +224,7 @@
   }
   new MutationObserver(schedule).observe(root, {
     attributes: true,
-    attributeFilter: ["data-theme", "data-background", "data-background-motion", "data-view", "data-surface", "data-activity-rail-visibility"],
+    attributeFilter: ["data-theme", "data-background", "data-background-loading", "data-background-motion", "data-view", "data-surface", "data-activity-rail-visibility"],
   });
   reducedMotion.addEventListener("change", schedule);
   desktop.addEventListener("change", schedule);
