@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { importCompositionWithPorts } from "./composition-ports.fixture.mjs";
 
-export async function providerApplicationFixture(t, { taskRuns, api = {}, late = {} } = {}) {
+export async function providerApplicationFixture(t, { taskRuns, api = {}, late = {}, measureStartup } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub345-provider-phase-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const inputs = {};
@@ -19,7 +19,7 @@ export async function providerApplicationFixture(t, { taskRuns, api = {}, late =
     createRuntimeDataComposition: { taskRuns: runRegistry, deferredInputs: deferredRegistry,
       streamMaintenance: { begin() {}, end() {}, entry: () => null, isActive: () => false }, lastSeenTaskTurnIds: new Map() },
     createStorageRetentionComposition: {},
-    createCodexObservabilityComposition: { usageTracker: {
+    createCodexObservabilityComposition: { generatedImages: { read: async () => [] }, usageTracker: {
       latestExactContext: () => context, waitForContextUpdate() {},
     }, compactions: { begin() {}, complete() {} } },
     createRunCompletionComposition: { managedRunLifecycle: { begin() {}, complete() {} }, turnEndDelivery: {
@@ -55,6 +55,7 @@ export async function providerApplicationFixture(t, { taskRuns, api = {}, late =
     selectedProvider: () => "codex", selectedProjectRoot: () => directory,
     selectedThreadId: () => "thread-exact", selectedTaskTitle: () => "Exact task", isCodex: () => true };
   const result = await createProviderApplicationComposition({
+    measureStartup,
     config: { dataDir: directory, projectRoot: directory, contextAutomation: {} },
     constants: { projects: [], providerModelCatalog: { refreshCodex: (...args) => events.push(["models", ...args]) } }, state,
     infrastructure: {

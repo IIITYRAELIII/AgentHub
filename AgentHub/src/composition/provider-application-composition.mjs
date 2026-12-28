@@ -82,7 +82,7 @@ export function createClaudeRunAdmissionBoundary({
 
 export async function createProviderApplicationComposition({
   config,
-  measureStartup,
+  measureStartup = (_stage, operation) => operation(),
   startStartupSpan,
   constants,
   state,
@@ -188,6 +188,11 @@ export async function createProviderApplicationComposition({
     runTaskTitle,
   });
   const maintenanceOperations = new MaintenanceOperationStore({ dataDir: config.dataDir });
+  try {
+    await measureStartup("pre-web-maintenance-layout", () => maintenanceOperations.migrateOperationStorage());
+  } catch {
+    // The old layout remains usable. A failed migration is recorded by the startup span.
+  }
   const installerCutover = createRuntimeInstallerCutover({ store: maintenanceOperations, dataDir: config.dataDir,
     runtimeReady: () => agentHubRuntimeHealth.snapshot().ready && !hostState.stopping });
   const isRuntimeStopping = () => hostState.stopping || installerCutover.admissionClosed();

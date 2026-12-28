@@ -55,10 +55,8 @@ function operationFromRow(row, matchesMetadata) {
   }
 }
 
-function configure(database) {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS maintenance_operations (
-      operation_id TEXT PRIMARY KEY,
+const MAINTENANCE_COLUMNS = `
+      operation_id TEXT NOT NULL PRIMARY KEY,
       kind TEXT NOT NULL,
       stream_id TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -68,7 +66,11 @@ function configure(database) {
       operation_json TEXT NOT NULL,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    ) WITHOUT ROWID;
+    `;
+// WITHOUT ROWID implicitly ended secondary keys with the primary key.
+// Preserve that tie order for older readers as well as current ones.
+const providerTurnIndex = "maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC, operation_id ASC)";
+const MAINTENANCE_INDEXES = `
     CREATE INDEX IF NOT EXISTS ${BACKUP_ORIGIN_INDEX}
       ON maintenance_operations(operation_id) WHERE ${BACKUP_ORIGIN_SCOPE};
     CREATE INDEX IF NOT EXISTS ${INSTALLER_EVIDENCE_INDEX}
@@ -81,11 +83,36 @@ function configure(database) {
     CREATE INDEX IF NOT EXISTS maintenance_operations_status_idx
       ON maintenance_operations(status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS maintenance_operations_provider_turn_idx
-      ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC);
+      ON ${providerTurnIndex};
     CREATE INDEX IF NOT EXISTS maintenance_operations_settled_restart_idx
       ON maintenance_operations(updated_at DESC, revision DESC, status ASC, operation_id ASC)
       WHERE kind = 'restart' AND status IN ('succeeded', 'failed');
+`;
+
+function configure(database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS maintenance_operations (${MAINTENANCE_COLUMNS});
+    ${MAINTENANCE_INDEXES}
   `);
+}
+
+const normalizedSql = sql => sql?.replace(/\s+/gu, " ").trim();
+const legacyTable = normalizedSql(`CREATE TABLE maintenance_operations (
+  ${MAINTENANCE_COLUMNS.replace("operation_id TEXT NOT NULL", "operation_id TEXT")}
+) WITHOUT ROWID`);
+const knownIndexes = new Set(MAINTENANCE_INDEXES.replaceAll("IF NOT EXISTS ", "")
+  .split(";").filter(sql => sql.trim()).map(normalizedSql));
+
+knownIndexes.add(`CREATE INDEX maintenance_operations_provider_turn_idx ON maintenance_operations(kind, thread_id, provider_turn_id, updated_at DESC)`);
+
+function standardLegacyLayout(database) {
+  const definitions = database.prepare(`
+    SELECT type, sql FROM main.sqlite_schema
+    WHERE tbl_name = 'maintenance_operations' OR instr(lower(sql), 'maintenance_operations') > 0
+  `).all();
+  const legacy = row => row.type === "table" && normalizedSql(row.sql) === legacyTable;
+  return definitions.some(legacy) && definitions.every(row =>
+    legacy(row) || (row.type === "index" && knownIndexes.has(normalizedSql(row.sql))));
 }
 
 function readActiveOperation(database, { kind, streamId, threadId }) {
@@ -143,6 +170,32 @@ export class MaintenanceOperationStore {
     this.#externalRuntimeRoot = externalRuntimeRoot;
     this.idFactory = idFactory;
     this.now = now;
+  }
+
+  // Server startup only. WITHOUT ROWID puts large operation bodies in the
+  // search tree, so each indexed lookup may read unrelated overflow pages.
+  migrateOperationStorage() {
+    if (!readRuntimeTable(this.dataDir, "maintenance_operations", standardLegacyLayout)) return false;
+    const db = new DatabaseSync(runtimeDatabasePath(this.dataDir));
+    try {
+      db.exec("PRAGMA synchronous = FULL; BEGIN IMMEDIATE");
+      if (!standardLegacyLayout(db)) {
+        db.exec("ROLLBACK");
+        return false;
+      }
+      db.exec(`
+        CREATE TABLE main.maintenance_next (${MAINTENANCE_COLUMNS});
+        INSERT INTO main.maintenance_next SELECT * FROM main.maintenance_operations;
+        DROP TABLE main.maintenance_operations;
+        ALTER TABLE main.maintenance_next RENAME TO maintenance_operations;
+        ${MAINTENANCE_INDEXES}
+        COMMIT;
+      `);
+      return true;
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    } finally { db.close(); }
   }
 
   runMaintenanceMutation(operation, { prepare, ...options } = {}) {
@@ -312,7 +365,7 @@ export class MaintenanceOperationStore {
     return readRuntimeTable(this.dataDir, "maintenance_operations", (database) => operationFromRow(database.prepare(`
       SELECT operation_json FROM maintenance_operations
       WHERE kind = ? AND thread_id = ? AND provider_turn_id = ?
-      ORDER BY updated_at DESC LIMIT 1
+      ORDER BY updated_at DESC, operation_id ASC LIMIT 1
     `).get(exactKind, exactThreadId, exactTurnId)));
   }
 

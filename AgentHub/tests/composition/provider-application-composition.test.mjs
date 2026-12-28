@@ -7,6 +7,21 @@ import { providerApplicationFixture } from "../helpers/provider-application.fixt
 import { resumePostTurnWork } from "../../src/composition/provider-application-composition.mjs";
 import { TaskRunRegistry } from "../../src/domain/task-runs.mjs";
 
+test("provider startup measures the maintenance layout and keeps working after a migration failure", async t => {
+  const stages = [];
+  const fixture = await providerApplicationFixture(t, {
+    async measureStartup(stage, operation) {
+      if (stage === "pre-web-maintenance-layout") {
+        stages.push(stage);
+        throw new Error("simulated SQLite failure");
+      }
+      return operation();
+    },
+  });
+  assert.deepEqual(stages, ["pre-web-maintenance-layout"]);
+  assert.deepEqual(fixture.mcp.activeRuns(), []);
+});
+
 test("provider application shares current registries across MCP, completion, snapshots and catalog", async (t) => {
   const f = await providerApplicationFixture(t);
   const completion = f.inputs.createRunCompletionComposition;
