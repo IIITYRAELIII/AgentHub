@@ -2758,7 +2758,7 @@ async function readSnapshot(params = {}, signal) {
 }
 
 function snapshotQuery(params = {}) {
-  return new URLSearchParams({
+  const query = new URLSearchParams({
     clientTraceId: String(params?.clientTraceId ?? ""),
     knownVersion: String(params?.knownVersion ?? ""),
     compactSnapshot: params?.compactSnapshot === true ? "1" : "0",
@@ -2772,6 +2772,8 @@ function snapshotQuery(params = {}) {
     messagePinsVersion: String(params?.messagePinsVersion ?? ""),
     waitMs: String(REMOTE_WAIT_MS),
   });
+  for (const key of params.knownQuestionAnswers ?? []) query.append("knownQuestionAnswer", key);
+  return query;
 }
 
 async function probeSnapshotTransport() {
@@ -2954,7 +2956,8 @@ function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, t
 }
 
 async function httpControl(action, params = {}, signal, { previewAccess, onDispatch } = {}) {
-  if (action === "snapshot" && params.view !== "ready-answers-page" && !params.messageReceiptIds?.length) {
+  if (action === "snapshot" && params.view !== "ready-answers-page" && !params.messageReceiptIds?.length
+      && !(params.knownQuestionAnswers?.length > 8)) {
     return readSnapshot(params, signal);
   }
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
@@ -3181,6 +3184,8 @@ async function control(action, params = {}, { signal, onDispatch } = {}) {
           && !["completed", "failed", "cancelled"].includes(message.projectionState))
         .map(message => message.clientUserMessageId).filter(Boolean)),
     ])] };
+    const known = cachedLiveAnswerKeys();
+    if (known.length) params.knownQuestionAnswers = known;
   }
   const snapshotBaseline = currentSnapshotBaseline();
   const commandId = params.clientTraceId
@@ -6096,6 +6101,26 @@ agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed,
 const answersByTask = new Map();
 function answerKey({ provider, threadId, streamId, clientUserMessageId }) {
   return JSON.stringify([provider, threadId, streamId ?? "", clientUserMessageId]);
+}
+function cachedLiveAnswerKeys() {
+  const keys = new Set();
+  if (!answersByTask.size) return [];
+  for (const { run, provider, threadId, streamId } of lastSnapshot?.tasks ?? []) {
+    if (!run) continue;
+    const target = { provider: run.provider ?? provider, threadId: run.threadId ?? threadId, streamId };
+    const forms = answersByTask.get(taskId(target.provider, target.threadId, streamId));
+    if (!forms) continue;
+    const remember = clientUserMessageId => {
+      if (!clientUserMessageId) return;
+      const key = answerKey({ ...target, clientUserMessageId });
+      if (forms.has(key)) keys.add(key);
+    };
+    remember(run.clientUserMessageId);
+    for (const item of run.userMessages ?? []) {
+      if (item.role === "user") remember(item.clientUserMessageId);
+    }
+  }
+  return [...keys];
 }
 function rememberAnswer(identity, answer) {
   if (!answer) return;

@@ -425,7 +425,9 @@ test("live snapshots carry only the addressed frozen answers that fit and skip r
   assert.ok(full.snapshotTiming.totalMs >= full.snapshotTiming.liveAnswersMs);
   assert.equal(calls.length, 1);
   setup.run.responseText += " more";
-  const delta = await setup.desktopSnapshot({ ...options, conversationsVersion: full.collectionDeltas.conversations.version });
+  const knownQuestionAnswers = [steer, root].map(id => JSON.stringify(["codex", "thread-1", "stream-1", id]));
+  const delta = await setup.desktopSnapshot({ ...options, knownQuestionAnswers,
+    conversationsVersion: full.collectionDeltas.conversations.version });
   assert.equal(delta.questionAnswers, undefined);
   assert.equal(calls.length, 1);
   assert.deepEqual((await setup.desktopSnapshot(options)).questionAnswers, full.questionAnswers);
@@ -434,6 +436,37 @@ test("live snapshots carry only the addressed frozen answers that fit and skip r
   assert.equal(small.collectionDeltas.conversations.reset[0].run.clientUserMessageId, root);
   const fresh = await setup.desktopSnapshot({ includeQuestionAnswers: true });
   assert.deepEqual(fresh.questionAnswers, full.questionAnswers);
+});
+
+test("live answers depend on the receiving browser even at the same conversations version", async () => {
+  const replyId = "question-answer:" + "f".repeat(64);
+  const answer = { dialog: true, text: "Details ".repeat(200), questions: [], answers: {} };
+  const setup = fixture({ readAnswers: ({ messages }) => messages.map(() => answer) });
+  setup.run.clientUserMessageId = replyId;
+  setup.run.userMessages[0].clientUserMessageId = replyId;
+  setup.state.boardTasks = Array.from({ length: 40 }, (_, i) => ({ id: "board-" + i, text: "Board ".repeat(80) }));
+  const options = { snapshotProtocol: 4, compactSnapshot: true };
+  const baseline = await setup.desktopSnapshot(options);
+  const maxResponseBytes = Buffer.byteLength(JSON.stringify(baseline)) + 128;
+  options.includeQuestionAnswers = true;
+  const first = await setup.desktopSnapshot({ ...options, maxResponseBytes });
+  const second = await setup.desktopSnapshot(options);
+  const conversationsVersion = first.collectionDeltas.conversations.version;
+  assert.equal(first.questionAnswers, undefined);
+  assert.equal(second.questionAnswers[0].clientUserMessageId, replyId);
+  assert.equal(conversationsVersion, second.collectionDeltas.conversations.version);
+  setup.run.responseText += " continued";
+  const next = { ...options, maxResponseBytes, conversationsVersion,
+    boardTasksVersion: first.collectionDeltas.boardTasks.version };
+  const delta = await setup.desktopSnapshot(next);
+  assert.equal(delta.collectionDeltas.conversations.upserts[0].run.clientUserMessageId, replyId);
+  assert.deepEqual(delta.questionAnswers, second.questionAnswers);
+  assert.ok(Buffer.byteLength(JSON.stringify(delta)) <= maxResponseBytes);
+  const key = threadId => JSON.stringify(["codex", threadId, "stream-1", replyId]);
+  const wrong = await setup.desktopSnapshot({ ...next, knownQuestionAnswers: [key("other")] });
+  assert.deepEqual(wrong.questionAnswers, second.questionAnswers);
+  const received = await setup.desktopSnapshot({ ...next, knownQuestionAnswers: [key("thread-1")] });
+  assert.equal(received.questionAnswers, undefined);
 });
 
 function fixture(overrides = {}) {

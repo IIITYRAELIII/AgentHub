@@ -112,6 +112,13 @@ for (const [dialog, liveFirst] of [[true, false], [false, false], [true, true], 
     assert.equal(liveLookups, 0);
     const kind = dialog ? "dialog" : "question";
     assert.equal(await page.locator("[data-answer-kind]").getAttribute("data-answer-kind"), kind);
+    const cachedKey = JSON.stringify([target.provider, target.threadId, target.streamId, clientUserMessageId]);
+    const poll = page.waitForRequest(request => {
+      const url = new URL(request.url());
+      return url.pathname === "/api/snapshot" && url.searchParams.getAll("knownQuestionAnswer").includes(cachedKey);
+    }, { timeout: 5000 });
+    await page.evaluate(() => document.querySelector("[data-provider-connection-retry]").click());
+    await poll;
     ack.resolve();
     await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)), live);
     await page.reload();

@@ -1731,7 +1731,10 @@ test("Mini App forwards the live question answer option only for opted-in snapsh
     port: 0,
     journalDatabase: memoryJournal(),
     controlHandler: async ({ params }) => {
-      if (params.includeQuestionAnswers === true) return { questionAnswers };
+      if (params.includeQuestionAnswers === true) {
+        assert.deepEqual(params.knownQuestionAnswers, ["one", "two"]);
+        return { questionAnswers };
+      }
       assert.equal(Object.hasOwn(params, "includeQuestionAnswers"), false);
       return {};
     },
@@ -1739,7 +1742,7 @@ test("Mini App forwards the live question answer option only for opted-in snapsh
   try {
     const { url } = await server.start();
     const snapshot = url + "api/snapshot?snapshotProtocol=4";
-    const live = await fetch(snapshot + "&includeQuestionAnswers=1");
+    const live = await fetch(snapshot + "&includeQuestionAnswers=1&knownQuestionAnswer=one&knownQuestionAnswer=two");
     assert.deepEqual(await live.json(), { questionAnswers });
     const legacy = await fetch(snapshot);
     assert.deepEqual(await legacy.json(), {});
