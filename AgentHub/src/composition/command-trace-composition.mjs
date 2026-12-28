@@ -1,6 +1,6 @@
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { CommandTraceService } from "../application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../infrastructure/persistence/command-trace-worker-store.mjs";
@@ -80,14 +80,23 @@ export async function measureStartupBeforeTrace(stage, operation, {
   } };
 }
 
-// Match the release identity built by prepareLocalBranch. Only a dev process
-// can consume the local one-shot request, even if a release starts first.
-function takeDevHeapRequest(dataDir, releaseId) {
-  if (!dataDir || !/^local-branch-(?:[a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{16}$/u.test(releaseId)) return false;
-  const devKey = createHash("sha256").update("Dev").digest("hex").slice(0, 16);
-  if (!releaseId.endsWith("-" + devKey)) return false;
+// The package label "Dev" is shared by refs/heads/dev and refs/heads/Dev.
+// LocalWindowControl keys the launch receipt by the original action and
+// branch object, in the field order returned by listLocalBranches.
+function takeDevHeapRequest(dataDir, releaseId, operationId) {
+  if (!dataDir || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(operationId)) return false;
+  const commit = /^local-branch-([a-f0-9]{40}|[a-f0-9]{64})-[a-f0-9]{16}$/u.exec(releaseId)?.[1];
+  if (!commit) return false;
   try {
-    unlinkSync(path.join(dataDir, "dev-heap-sample.once"));
+    const marker = path.join(dataDir, "dev-heap-sample.once");
+    const repository = readFileSync(marker, "utf8");
+    const receipt = JSON.parse(readFileSync(path.join(dataDir, "local-window", operationId + ".json"), "utf8"));
+    if (receipt.id !== operationId || receipt.release !== releaseId || receipt.commit !== commit
+      || !["launch-branch", "launch-branch-after-turns"].includes(receipt.action)) return false;
+    const branch = { repository, ref: "refs/heads/dev", commit };
+    const key = createHash("sha256").update(JSON.stringify([receipt.action, branch])).digest("hex");
+    if (key !== receipt.key) return false;
+    unlinkSync(marker);
     return true;
   } catch { return false; }
 }
@@ -96,6 +105,7 @@ export function createCommandTraceComposition({
   dataDir,
   instanceId,
   releaseId,
+  localStartOperationId = process.env.AGENT_HUB_LOCAL_START_OPERATION_ID,
   readHealth,
   databaseFile = dataDir ? path.join(dataDir, "command-traces.sqlite") : null,
   retentionMs,
@@ -135,7 +145,7 @@ export function createCommandTraceComposition({
   });
   const sampler = readHealth && instanceId
     ? createRuntimePerformanceSampler({ trace: service, readHealth, instanceId,
-      takeHeapRequest: () => takeDevHeapRequest(dataDir, releaseId) }) : null;
+      takeHeapRequest: () => takeDevHeapRequest(dataDir, releaseId, localStartOperationId) }) : null;
   return Object.freeze({
     store,
     service,

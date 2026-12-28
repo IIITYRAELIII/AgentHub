@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { url } from "node:inspector";
 import { Session } from "node:inspector/promises";
@@ -105,16 +106,38 @@ test("only the next dev launch samples locally and persists its lifecycle in the
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-heap-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
   const request = path.join(dataDir, "dev-heap-sample.once");
-  await writeFile(request, "");
+  const repository = path.join(dataDir, "repo");
+  await writeFile(request, repository);
   const before = url();
-  const branch = "local-branch-" + "a".repeat(40);
-  const dev = branch + "-9c24f45a7ea9e466";
-  for (const [instanceId, releaseId] of [["release", "release-1"], ["other", branch + "-1111111111111111"],
-    ["first", dev], ["second", dev]]) {
-    const trace = createCommandTraceComposition({ dataDir, instanceId, releaseId, readHealth: () => ({}) });
+  const commit = "a".repeat(40);
+  const dev = "local-branch-" + commit + "-9c24f45a7ea9e466";
+  const directory = path.join(dataDir, "local-window");
+  await mkdir(directory);
+  for (const [instanceId, releaseId, ref, repo = repository] of [
+    ["release", "release-1", "refs/heads/dev"],
+    ["missing", dev], ["malformed", dev],
+    ["other-repo", dev, "refs/heads/dev", path.join(dataDir, "other")],
+    ["upper", dev, "refs/heads/Dev"],
+    ["other-launch", dev, "refs/heads/dev"],
+    ["first", dev, "refs/heads/dev"], ["second", dev, "refs/heads/dev"],
+  ]) {
+    const localStartOperationId = randomUUID();
+    const file = path.join(directory, localStartOperationId + ".json");
+    if (instanceId === "malformed") await writeFile(file, "{");
+    if (ref) {
+      const action = "launch-branch-after-turns";
+      const key = createHash("sha256").update(JSON.stringify([action, { repository: repo, ref, commit }])).digest("hex");
+      await writeFile(file, JSON.stringify({
+        id: instanceId === "other-launch" ? randomUUID() : localStartOperationId,
+        action, key, release: releaseId, commit,
+      }));
+    }
+    const trace = createCommandTraceComposition({
+      dataDir, instanceId, releaseId, localStartOperationId, readHealth: () => ({}),
+    });
     try {
       await trace.initialize();
-      assert.equal(existsSync(request), ["release", "other"].includes(instanceId));
+      assert.equal(existsSync(request), !["first", "second"].includes(instanceId), instanceId);
       assert.equal(url(), before);
     } finally { await trace.close(); }
   }
