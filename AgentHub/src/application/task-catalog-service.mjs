@@ -79,7 +79,9 @@ export class TaskCatalogService {
     const entry = this.#entries[index];
     if (!entry) return missed("turn-not-in-catalog");
     if (!entry.running || entry.catalogTerminal) return missed("inactive");
-    if (entry.activityUnknown) return missed("unknown-activity");
+    // The durable projection can retain activityUnknown even after mergeTaskCatalog
+    // overlays the exact live run. Advance its clock without changing that evidence.
+    if (entry.activityUnknown && run.activityUnknown) return missed("unknown-activity");
     if (entry.lastActivityAtMs !== lastActivityAtMs) {
       this.#entries[index] = { ...entry, lastActivityAtMs };
       this.#revision += 1;
