@@ -100,6 +100,57 @@ test("Configuration restart localizes a queued acknowledgement and preserves unk
   await waitForToast(response.message);
 });
 
+test("Git locks localizes status messages and keeps recovery diagnostics verbatim", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const current = snapshot();
+  current.ownerAccess = true;
+  current.settings.interfaceLanguage = { value: "en", language: "en", revision: 1 };
+  await openFixture(page, { fixtureSnapshot: current, localWeb: true, surface: "web" });
+  const lock = { guardId: "fixture-lock", operationId: "fixture-operation",
+    repositoryRoot: "D:/Исходный репозиторий", selection: "fixture-selection" };
+  let locks = [];
+  let recovery = { guardId: "other-lock", state: "git-guard-released" };
+  await page.route("**/api/control", async route => {
+    const { action } = route.request().postDataJSON();
+    if (action === "repository-git-guards") return route.fulfill({ json: { ok: true, result: { locks } } });
+    if (action === "recover-git-guard") return route.fulfill({ json: { ok: true, result: recovery } });
+    return route.fallback();
+  });
+  await page.locator('[data-view-button="server"]').click();
+  const panel = page.locator("[data-repository-git-locks]");
+  const refresh = panel.locator("[data-git-lock-refresh]");
+  const status = panel.locator("[data-git-lock-status]");
+  const waitForStatus = text => page.waitForFunction(
+    value => document.querySelector("[data-git-lock-status]").textContent === value, text,
+  );
+  await panel.getByText("Git locks", { exact: true }).click();
+  await status.filter({ hasText: /\S/u }).waitFor();
+  assert.equal(await status.textContent(), "No Git locks");
+
+  locks = [lock];
+  await refresh.click();
+  const restore = panel.getByRole("button", { name: "Restore" });
+  await restore.waitFor();
+  assert.equal(await panel.locator(".repository-git-lock strong").textContent(), lock.repositoryRoot);
+  await restore.click();
+  await waitForStatus("Could not confirm that the selected lock was released");
+  recovery = { guardId: lock.guardId, state: "git-guard-recovery-refused", error: "Исходная диагностика: EIO" };
+  await restore.click();
+  await waitForStatus(recovery.error);
+  recovery = { guardId: lock.guardId, state: "git-guard-released" };
+  await restore.click();
+  await waitForStatus("Lock fixture-lock released");
+  assert.equal(await restore.count(), 0);
+
+  locks = [];
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
+  await refresh.click();
+  await waitForStatus("Блокировок Git нет");
+});
+
 test("the confirmed installation language switches in place and preserves the composer", { timeout: 20_000 }, async t => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ locale: "es-ES", viewport: { width: 900, height: 850 } });
