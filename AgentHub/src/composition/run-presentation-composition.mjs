@@ -5,6 +5,7 @@ import { RunProgressPresentation } from "../application/run-progress-presentatio
 
 export function createRunPresentationComposition({
   telegramLimit,
+  getInterfaceLanguage,
   claudeModelLabels,
   codexReasoningLabels,
   codexModelLabel,
@@ -46,6 +47,7 @@ export function createRunPresentationComposition({
 }) {
   const presentation = new RunProgressPresentation({
     telegramLimit,
+    getInterfaceLanguage,
     claudeModelLabels,
     codexReasoningLabels,
     codexModelLabel,

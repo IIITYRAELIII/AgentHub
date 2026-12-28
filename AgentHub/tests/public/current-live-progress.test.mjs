@@ -78,6 +78,11 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     // Activity bodies are lazy until their real disclosure opens.
     assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 0);
     const toolSummary = live.locator("summary").filter({ hasText: "Вызовы инструментов" });
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 1 }));
+    await live.locator("summary").filter({ hasText: "Tool calls" }).waitFor();
+    assert.equal(await live.locator("[data-live-stage-detail]").textContent(), "⚙ Running command: synthetic-check");
+    assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 0);
+    await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
     await toolSummary.click();
     await command.waitFor({ state: "visible" });
     assert.equal(await command.isVisible(), true);

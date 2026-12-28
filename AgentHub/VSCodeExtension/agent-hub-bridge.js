@@ -7,6 +7,7 @@ const { lstat, mkdir, open, readFile, stat, writeFile } = require("node:fs/promi
 const { homedir } = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { forLocale } = require("./interface-language");
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const WEBVIEW_HTTP_CHUNK_CHARS = 192 * 1024;
@@ -164,9 +165,11 @@ class AgentHubBridge {
     startRuntimeHost = defaultStartRuntimeHost,
     instanceOwner = defaultInstanceOwner,
     waitImpl = wait,
+    getInterfaceLanguage = () => "ru",
   } = {}) {
     this.moduleRoot = moduleRoot ? path.resolve(moduleRoot) : null;
     this.runtimeRoot = runtimeRoot ? path.resolve(runtimeRoot) : defaultRuntimeRoot();
+    this.getInterfaceLanguage = getInterfaceLanguage;
     this.journalCache = null;
     this.desktopModule = null;
     this.journalDatabase = journalDatabase;
@@ -479,16 +482,17 @@ class AgentHubBridge {
   }
 
   async previewAttachment(id, maxBytes) {
+    const { text } = forLocale(this.getInterfaceLanguage());
     if (!safeAttachmentId(id) || !Number.isSafeInteger(maxBytes)
       || maxBytes < 1 || maxBytes > MAX_ATTACHMENT_BYTES) {
-      return jsonResponse({ error: "Некорректный запрос предпросмотра" }, 400);
+      return jsonResponse({ error: text("vscode.previewInvalid") }, 400);
     }
-    const unavailable = () => jsonResponse({ error: "Файл вложения недоступен" }, 404);
+    const unavailable = () => jsonResponse({ error: text("vscode.attachmentUnavailable") }, 404);
     try {
       const target = path.join(this.attachmentDirectory(), String(id).trim());
       const entry = await lstat(target);
       if (!entry.isFile() || entry.size < 1) return unavailable();
-      if (entry.size > maxBytes) return jsonResponse({ error: "Файл слишком большой для предпросмотра" }, 413);
+      if (entry.size > maxBytes) return jsonResponse({ error: text("vscode.previewTooLarge") }, 413);
       const handle = await open(target, "r");
       try {
         const info = await handle.stat();
@@ -727,6 +731,7 @@ class AgentHubBridge {
   }
 
   async http({ method = "GET", path: requestPath = "", headers = {}, body = "", bodyEncoding }) {
+    const { text } = forLocale(this.getInterfaceLanguage());
     const requestMethod = String(method).toUpperCase();
     const url = new URL(requestPath, "https://agent-hub.local");
     if (url.pathname === "/api/attachment-upload") {
@@ -749,7 +754,7 @@ class AgentHubBridge {
         const desktopResult = await this.usageSyncDesktopHttp(url.pathname, body);
         if (desktopResult) return desktopResult;
       } catch (error) {
-        return jsonResponse({ error: `Sync в VS Code недоступен: ${error.message}` }, 503);
+        return jsonResponse({ error: text("vscode.syncUnavailable", { detail: error.message }) }, 503);
       }
       try {
         const session = await this.webviewSession();
@@ -773,7 +778,7 @@ class AgentHubBridge {
           body: await response.text(),
         };
       } catch (error) {
-        return jsonResponse({ error: `Sync в VS Code недоступен: ${error.message}` }, 503);
+        return jsonResponse({ error: text("vscode.syncUnavailable", { detail: error.message }) }, 503);
       }
     }
     if (requestMethod !== "GET") {
@@ -786,7 +791,7 @@ class AgentHubBridge {
       try {
         return jsonResponse(await this.control("runtime-health"));
       } catch (error) {
-        return jsonResponse({ error: `Состояние Agent Hub недоступно: ${error.message}` }, 503);
+        return jsonResponse({ error: text("vscode.statusUnavailable", { detail: error.message }) }, 503);
       }
     }
     try {
@@ -839,7 +844,7 @@ class AgentHubBridge {
         const journal = await this.journalMetadata();
         const requestedVersion = String(url.searchParams.get("version") ?? "");
         if (requestedVersion && requestedVersion !== journal.version) {
-          return jsonResponse({ error: "Журнал обновился.", version: journal.version }, 409);
+          return jsonResponse({ error: text("vscode.journalChanged"), version: journal.version }, 409);
         }
         const key = url.pathname.endsWith("/day")
           ? String(url.searchParams.get("date") ?? "")
@@ -850,11 +855,11 @@ class AgentHubBridge {
         ));
         return typeof html === "string"
           ? jsonResponse({ html, version: journal.version })
-          : jsonResponse({ error: "Фрагмент журнала не найден." }, 404);
+          : jsonResponse({ error: text("vscode.journalSliceMissing") }, 404);
       }
       return jsonResponse({ error: "Not Found" }, 404);
     } catch (error) {
-      return jsonResponse({ error: `Журнал недоступен: ${error.message}` }, 503);
+      return jsonResponse({ error: text("vscode.journalUnavailable", { detail: error.message }) }, 503);
     }
   }
 

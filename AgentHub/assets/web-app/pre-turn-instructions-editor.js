@@ -74,6 +74,7 @@
     if (rows.length !== existing.size || rows.some((row, index) => guideSections.children[index] !== row)) {
       guideSections.replaceChildren(...rows);
     }
+    window.AgentHubInterfaceLanguage.bind(guideStatus, null);
     guideStatus.textContent = "";
     guideStatus.removeAttribute("data-error");
   }
@@ -84,6 +85,7 @@
       toggle.disabled = !guideEditable;
     }
     if (guideStatus) {
+      window.AgentHubInterfaceLanguage.bind(guideStatus, null);
       guideStatus.textContent = message;
       guideStatus.setAttribute("data-error", "");
     }
@@ -96,7 +98,7 @@
     }
     readingGuide = true;
     for (const toggle of guideSections.querySelectorAll("input")) toggle.disabled = true;
-    guideStatus.textContent = "Загрузка…";
+    window.AgentHubInterfaceLanguage.bind(guideStatus, "common.loading");
     guideStatus.removeAttribute("data-error");
     dispatch("agenthub:pre-turn-instructions-read", { guideVisit: ++guideVisit });
   }
@@ -126,9 +128,13 @@
     const state = editorState({ content: globalInput.value, savedContent, maximumBytes });
     globalSave.disabled = globalInput.disabled || state.saveDisabled;
     globalDiscard.disabled = globalInput.disabled || !state.changed;
-    globalStatus.textContent = state.tooLarge
-      ? `Превышен лимит: ${state.bytes} / ${maximumBytes} байт`
-      : `${state.bytes} / ${maximumBytes} байт${state.changed ? " · есть изменения" : ""}`;
+    const language = window.AgentHubInterfaceLanguage;
+    const key = state.tooLarge ? "context.instructions.overLimit"
+      : state.changed ? "context.instructions.bytesChanged" : "context.instructions.bytes";
+    language.bind(globalStatus, () => language.text(key, {
+      bytes: language.formatNumber(state.bytes),
+      limit: language.formatNumber(maximumBytes),
+    }));
     globalStatus.toggleAttribute("data-error", state.tooLarge);
   }
 
@@ -137,7 +143,7 @@
     const isLoading = loading;
     if (globalInput) globalInput.disabled = isLoading || !loaded;
     if (isLoading) {
-      if (globalStatus) globalStatus.textContent = "Загрузка…";
+      if (globalStatus) window.AgentHubInterfaceLanguage.bind(globalStatus, "common.loading");
     } else {
       renderGlobal();
     }
@@ -157,9 +163,9 @@
 
   function setError(message) {
     loading = false;
-    const text = String(message ?? "Не удалось загрузить инструкции");
     if (globalStatus) {
-      globalStatus.textContent = text;
+      window.AgentHubInterfaceLanguage.bind(globalStatus, message == null
+        ? "context.instructions.loadFailed" : () => String(message));
       globalStatus.setAttribute("data-error", "");
     }
     if (globalInput) globalInput.disabled = !loaded;
@@ -177,7 +183,7 @@
     if (!toggle.dataset.guideSectionToggle || readingGuide || savingGuideSection || !guideEditable) return;
     savingGuideSection = true;
     for (const input of guideSections.querySelectorAll("input")) input.disabled = true;
-    guideStatus.textContent = "Сохранение…";
+    window.AgentHubInterfaceLanguage.bind(guideStatus, "common.saving");
     dispatch("agenthub:hub-guide-section-update", { id: toggle.dataset.guideSectionToggle, enabled: toggle.checked });
   });
   globalEditor?.addEventListener("toggle", () => { if (globalEditor.open) requestSnapshot(); });

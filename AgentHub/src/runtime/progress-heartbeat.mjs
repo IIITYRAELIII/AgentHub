@@ -1,3 +1,5 @@
+import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
+
 export const PROGRESS_HEARTBEAT_INTERVAL_MS = 10_000;
 export const PROGRESS_STALLED_AFTER_MS = 2 * 60 * 1000;
 
@@ -31,7 +33,8 @@ export function markProgressHeartbeat(
 export function formatProgressHeartbeat(run, options = {}) {
   const timestamp = validTimestamp(run?.progressHeartbeatAt);
   if (timestamp === null) return "";
-  const time = new Intl.DateTimeFormat(options.locale ?? "ru-RU", {
+  const { text, language } = interfaceLocalization.forLocale(options.language ?? "ru");
+  const time = new Intl.DateTimeFormat(options.locale ?? language, {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
@@ -39,18 +42,16 @@ export function formatProgressHeartbeat(run, options = {}) {
     ...(options.timeZone ? { timeZone: options.timeZone } : {}),
   }).format(new Date(timestamp));
   if (run.progressHeartbeatState === "error") {
-    return `🔴 Проверка хода не удалась · ${time}`;
+    return text("telegram.progress.heartbeatError", { time });
   }
   if (run.progressHeartbeatState === "waiting") {
-    return `🟡 Жду данные хода · проверено ${time}`;
+    return text("telegram.progress.heartbeatWaiting", { time });
   }
   if (run.progressHeartbeatState === "stalled") {
     const lastActivity = validTimestamp(run?.lastMeaningfulProgressAt);
     const elapsed = lastActivity === null ? null : Math.max(0, timestamp - lastActivity);
-    const duration = elapsed === null
-      ? ""
-      : ` ${Math.max(1, Math.floor(elapsed / 60_000))} мин`;
-    return `🟠 Нет новых событий${duration} · проверено ${time}`;
+    return elapsed === null ? text("telegram.progress.heartbeatStalled", { time })
+      : text("telegram.progress.heartbeatStalledFor", { count: Math.max(1, Math.floor(elapsed / 60_000)), time });
   }
-  return `🟢 Ход активен · проверено ${time}`;
+  return text("telegram.progress.heartbeatActive", { time });
 }

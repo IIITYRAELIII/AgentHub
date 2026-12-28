@@ -2072,6 +2072,17 @@ function hubErrorMessage(error) {
     ["доставка ответа ещё не готова", t("chat.approval.deliveryNotReady", message)],
     ["не удалось определить поток для ответа", t("chat.approval.streamUnresolved", message)],
     ["приём ответа не подтверждён. повторная отправка сохранит тот же идентификатор.", t("chat.approval.answerUnconfirmed", message)],
+    ["снятие сообщения из очереди не подтверждено", t("chat.queue.removeUnconfirmed", message)],
+    ["сообщение очереди относится к другому композеру", t("chat.queue.wrongComposer", message)],
+    ["основной композер изменился; сообщение осталось в очереди", t("chat.queue.composerChanged", message)],
+    ["не удалось подтвердить отмену переноса; черновик сохранён", t("chat.queue.cancelTransferUnconfirmed", message)],
+    ["сообщение уже принято провайдером; черновик сохранён", t("chat.queue.alreadyAcceptedDraft", message)],
+    ["не удалось подтвердить перенос; черновик сохранён, очередь требует проверки", t("chat.queue.transferUnconfirmed", message)],
+    ["не указано сообщение очереди", t("chat.queue.missingMessage", message)],
+    ["файл слишком большой для предпросмотра. можно скачать оригинал.", t("files.client.downloadLargePreview", message)],
+    ["не удалось прочитать документ word.", t("files.client.wordUnreadable", message)],
+    ["встроенный просмотрщик pdf недоступен. можно скачать оригинал.", t("files.client.pdfViewerUnavailable", message)],
+    ["файл не является pdf.", t("files.client.notPdf", message)],
   ]);
   const known = translations.get(message.toLowerCase());
   if (known) return known;

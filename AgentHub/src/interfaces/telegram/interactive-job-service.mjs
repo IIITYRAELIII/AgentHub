@@ -1,12 +1,16 @@
+import { interfaceLocalization } from "../../../assets/web-app/interface-language/index.mjs";
+
 export class InteractiveJobService {
-  constructor({ queue, stopping, sendMessage, logger = console }) {
+  constructor({ queue, stopping, sendMessage, getInterfaceLanguage = () => "ru", logger = console }) {
     this.queue = queue;
     this.stopping = stopping;
     this.sendMessage = sendMessage;
+    this.getInterfaceLanguage = getInterfaceLanguage;
     this.logger = logger;
   }
 
   schedule(label, targetChatId, operation) {
+    const text = (key, params) => interfaceLocalization.forLocale(this.getInterfaceLanguage()).text(key, params);
     try {
       const job = this.queue.enqueue(async () => {
         if (!this.stopping()) await operation();
@@ -14,7 +18,7 @@ export class InteractiveJobService {
       void job.catch(async (error) => {
         this.logger.error(`Interactive Telegram job ${label} failed:`, error.message);
         if (!this.stopping() && Number.isSafeInteger(targetChatId)) {
-          await this.sendMessage(targetChatId, `Не удалось выполнить «${label}»: ${error.message}`).catch(() => {});
+          await this.sendMessage(targetChatId, text("telegram.job.failed", { label, detail: error.message })).catch(() => {});
         }
       });
       return true;
@@ -23,7 +27,7 @@ export class InteractiveJobService {
       if (Number.isSafeInteger(targetChatId)) {
         void this.sendMessage(
           targetChatId,
-          `Слишком много команд просмотра. Повторите «${label}» немного позже.`,
+          text("telegram.job.queueFull", { label }),
         ).catch(() => {});
       }
       return false;

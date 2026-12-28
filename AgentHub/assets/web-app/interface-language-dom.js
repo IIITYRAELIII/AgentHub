@@ -68,6 +68,7 @@
   window.AgentHubInterfaceLanguage = Object.freeze({
     bind,
     text: (key, parameters) => translator.text(key, parameters),
+    activityText: value => translator.activityText(value),
     formatDate: (value, options) => translator.formatDate(value, options),
     formatNumber: (value, options) => translator.formatNumber(value, options),
     language: () => translator.language,

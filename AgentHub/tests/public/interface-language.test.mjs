@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { serverConfigurationEntries } from "../../src/interfaces/web/server-configuration.mjs";
+import { reduceCodexLiveItemEvent } from "../../src/providers/codex/codex-live-item-reducer.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 test("stream tab tooltip and reopened menu follow the confirmed language", async t => {
@@ -269,7 +271,14 @@ test("Codex live activity labels use the confirmed interface language", { timeou
   assert.equal(await detail.textContent(), "Анализирую поток…");
   await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 2 }));
   assert.equal(await detail.textContent(), "Analyzing the stream…");
+  await publish("✓ Команда выполнена");
+  assert.equal(await detail.textContent(), "✓ Command completed");
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 3 }));
+  assert.equal(await detail.textContent(), "✓ Команда выполнена");
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "en", language: "en", revision: 4 }));
   for (const [source, expected] of [
+    ["⚙ Выполняется команда: echo 'Исходный текст'", "⚙ Running command: echo 'Исходный текст'"],
+    ["✓ Инструмент MCP/имя завершён", "✓ Tool MCP/имя completed"],
     ["Этап анализа завершён; ход продолжается.", "Analysis complete. The turn is still running."],
     ["Codex прислал обновление.", "Codex sent an update."],
     ["Подробность от провайдера", "Подробность от провайдера"],
@@ -277,8 +286,77 @@ test("Codex live activity labels use the confirmed interface language", { timeou
     await publish(source);
     assert.equal(await detail.textContent(), expected);
   }
+  const command = "echo 'Исходный текст'";
+  const waiting = reduceCodexLiveItemEvent({ liveItems: [{
+    id: "waiting", type: "commandExecution", command, status: "running",
+  }] }, "item/commandExecution/terminalInteraction", { itemId: "waiting", stdin: "answer" });
+  await page.evaluate(activity => window.AgentHub.setLive("stream-a", {
+    provider: "codex", threadId: "thread-a", turnId: "language-live-turn",
+    operationKind: "user-turn", projectionState: "active",
+    stage: "Ход выполняется", activities: [activity], text: "Ответ агента дословно",
+  }), waiting);
+  assert.equal(await detail.textContent(), "Command is waiting for terminal input · " + command);
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 5 }));
+  assert.equal(await detail.textContent(), "Команда ожидает терминальный ввод · " + command);
   assert.equal(await body.innerText(), "Ответ агента дословно");
   assert.deepEqual(diagnostics, []);
+});
+
+test("instruction editors and visualization statuses use the selected language", async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  t.after(() => browser.close());
+  const current = snapshot();
+  current.settings.interfaceLanguage = { value: "en", language: "en", revision: 1 };
+  await openFixture(page, { fixtureSnapshot: current });
+  const retained = "Исходный текст";
+  await page.evaluate(content => {
+    window.AgentHubRootAgentsEditor.setDocument({ content, maximumBytes: 64 });
+    window.AgentHubPreTurnInstructionsEditor.setGlobalDocument({ content, maximumBytes: 64 });
+    document.body.append(window.AgentHubVisualization.card("\uE200visualize\uE202invalid\uE201"));
+  }, retained);
+  const rootStatus = page.locator("[data-root-agents-status]");
+  const globalStatus = page.locator("[data-global-pre-turn-status]");
+  const visualization = page.locator("hub-message-visualization [role=status]");
+  assert.equal(await rootStatus.textContent(), "27 / 64 bytes");
+  assert.equal(await globalStatus.textContent(), "27 / 64 bytes");
+  assert.equal(await visualization.textContent(), "Visualization unavailable");
+  await page.evaluate(() => window.AgentHubInterfaceLanguage.accept({ value: "ru", language: "ru", revision: 2 }));
+  assert.equal(await rootStatus.textContent(), "27 / 64 байт");
+  assert.equal(await globalStatus.textContent(), "27 / 64 байт");
+  assert.equal(await visualization.textContent(), "Визуализация недоступна");
+  assert.equal(await page.locator("[data-root-agents-input]").inputValue(), retained);
+  assert.equal(await page.locator("[data-global-pre-turn-input]").inputValue(), retained);
+});
+
+test("Local Window translates known errors and preserves reported details", async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  t.after(() => browser.close());
+  const files = new Map([
+    ["/", ["local-window/panel.html", "text/html"]],
+    ["/panel.js", ["local-window/panel.js", "text/javascript"]],
+    ["/interface-language.js", ["web-app/interface-language.js", "text/javascript"]],
+  ]);
+  const source = "Подробность из журнала запуска";
+  await page.route("http://hub-panel.test/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/status") return route.fulfill({ json: {
+      state: "stopped", language: "en", error: source,
+      operation: { id: "local-operation", action: "launch-branch", phase: "failed",
+        error: "Выбранная сборка завершилась до Ready" },
+    } });
+    if (path === "/api/branches") return route.fulfill({ json: { branches: [],
+      warning: "Ветка изменилась. Обнови список и проверь коммит." } });
+    const file = files.get(path);
+    if (!file) return route.fulfill({ status: 404 });
+    const body = await readFile(new URL(`../../assets/${file[0]}`, import.meta.url), "utf8");
+    return route.fulfill({ contentType: file[1], body: body.replace("__PANEL_LANGUAGE__", "en") });
+  });
+  await page.goto("http://hub-panel.test/");
+  await page.getByText("The selected build exited before it was ready", { exact: true }).waitFor();
+  await page.getByText("The branch changed. Refresh the list and check the commit.", { exact: true }).waitFor();
+  assert.equal(await page.locator("#runtime-error").textContent(), source);
 });
 
 test("the live Codex card translates preparation before provider acceptance", async t => {

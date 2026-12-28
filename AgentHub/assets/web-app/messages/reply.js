@@ -133,18 +133,19 @@
   function createController({ readScope, read, write, captureOwner, currentOwner, focus, reveal, openSource, notify,
     available = () => true }) {
     let sequence = 0;
+    const language = window.AgentHubInterfaceLanguage;
     async function start(message, taskScope) {
       const owner = captureOwner();
       if (!eligible(message, taskScope) || !owner) return false;
       const ticket = ++sequence;
       let reply;
       try { reply = await capture(message, taskScope); }
-      catch { if (ticket === sequence && currentOwner(owner)) notify("Не удалось подготовить ответ. Попробуйте снова."); return false; }
+      catch { if (ticket === sequence && currentOwner(owner)) notify(language.text("chat.reply.prepareFailed")); return false; }
       if (!reply || !eligible(message, taskScope) || ticket !== sequence || !currentOwner(owner)
         || !valid(reply, readScope()) || !available(reply)) return false;
       const items = read();
       if (items.filter(item => !isReply(item)).length >= 20) {
-        notify("Сначала уберите одну цитату, чтобы добавить ответ."); return false;
+        notify(language.text("chat.reply.removeQuote")); return false;
       }
       write(replace(items, reply));
       reveal(); focus();
@@ -161,18 +162,18 @@
         const active = valid(item, readScope()) && available(item);
         const source = document.createElement("button");
         source.type = "button"; source.className = "composer-reply-source";
-        source.setAttribute("aria-label", "Открыть исходное сообщение");
+        language.bind(source, "chat.reply.openSource", null, ["aria-label"]);
         const label = document.createElement("span"); label.id = "composer-reply-description";
         label.className = "composer-reply-label";
-        label.textContent = active ? `Ответ на сообщение · ${item.source.role === "user" ? "Вы" : "Агент"}`
-          : "Источник ответа недоступен. Отмените ответ или выберите сообщение заново.";
+        language.bind(label, active ? (item.source.role === "user" ? "chat.reply.toUser" : "chat.reply.toAgent")
+          : "chat.inputs.replyUnavailable");
         const preview = document.createElement("span"); preview.className = "composer-reply-text";
         preview.textContent = snippet(item);
         source.append(label, preview); source.disabled = !active;
         source.addEventListener("click", () => { if (valid(item, readScope()) && available(item)) openSource(item); });
         const close = document.createElement("button"); close.type = "button";
         close.className = "composer-reply-remove"; close.textContent = "×";
-        close.setAttribute("aria-label", "Отменить ответ"); close.title = "Отменить ответ";
+        language.bind(close, "chat.reply.cancel", null, ["title", "aria-label"]);
         close.addEventListener("click", remove);
         container.append(source, close); described.add(label.id);
       }

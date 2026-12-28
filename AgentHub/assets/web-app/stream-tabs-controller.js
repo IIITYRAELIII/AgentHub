@@ -1249,8 +1249,7 @@
       button.className = "icon-button dialog-settings-close";
       button.dataset.action = "task-settings";
       button.dataset.dialogSettingsClose = "";
-      button.title = "Закрыть настройки потока";
-      button.setAttribute("aria-label", "Закрыть настройки потока");
+      window.AgentHubInterfaceLanguage.bind(button, "stream.settings.close", null, ["title", "aria-label"]);
       button.innerHTML = `
         <svg data-phosphor-icon="x" viewBox="0 0 256 256" aria-hidden="true">
           <line x1="200" y1="56" x2="56" y2="200" fill="none" stroke="currentColor"

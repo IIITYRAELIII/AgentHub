@@ -18,7 +18,9 @@
     function begin(taskId) {
       const current = read(taskId);
       if (filled(current)) {
-        notify("Сначала очисти основной композер: в нём уже есть текст, вложения, Task или аннотации.");
+        const key = "chat.queue.composerOccupied";
+        notify(global.AgentHubInterfaceLanguage?.text(key)
+          ?? "Сначала очисти основной композер: в нём уже есть текст, вложения, Task или аннотации.");
         return null;
       }
       return Object.freeze({

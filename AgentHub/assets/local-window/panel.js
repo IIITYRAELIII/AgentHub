@@ -5,6 +5,20 @@ const token = document.querySelector('meta[name="panel-token"]').content;
 const localization = window.AgentHubInterfaceLocalization;
 let translator = localization.forLocale(document.documentElement.lang);
 const t = key => translator.text(`localWindow.${key}`);
+const commandErrorKeys = new Map([
+  ["Выбери точную ветку подключённого репозитория", "chooseExactBranch"],
+  ["Ветка изменилась. Обнови список и проверь коммит.", "branchChanged"],
+  ["Существующая сборка не соответствует выбранному коммиту", "branchBuildMismatch"],
+  ["Исходные файлы ветки изменились во время сборки", "branchSourceChanged"],
+  ["Сборка относится к другому коммиту", "branchBuildOtherCommit"],
+  ["Исходная установка изменилась", "installationChanged"],
+  ["Точный экземпляр Hub не подтверждён", "instanceUnconfirmed"],
+  ["Ожидание ходов прервано до остановки Hub.", "waitInterrupted"],
+  ["Выбранная сборка завершилась до Ready", "exitedBeforeReady"],
+  ["Выбранная сборка завершилась до Ready. Подробности в журнале запуска.", "exitedBeforeReadyDetails"],
+  ["Готовность запущенной сборки ещё не подтверждена", "readinessUnconfirmed"],
+]);
+const commandErrorText = message => commandErrorKeys.has(message) ? t(commandErrorKeys.get(message)) : message;
 const labels = { ready: "ready", running: "running", stopped: "stopped", unknown: "unknownState" };
 const phases = new Set(["submitting", "checking", "building", "prepared", "waiting", "stopping", "installing",
   "starting", "ready", "stopped", "failed", "superseded", "interrupted"]);
@@ -71,7 +85,7 @@ function renderOperation(operation, unsettled) {
   const phase = operation?.phase === "unknown" ? t("unknownResult")
     : phases.has(operation?.phase) ? t(operation.phase) : operation?.phase;
   const progress = operation ? `${t(actions[operation.action] ?? "command")} · ${phase}${count}` : "";
-  const error = operation?.error || "";
+  const error = commandErrorText(operation?.error || "");
   const reconcile = byId("reconcile");
   feedback.hidden = !progress && !error;
   showMessage("operation", progress);
@@ -91,13 +105,13 @@ function renderCommandErrors() {
     const originalAction = sameCommand(submittedCommand, failure)
       ? submittedCommand.originalAction : null;
     const group = commandGroup({ ...failure, originalAction: failure.originalAction ?? originalAction });
-    messages[group] = failure.message;
+    messages[group] = commandErrorText(failure.message);
   }
   if (requestError && !(failure && sameCommand(requestError, failure))) {
     const group = commandGroup(requestError);
-    messages[group] = [messages[group], requestError.message].filter(Boolean).join(" ");
+    messages[group] = [messages[group], commandErrorText(requestError.message)].filter(Boolean).join(" ");
   }
-  showMessage("runtime-error", status.error || "");
+  showMessage("runtime-error", commandErrorText(status.error || ""));
   showMessage("runtime-command-error", messages.runtime);
   showMessage("branch-command-error", messages.branch);
 }
@@ -119,7 +133,7 @@ function render() {
   byId("launch").disabled = !canLaunch || !chosen;
   byId("launch-after-turns").disabled = !canLaunch || !chosen || status.state === "running";
   byId("selection").textContent = chosen ? chosen.commit : "";
-  showMessage("branch-warning", branchWarning);
+  showMessage("branch-warning", commandErrorText(branchWarning));
   byId("branches").disabled = loadingBranches;
   branchList.disabled = loadingBranches || !branches.length;
 }
