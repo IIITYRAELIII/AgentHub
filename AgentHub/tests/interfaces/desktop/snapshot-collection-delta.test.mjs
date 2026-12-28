@@ -63,6 +63,26 @@ test("snapshot collection delta reuses serialization for an exact source version
   assert.deepEqual(next.upserts, [{ id: "a", value: 999 }]);
 });
 
+test("four board versions preserve exact deltas across edits, reordering, removal and return", () => {
+  const project = createSnapshotCollectionDelta({ keyOf: item => item.id });
+  const original = [{ id: "a", title: "Задача" }, { id: "b" }, { id: "c" }];
+  const first = project(original, "", { sourceVersion: "1" });
+  const edited = [{ id: "c" }, { id: "a", title: "задача" }, { id: "d" }];
+  const second = project(edited, first.version, { sourceVersion: "2" });
+  assert.deepEqual(second.upserts, edited.slice(1));
+  assert.deepEqual(second.removed, ["b"]);
+  assert.deepEqual(second.order, ["c", "a", "d"]);
+  const third = project([...edited].reverse(), second.version, { sourceVersion: "3" });
+  assert.deepEqual(third.upserts, []);
+  assert.deepEqual(third.order, ["d", "a", "c"]);
+  const fourth = project([{ id: "d" }], third.version, { sourceVersion: "4" });
+  assert.deepEqual(project([], fourth.version, { sourceVersion: "1" }), {
+    baseVersion: fourth.version, version: first.version, upserts: original, removed: ["d"], order: ["a", "b", "c"],
+  });
+  const fifth = project(structuredClone(original), first.version, { sourceVersion: "5" });
+  assert.deepEqual(fifth, { baseVersion: first.version, version: first.version });
+});
+
 test("versioned conversations serialize only changed cards", () => {
   const project = createSnapshotCollectionDelta({ keyOf: item => item.id, reuseItems: true });
   const cards = Array.from({ length: 300 }, (_, index) => ({
