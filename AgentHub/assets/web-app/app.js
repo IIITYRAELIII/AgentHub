@@ -4229,7 +4229,7 @@ function preloadBackgroundAsset(background) {
   return loading;
 }
 
-function commitBackground(selected, persist) {
+function paintBackground(selected) {
   root.style.removeProperty("--hub-background-image");
   root.dataset.background = selected;
   root.dataset.backgroundOverride = String(selected !== root.dataset.theme);
@@ -4241,11 +4241,12 @@ function commitBackground(selected, persist) {
   }
   delete root.dataset.backgroundLoading;
   if (backgroundSelect) backgroundSelect.value = selected;
-  const theme = root.dataset.theme;
-  const variant = sessionThemeVariants.get(theme);
+  syncParticleLayer(selected);
+}
+
+function rememberBackground(theme, variant, selected, persist) {
   const key = backgroundStorageKey(theme, variant);
   sessionBackgrounds.set(key, selected);
-  syncParticleLayer(selected);
   if (persist) {
     try {
       localStorage.setItem(key, selected);
@@ -4257,8 +4258,17 @@ function commitBackground(selected, persist) {
 }
 
 function applyBackground(background, { persist = false } = {}) {
-  const selected = normalizeBackground(root.dataset.theme, background);
+  const theme = root.dataset.theme;
+  const variant = sessionThemeVariants.get(theme);
+  const selected = normalizeBackground(theme, background);
   const requestId = ++backgroundRequestId;
+  // A variant owns its choice even if another variant is opened before paint.
+  // Themes without variants keep their last successfully displayed scene.
+  if (variant) rememberBackground(theme, variant, selected, persist);
+  const commitBackground = (scene, save) => {
+    if (!variant) rememberBackground(theme, variant, scene, save);
+    paintBackground(scene);
+  };
   if (backgroundSelect) backgroundSelect.value = selected;
   if (!deferredBackgroundAssets.has(selected) || typeof Image !== "function") {
     commitBackground(selected, persist);
@@ -4266,6 +4276,7 @@ function applyBackground(background, { persist = false } = {}) {
   }
   root.dataset.backgroundLoading = "true";
   void preloadBackgroundAsset(selected).then(async (loaded) => {
+    if (!loaded && variant) backgroundAssetLoads.delete(backgroundAssetUrl(selected));
     if (requestId !== backgroundRequestId) return;
     if (loaded) { commitBackground(selected, persist); return; }
     if (root.dataset.theme === "gothic" && !backgroundsForTheme("gothic").includes(root.dataset.background)) {
@@ -4282,7 +4293,7 @@ function applyBackground(background, { persist = false } = {}) {
       syncParticleLayer();
     }
     delete root.dataset.backgroundLoading;
-    if (backgroundSelect) {
+    if (backgroundSelect && !variant) {
       backgroundSelect.value = root.dataset.background ?? (root.dataset.theme === "gothic" ? selected : "");
     }
   });

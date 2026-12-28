@@ -103,6 +103,47 @@ test("Malachor V starts with the concept scenes even on upgrade, then restores a
   assert.deepEqual(errors, []);
 });
 
+test("Magma remembers a pending scene without repainting Ravager when it loads", async (t) => {
+  const browser = await launchBrowser();
+  const gate = Promise.withResolvers();
+  t.after(async () => {
+    gate.resolve();
+    await browser.close();
+  });
+  const page = await browser.newPage();
+  const errors = await openFixture(page, { themeRegistry });
+  const variant = page.locator("[data-theme-variant-select]");
+  const background = page.locator("[data-background-select]");
+  const painted = id => page.waitForFunction(value => document.documentElement.dataset.background === value &&
+    !document.documentElement.dataset.backgroundLoading, id);
+  const scene = "malachor-v-storm-rift";
+  const asset = "**/malachor-v-storm-rift.webp*";
+  await page.route(asset, async route => {
+    await gate.promise;
+    await route.fallback();
+  });
+  await page.locator("[data-theme-select]").selectOption("malachor-v", { force: true });
+  await variant.selectOption("Magma", { force: true });
+  await painted("malachor-v-magma");
+  const pending = page.waitForRequest(asset);
+  await background.selectOption(scene, { force: true });
+  const request = await pending;
+  assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-background:malachor-v:Magma")), scene);
+  await variant.selectOption("Ravager", { force: true });
+  await painted("malachor-v-ravager");
+  gate.resolve();
+  await page.waitForFunction(url => performance.getEntriesByName(url).length > 0, request.url());
+  assert.equal(await page.locator("html").getAttribute("data-background"), "malachor-v-ravager");
+  assert.equal(await background.inputValue(), "malachor-v-ravager");
+  await variant.selectOption("Magma", { force: true });
+  await painted(scene);
+  await page.reload();
+  await painted(scene);
+  assert.equal(await variant.inputValue(), "Magma");
+  assert.equal(await background.inputValue(), scene);
+  assert.deepEqual(errors, []);
+});
+
 test("Nexus Sky keeps each palette across all three scenes on desktop and compact screens", async () => {
   const browser = await launchBrowser();
   try {
