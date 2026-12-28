@@ -9,16 +9,14 @@
   z-index: 1000;
 }
 
-body:has([data-settings-panel]:not([hidden])) [data-side-panel-resizer] {
+/* The handles follow the settings panel in body. Keep chat updates out of this match. */
+[data-settings-panel]:not([hidden]) ~ [data-side-panel-resizer],
+.settings-panel.open ~ [data-side-panel-resizer] {
   pointer-events: none;
 }
 
 [data-side-panel-resizer][hidden] {
   display: none;
-}
-
-body:has(.settings-panel.open) [data-side-panel-resizer] {
-  pointer-events: none;
 }
 
 html[data-side-panel-resizing],
