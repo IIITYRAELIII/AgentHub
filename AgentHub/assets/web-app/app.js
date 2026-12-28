@@ -9271,6 +9271,7 @@ function restoreMarkdownImages(rootNode, images) {
 }
 
 function observeMarkdownImage(link, preview, label) {
+  link.dataset.markdownImageLabel = label;
   link.dataset.markdownImage = JSON.stringify([preview.localPath, link.href, label, link.title, link.hasAttribute("data-hub-result")]);
   // Keep the link usable, but let a later redraw start a new read after failure.
   const failed = () => { delete link.dataset.markdownImage; };
@@ -11435,6 +11436,44 @@ async function matchingRuleCitationRange(surface, source, contentDigest) {
   return null;
 }
 
+async function matchingMarkdownImageCitationRange(surface, source, contentDigest) {
+  const selector = "a[data-markdown-image-label]";
+  if (!surface.querySelector(selector) || await contentDigest !== source.contentHash) return null;
+  const displayed = surface.textContent;
+  // Decoding an image replaces its link label with a textless thumbnail.
+  // Verify the exact saved presentation before translating any offsets.
+  for (const withLabels of [false, true]) {
+    const original = surface.cloneNode(true);
+    let shift = 0;
+    let changed = false;
+    let overlaps = false;
+    for (const link of original.querySelectorAll(selector)) {
+      const currentLabel = link.textContent;
+      const savedLabel = withLabels ? link.dataset.markdownImageLabel : "";
+      if (currentLabel === savedLabel) continue;
+      const before = document.createRange();
+      before.selectNodeContents(original);
+      before.setEndBefore(link);
+      const position = before.toString().length;
+      if (position + savedLabel.length <= source.start) {
+        shift += currentLabel.length - savedLabel.length;
+      } else if (position < source.end) {
+        overlaps = true;
+        break;
+      }
+      link.textContent = savedLabel;
+      changed = true;
+    }
+    if (overlaps || !changed || !await verifiedCitationSurface(original, source, contentDigest)) continue;
+    const start = source.start + shift;
+    const end = source.end + shift;
+    const selected = domRangeFromOffsets(surface, start, end);
+    if (selected && await responseAnnotationSha256(selected.toString().trim()) === source.selectionHash
+        && surface.textContent === displayed) return { start, end };
+  }
+  return null;
+}
+
 async function matchingCitationRange(message, surface, source) {
   const contentDigest = responseAnnotationSha256(responseAnnotationSourceContent(message, source));
   if (await verifiedCitationSurface(surface, source, contentDigest)) return source;
@@ -11442,6 +11481,8 @@ async function matchingCitationRange(message, surface, source) {
   if (mapped) return mapped;
   const localized = await matchingLocalizedAnnotationRange(surface, source, contentDigest, matchingRuleCitationRange);
   if (localized) return localized;
+  const preview = await matchingMarkdownImageCitationRange(surface, source, contentDigest);
+  if (preview) return preview;
 
   // A receipt can update an inline card without changing the saved answer.
   // Verify the old offsets against its reconstructed presentation, then
