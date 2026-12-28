@@ -171,7 +171,7 @@ test("Dialogs shares recent Streams with compact folders and restores independen
         window.AgentHub.patchTask("folder-b-0-stream", { lastActivity, unread: true });
         return window.folderDragSource.isConnected;
       }, new Date(now + Number(cancel)).toISOString());
-      assert.equal(sourceConnected, false);
+      assert.equal(sourceConnected, true, "an activity update preserves the folder heading during drag");
       const to = await headingPoint("a");
       await page.mouse.move(to.x + 15, to.y + 3, { steps: 8 });
       await page.mouse.move(to.x + 16, to.y + 3);
