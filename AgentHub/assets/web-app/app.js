@@ -1241,8 +1241,10 @@ for (const button of usageUnitButtons) {
   button.addEventListener("click", () => selectUsageUnit(button.dataset.usageUnit, { persist: true }));
 }
 selectGrouping(savedGrouping());
-themeSelect.addEventListener("change", () => {
-  applyTheme(themeSelect.value, { persist: true });
+themeSelect.addEventListener("change", event => {
+  const trace = window.AgentHubCommandTrace;
+  trace.measure("ui-render", "theme-apply", () => applyTheme(themeSelect.value, { persist: true }),
+    trace.interactionFor(event)?.commandId);
   window.__agentHubVscode?.postMessage({ type: "theme", theme: themeSelect.value });
 });
 themeVariantSelect.addEventListener("change", () => {
@@ -2515,10 +2517,13 @@ function taskChatData(task) {
   const {
     providerStart: _providerStart,
     providerTurnTelemetry: _providerTurnTelemetry,
+    context,
     ...chat
   } = task;
   return {
     ...chat,
+    compaction: context?.compaction,
+    compacting: Boolean(context?.compacting),
     lastActivity: task.running ? task.startedAt ?? null : task.lastActivity ?? null,
   };
 }
@@ -5263,9 +5268,17 @@ function renderQuestionIndicators(task) {
     const workspaceId = workspaceKey(task);
     const title = taskList.querySelector(`[data-workspace-id="${CSS.escape(workspaceId)}"] .task-workspace-name`);
     syncOpenQuestionIcon(title, state.tasks.some(item => workspaceKey(item) === workspaceId && item.openQuestion));
-    renderActivityRail(activity, { questionOnly: true });
+    const matches = (list, tasks) => list?.children.length === tasks.length
+      && tasks.every((entry, index) => list.children[index].dataset.activityTaskId === entry.id);
+    if (!matches(activityStreamList, activity.active) || !matches(activityRecentList, activity.recent)) {
+      renderActivityRail(activity, { questionOnly: true });
+    } else {
+      const row = activityRail.querySelector(`[data-activity-task-id="${CSS.escape(task.id)}"] .stream-tab-title`);
+      syncOpenQuestionIcon(row, task.openQuestion);
+      traceActivityRail();
+    }
   }
-  renderStreamTabs();
+  renderStreamTabs({ questionOnly: true });
 }
 
 function selectActivityContext(task) {
@@ -5315,6 +5328,7 @@ function visibleWorkspaceStreamTasks() {
 
 let streamTabsOverflowFrame = 0;
 let measuredStreamTabsLayout = "";
+let overflowBoundary = null;
 let observedStreamTabsWidth = 0;
 let activeStreamTabDrag = null;
 const streamDropIndicator = el("span", { class: "stream-drop-indicator", "aria-hidden": "true" });
@@ -5356,13 +5370,14 @@ function scheduleStreamTabsOverflow() {
       observedStreamTabsWidth, window.innerWidth, window.innerHeight, root.dataset.surface,
       streamCardWidthMode, streamCardGapMode, streamTabs.style.getPropertyValue("--stream-card-width")]);
     if (layout === measuredStreamTabsLayout) return;
-    if (commandId) trace.measure("ui-render", "stream-tabs-layout", syncStreamTabsOverflow, commandId);
-    else syncStreamTabsOverflow();
+    const update = () => syncStreamTabsOverflow(layout);
+    if (commandId) trace.measure("ui-render", "stream-tabs-layout", update, commandId);
+    else update();
     measuredStreamTabsLayout = layout;
   });
 }
 
-function syncStreamTabsOverflow() {
+function syncStreamTabsOverflow(layout) {
   if (!streamTabs || streamTabs.hidden) return;
   const track = streamTabs.querySelector("[data-stream-tabs-track]");
   const overflow = streamTabs.querySelector("[data-stream-tabs-overflow]");
@@ -5370,11 +5385,27 @@ function syncStreamTabsOverflow() {
   const groups = [...(track?.querySelectorAll(".stream-tab-group") ?? [])];
   const menuItems = [...(overflow?.querySelectorAll(".stream-overflow-item") ?? [])];
   if (!track || !overflow || !count) return;
+  // A question icon can change a visible tab's width. If the last visible
+  // tab still fits and the next still doesn't, keep every tab in place.
+  const prior = overflowBoundary;
+  if (prior?.reuse && prior.track === track && !overflow.hidden && prior.layout === measuredStreamTabsLayout
+    && prior.key === hiddenTabKey(prior.visible)) {
+    prior.reuse = false;
+    const rect = track.getBoundingClientRect();
+    const end = groups[prior.visible - 1].getBoundingClientRect().right - rect.left;
+    if (rect.width === prior.width && end <= prior.available && end + prior.next > prior.available
+      && end + prior.rest > prior.full + 1) {
+      prior.layout = layout;
+      return;
+    }
+  }
+  overflowBoundary = null;
   groups.forEach((group) => { group.hidden = false; });
   overflow.hidden = true;
   const trailingDividerSpace = groups.length && streamTabs.dataset.streamCardGapMode === "on"
     ? (parseFloat(getComputedStyle(track).columnGap) || 0) + 1
     : 0;
+  const full = track.getBoundingClientRect().width - trailingDividerSpace;
   const fits = trailingDividerSpace
     ? groups.at(-1).getBoundingClientRect().right + trailingDividerSpace <= track.getBoundingClientRect().right
     : track.scrollWidth <= track.clientWidth + 1;
@@ -5389,15 +5420,21 @@ function syncStreamTabsOverflow() {
   let hidden = groups.length - visible;
   // Start with the widest count. Remeasure only when the count loses a digit
   // and the narrower button can make room for more tabs.
-  let measuredDigits;
+  let measuredDigits, width;
   do {
     const label = String(hidden);
     measuredDigits = label.length;
     if (count.textContent.length !== measuredDigits) count.textContent = label;
-    const availableWidth = track.getBoundingClientRect().width - trailingDividerSpace;
+    width = track.getBoundingClientRect().width;
+    const availableWidth = width - trailingDividerSpace;
     while (visible < groups.length && groupEnds[visible] <= availableWidth) visible += 1;
     hidden = groups.length - visible;
   } while (String(hidden).length < measuredDigits);
+  if (hidden) {
+    const end = groupEnds[visible - 1];
+    overflowBoundary = { track, layout, visible, key: hiddenTabKey(visible), full, width,
+      available: width - trailingDividerSpace, next: groupEnds[visible] - end, rest: groupEnds.at(-1) - end };
+  }
   const label = String(hidden);
   if (count.textContent !== label) count.textContent = label;
   const toggle = overflow.querySelector("[data-stream-overflow-toggle]");
@@ -5407,11 +5444,19 @@ function syncStreamTabsOverflow() {
   menuItems.forEach((item, index) => { item.hidden = index < visible; });
 }
 
+function hiddenTabKey(visible) {
+  return JSON.stringify([renderedStreamTabsLayout, root.lang, root.dataset.theme, root.dataset.themeVariant,
+    renderedTabSizes.slice(visible), observedStreamTabsWidth,
+    streamTabs.dataset.streamCardWidthMode, streamTabs.dataset.streamCardGapMode,
+    streamTabs.style.getPropertyValue("--stream-card-width"), window.innerWidth, window.innerHeight, root.dataset.surface]);
+}
+
 let renderedStreamTabsLayout = "";
 let renderedStreamTabsGeometry = "";
+let renderedTabSizes = [];
 const renderedStreamTabPresentation = new WeakMap();
 
-function renderStreamTabs() {
+function renderStreamTabs({ questionOnly = false } = {}) {
   if (!streamTabs) return;
   const selected = currentTask();
   const workspaceId = workspaceKey(selected);
@@ -5431,6 +5476,8 @@ function renderStreamTabs() {
     delete streamTabs.dataset.workspaceId;
     renderedStreamTabsLayout = "";
     renderedStreamTabsGeometry = "";
+    renderedTabSizes = [];
+    overflowBoundary = null;
     measuredStreamTabsLayout = "";
     return;
   }
@@ -5563,6 +5610,8 @@ function renderStreamTabs() {
   const geometry = JSON.stringify([root.lang, root.dataset.theme, root.dataset.themeVariant, tabGeometry]);
   const geometryChanged = geometry !== renderedStreamTabsGeometry;
   renderedStreamTabsGeometry = geometry;
+  renderedTabSizes = tabGeometry;
+  if (overflowBoundary) overflowBoundary.reuse = questionOnly && retainLayout && geometryChanged;
   if (retainLayout) {
     const wasHidden = streamTabs.hidden;
     streamTabs.hidden = false;
@@ -8898,7 +8947,17 @@ function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPre
 
 function createRenderedMessage(spec, previous) {
   const rendered = renderMessage(spec.message, { transcriptEntry: spec.transcriptEntry });
-  if (previous) restoreMarkdownImages(rendered, collectMarkdownImages(previous));
+  if (previous) {
+    // Materialize the already open timeline before transferring its images.
+    if (previous.querySelector("details[data-turn-history][open]")) {
+      const timeline = rendered.querySelector("details[data-turn-history]");
+      if (timeline) {
+        timeline.open = true;
+        syncDeferredDisclosure(timeline);
+      }
+    }
+    retainMessageImages(previous, rendered);
+  }
   if (!spec.withDiff) return rendered;
   return el("div", { class: "message-with-diff" }, [
     rendered,
@@ -9587,12 +9646,51 @@ function codexFileCitation(raw) {
 
 // Carry decoded images and pending reads only across redraws of the same
 // message. A new destination, an ordinary link or a different owner starts fresh.
+function markdownImageKey(link) {
+  const group = traceDetailSources.get(link.closest(".turn-trace-reasoning"));
+  const user = link.closest(".msg-user");
+  return JSON.stringify([group?.sourceItemId, group?.id, user?.dataset.messageKey, link.dataset.markdownImage]);
+}
+
+// Keep the decoded image only. The new attachment button owns the current
+// gallery, click destination and position even after a reorder.
+const thumbnailItems = new WeakMap();
+function userThumbnailKey(button) {
+  const item = thumbnailItems.get(button);
+  const user = button.closest(".msg-user");
+  if (!item || !user) return null;
+  const { provider, threadId, clientUserMessageId, messageId } = user.dataset;
+  const messageKey = clientUserMessageId || user.dataset.messageKey || messageId;
+  if (!messageKey) return null;
+  return JSON.stringify([provider, threadId, messageKey, item.id, item.name, item.type, item.size, item.revision]);
+}
+
+function retainMessageImages(previous, next) {
+  restoreMarkdownImages(next, collectMarkdownImages(previous));
+  const images = new Map();
+  for (const image of previous.querySelectorAll(".msg-user .attachment-image > img")) {
+    const key = userThumbnailKey(image.parentElement);
+    if (!key) continue;
+    if (!images.has(key)) images.set(key, []);
+    images.get(key).push(image);
+  }
+  if (!images.size) return;
+  for (const button of next.querySelectorAll(".msg-user .attachment-image.attachment-loading")) {
+    const image = images.get(userThumbnailKey(button))?.shift();
+    if (!image) continue;
+    attachmentThumbnailObserver?.unobserve(button);
+    delete button.__agentHubLoadThumbnail;
+    button.classList.remove("attachment-loading");
+    button.replaceChildren(image);
+  }
+}
+
 function collectMarkdownImages(rootNode) {
   const links = rootNode.querySelectorAll("a[data-markdown-image]");
   if (!links.length) return null;
   const images = new Map();
   for (const link of links) {
-    const key = link.dataset.markdownImage;
+    const key = markdownImageKey(link);
     if (!images.has(key)) images.set(key, []);
     images.get(key).push(link);
   }
@@ -9602,20 +9700,47 @@ function collectMarkdownImages(rootNode) {
 function restoreMarkdownImages(rootNode, images) {
   if (!images) return;
   for (const link of rootNode.querySelectorAll("a[data-markdown-image]")) {
-    const previous = images.get(link.dataset.markdownImage)?.shift();
+    const previous = images.get(markdownImageKey(link))?.shift();
     if (!previous || previous === link) continue;
     attachmentThumbnailObserver?.unobserve(link);
     link.replaceWith(previous);
   }
 }
 
+// Tie a lazy file request to the render that introduced it. Do not send
+// paths, names, URLs or message text to the trace sink.
+function chatImageTiming(node, action, requestTraceId) {
+  const trace = window.AgentHubCommandTrace;
+  const commandId = trace.newId();
+  const started = trace.now();
+  const owner = node.closest("[data-turn-id]");
+  const metadata = { requestTraceId, threadId: owner?.dataset.threadId, turnId: owner?.dataset.turnId };
+  return {
+    commandId,
+    loaded(image) {
+      const loaded = trace.now();
+      const finish = event => {
+        const ok = event.type === "load";
+        trace.record("ui-render", action + "-load", trace.now() - loaded, commandId, metadata,
+          Date.now(), ok ? "succeeded" : "failed");
+        if (ok) trace.afterPaint("ui-render", action + "-paint", started, commandId, metadata, null,
+          () => image.isConnected && image.naturalWidth > 0);
+      };
+      image.addEventListener("load", finish, { once: true });
+      image.addEventListener("error", finish, { once: true });
+    },
+  };
+}
+
 function observeMarkdownImage(link, preview, label) {
+  const requestTraceId = window.AgentHubCommandTrace.currentId();
   link.dataset.markdownImageLabel = label;
   link.dataset.markdownImage = JSON.stringify([preview.localPath, link.href, label, link.title, link.hasAttribute("data-hub-result")]);
   // Keep the link usable, but let a later redraw start a new read after failure.
   const failed = () => { delete link.dataset.markdownImage; };
   loadVisibleAttachmentThumbnail(link, () => {
     if (!link.isConnected) return failed();
+    const timing = preview.localPath && chatImageTiming(link, "inline-image", requestTraceId);
     const render = source => {
       if (!source || !link.isConnected) return failed();
       const image = el("img", { alt: label, decoding: "async", referrerPolicy: "no-referrer" });
@@ -9632,9 +9757,10 @@ function observeMarkdownImage(link, preview, label) {
         link.replaceChildren(image);
         if (above) scroll.scrollTop = scroll.scrollHeight - previousOffset;
       };
+      if (timing) timing.loaded(image);
       image.src = url;
     };
-    if (preview.localPath) emit("resource:inline-image", { localPath: preview.localPath, render });
+    if (preview.localPath) emit("resource:inline-image", { localPath: preview.localPath, render, commandId: timing.commandId });
     else render(preview.url);
   });
 }
@@ -11081,6 +11207,13 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
   const known = liveAnswers?.forms.get(clientUserMessageId);
   if (known) resolve(known, restoreOpen);
   else {
+    // A confirmed local submission or the page itself can supply the
+    // frozen answer synchronously. Build a preview only for a cache miss.
+    emitIntent("history:question-answer", { identity, resolve });
+    if (article.dataset.answerKind) {
+      if (restoreOpen) openTurnInput(article);
+      return;
+    }
     const preview = String(message.text ?? "").trim();
     // Legacy raw provider input is not the readable user projection.
     const readable = preview && !/^Ответ на (?:диалог|вопрос агента) \[[^\]\n]+\](?:\n|$)/u.test(preview);
@@ -11097,7 +11230,6 @@ function showQuestionAnswer(article, actions, message, task, liveAnswers) {
         ]),
       ]));
     }
-    emitIntent("history:question-answer", { identity, resolve });
   }
 }
 
@@ -12287,26 +12419,32 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       history.groups.map(({ id, activityCount, omittedGroupsBefore, omittedActivities }) =>
         [id, activityCount, omittedGroupsBefore, omittedActivities])]
       : { ...renderParts.trace, owner: traceOwner, activityTimeline: live.activityTimeline }, () => {
-    const liveAnswers = captureLiveAnswers(liveTrace, JSON.stringify(traceOwner));
+    const owner = JSON.stringify(traceOwner);
+    const sameTurn = liveMessage.turnId && liveAnswerDisclosures.get(liveTrace)?.owner === owner;
+    const liveAnswers = captureLiveAnswers(liveTrace, owner);
+    const replaceTrace = nodes => {
+      if (sameTurn && nodes.length) retainMessageImages(liveTrace, nodes[0]);
+      liveTrace.replaceChildren(...nodes);
+    };
     const actionFeeds = new Map(Array.from(liveTrace.querySelectorAll("details[data-trace-group-id]"),
       details => [details.dataset.traceGroupId, details]));
     if (history) {
       const entries = turnHistoryEntries({ ...history, items: historyItems, liveAnswers }, liveMessage, { actionFeeds });
       const activity = turnHistoryActionFeed(history, liveMessage, actionFeeds);
       if (activity) entries.push(activity);
-      liveTrace.replaceChildren(...(entries.length
-        ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []));
+      replaceTrace(entries.length
+        ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []);
       return;
     }
     const openGroupIds = new Set(Array.from(
       liveTrace.querySelectorAll("details[data-trace-group-id][open]"),
       (details) => details.dataset.traceGroupId,
     ));
-    liveTrace.replaceChildren(...(groups.length || live.activityTimeline?.length ? [turnTraceGroupsNode(groups, {
+    replaceTrace(groups.length || live.activityTimeline?.length ? [turnTraceGroupsNode(groups, {
       openGroupIds,
       identity: liveMessage,
       actionFeeds,
-    })] : []));
+    })] : []);
   });
   liveCardRenderController.reconcile(node, "trace-summary", renderParts.traceSummary, () => {
     const summary = liveTrace.querySelector(
@@ -13556,14 +13694,19 @@ function attachmentThumbnail(item, source, generatedFinal) {
 }
 
 function observeAttachmentThumbnail(node, item, generatedFinal) {
+  thumbnailItems.set(node, item);
+  const requestTraceId = window.AgentHubCommandTrace.currentId();
   loadVisibleAttachmentThumbnail(node, () => {
     if (!node.isConnected) return;
+    const timing = chatImageTiming(node, "chat-thumbnail", requestTraceId);
     emit("attachment:thumbnail", {
-      attachment: item,
+      attachment: item, commandId: timing.commandId,
       render: (source) => {
         if (!node.isConnected || !source) return;
         node.classList.remove("attachment-loading");
-        node.replaceChildren(attachmentThumbnail(item, source, generatedFinal));
+        const image = attachmentThumbnail(item, source, generatedFinal);
+        timing.loaded(image);
+        node.replaceChildren(image);
       },
       fail: ({ missing = false } = {}) => {
         if (!node.isConnected) return;
@@ -16977,6 +17120,7 @@ async function handleAction(action, trigger, event) {
       emit("approval:respond", {
         taskId,
         id: trigger.dataset.approvalId,
+        clientTraceId: window.AgentHubCommandTrace.interactionFor(event)?.commandId,
         decision: "submit",
         answers,
       });
@@ -17242,7 +17386,12 @@ const AgentHub = {
       if (chatNeedsRender) renderChat();
       else {
         if (navigationChanged) renderStreamTabs();
-        if (selectedTaskDataChanged) renderStreamChatHeader(nextSelectedTask);
+        if (selectedTaskDataChanged) {
+          const { context: oldContext, ...before } = previousSelectedTask ?? {};
+          const { context: newContext, ...after } = nextSelectedTask ?? {};
+          if (!sameData(before, after)) renderStreamChatHeader(nextSelectedTask);
+          if (!sameData(oldContext, newContext)) renderContextUsage(nextSelectedTask);
+        }
       }
     } finally {
       transientAnswerArrivalTaskIds = new Set();

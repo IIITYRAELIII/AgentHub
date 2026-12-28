@@ -1,4 +1,5 @@
 import path from "node:path";
+import { stat } from "node:fs/promises";
 import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
 import { codexTerminalTraceInput } from "./codex-terminal-trace.mjs";
 
@@ -106,6 +107,17 @@ export function createCodexGeneratedImageCapture({ importAttachments, commandTra
   return { observe, confirm, read };
 }
 
+async function fileRevision(file) {
+  const info = await stat(file, { bigint: true }).catch(() => null);
+  return info?.isFile() && info.size > 0n
+    ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":") : null;
+}
+
+async function revisionOfImages(files) {
+  const revisions = await Promise.all(files.map(fileRevision));
+  return revisions.every(Boolean) ? revisions.join("|") : null;
+}
+
 export function createCodexTerminalAttachmentResolver({
   knownRolloutPath,
   readRolloutActivity,
@@ -116,6 +128,9 @@ export function createCodexTerminalAttachmentResolver({
   wait = delay,
   logger = console,
 }) {
+  // A completed native item can carry the saved path but no call_id. Keep
+  // polling for late output without re-importing the same proven files.
+  const pendingImages = new Map();
   return async function resolveCodexTerminalAttachments(run, turnId, {
     foreground = false, onRolloutTiming, onRolloutLookup, imageGenerationCount = 0,
     verifySnapshotCompleteness = false, onSettled, onRecoveryCheck,
@@ -128,6 +143,28 @@ export function createCodexTerminalAttachmentResolver({
         : []).filter((source) => (
         source?.type === "generated-path" && String(source.value ?? "").trim()
       ));
+      const historical = run?.historicalRecovery === true && verifySnapshotCompleteness
+        && onSettled && !foreground && !run.nativeCaptureComplete;
+      const key = historical && JSON.stringify([run.threadId, normalizedTurnId]);
+      let checkedPath;
+      let rolloutRevision;
+      let identity;
+      if (historical) {
+        const lookup = () => knownRolloutPath?.(run.threadId, run.startedAt);
+        checkedPath = String(run.rolloutPath ?? "").trim() || await (onRolloutLookup ? onRolloutLookup(lookup) : lookup());
+        const previous = pendingImages.get(key);
+        pendingImages.delete(key);
+        if (checkedPath) {
+          identity = JSON.stringify([checkedPath, imageGenerationCount, exactSources.map(source => source.value)]);
+          rolloutRevision = await fileRevision(checkedPath);
+          if (rolloutRevision && previous?.identity === identity && previous.revision === rolloutRevision
+              && await revisionOfImages(previous.files) === previous.images) {
+            pendingImages.set(key, previous);
+            onRecoveryCheck?.("image-evidence", { reusedImages: true });
+            return previous.attachments.map(item => ({ ...item }));
+          }
+        }
+      }
       if (exactSources.length) {
         if (typeof importAttachments !== "function") return [];
         const attachments = await importAttachments(exactSources);
@@ -147,7 +184,7 @@ export function createCodexTerminalAttachmentResolver({
       const delays = run?.historicalRecovery === true ? retryDelaysMs.slice(0, 1) : retryDelaysMs;
       for (const retryDelayMs of delays) {
         if (retryDelayMs > 0) await wait(retryDelayMs);
-        const rolloutPath = String(run?.rolloutPath ?? "").trim()
+        const rolloutPath = historical ? checkedPath : String(run?.rolloutPath ?? "").trim()
           || (onRolloutLookup
             ? await onRolloutLookup(() => knownRolloutPath?.(run?.threadId, run?.startedAt))
             : await knownRolloutPath?.(run?.threadId, run?.startedAt));
@@ -191,7 +228,9 @@ export function createCodexTerminalAttachmentResolver({
           continue;
         }
         if (typeof importAttachments !== "function") return [];
-        const attachments = await importAttachments(observedSources ? [...observedSources.values()] : sources);
+        const files = [];
+        const attachments = await importAttachments(observedSources ? [...observedSources.values()] : sources,
+          historical ? { onGeneratedImageFiles: (source, target) => files.push(source, target) } : undefined);
         if (Array.isArray(attachments) && attachments.length) {
           if (observedSources) {
             const byId = new Map(bestAttachments.map((attachment) => [attachment.id, attachment]));
@@ -200,7 +239,18 @@ export function createCodexTerminalAttachmentResolver({
             }
             bestAttachments = [...byId.values()];
             const availableCount = bestAttachments.filter((attachment) => !attachment.missing).length;
-            if (!pendingImage && availableCount >= Math.max(expectedImages, observedSources.size)) {
+            const completeSet = availableCount >= Math.max(expectedImages, observedSources.size);
+            if (historical && pendingImage && completeSet && !activity.sourceUnavailable && terminalStatus
+                && files.length === observedSources.size * 2 && rolloutRevision
+                && bestAttachments.every(item => !item.missing)) {
+              const images = await revisionOfImages(files);
+              if (images && await fileRevision(checkedPath) === rolloutRevision) {
+                pendingImages.set(key, { identity, revision: rolloutRevision, files, images,
+                  attachments: bestAttachments.map(item => ({ ...item })) });
+                if (pendingImages.size > 128) pendingImages.delete(pendingImages.keys().next().value);
+              }
+            }
+            if (!pendingImage && completeSet) {
               if (!activity.sourceUnavailable && (finalObserved || terminalStatus)) onSettled?.();
               return bestAttachments;
             }

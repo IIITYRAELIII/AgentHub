@@ -3,11 +3,6 @@ import { durationStartForRecord } from "../domain/turn-duration-recovery.mjs";
 import path from "node:path";
 import { interfaceLocalization } from "../../assets/web-app/interface-language/index.mjs";
 
-import {
-  estimateMissingCodexUsage,
-  IMAGE_GENERATION_ESTIMATE_CREDITS,
-  looksLikeImageGenerationPrompt,
-} from "../domain/codex-usage-estimate.mjs";
 import { isCodexAutoCompactionTurnId } from "../domain/codex-internal-turn.mjs";
 import { isInheritedSubagentTurn } from "../domain/subagent-turn-identity.mjs";
 import { formatQuotaUnits, PROVISIONAL_QU_PER_API_CREDIT,
@@ -87,8 +82,9 @@ export function normalizeEstimatedCredits(value) {
 function normalizeImageGenerationCount(value, { estimatedCredits = 0, estimateKind = "" } = {}) {
   const explicit = Math.max(0, Math.floor(Number(value) || 0));
   if (explicit) return explicit;
+  // Legacy ledgers stored 90 credits per image instead of a separate count.
   if (String(estimateKind ?? "").trim() !== "imagegen-default") return 0;
-  return Math.max(0, Math.round(normalizeEstimatedCredits(estimatedCredits) / IMAGE_GENERATION_ESTIMATE_CREDITS));
+  return Math.max(0, Math.round(normalizeEstimatedCredits(estimatedCredits) / 90));
 }
 
 function mergeLedgerAccounting(existing, incoming) {
@@ -293,14 +289,6 @@ export function normalizedLedger(value = {}, { defaultProjectRoot = "" } = {}) {
         status,
         usageReported,
       })) continue;
-      const estimate = provider === "codex"
-        ? estimateMissingCodexUsage({
-          status,
-          usageReported,
-          prompt,
-          imageGenerationCount: record?.imageGenerationCount,
-        })
-        : null;
       let workLogId = null;
       if (record?.workLogId) workLogId = normalizeWorkLogId(record.workLogId);
       const serviceUsageKind = ["context-probe", "context-compaction"].includes(record?.serviceUsageKind)
@@ -313,9 +301,9 @@ export function normalizedLedger(value = {}, { defaultProjectRoot = "" } = {}) {
         record?.estimatedCredits
           ?? (sourceVersion < 6 && record?.estimatedUnits != null
             ? Number(record.estimatedUnits) / 8_000
-            : estimate?.estimatedCredits),
+            : 0),
       );
-      const estimateKind = String(record?.estimateKind ?? estimate?.estimateKind ?? "").trim();
+      const estimateKind = String(record?.estimateKind ?? "").trim();
       turns[key] = {
         workLogId,
         projectRoot: normalizeProjectRoot(record?.projectRoot, defaultProjectRoot),

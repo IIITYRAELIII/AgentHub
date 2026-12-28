@@ -334,6 +334,7 @@ export function createDesktopShellComposition({
         workspaceCatalogStore.interstreamOriginForClientMessage(clientUserMessageId)
       ),
       approvalSnapshot: () => approvalController.snapshot(),
+      readQuestionAnswers: params => approvalController.asyncQuestions.readAnswers(params),
       restartBlockingRuns: runtime.restartBlockingRuns,
       recentRestartFailure,
       compactionCount: () => contextCompactions.runningCount(),

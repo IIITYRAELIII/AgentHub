@@ -186,6 +186,7 @@ export function createDesktopReadSystemWiring({
       lastTaskMessage: services.lastTaskMessage,
     },
     history: {
+      readQuestionAnswers: services.readQuestionAnswers,
       backgroundVisibility: services.backgroundVisibility,
       recoverCompactionEstimate: services.recoverCompactionEstimate,
       readLocalInterruptions: services.readLocalInterruptions,

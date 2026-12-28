@@ -1,11 +1,9 @@
 import { parentPort, workerData } from "node:worker_threads";
 
 import { scanCodexHistoricalRollout, scanCodexTurnPricingMetadata } from "./codex-turn-usage.mjs";
-import { imageBackfillSourceKey } from "./codex-historical-backfill.mjs";
 import { uuidV7TimestampMs } from "./codex-subagent-accounting.mjs";
 
 let readBytes;
-let imageInput;
 try {
   if (workerData.mode === "pricing") {
     const result = await scanCodexTurnPricingMetadata(workerData.transcriptPath, workerData.turnIds, {
@@ -18,13 +16,7 @@ try {
     parentPort.postMessage({ ok: true, result });
   } else {
     const rolloutCreatedAt = uuidV7TimestampMs(workerData.rolloutId);
-    const file = workerData.file;
-    const result = await scanCodexHistoricalRollout(workerData.transcriptPath, file ? {
-      createReadStreamImpl: (_path, options) => {
-        imageInput = file.createReadStream({ ...options, autoClose: false });
-        return imageInput;
-      },
-    } : {});
+    const result = await scanCodexHistoricalRollout(workerData.transcriptPath);
     const turns = result.turns.flatMap((turn) => {
       if (turn.compactionOnly === true && turn.reported !== true) return [];
       const createdAt = uuidV7TimestampMs(turn.turnId);
@@ -37,26 +29,11 @@ try {
       } = turn;
       return [portable];
     });
-    if (file) {
-      const info = await file.stat({ bigint: true });
-      const complete = BigInt(result.nextOffset) === info.size && BigInt(imageInput.bytesRead) === info.size;
-      const stillMatches = workerData.key && workerData.key === imageBackfillSourceKey(info, workerData.rolloutId, workerData.transcriptPath);
-      const images = turns.filter(turn => turn.imageGenerationCount > 0)
-        .map(({ turnId, imageGenerationCount, estimatedCredits, estimateKind }) =>
-          ({ turnId, imageGenerationCount, estimatedCredits, estimateKind }));
-      const emptySource = complete && stillMatches && images.length === 0 ? workerData.key : "";
-      parentPort.postMessage({ ok: true, readBytes: imageInput.bytesRead,
-        result: { turns: images, emptySource, reused: false } });
-    } else {
-      parentPort.postMessage({ ok: true, turns });
-    }
+    parentPort.postMessage({ ok: true, turns });
   }
 } catch (error) {
   parentPort.postMessage({
-    ok: false, readBytes: imageInput?.bytesRead ?? readBytes,
+    ok: false, readBytes,
     error: String(error?.stack ?? error?.message ?? error),
   });
-} finally {
-  imageInput?.destroy();
-  await workerData.file?.close();
 }

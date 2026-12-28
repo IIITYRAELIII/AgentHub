@@ -94,7 +94,6 @@ for (const [name, change] of [
   ['project scope', s => { s.options.projectRoots = [path.join(s.root, 'another')]; }],
   ['device identity', s => { s.options.localDeviceId = 'remote'; }],
   ['device label', s => { s.options.localDeviceLabel = 'Changed device'; }],
-  ['image version', s => { s.options.imageBackfillVersion = 'image-fixture-version'; }],
   ['pricing version', s => {
     const db = new DatabaseSync(s.databaseFile);
     try { db.exec("UPDATE journal_store_meta SET value = 'old-fixture-pricing' WHERE key = 'pricing_projection_version'"); }
@@ -289,10 +288,9 @@ test('a concurrent SQLite commit at reuse consumption skips the full read and re
   }
 });
 
-for (const marker of ['pricing_projection_version', 'image_backfill_version']) {
+for (const marker of ['pricing_projection_version']) {
   test('version drift during a warm Workspace callback rebuilds: ' + marker, async t => {
     const s = await fixture(t);
-    s.options.imageBackfillVersion = 'image-fixture-v1';
     await s.project();
     assert.equal((await s.project()).projectionReused, true);
     const revision = await s.journal.currentRevision();
@@ -310,8 +308,7 @@ for (const marker of ['pricing_projection_version', 'image_backfill_version']) {
     assert.equal(result.projected, true);
     assert.equal(result.projectionMode, 'full');
     assert.ok(result.revision > revision);
-    assert.notEqual(marker === 'pricing_projection_version'
-      ? await s.journal.pricingProjectionVersion() : await s.journal.imageBackfillVersion(), 'stale-marker');
+    assert.notEqual(await s.journal.pricingProjectionVersion(), 'stale-marker');
     await s.oracle();
     assert.equal((await s.project()).projectionReused, true);
   });
@@ -351,11 +348,10 @@ for (const marker of ['pricing_projection_version', 'image_backfill_version']) {
         await journal.upsertRecords([{ provider: 'codex', threadId: 'thread', turnId: 'turn', projectRoot: root,
           completedAt: '2026-10-06T10:00:00Z', body: 'durable answer' }]);
         const options = { projectRoots: [root], defaultProjectRoot: root,
-          imageBackfillVersion: 'image-fixture-v1', now: Date.parse('2026-10-07T12:00:00Z') };
+          now: Date.parse('2026-10-07T12:00:00Z') };
         assert.equal((await worker.projectJournal(options)).projected, true);
         if (boundary === 'consume') assert.equal((await worker.projectJournal(options)).projectionReused, true);
-        else assert.equal(marker === 'pricing_projection_version'
-          ? await journal.pricingProjectionVersion() : await journal.imageBackfillVersion(), 'stale-marker');
+        else assert.equal(await journal.pricingProjectionVersion(), 'stale-marker');
         const before = await journal.currentRevision();
         const rebuilt = await worker.projectJournal(options);
         assert.equal(rebuilt.projectionReused, false);
@@ -364,8 +360,7 @@ for (const marker of ['pricing_projection_version', 'image_backfill_version']) {
         assert.equal(rebuilt.revision, before + 1);
         assert.ok(Number.isFinite(rebuilt.fullTurnReadMs));
         if (boundary === 'consume') assert.equal(rebuilt.fullRenderReason, 'reuse-fence');
-        assert.notEqual(marker === 'pricing_projection_version'
-          ? await journal.pricingProjectionVersion() : await journal.imageBackfillVersion(), 'stale-marker');
+        assert.notEqual(await journal.pricingProjectionVersion(), 'stale-marker');
         assert.equal(JSON.parse(await readFile(fenceOutcome, 'utf8')), false);
         assert.equal((await worker.projectJournal(options)).projectionReused, true);
       } finally { await worker.close(); journal.close(); await rm(root, { recursive: true, force: true }); }

@@ -99,12 +99,13 @@ test("an old journal resumes SQL history preparation and observes intervening sa
   }
   await compare();
 
-  // A ledger-version upgrade can change how an existing image estimate is
-  // interpreted even when that row's JSON was never touched.
+  // Ledger v9 ignores legacy units. Do not invent a replacement price
+  // from the prompt or the number of images when rebuilding the projection.
   old.exec("UPDATE journal_store_meta SET value = '9' WHERE key = 'ledger_version'");
   assert.equal(checkpoint().complete, 0);
   await worker.prepareUsageHistoryColumns();
   assert.equal(old.prepare("SELECT estimated_credits FROM journal_usage_history WHERE turn_id = 'a-image'").get()
-    .estimated_credits, 90);
+    .estimated_credits, 0);
+  assert.equal(old.prepare("SELECT json_extract(record_json, '$.estimatedUnits') AS units FROM journal_records WHERE turn_id = 'a-image'").get().units, 240_000);
   await compare();
 });

@@ -596,6 +596,12 @@ test("the last submitted question updates existing indicators and moves its acti
         await trace.flush();
         const spans = window.dialogRenderSpans.filter(span => span.stage === "ui-render" && span.outcome === "succeeded");
         if (spans.some(span => span.metadata?.action === "approval-answer-paint")) {
+          const paint = spans.find(span => span.metadata.action === "approval-answer-paint");
+          for (const action of ["approval-close-form", "approval-indicators"]) {
+            if (!spans.some(span => span.metadata.action === action && span.commandId === paint.commandId)) {
+              throw new Error("Missing step for the same answer: " + action);
+            }
+          }
           const { startedAt, finishedAt } = window.questionPatchWindow;
           return spans.filter(span => span.observedAtMs >= startedAt && span.observedAtMs <= finishedAt)
             .map(span => span.metadata.action);

@@ -646,7 +646,42 @@ function historyMessagePresentation(message, identity, receipt, { auditedOrigin 
     messageKind: origin ? "interstream" : String(message.kind ?? "").trim() };
 }
 
+// Frozen forms are presentation data. Add only those fitting the spare
+// envelope space, without displacing turns, changing cursors or versioning
+// a second copy of the user's message.
+function includeHistoryAnswers(page, maxBytes, itemsJson, read) {
+  const identities = new Map();
+  for (const turn of [...page.items, page.focusedItem]) {
+    for (const { role, clientUserMessageId } of turn?.messages ?? []) {
+      if (role !== "user" || !/^question-answer:[a-f0-9]{64}$/.test(clientUserMessageId)) continue;
+      const { provider, threadId } = turn;
+      const identity = { provider, threadId, ...(page.streamId ? { streamId: page.streamId } : {}), clientUserMessageId };
+      identities.set(JSON.stringify(identity), identity);
+    }
+  }
+  if (!identities.size) return;
+  // Reuse the version input. Only the envelope still needs measuring.
+  const envelopeBytes = Buffer.byteLength(JSON.stringify({ ...page, items: [] })) - 2;
+  let remaining = maxBytes - envelopeBytes - Buffer.byteLength(itemsJson) - Buffer.byteLength(',"questionAnswers":[]');
+  const pending = [...identities.values()].reverse();
+  const entries = [];
+  for (let i = 0; i < pending.length && remaining > 0; i += 8) {
+    const messages = pending.slice(i, i + 8);
+    const answers = read({ messages });
+    for (const [index, identity] of messages.entries()) {
+      if (!answers[index]) continue;
+      const entry = { ...identity, answer: answers[index] };
+      const size = Buffer.byteLength(JSON.stringify(entry)) + Number(entries.length > 0);
+      if (size > remaining) continue;
+      entries.push(entry);
+      remaining -= size;
+    }
+  }
+  if (entries.length) page.questionAnswers = entries;
+}
+
 export function createDesktopTaskHistoryFactory({
+  readQuestionAnswers,
   selection,
   catalog,
   backgroundVisibility = () => null,
@@ -2119,13 +2154,14 @@ export function createDesktopTaskHistoryFactory({
       });
       return { ...history, ...focusPayload };
     });
-    const { itemsVersion, version } = sync("history-version", () => {
+    const { itemsVersion, version, itemsJson } = sync("history-version", () => {
       const { items, ...metadata } = fitted;
-      const itemsVersion = createHash("sha256").update(JSON.stringify(items))
+      const itemsJson = JSON.stringify(items);
+      const itemsVersion = createHash("sha256").update(itemsJson)
         .digest("base64url").slice(0, HISTORY_VERSION_LENGTH);
       const version = createHash("sha256").update(JSON.stringify({ itemsVersion, ...metadata }))
         .digest("base64url").slice(0, HISTORY_VERSION_LENGTH);
-      return { itemsVersion, version };
+      return { itemsVersion, version, itemsJson };
     });
     // This request's refresh outcome also matters when its page bytes match.
     const refreshOutcome = {
@@ -2143,6 +2179,16 @@ export function createDesktopTaskHistoryFactory({
         ...refreshOutcome,
       };
     }
-    return { ...fitted, version, itemsVersion, ...refreshOutcome };
+    const response = { ...fitted, version, itemsVersion, ...refreshOutcome };
+    if (params.includeQuestionAnswers === true && readQuestionAnswers) {
+      try {
+        sync("history-question-answers", () =>
+          includeHistoryAnswers(response, historyResponseBytes(params.maxResponseBytes), itemsJson, readQuestionAnswers));
+      } catch {
+        // Leave the readable message and the ordinary addressed lookup available.
+        warn("History answer projection unavailable");
+      }
+    }
+    return response;
   };
 }

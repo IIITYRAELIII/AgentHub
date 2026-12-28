@@ -30,12 +30,23 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   const mobile = !dialog;
   const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1280, height: 844 }, isMobile: mobile, hasTouch: mobile });
   page.setDefaultTimeout(5000);
+  let lookups = 0;
+  const observePreview = () => {
+    window.answerPreviewSeen = false;
+    new MutationObserver(() => {
+      if (document.querySelector("[data-answer-preview], .turn-input-loading")) window.answerPreviewSeen = true;
+    }).observe(document, { childList: true, subtree: true });
+  };
+  await page.addInitScript(observePreview);
   const initial = snapshot();
   initial.pendingApprovals = service.snapshot();
   const errors = await openFixture(page, { fixtureSnapshot: initial, surface: "web", localWeb: true,
     beforeNavigation: () => page.route("**/api/control*", async route => {
       const { action, params } = route.request().postDataJSON();
-      if (action === "read-question-answers") return route.fulfill({ json: { ok: true, result: service.readAnswers(params) } });
+      if (action === "read-question-answers") {
+        lookups++;
+        return route.fulfill({ json: { ok: true, result: service.readAnswers(params) } });
+      }
       if (action !== "resolve-approval") return route.fallback();
       try {
         const result = await service.resolve(params.key, params.decision, params);
@@ -72,9 +83,24 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   service = await reopen();
   await page.evaluate(value => localStorage.setItem("fixture:snapshot", JSON.stringify(value)), snapshot());
   const { clientUserMessageId, displayText } = sent[0];
+  const live = snapshot();
+  live.version = "live-submitted";
+  Object.assign(live.tasks[0], { running: true, run: { turnId: "live", clientUserMessageId,
+    operationKind: "user-turn", projectionState: "active", stage: "working", prompt: displayText,
+    userMessages: [{ role: "user", itemId: "root", turnUserSlot: "root", clientUserMessageId, text: displayText }] } });
+  await page.evaluate(value => {
+    window.__agentHubFixture.snapshot = value;
+    document.querySelector("[data-provider-connection-retry]").click();
+  }, live);
+  await page.locator("[data-answer-kind] .turn-input-pair").first().waitFor();
+  const livePreview = await page.evaluate(() => window.answerPreviewSeen);
+  const liveLookups = lookups;
+  const identity = { ...target, clientUserMessageId };
+  const [answer] = service.readAnswers({ messages: [identity] });
   await page.addInitScript(stored => document.addEventListener("DOMContentLoaded", () => {
     window.__agentHubFixture.history = stored;
   }), { ...target, start: 0, end: 1, total: 1, messageTotal: 2, nextBefore: null, version: "origin",
+    questionAnswers: [{ ...identity, answer }],
     items: [{ id: "history", completed: true, terminalRevision: 1, messages: [
       { role: "user", itemId: "user", clientUserMessageId, text: displayText },
       { role: "agent", itemId: "agent", phase: "final", text: "Получено" },
@@ -83,7 +109,11 @@ for (const dialog of [true, false]) test((dialog ? "dialog" : "question") +
   if (mobile) await chat.click();
   const archive = page.locator(".answered-card");
   const summary = page.locator(".turn-input > summary");
-  await summary.waitFor();
+  await summary.locator(".turn-input-pair").first().waitFor();
+  const result = { livePreview, liveLookups, historyPreview: await page.evaluate(() => window.answerPreviewSeen),
+    historyLookups: lookups - liveLookups };
+  t.diagnostic(JSON.stringify(result));
+  assert.deepEqual(result, { livePreview: false, liveLookups: 0, historyPreview: false, historyLookups: 0 });
   assert.deepEqual(await summary.locator(".turn-input-pair").allTextContents(),
     ["Туда? · Курьером", "Обратно? · Курьером"]);
   await summary.locator(".turn-input-pair").last().click();

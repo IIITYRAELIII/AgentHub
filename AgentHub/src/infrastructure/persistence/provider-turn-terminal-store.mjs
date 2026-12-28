@@ -4,6 +4,7 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as wait } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 
+import { trackHistoryRecoverySource } from "./history-recovery-checks.mjs";
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer,
   indexReadyAnswerFields, saveReadyAnswerStatus } from "./ready-answer-index.mjs";
@@ -264,7 +265,10 @@ function configure(database) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS provider_turn_terminals_recovery_idx
       ON provider_turn_terminals(committed_at DESC, provider, thread_id, turn_id, payload_bytes);
+    CREATE INDEX IF NOT EXISTS provider_turn_terminals_history_size_idx
+      ON provider_turn_terminals(provider, thread_id, turn_id, payload_bytes);
   `);
+  trackHistoryRecoverySource(database, "provider_turn_terminals");
   // Only the newest bounded recovery window is migrated eagerly. substr caps
   // legacy blob inspection while still distinguishing every admissible
   // payload (<= 2 MiB) from an oversized candidate. New writes persist exact

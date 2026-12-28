@@ -3189,7 +3189,8 @@ async function control(action, params = {}, { signal, onDispatch } = {}) {
     ? params.operationId || commandTrace.newId() : null;
   const started = performance.now();
   const traceMetadata = action === "board-task-move" ? boardMoveTrace : undefined;
-  const tracedParams = { ...params, ...(taskOperationId ? { operationId: taskOperationId } : {}), clientTraceId: commandId, clientTiming: params.clientTiming ?? {
+  const wantsAnswers = ["task-history", "open-task", "open-turn", "workspace-message-open"].includes(action);
+  const tracedParams = { ...params, ...(wantsAnswers ? { includeQuestionAnswers: true } : {}), ...(taskOperationId ? { operationId: taskOperationId } : {}), clientTraceId: commandId, clientTiming: params.clientTiming ?? {
     submittedAtMs: Date.now(), submittedMonotonicMs: started,
     controlStartedAtMs: Date.now(), controlStartedMonotonicMs: started,
     surface: clientTraceSurface(),
@@ -3230,6 +3231,10 @@ async function control(action, params = {}, { signal, onDispatch } = {}) {
         commandTrace.record("ui-control", "task-operation-admitted", performance.now() - started,
           result.taskOperation.requestId, { action, render: result.taskOperation.status });
         result = await waitTaskOperationResult(result, params);
+      }
+      if (wantsAnswers) {
+        const page = action === "task-history" ? result : result?.history;
+        for (const entry of page?.questionAnswers ?? []) rememberAnswer(entry, entry.answer);
       }
       return bindSnapshotBaseline(commandTrace.associate(result, commandId), snapshotBaseline);
     } catch (error) {
@@ -6003,6 +6008,7 @@ function releaseClosedTaskHistories() {
     if (load) load.pending = null;
     historyByTask.delete(id);
     historyWindowByTask.delete(id);
+    answersByTask.delete(id);
     historyPageByTask.delete(id);
     focusedHistoryWindowByTask.delete(id);
     historyRefreshAtByTask.delete(id);
@@ -6083,13 +6089,38 @@ agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed,
   }
 })());
 
+// Cache only frozen projections, scoped to the retained history. A Stream's
+// retained turns can belong to different providers and Threads.
+const answersByTask = new Map();
+function answerKey({ provider, threadId, streamId, clientUserMessageId }) {
+  return JSON.stringify([provider, threadId, streamId ?? "", clientUserMessageId]);
+}
+function rememberAnswer(identity, answer) {
+  if (!answer) return;
+  const id = taskId(identity.provider, identity.threadId, identity.streamId);
+  let forms = answersByTask.get(id);
+  if (!forms) answersByTask.set(id, forms = new Map());
+  const key = answerKey(identity);
+  forms.set(key, answer);
+  const pending = pendingAnswerReads.get(key);
+  if (pending) {
+    pendingAnswerReads.delete(key);
+    for (const apply of pending.resolvers.splice(0)) apply(answer);
+  }
+}
+
 // Group visible answer messages into bounded reads and join rerenders of the
 // same exact answer until its lookup completes.
 const answerReads = [];
 const pendingAnswerReads = new Map();
 agentHub.on("history:question-answer", ({ identity, resolve }) => {
-  const { provider, threadId, streamId, clientUserMessageId } = identity;
-  const key = JSON.stringify([provider, threadId, streamId ?? "", clientUserMessageId]);
+  const key = answerKey(identity);
+  const id = taskId(identity.provider, identity.threadId, identity.streamId);
+  const known = answersByTask.get(id)?.get(key);
+  if (known) {
+    resolve(known);
+    return;
+  }
   const pending = pendingAnswerReads.get(key);
   if (pending) {
     pending.resolvers.push(resolve);
@@ -6101,14 +6132,17 @@ agentHub.on("history:question-answer", ({ identity, resolve }) => {
   if (answerReads.length !== 1) return;
   queueMicrotask(() => {
     while (answerReads.length) {
-      const batch = answerReads.splice(0, 8);
+      const batch = answerReads.splice(0, 8).filter(item => item.resolvers.length);
+      if (!batch.length) continue;
       const messages = batch.map(item => item.identity);
       const clientTraceId = commandTrace.newId();
       const started = performance.now();
       void control("read-question-answers", { messages, clientTraceId }).catch(() => []).then(results => {
         let painted;
         batch.forEach((item, index) => {
+          if (pendingAnswerReads.get(item.key) !== item) return;
           pendingAnswerReads.delete(item.key);
+          rememberAnswer(item.identity, results?.[index]);
           for (const apply of item.resolvers) {
             const node = apply(results?.[index]);
             if (node?.isConnected) painted = node;
@@ -7865,13 +7899,13 @@ agentHub.on("selection:set", async ({ key, value, mutationId = "", settled }) =>
     settled?.();
   }
 });
-agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async () => {
+agentHub.on("approval:respond", ({ id, decision, answers, clientTraceId }) => runAction(async () => {
   const question = decision === "submit" && lastSnapshot?.pendingApprovals?.find((approval) => (
     (approval.key ?? approval.id) === id && approval.kind === "async-user-input"
   ));
   if (question && (answeredAsyncQuestions.has(id) || answeringAsyncQuestions.has(id))) return;
   if (question) answeringAsyncQuestions.add(id);
-  const traceId = commandTrace.currentId() || commandTrace.newId();
+  const traceId = clientTraceId || commandTrace.currentId() || commandTrace.newId();
   try {
     const receipt = await control("resolve-approval", {
       key: id, decision, clientTraceId: traceId, ...(answers ? { answers } : {}),
@@ -7884,14 +7918,21 @@ agentHub.on("approval:respond", ({ id, decision, answers }) => runAction(async (
     }
     const started = commandTrace.now();
     answeredAsyncQuestions.add(id);
+    const target = receipt.replyTarget;
+    if (target?.provider && target.threadId && target.streamId === question.streamId && receipt.answers) {
+      const { dialog, text, questions } = question;
+      rememberAnswer({ ...target, clientUserMessageId: receipt.clientUserMessageId },
+        { dialog, text: dialog ? text : "", questions, answers: receipt.answers });
+    }
     const task = snapshotTask(lastSnapshot, question.streamId);
     if (task) {
       const stableTaskId = taskId(task.provider, task.threadId, task.streamId);
       const approvals = projectedTaskApprovals(lastSnapshot, task, stableTaskId === snapshotServerSelectedId(lastSnapshot));
-      agentHub.setApprovals(stableTaskId, approvals);
-      agentHub.patchTask(stableTaskId, {
+      commandTrace.measure("ui-render", "approval-close-form",
+        () => agentHub.setApprovals(stableTaskId, approvals), traceId);
+      commandTrace.measure("ui-render", "approval-indicators", () => agentHub.patchTask(stableTaskId, {
         openQuestion: approvals.some((approval) => approval.questions?.length && approval.state !== "dispatching"),
-      });
+      }), traceId);
       commandTrace.afterPaint("ui-render", "approval-answer-paint", started, traceId,
         { streamId: question.streamId }, () => ({
           outcome: document.querySelector('[data-approvals] .approval[data-approval-id="' + CSS.escape(id) + '"]')
@@ -8191,11 +8232,12 @@ function previewHeaders(url, traceId) {
   return sameOriginResource(url) ? { ...authorizationHeaders(), "X-Agent-Hub-Trace-Id": traceId } : {};
 }
 
-async function attachmentBlob(attachment, clientTraceId, { signal, previewLimit } = {}) {
+async function attachmentBlob(attachment, clientTraceId, { signal, previewLimit, inlineImage } = {}) {
   const readBody = response => previewLimit
     ? commandTrace.measure("ui-control", "attachment-viewer-body",
       () => window.AgentHubDocumentPreview.boundedBlob(response, previewLimit), clientTraceId)
-    : response.blob();
+    : inlineImage ? commandTrace.measure("ui-control", "inline-image-body", () => response.blob(), clientTraceId,
+      blob => ({ metadata: { decodedBodyBytes: blob.size } })) : response.blob();
   const id = String(attachment?.id ?? "").trim();
   const directDataUrl = String(attachment?.dataUrl ?? "").trim();
   if (directDataUrl) {
@@ -8213,7 +8255,7 @@ async function attachmentBlob(attachment, clientTraceId, { signal, previewLimit 
   if (!url || /id=$/u.test(url)) throw new Error(clientCopy("files.client.attachmentUnavailable", "Файл вложения недоступен"));
   await localSessionReady;
   const response = await hubFetch(url, {
-    headers: webviewPreview ? {} : previewLimit ? previewHeaders(url, clientTraceId) : authorizationHeaders(),
+    headers: webviewPreview ? {} : previewLimit || inlineImage ? previewHeaders(url, clientTraceId) : authorizationHeaders(),
     cache: "no-store",
     signal,
   }, true, clientTraceId);
@@ -8234,7 +8276,7 @@ function attachmentAccessUrl(access) {
     || `/api/attachment/view?id=${encodeURIComponent(String(access?.id ?? ""))}`;
 }
 
-async function attachmentThumbnailUrl(attachment) {
+async function attachmentThumbnailUrl(attachment, clientTraceId) {
   const direct = window.AgentHubResourceInteractions.attachmentPreviewSource(attachment, Boolean(vscode));
   if (direct) return direct;
   const id = String(attachment?.id ?? "").trim();
@@ -8254,21 +8296,22 @@ async function attachmentThumbnailUrl(attachment) {
       if (!access?.url) throw new Error(clientCopy("files.client.previewMissing", "Ресурс превью не получен"));
       return access.url;
     }
-    const access = await control("open-attachment", { id, preview: true });
+    const access = await control("open-attachment", { id, preview: true, clientTraceId });
     const url = attachmentAccessUrl(access);
     if (!url || /id=$/u.test(url)) throw new Error(clientCopy("files.client.thumbnailUnavailable", "Миниатюра вложения недоступна"));
     await localSessionReady;
     const response = await hubFetch(url, {
-      headers: authorizationHeaders(),
+      headers: previewHeaders(url, clientTraceId),
       cache: "no-store",
-    });
+    }, true, clientTraceId);
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       throw Object.assign(new Error(`Миниатюра вложения недоступна: HTTP ${response.status}`), {
         statusCode: response.status,
       });
     }
-    const blob = await response.blob();
+    const blob = await commandTrace.measure("ui-control", "chat-thumbnail-body", () => response.blob(), clientTraceId,
+      body => ({ metadata: { decodedBodyBytes: body.size } }));
     if (!String(blob.type).toLowerCase().startsWith("image/")) {
       throw new Error(clientCopy("files.client.badThumbnail", "Сервер вернул некорректную миниатюру"));
     }
@@ -8691,13 +8734,13 @@ function workspaceImageUrl(localPath) {
   return `/api/workspace-file?path=${encodeURIComponent(localPath)}&preview=image`;
 }
 
-agentHub.on("resource:inline-image", async ({ localPath, render }) => {
+agentHub.on("resource:inline-image", async ({ localPath, render, commandId }) => {
   let source = null;
   try {
     await localSessionReady;
     if (!vscode || await window.__agentHubDirectTransport?.available()) {
       // Opening the viewer must revalidate access independently of this preview.
-      const { blob } = await attachmentBlob({ url: workspaceImageUrl(localPath) }, commandTrace.newId());
+      const { blob } = await attachmentBlob({ url: workspaceImageUrl(localPath) }, commandId, { inlineImage: true });
       if (blob.type.startsWith("image/")) source = blob;
     }
   } catch {
@@ -8836,9 +8879,9 @@ agentHub.on("attachment:open-original", ({ resource }) => runAction(async () => 
   if (vscode && id) await bridgeCall("open-attachment", { id });
 }));
 
-agentHub.on("attachment:thumbnail", ({ attachment, render, fail }) => void (async () => {
+agentHub.on("attachment:thumbnail", ({ attachment, render, fail, commandId }) => void (async () => {
   try {
-    const url = await attachmentThumbnailUrl(attachment);
+    const url = await attachmentThumbnailUrl(attachment, commandId);
     if (typeof render === "function") render(url);
   } catch (error) {
     const unavailable = window.AgentHubResourceInteractions.unavailableAttachmentError(error);

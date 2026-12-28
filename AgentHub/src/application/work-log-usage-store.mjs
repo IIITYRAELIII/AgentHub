@@ -3,10 +3,6 @@ import { performance } from "node:perf_hooks";
 import { planTurnDurationRecovery } from "../domain/turn-duration-recovery.mjs";
 import { planTurnCompletionRecovery } from "../domain/turn-completion-time.mjs";
 
-import {
-  IMAGE_GENERATION_ESTIMATE_CREDITS,
-  looksLikeImageGenerationPrompt,
-} from "../domain/codex-usage-estimate.mjs";
 import { needsMeasuredPricingUsage, normalizeServiceTier, normalizeTokenUsage, restoreMeasuredPricingUsage } from "../domain/token-usage.mjs";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
 import { journalProjectionVersion, replaceJournalProjectionFromMarkdown } from "./journal-projection-service.mjs";
@@ -313,7 +309,6 @@ export class WorkLogUsageStore {
 
   async #projectDatabase(selectedTurns, {
     includeClaudeUsage = this.#includeClaudeUsage,
-    imageBackfillVersion = null,
   } = {}) {
     const current = await this.#repository.payload();
     const source = await this.#projectionSource();
@@ -330,9 +325,7 @@ export class WorkLogUsageStore {
     });
     const version = `sha256:${crypto.createHash("sha256").update(updated, "utf8").digest("hex")}`;
     if (current?.version === version
-      && await this.#repository.pricingProjectionVersion() === WORK_LOG_ACCOUNTING_PROJECTION_VERSION
-      && (imageBackfillVersion == null
-        || await this.#repository.imageBackfillVersion() === imageBackfillVersion)) {
+      && await this.#repository.pricingProjectionVersion() === WORK_LOG_ACCOUNTING_PROJECTION_VERSION) {
       return { projected: false, reason: "unchanged" };
     }
     await this.#beforeProjectionWrite?.({
@@ -345,7 +338,6 @@ export class WorkLogUsageStore {
       version,
       accountUsageProjectionVersion: WORK_LOG_ACCOUNT_USAGE_PROJECTION_VERSION,
       pricingProjectionVersion: WORK_LOG_ACCOUNTING_PROJECTION_VERSION,
-      imageBackfillVersion,
     });
     return { projected: true };
   }
@@ -617,74 +609,6 @@ export class WorkLogUsageStore {
           startedAt: record.startedAt,
           ...(needsMeasuredPricingUsage(record) ? { recoverUsage: true } : {}),
         }));
-    });
-  }
-
-  missingImageGenerationEstimateTurns({ provider = "codex", allUnestimated = false } = {}) {
-    if (typeof this.#usageSyncStore?.readTurnMetadataCandidates === "function") {
-      return this.#readTurnMetadataCandidates({ provider, kind: "image-estimate", allUnestimated });
-    }
-    return this.#enqueueRead(async () => {
-      const normalizedProvider = String(provider ?? "").trim().toLowerCase();
-      return Object.values(this.#ledger.turns)
-        .filter((record) => (
-          record.provider === normalizedProvider
-          && (allUnestimated || (normalizeEstimatedCredits(record.estimatedCredits) === 0
-            && looksLikeImageGenerationPrompt(record.prompt)))
-        ))
-        .map((record) => ({
-          provider: record.provider,
-          threadId: record.threadId,
-          turnId: record.turnId,
-          projectRoot: record.projectRoot,
-          startedAt: record.startedAt,
-        }));
-    });
-  }
-
-  synchronizeUsageEstimatesAndProject({
-    items = [],
-    projectRoot = this.#defaultProjectRoot,
-    projectionProjectRoots,
-    workLogFile,
-  }) {
-    if (this.#supportsWorkerMetadata()) return this.#synchronizeTurnMetadataAndProject({
-      kind: "image-estimate", items, projectRoot, projectionProjectRoots, workLogFile,
-    });
-    const operation = this.#enqueueMutation(workLogFile, async () => {
-      let updated = 0;
-      for (const item of items) {
-        const provider = String(item?.provider ?? "codex").trim().toLowerCase();
-        const threadId = String(item?.threadId ?? "").trim();
-        const turnId = String(item?.turnId ?? "").trim();
-        const estimatedCredits = normalizeEstimatedCredits(item?.estimatedCredits);
-        if (!provider || !threadId || !turnId || !estimatedCredits) continue;
-        const record = this.#ledger.turns[workLogTurnKey({ provider, threadId, turnId })];
-        if (!record || !sameProjectRoot(record.projectRoot, projectRoot)) continue;
-        const estimateKind = String(item?.estimateKind ?? "").trim();
-        const imageGenerationCount = Math.max(
-          0,
-          Math.floor(Number(item?.imageGenerationCount) || 0),
-          estimateKind === "imagegen-default"
-            ? Math.round(estimatedCredits / IMAGE_GENERATION_ESTIMATE_CREDITS)
-            : 0,
-        );
-        if (record.estimatedCredits === estimatedCredits
-          && record.estimateKind === estimateKind
-          && record.imageGenerationCount === imageGenerationCount) continue;
-        record.estimatedCredits = estimatedCredits;
-        record.estimateKind = estimateKind;
-        record.imageGenerationCount = imageGenerationCount;
-        updated += 1;
-      }
-      if (!updated) return { updated: 0, projected: false, reason: "unchanged" };
-      await this.#save();
-      return { updated };
-    });
-    return operation.then(async (result) => {
-      if (!result.updated) return result;
-      const projection = await this.project(workLogFile, { projectRoot, projectionProjectRoots });
-      return { ...result, projected: projection.projected };
     });
   }
 
@@ -1047,24 +971,6 @@ export class WorkLogUsageStore {
     );
   }
 
-  imageBackfillEmptySources() {
-    return this.#repository.enqueue(
-      () => this.#repository.imageBackfillEmptySources(), { load: false, pointRead: true },
-    );
-  }
-
-  saveImageBackfillEmptySources(keys, expectedVersion) {
-    return this.#repository.enqueue(
-      () => this.#repository.saveImageBackfillEmptySources(keys, expectedVersion), { load: false, pointRead: true },
-    );
-  }
-
-  imageBackfillVersion() {
-    return this.#repository.enqueue(
-      () => this.#repository.imageBackfillVersion(), { load: false, pointRead: true },
-    );
-  }
-
   #workspaceResolver() {
     if (!this.#workspaceCatalogStore) return null;
     const resolve = (reference, resolved) => {
@@ -1120,13 +1026,11 @@ export class WorkLogUsageStore {
     includeClaudeUsage = this.#includeClaudeUsage,
     projectRoot = this.#defaultProjectRoot,
     projectionProjectRoots,
-    imageBackfillVersion = null,
     traceCommandId = "",
   } = {}) {
     if (typeof this.#usageSyncStore?.projectJournal === "function" && !this.#beforeProjectionWrite) {
       return this.#coalescedWorkerProjection({
         includeClaudeUsage,
-        imageBackfillVersion,
         traceCommandId,
         projectRoots: Array.isArray(projectionProjectRoots) && projectionProjectRoots.length
           ? projectionProjectRoots : [projectRoot],
@@ -1134,7 +1038,7 @@ export class WorkLogUsageStore {
     }
     const operation = this.#enqueueMutation(workLogFile, async () => {
       const selectedTurns = this.#turnsForProjection(projectRoot, projectionProjectRoots);
-      return this.#projectDatabase(selectedTurns, { includeClaudeUsage, imageBackfillVersion });
+      return this.#projectDatabase(selectedTurns, { includeClaudeUsage });
     });
     return operation;
   }
@@ -1144,7 +1048,7 @@ export class WorkLogUsageStore {
   // it is in flight share one trailing projection of the exact same scope; an
   // older run never acknowledges a later terminal revision.
   #coalescedWorkerProjection(scope) {
-    const key = JSON.stringify([scope.includeClaudeUsage, scope.projectRoots, scope.imageBackfillVersion]);
+    const key = JSON.stringify([scope.includeClaudeUsage, scope.projectRoots]);
     const lane = this.#journalProjections.get(key);
     if (!lane) return this.#startWorkerProjection(key, scope);
     if (!lane.trailing) {
@@ -1176,7 +1080,7 @@ export class WorkLogUsageStore {
     return run;
   }
 
-  #workerProjection({ includeClaudeUsage, projectRoots, imageBackfillVersion, traceCommandId }) {
+  #workerProjection({ includeClaudeUsage, projectRoots, traceCommandId }) {
     return this.#repositoryBarrier(traceCommandId, "project-journal").then(async () => {
       let projection;
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1185,7 +1089,6 @@ export class WorkLogUsageStore {
           projectRoots,
           includeNestedProjects: this.#includeNestedProjects,
           includeClaudeUsage,
-          imageBackfillVersion,
           localDeviceId: this.#usageSyncDeviceId,
           localDeviceLabel: this.#usageSyncDeviceLabel,
           dashBotThreadIds: this.#workspaceCatalogStore?.backgroundVisibility?.().threadIds ?? [],

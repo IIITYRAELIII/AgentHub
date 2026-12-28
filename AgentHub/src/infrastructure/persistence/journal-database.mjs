@@ -1,3 +1,4 @@
+import { trackHistoryRecoverySource } from "./history-recovery-checks.mjs";
 import crypto from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
@@ -127,6 +128,7 @@ function configure(database) {
     INSERT OR IGNORE INTO journal_store_meta (key, value)
       VALUES ('account_usage_projection_version', '');
     `);
+    trackHistoryRecoverySource(database, "journal_records");
     const journalMetaColumns = new Set(database.prepare("PRAGMA table_info(journal_meta)")
       .all().map((row) => row.name));
     const missingVirtualProjectionColumn = !journalMetaColumns.has("summary_json");
@@ -839,7 +841,7 @@ export class JournalDatabase {
   // One SQLite snapshot fences all inputs after the asynchronous Workspace
   // callbacks. Facts or version-marker writes need not advance journal revision.
   async projectionReuseFence({ revision, factsRevision, factsGeneration,
-    pricingProjectionVersion, imageBackfillVersion }) {
+    pricingProjectionVersion }) {
     const database = await this.#open();
     database.exec("BEGIN");
     try {
@@ -847,8 +849,6 @@ export class JournalDatabase {
         && String(database.prepare("SELECT value FROM usage_sync_meta WHERE key = 'facts_revision'").get()?.value ?? "") === factsRevision
         && String(database.prepare("SELECT value FROM usage_sync_meta WHERE key = 'local_store_generation'").get()?.value ?? "") === factsGeneration
         && storeMetadataValue(database, "pricing_projection_version") === pricingProjectionVersion
-        && (imageBackfillVersion == null
-          || storeMetadataValue(database, "image_backfill_version") === imageBackfillVersion)
         && !database.prepare("SELECT 1 FROM journal_projection_dirty LIMIT 1").get();
       database.exec("COMMIT");
       return matches;
@@ -1792,10 +1792,6 @@ export class JournalDatabase {
       if (options.pricingProjectionVersion != null) {
         writeStoreMetadataValue(database, "pricing_projection_version", options.pricingProjectionVersion);
       }
-      if (options.imageBackfillVersion != null) {
-        writeStoreMetadataValue(database, "image_backfill_version", options.imageBackfillVersion);
-        database.prepare("DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources'").run();
-      }
       revision = advanceRevision(database);
       const accounting = this.#accountingAfterPublication(database, currentRevision, revision);
       database.exec("COMMIT");
@@ -1913,35 +1909,6 @@ export class JournalDatabase {
 
   async pricingProjectionVersion() {
     return storeMetadataValue(await this.#open(), "pricing_projection_version");
-  }
-
-  async imageBackfillEmptySources() {
-    const value = storeMetadataValue(await this.#open(), "image_backfill_empty_sources");
-    if (!value) return [];
-    try {
-      const keys = JSON.parse(value);
-      return Array.isArray(keys) ? keys.filter(key => typeof key === "string" && /^[0-9a-f]{64}$/u.test(key)) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  async saveImageBackfillEmptySources(keys, expectedVersion = "") {
-    const database = await this.#open();
-    const sameVersion = "COALESCE((SELECT value FROM journal_store_meta WHERE key = 'image_backfill_version'), '') = ?";
-    if (keys.length) {
-      database.prepare(`
-        INSERT INTO journal_store_meta (key, value)
-        SELECT 'image_backfill_empty_sources', ? WHERE ${sameVersion}
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-      `).run(JSON.stringify(keys), expectedVersion);
-    } else {
-      database.prepare(`DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources' AND ${sameVersion}`).run(expectedVersion);
-    }
-  }
-
-  async imageBackfillVersion() {
-    return storeMetadataValue(await this.#open(), "image_backfill_version");
   }
 
   async snapshot() {

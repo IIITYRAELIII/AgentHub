@@ -24,6 +24,55 @@ import { codexRolloutActivityScanDiagnostics } from "../../../src/providers/code
 import { handleCodexStopHook } from "../../../src/providers/codex/codex-stop-hook.mjs";
 import { codexTurnUsageFromJsonl, readCodexTurnUsage } from "../../../src/providers/codex/codex-turn-usage.mjs";
 
+test("historical recovery reuses available PNGs until a file changes or a late result arrives", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pending-images-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const attachmentRoot = path.join(root, "stored");
+  const file = path.join(root, "history.jsonl");
+  const sources = ["one.png", "two.png"].map(name => ({ type: "generated-path", value: path.join(root, name) }));
+  await writeFile(file, "initial");
+  for (const source of sources) await writeFile(source.value, "png");
+  let reads = 0, imports = 0, available = 1, settled = 0;
+  const importer = createCodexAssistantAttachmentImporter({ attachmentRoot, temporaryRoot: root, generatedImageRoot: root });
+  const resolver = createCodexTerminalAttachmentResolver({
+    knownRolloutPath: () => file,
+    importAttachments(...args) { imports++; return importer(...args); },
+    readAttachmentRecoveryActivity: () => {
+      reads++;
+      return {
+        pendingGeneratedImageTurnIds: available === 1 ? ["turn"] : [],
+        terminalStatusesByTurnId: { turn: "completed" },
+        generatedImageSources: { turn: sources.slice(0, available) },
+      };
+    },
+  });
+  const recover = () => resolver({ historicalRecovery: true, threadId: "thread",
+    generatedImageSources: sources.slice(0, 1) }, "turn", {
+    verifySnapshotCompleteness: true, imageGenerationCount: 1, onSettled() { settled++; },
+  });
+  const first = await recover();
+  assert.equal(first.length, 1);
+  const initialImports = imports;
+  assert.deepEqual(await recover(), first);
+  assert.deepEqual({ reads, imports, settled }, { reads: 1, imports: initialImports, settled: 0 });
+  const retained = path.join(attachmentRoot, first[0].id);
+  await rm(retained);
+  assert.deepEqual(await recover(), first);
+  assert.equal((await stat(retained)).size, 3);
+  assert.equal(reads, 2);
+  await rm(sources[0].value);
+  await rm(retained);
+  assert.equal((await recover())[0].missing, true);
+  await writeFile(sources[0].value, "returned");
+  assert.deepEqual(await recover(), first);
+  assert.equal((await stat(retained)).size, 8);
+  assert.equal(reads, 4);
+  available = 2;
+  await appendFile(file, "late");
+  assert.equal((await recover()).length, 2);
+  assert.deepEqual({ reads, settled }, { reads: 5, settled: 1 });
+});
+
 test("terminal resolver imports all ideate outputs from a production-shaped rollout", async () => {
   const imported = [];
   const resolver = createCodexTerminalAttachmentResolver({

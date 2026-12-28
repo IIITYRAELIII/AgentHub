@@ -54,7 +54,7 @@ function paintedTileFrame(card, layer, owner) {
   };
 }
 
-function fitContour(card) {
+function measureContour(card) {
   const layer = card.querySelector(":scope > .stream-effect-layer");
   if (!layer) return;
   const outline = layer.querySelector(".stream-frame-outline");
@@ -83,6 +83,10 @@ function fitContour(card) {
   const halfStroke = card.hasAttribute("data-interstream-run") ? 1.75 : 1;
   const runInset = Math.max(frame.edge, edgeInset + halfStroke);
   const innerInset = fitted && card.matches(".stream-tabs-track .stream-tab") ? 1 : 4.5;
+  return { layer, outline, compositor, frame, corners, fitted, runInset, innerInset };
+}
+
+function applyContour({ layer, outline, compositor, frame, corners, fitted, runInset, innerInset }) {
   for (const [path, inset] of [[outline, runInset], [layer.querySelector(".stream-frame-inner"), innerInset]]) {
     const transform = `translate(${frame.x} ${frame.y})`;
     const d = contourPath(frame.width, frame.height, corners, frame.cut, inset);
@@ -114,16 +118,35 @@ function start() {
   const visible = new WeakSet();
   const pending = new Set();
   let frame = 0;
+  let themeCommand;
+  document.addEventListener("change", event => {
+    if (event.target.matches?.("[data-theme-select], [data-theme-variant-select]")) {
+      themeCommand = window.AgentHubCommandTrace?.interactionFor?.(event)?.commandId;
+      requestAnimationFrame(() => { if (!frame) themeCommand = null; });
+    }
+  }, true);
+  const fitVisible = () => {
+    // Interleaving SVG writes with geometry reads forces style resolution
+    // for the whole chat after each visible tab on a theme change.
+    const contours = [];
+    for (const candidate of pending) {
+      if (!candidate.isConnected || !visible.has(candidate)) continue;
+      const contour = measureContour(candidate);
+      if (contour) contours.push(contour);
+    }
+    pending.clear();
+    for (const contour of contours) applyContour(contour);
+  };
   const schedule = card => {
     if (!card.isConnected || !visible.has(card)) return;
     pending.add(card);
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
-      for (const candidate of pending) {
-        if (candidate.isConnected && visible.has(candidate)) fitContour(candidate);
-      }
-      pending.clear();
+      const command = themeCommand;
+      themeCommand = null;
+      if (command) window.AgentHubCommandTrace.measure("ui-render", "theme-stream-frames", fitVisible, command);
+      else fitVisible();
     });
   };
   const size = new ResizeObserver(entries => {

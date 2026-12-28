@@ -19,6 +19,8 @@ function usageIdentity(completion) {
   const value = {
     usage: completion?.usage ?? {},
     usageReported: completion?.usageReported === true,
+    ...(completion?.imageGenerationCount > 0 && !completion.estimatedCredits
+      ? { imageGenerationCount: completion.imageGenerationCount } : {}),
     estimatedCredits: Number(completion?.estimatedCredits) || 0,
     estimateKind: String(completion?.estimateKind ?? ""),
     model: String(completion?.model ?? ""),

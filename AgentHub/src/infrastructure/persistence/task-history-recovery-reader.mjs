@@ -22,14 +22,14 @@ export class TaskHistoryRecoveryReader {
       });
       this.#rejectPending(error);
     });
-    worker.on("message", ({ id, candidates, error, startedAtMs, finishedAtMs }) => {
+    worker.on("message", ({ id, candidates, checks, skipped, error, startedAtMs, finishedAtMs }) => {
       const pending = this.#pending.get(id);
       if (!pending) return;
       this.#pending.delete(id);
       if (!this.#pending.size) worker.unref();
       if (error) pending.reject(Object.assign(new Error(error.message), { code: error.code }));
-      else pending.resolve(candidates);
-      pending.onTiming?.({ startedAtMs, finishedAtMs, outcome: error ? "failed" : "succeeded" });
+      else pending.resolve({ candidates, checks });
+      pending.onTiming?.({ startedAtMs, finishedAtMs, skipped, outcome: error ? "failed" : "succeeded" });
     });
     worker.unref();
   }

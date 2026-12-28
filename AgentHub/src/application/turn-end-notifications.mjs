@@ -7,7 +7,6 @@ import {
   codexAssistantResponseProjection,
   visibleCodexAssistantText,
 } from "../domain/codex-response-annotation.mjs";
-import { estimateMissingCodexUsage } from "../domain/codex-usage-estimate.mjs";
 import {
   consistentInterstreamRecordIdentity,
   interstreamMessageDetails,
@@ -132,20 +131,11 @@ export function normalizedCompletion(value) {
     ? null
     : normalizeInterstreamOrigin(identity.messageOrigin);
   const prompts = normalizedPrompts(value, rootMessage);
-  const estimate = base.provider === "codex"
-    ? estimateMissingCodexUsage({
-      status: value.status,
-      usageReported,
-      prompt: prompts.join("\n\n"),
-      imageGenerationCount: value.imageGenerationCount,
-    })
-    : null;
   const estimatedCredits = Math.max(
     0,
     Number(
       value.estimatedCredits
-        ?? (value.estimatedUnits != null ? Number(value.estimatedUnits) / 8_000 : null)
-        ?? estimate?.estimatedCredits,
+        ?? (value.estimatedUnits != null ? Number(value.estimatedUnits) / 8_000 : 0),
     ) || 0,
   );
   const skillsUsed = [...new Set(
@@ -175,8 +165,9 @@ export function normalizedCompletion(value) {
     usage: normalizeTokenUsage(value.usage),
     usageReported,
     estimatedCredits,
+    ...(value.imageGenerationCount > 0 ? { imageGenerationCount: Math.floor(value.imageGenerationCount) } : {}),
     estimateKind: estimatedCredits > 0
-      ? String(value.estimateKind ?? estimate?.estimateKind ?? "").trim()
+      ? String(value.estimateKind ?? "").trim()
       : "",
     model: String(value.model ?? "").trim().toLowerCase(),
     serviceTier: value.serviceTier != null || value.service_tier != null
@@ -412,6 +403,7 @@ export class TurnEndNotificationRegistry {
       completion.usage = incoming.usage;
       completion.usageReported = incoming.usageReported;
     }
+    if (incoming.imageGenerationCount > 0) completion.imageGenerationCount = incoming.imageGenerationCount;
     if (incoming.estimatedCredits > 0) {
       completion.estimatedCredits = incoming.estimatedCredits;
       completion.estimateKind = incoming.estimateKind;

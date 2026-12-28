@@ -39,6 +39,7 @@ export class CodexCompletionService {
         resolvedTracker = {
           usage: hooked.usage,
           reported: hooked.usageReported === true,
+          ...(hooked.imageGenerationCount > 0 ? { imageGenerationCount: hooked.imageGenerationCount } : {}),
           estimatedCredits: hooked.estimatedCredits,
           estimateKind: hooked.estimateKind,
           model: hooked.model,
@@ -47,6 +48,8 @@ export class CodexCompletionService {
           mcpCalls: hooked.mcpCalls,
           toolMetricsKnown: hooked.toolMetricsKnown,
         };
+      } else if (hooked?.imageGenerationCount > 0) {
+        resolvedTracker = { ...resolvedTracker, imageGenerationCount: hooked.imageGenerationCount };
       }
     }
     return this.#d.finalizeDelivery(run, {

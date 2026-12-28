@@ -850,8 +850,8 @@ test("rollout scan counts completed imagegen calls for the exact turn", () => {
   const result = codexTurnUsageFromJsonl(text, "turn-1");
   assert.equal(result.reported, true);
   assert.equal(result.imageGenerationCount, 1);
-  assert.equal(result.estimatedCredits, 90);
-  assert.equal(result.estimateKind, "imagegen-default");
+  assert.equal(result.estimatedCredits, 0);
+  assert.equal(result.estimateKind, "");
 });
 
 test("exact turn usage retains current exec ImageGen output provenance without accounting count", () => {

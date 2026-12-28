@@ -172,6 +172,20 @@ test("observed Codex completion retains fallback tracker and skips external hook
   }
 });
 
+test("image counts without a price preserve captured token usage", async () => {
+  const run = { threadId: "thread", turnId: "turn", executionOwner: "desktop" };
+  const tracker = { usage: { inputTokens: 42 }, reported: true };
+  const service = new CodexCompletionService({
+    runForTask: () => run, consumeTracker: () => tracker,
+    waitForCompletion: async () => ({ usageReported: false, imageGenerationCount: 2 }),
+    finalizeDelivery: async (_run, result) => result.tracker,
+    finishProgress: async () => {}, completedAnswer: async () => "unused",
+    rememberSeenTurn: async () => {}, rememberLastMessage: () => {},
+  });
+  const result = await service.completeObserved(run, { completedTurnId: run.turnId, answer: "Done" });
+  assert.deepEqual(result, { ...tracker, imageGenerationCount: 2 });
+});
+
 test("observed Codex completion leaves admission release to terminal finalization", async () => {
   const run = {
     threadId: "thread-observed",

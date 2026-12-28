@@ -116,7 +116,6 @@ test("metadata discovery returns canonical compact candidates without retaining 
       provider: "codex", threadId: "task", turnId, projectRoot: f.root, startedAt: base.startedAt,
     });
     assert.deepEqual(await f.store.missingPricingTurns({ provider: " CODEX " }), [identity("pricing")]);
-    assert.deepEqual(await f.store.missingImageGenerationEstimateTurns(), [identity("image")]);
     assert.equal(f.store.diagnostics().retainedRecords, 0);
     assert.equal((await f.journal.getRecord(base)).diff, base.diff);
   } finally { await f.close(); }
@@ -126,9 +125,6 @@ for (const scenario of [
   { method: "synchronizePricingMetadataAndProject", discover: "missingPricingTurns",
     patch: { model: " GPT-6-ASTRA ", serviceTier: "priority" },
     expected: { model: "gpt-6-astra", serviceTier: "fast", pricingMetadataResolved: true } },
-  { method: "synchronizeUsageEstimatesAndProject", discover: "missingImageGenerationEstimateTurns",
-    patch: { estimatedCredits: 180, estimateKind: "imagegen-default" },
-    expected: { estimatedCredits: 180, estimateKind: "imagegen-default", imageGenerationCount: 2 } },
 ]) {
   test(`${scenario.method} preserves other fields and repairs identical retry after worker replacement`, async () => {
     const f = await fixture();
@@ -167,7 +163,7 @@ for (const scenario of [
       const base = {
         provider: "codex", threadId: "task", turnId: "turn", projectRoot: f.root,
         completedAt: "2026-09-08T10:00:00.000Z", body: "Exact retained answer",
-        usage: { inputTokens: 1000 }, usageReported: !Object.hasOwn(scenario.expected, "estimatedCredits"),
+        usage: { inputTokens: 1000 }, usageReported: true,
         prompt: "imagegen image", estimatedCredits: 0,
       };
       await f.journal.upsertRecords([base]);
