@@ -499,6 +499,67 @@ test("Running frames follow the saved effect in both system motion modes", async
   } finally { await browser.close(); }
 });
 
+test("Every theme keeps the first and adjacent Stream tabs on their own edges", async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1379, height: 900 } });
+    await open(page);
+    await page.evaluate(() => window.AgentHub.setSelection({
+      streamCardGapEnabled: true, streamOrderMode: "manual", streamCardWidthMode: "fixed", streamCardFixedWidth: 120,
+    }));
+    await publish(page, { running: false, interstreamCompaction: true });
+    const track = page.locator('.stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track');
+    for (const theme of registry.themes) {
+      await page.locator("[data-theme-select]").selectOption(theme.id, { force: true });
+      await frames(page);
+      const geometry = await track.evaluate(strip => {
+        const [first, second] = [...strip.querySelectorAll(".stream-tab")].map(tab => tab.getBoundingClientRect());
+        const tab = strip.querySelector("[data-maintenance]");
+        const bounds = tab.getBoundingClientRect();
+        const line = tab.querySelector(".stream-maintenance-track").getBoundingClientRect();
+        const idle = getComputedStyle(strip.querySelector(".stream-tab:not([data-current])"), "::before");
+        return {
+          start: first.left - strip.getBoundingClientRect().left,
+          gap: second.left - first.right,
+          sides: [idle.left, idle.right, idle.borderLeftWidth, idle.borderRightWidth],
+          inset: [line.left - bounds.left, bounds.right - line.right],
+        };
+      });
+      assert.equal(geometry.start, 0, theme.id);
+      assert.equal(geometry.gap, 3, theme.id);
+      assert.deepEqual(geometry.sides, ["0px", "0px", "1px", "1px"], theme.id);
+      // The ceramic rim is wider than a plain two-pixel stroke.
+      const axis = theme.id === "cauldron" ? 2 : 1;
+      assert.ok(geometry.inset.every(value => Math.abs(value - axis) < .1),
+        theme.id + ": compaction offsets " + geometry.inset);
+    }
+  } finally { await browser.close(); }
+});
+
+test("Turning off Stream gaps restores the original compaction contour", async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1379, height: 900 } });
+    await open(page);
+    await page.evaluate(() => window.AgentHub.setSelection({
+      streamCardGapEnabled: true, streamCardWidthMode: "fixed", streamCardFixedWidth: 120,
+    }));
+    await publish(page, { running: false, interstreamCompaction: true });
+    await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: false }));
+    const card = page.locator('.stream-tabs[data-stream-card-gap-mode="off"] .stream-tab[data-maintenance]');
+    for (const [theme, axis] of [["notebook", 4.5], ["one-c", 4.5], ["cauldron", 6.5], ["nexus", 1]]) {
+      await page.locator("[data-theme-select]").selectOption(theme, { force: true });
+      await frames(page);
+      const offsets = await card.evaluate(tab => {
+        const bounds = tab.getBoundingClientRect();
+        const line = tab.querySelector(".stream-maintenance-track").getBoundingClientRect();
+        return [line.left - bounds.left, bounds.right - line.right];
+      });
+      assert.ok(offsets.every(value => Math.abs(value - axis) < .1), theme + ": " + offsets);
+    }
+  } finally { await browser.close(); }
+});
+
 test("Nexus: tab edges and the running highlight stay aligned through hover and selection", async () => {
   const browser = await launch();
   try {

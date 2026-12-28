@@ -80,6 +80,10 @@ function measureContour(card) {
     && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
   // The theme insets the painted edge. The SVG path traces the stroke center.
   const edgeInset = Number.parseFloat(style.getPropertyValue("--stream-run-inset")) || 0;
+  // Only separated tabs share the painted perimeter with the compaction stroke.
+  if (card.matches('.stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab')) {
+    frame.compactionInset = Math.max(frame.edge, edgeInset + 1);
+  }
   const halfStroke = card.hasAttribute("data-interstream-run") ? 1.75 : 1;
   const runInset = Math.max(frame.edge, edgeInset + halfStroke);
   const innerInset = fitted && card.matches(".stream-tabs-track .stream-tab") ? 1 : 4.5;
@@ -89,7 +93,8 @@ function measureContour(card) {
 function applyContour({ layer, outline, compositor, frame, corners, fitted, runInset, innerInset }) {
   for (const [path, inset] of [[outline, runInset], [layer.querySelector(".stream-frame-inner"), innerInset]]) {
     const transform = `translate(${frame.x} ${frame.y})`;
-    const d = contourPath(frame.width, frame.height, corners, frame.cut, inset);
+    const strokeInset = path === outline ? inset : frame.compactionInset ?? inset;
+    const d = contourPath(frame.width, frame.height, corners, frame.cut, strokeInset);
     if (path.getAttribute("transform") !== transform) path.setAttribute("transform", transform);
     if (path.getAttribute("d") !== d) path.setAttribute("d", d);
   }

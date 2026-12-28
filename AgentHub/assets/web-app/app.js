@@ -1397,6 +1397,11 @@ function enhanceThemedSelect(select) {
   const positionMenu = () => {
     if (menu.hidden) return;
     const rect = button.getBoundingClientRect();
+    // The menu lives outside its field and may outlast a hidden section.
+    if (!rect.width || !rect.height) {
+      close();
+      return;
+    }
     const margin = 8;
     const gap = 5;
     const below = window.innerHeight - rect.bottom - margin - gap;
@@ -15807,6 +15812,7 @@ for (const type of ["pointerenter", "focus", "click"]) {
 }
 
 function closePanel() {
+  if (settingsPanel.contains(openThemedSelect?.select)) openThemedSelect.close();
   closeSettingHint();
   dismissedSettingHint = null;
   resetNoticeHelp();
