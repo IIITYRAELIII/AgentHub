@@ -1,3 +1,5 @@
+import { parseResponseAnnotationPromptEnvelope } from "./response-annotation-prompt.mjs";
+
 export const CONTEXT_MAINTENANCE_ACTIVE_ERROR_CODE = "ERR_CONTEXT_MAINTENANCE_ACTIVE";
 export const RUNTIME_RESTART_PENDING_ERROR_CODE = "ERR_RUNTIME_RESTART_PENDING";
 export const PROVIDER_STEER_UNSUPPORTED_ERROR_CODE = "ERR_PROVIDER_STEER_UNSUPPORTED";
@@ -71,21 +73,22 @@ export function deferredInputMatchesRun(item, run) {
     && clientUserMessageId === String(run.clientUserMessageId ?? "").trim());
 }
 
+function deferredAnnotationEnvelope(text) {
+  const envelope = parseResponseAnnotationPromptEnvelope(text);
+  if (!envelope) return null;
+  const heading = /^##\s*My request(?: for Codex)?:[ \t]*$/imu.exec(envelope.tail);
+  if (!heading) return null;
+  const requestStart = text.length - envelope.tail.length + heading.index + heading[0].length;
+  return { annotations: envelope.items, requestStart };
+}
+
 export function deferredResponseAnnotations(input) {
   const text = deferredInputText(input);
-  const block = text.match(/<response-annotations>\s*([\s\S]*?)\s*<\/response-annotations>/iu);
-  const marker = /^##\s*My request for Codex:\s*$/imu;
-  if (!block || !marker.test(text)) return null;
-  try {
-    const annotations = JSON.parse(block[1]);
-    if (!Array.isArray(annotations)) return null;
-    return {
-      annotations,
-      request: text.split(marker).slice(1).join("\n").trim(),
-    };
-  } catch {
-    return null;
-  }
+  const envelope = deferredAnnotationEnvelope(text);
+  return envelope && {
+    annotations: envelope.annotations,
+    request: text.slice(envelope.requestStart).trim(),
+  };
 }
 
 export function deferredEditableText(input) {
@@ -96,10 +99,10 @@ export function replaceDeferredInputText(input, text) {
   const replacement = String(text ?? "").trim();
   const replace = (value) => {
     const source = String(value ?? "");
-    const marker = /^##\s*My request for Codex:\s*$/imu;
-    if (!deferredResponseAnnotations(source) || !marker.test(source)) return replacement;
-    const match = marker.exec(source);
-    return `${source.slice(0, match.index + match[0].length)}\n${replacement}`;
+    const envelope = deferredAnnotationEnvelope(source);
+    if (!envelope) return replacement;
+    const lineBreak = /^(?:\r\n?|\n)/u.exec(source.slice(envelope.requestStart))?.[0] ?? "\n";
+    return `${source.slice(0, envelope.requestStart)}${lineBreak}${replacement}`;
   };
   if (typeof input === "string") return replace(input);
   let replaced = false;

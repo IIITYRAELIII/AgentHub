@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
+import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
+
 import {
   deferredEditableText,
   deferredInputMatchesRun,
@@ -23,25 +26,76 @@ test("a dispatching Telegram input reattaches to its exact restored run", () => 
   }), false);
 });
 
-test("editing a queued message preserves its response annotations and image input", () => {
-  const input = [
-    {
-      type: "text",
-      text: "# Response annotations:\n"
-        + "<response-annotations>\n"
-        + "[{\"text\":\"важный фрагмент\",\"annotation\":\"проверь\"}]\n"
-        + "</response-annotations>\n\n"
-        + "## My request for Codex:\nстарый текст",
-    },
-    { type: "localImage", path: "C:\\runtime\\message.png" },
-  ];
+for (const heading of ["My request", "My request for Codex"]) {
+  test("editing a queued message with " + heading + " preserves response annotations and images", () => {
+    const annotations = [{ text: "важный фрагмент", annotation: "проверь" }];
+    const prefix = "# Response annotations:\n<response-annotations>\n"
+      + JSON.stringify(annotations) + "\n</response-annotations>\n\n## " + heading + ":\n";
+    const request = "старый текст\n\n## My request:\nПодзаголовок в тексте";
+    const input = [
+      { type: "text", text: prefix + request },
+      { type: "localImage", path: "C:\\runtime\\message.png" },
+    ];
 
-  const edited = replaceDeferredInputText(input, "новый текст");
-  assert.equal(deferredEditableText(edited), "новый текст");
-  assert.deepEqual(deferredResponseAnnotations(edited)?.annotations, [
-    { text: "важный фрагмент", annotation: "проверь" },
+    assert.deepEqual(deferredResponseAnnotations(input), { annotations, request });
+    const edited = replaceDeferredInputText(input, "новый текст");
+    assert.equal(deferredEditableText(edited), "новый текст");
+    assert.deepEqual(edited, [
+      { type: "text", text: prefix + "новый текст" },
+      input[1],
+    ]);
+  });
+}
+
+test("editing queued annotations keeps the Task reference and text attachment together", () => {
+  const annotations = [{ text: "selected text", annotation: "comment" }];
+  const original = [
+    "# Response annotations:",
+    "<response-annotations>",
+    JSON.stringify(annotations),
+    "</response-annotations>",
+    "",
+    "## My request:",
+    "Original request",
+  ].join("\n");
+  const withTask = messageWithTaskReferences(original, [{
+    taskId: "example-task", taskNumber: "HUB-1", title: "Example", workflowStatus: "testing", intent: "context",
+  }]);
+  const input = messageInputWithAttachments(withTask, ["example.txt"], [{
+    name: "example.txt", type: "text/plain", isImage: false,
+  }]);
+  input[0].text = input[0].text.replaceAll("\n", "\r\n");
+
+  assert.deepEqual(deferredResponseAnnotations(input), { annotations, request: "Original request" });
+  assert.equal(deferredEditableText(input), "Original request");
+  const edited = replaceDeferredInputText(input, "Revised request");
+  assert.deepEqual(edited, [
+    { ...input[0], text: input[0].text.replace(/Original request$/u, "Revised request") },
+    input[1],
   ]);
-  assert.deepEqual(edited[1], input[1]);
+  assert.deepEqual(deferredResponseAnnotations(edited), { annotations, request: "Revised request" });
+});
+
+test("a fenced annotation example stays literal when reading and editing a queued message", () => {
+  const text = [
+    "Keep this example:",
+    "",
+    "```text",
+    "<response-annotations>",
+    JSON.stringify([{ text: "example quote", annotation: "example comment" }]),
+    "</response-annotations>",
+    "",
+    "## My request:",
+    "example request",
+    "```",
+  ].join("\n");
+  const input = [{ type: "text", text }];
+
+  assert.equal(deferredResponseAnnotations(input), null);
+  assert.equal(deferredEditableText(input), text);
+  assert.deepEqual(replaceDeferredInputText(input, "Revised request"), [
+    { type: "text", text: "Revised request" },
+  ]);
 });
 
 test("editing an image-only queued message can add text", () => {

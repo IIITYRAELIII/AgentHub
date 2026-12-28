@@ -352,18 +352,20 @@ function taskReferenceLink(reference) {
   return `[${label}](agent-hub://task/${encodeURIComponent(reference.taskId)} "${tooltip}")`;
 }
 
-export function taskReferencePromptDetails(value) {
-  const text = String(value ?? "").replace(/\r\n?/gu, "\n").trim();
-  if (!text.startsWith("# Attached Agent Hub Tasks\n")) return null;
+export function taskReferencePromptDetails(value, { preserveRequestText = false } = {}) {
+  const text = String(value ?? "").trimStart();
+  const header = /^# Attached Agent Hub Tasks(?:\r\n?|\n)/u.exec(text);
+  if (!header) return null;
   const requestMarker = /^# My request\s*$/mu;
   const marker = requestMarker.exec(text);
   if (!marker) return null;
-  const request = text.slice(marker.index + marker[0].length).trim();
+  const rawRequest = text.slice(marker.index + marker[0].length);
+  const request = rawRequest.replace(/\r\n?/gu, "\n").trim();
   const generated = request === TASK_REFERENCE_CONTEXT_REQUEST
     || request === LEGACY_TASK_REFERENCE_CONTEXT_MIGRATION_GUARD
     || request === TASK_REFERENCE_START_REQUEST;
-  const references = text.slice("# Attached Agent Hub Tasks\n".length, marker.index)
-    .split("\n")
+  const references = text.slice(header[0].length, marker.index)
+    .split(/\r\n?|\n/u)
     .flatMap((line) => {
       const match = /^- \[([^\]]+)\]\(agent-hub:\/\/task\/([^\s)]+)(?: "((?:\\.|[^"])*)")?\) · status: ([a-z_]+) · intent: (context|start)$/u
         .exec(line.trim());
@@ -388,7 +390,7 @@ export function taskReferencePromptDetails(value) {
       }];
     });
   return {
-    request,
+    request: preserveRequestText ? rawRequest : request,
     displayText: generated ? "" : request,
     generated,
     references,

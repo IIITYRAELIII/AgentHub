@@ -1578,6 +1578,7 @@
   "chat.queue.reply": "Ответ на сообщение",
   "chat.queue.quote": "Цитата {index}",
   "chat.queue.message": "Сообщение",
+  "chat.queue.annotationCaption": "Аннотации к ответу: {count}",
   "chat.delivery.preparing": "Подготовка…",
   "chat.delivery.sending": "Отправляется…",
   "chat.delivery.steering": "В текущем ходе",

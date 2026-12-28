@@ -1568,6 +1568,7 @@
   "chat.queue.reply": "Reply to message",
   "chat.queue.quote": "Quote {index}",
   "chat.queue.message": "Message",
+  "chat.queue.annotationCaption": "Annotations: {count}",
   "chat.delivery.preparing": "Preparing…",
   "chat.delivery.sending": "Sending…",
   "chat.delivery.steering": "In the current turn",

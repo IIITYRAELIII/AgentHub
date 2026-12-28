@@ -128,6 +128,10 @@ function deferredMessageProjection(item, deferred, receipts) {
     },
   } : {};
   const display = receiptUserDisplay(receipt, item);
+  const annotationCount = receipt?.result?.responseAnnotations?.length;
+  const annotationCaption = display && annotationCount > 0
+    && receipt.result.responseAnnotationRequest === ""
+    && display.text === `Аннотации к ответу: ${annotationCount}`;
   const rawText = display?.text ?? deferred.editableText?.(item.input) ?? deferred.inputPreview(item.input);
   const rawPreview = display?.text ?? deferred.inputPreview(item.input);
   const identity = {
@@ -153,6 +157,7 @@ function deferredMessageProjection(item, deferred, receipts) {
     ...inbox,
     text: displayUserPrompt(textInterstream?.text ?? rawText),
     preview: displayUserPrompt(previewInterstream?.text ?? rawPreview),
+    ...(annotationCaption ? { annotationCaption: true } : {}),
     ...(origin ? { author: interstreamOriginAuthor(origin), origin } : {}),
   };
 }
