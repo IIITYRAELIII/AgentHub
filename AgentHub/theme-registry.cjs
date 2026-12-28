@@ -150,6 +150,7 @@ function loadThemeRegistry(assetsDirectory) {
       return {
         id: backgroundId,
         name: backgroundName,
+        defaultForVariant: background.defaultForVariant,
         asset,
         preload: background.preload === true,
         particles,
@@ -216,6 +217,7 @@ function publicThemeCatalog(registry, resourceUrl = (pathname) => pathname) {
     backgrounds: theme.backgrounds.map((background) => ({
       id: background.id,
       name: background.name,
+      defaultForVariant: background.defaultForVariant,
       particles: background.particles,
       preload: background.preload,
       assetUrl: background.asset

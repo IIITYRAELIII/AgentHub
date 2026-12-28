@@ -755,7 +755,10 @@ const ACTIVITY_STREAM_DETAILED_CARDS_KEY = "agent-hub:activity-stream-detailed-c
 const DEFAULT_ACTIVITY_RECENT_MINUTES = 3 * 60;
 const MAX_ACTIVITY_RECENT_MINUTES = 30 * 24 * 60;
 let activityRecentPeriodMinutes = DEFAULT_ACTIVITY_RECENT_MINUTES;
-const backgroundStorageKey = (theme) => `${LEGACY_BACKGROUND_STORAGE_KEY}:${theme}`;
+function backgroundStorageKey(theme, variant) {
+  const key = `${LEGACY_BACKGROUND_STORAGE_KEY}:${theme}`;
+  return variant ? `${key}:${variant}` : key;
+}
 let backgroundRequestId = 0;
 const themeAliases = Object.freeze(Object.fromEntries(themeCatalog.flatMap((theme) => (
   theme.aliases.map((alias) => [alias, theme.id])
@@ -1248,6 +1251,7 @@ themeSelect.addEventListener("change", () => {
 });
 themeVariantSelect.addEventListener("change", () => {
   applyThemeVariant(root.dataset.theme, themeVariantSelect.value);
+  applyBackground(savedBackground(root.dataset.theme));
 });
 backgroundSelect?.addEventListener("change", () => {
   applyBackground(backgroundSelect.value, { persist: true });
@@ -4123,15 +4127,19 @@ function activateView(view) {
 }
 
 function savedBackground(theme) {
-  const sessionBackground = sessionBackgrounds.get(theme);
-  if (sessionBackground) return normalizeBackground(theme, sessionBackground);
+  const variant = sessionThemeVariants.get(theme);
+  const key = backgroundStorageKey(theme, variant);
+  const scene = variant && themeCatalog.find(item => item.id === theme)
+    ?.backgrounds.find(background => background.defaultForVariant === variant)?.id;
+  let value = sessionBackgrounds.get(key);
   try {
-    const value = localStorage.getItem(backgroundStorageKey(theme))
+    // Older clients saved one scene per theme. Keep it as the initial choice
+    // until this variant has its own preference or a catalog default.
+    value ??= localStorage.getItem(key) ?? scene
+      ?? (variant ? localStorage.getItem(backgroundStorageKey(theme)) : null)
       ?? localStorage.getItem(LEGACY_BACKGROUND_STORAGE_KEY);
-    return normalizeBackground(theme, value);
-  } catch {
-    return normalizeBackground(theme, theme);
-  }
+  } catch { /* Session and catalog defaults remain available. */ }
+  return normalizeBackground(theme, value ?? scene);
 }
 
 function backgroundAssetUrl(background) {
@@ -4222,7 +4230,7 @@ function preloadBackgroundAsset(background) {
   return loading;
 }
 
-function commitBackground(selected, persist) {
+function paintBackground(selected) {
   root.style.removeProperty("--hub-background-image");
   root.dataset.background = selected;
   root.dataset.backgroundOverride = String(selected !== root.dataset.theme);
@@ -4234,12 +4242,16 @@ function commitBackground(selected, persist) {
   }
   delete root.dataset.backgroundLoading;
   if (backgroundSelect) backgroundSelect.value = selected;
-  sessionBackgrounds.set(root.dataset.theme, selected);
   syncParticleLayer(selected);
+}
+
+function rememberBackground(theme, variant, selected, persist) {
+  const key = backgroundStorageKey(theme, variant);
+  sessionBackgrounds.set(key, selected);
   if (persist) {
     try {
-      localStorage.setItem(backgroundStorageKey(root.dataset.theme), selected);
-      localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, selected);
+      localStorage.setItem(key, selected);
+      if (!variant) localStorage.setItem(LEGACY_BACKGROUND_STORAGE_KEY, selected);
     } catch {
       // Выбор останется активным до закрытия WebView.
     }
@@ -4247,8 +4259,17 @@ function commitBackground(selected, persist) {
 }
 
 function applyBackground(background, { persist = false } = {}) {
-  const selected = normalizeBackground(root.dataset.theme, background);
+  const theme = root.dataset.theme;
+  const variant = sessionThemeVariants.get(theme);
+  const selected = normalizeBackground(theme, background);
   const requestId = ++backgroundRequestId;
+  // A variant owns its choice even if another variant is opened before paint.
+  // Themes without variants keep their last successfully displayed scene.
+  if (variant) rememberBackground(theme, variant, selected, persist);
+  const commitBackground = (scene, save) => {
+    if (!variant) rememberBackground(theme, variant, scene, save);
+    paintBackground(scene);
+  };
   if (backgroundSelect) backgroundSelect.value = selected;
   if (!deferredBackgroundAssets.has(selected) || typeof Image !== "function") {
     commitBackground(selected, persist);
@@ -4256,6 +4277,7 @@ function applyBackground(background, { persist = false } = {}) {
   }
   root.dataset.backgroundLoading = "true";
   void preloadBackgroundAsset(selected).then(async (loaded) => {
+    if (!loaded && variant) backgroundAssetLoads.delete(backgroundAssetUrl(selected));
     if (requestId !== backgroundRequestId) return;
     if (loaded) { commitBackground(selected, persist); return; }
     if (root.dataset.theme === "gothic" && !backgroundsForTheme("gothic").includes(root.dataset.background)) {
@@ -4272,7 +4294,7 @@ function applyBackground(background, { persist = false } = {}) {
       syncParticleLayer();
     }
     delete root.dataset.backgroundLoading;
-    if (backgroundSelect) {
+    if (backgroundSelect && !variant) {
       backgroundSelect.value = root.dataset.background ?? (root.dataset.theme === "gothic" ? selected : "");
     }
   });
