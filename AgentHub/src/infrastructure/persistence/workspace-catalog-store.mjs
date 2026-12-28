@@ -21,9 +21,10 @@ import {
 } from "../../domain/task-board-task.mjs";
 import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 
+const TASK_EXECUTION_RECEIPTS = `receipt_state NOT IN ('succeeded', 'failed')
+  OR json_extract(task_execution_json, '$.cancellation') IS NOT NULL`;
 const LOCK_INVENTORY_RECEIPTS = `receipt_state IN ('pending', 'reconciling')
-  OR (task_execution_json IS NOT NULL AND (receipt_state NOT IN ('succeeded', 'failed')
-    OR json_extract(task_execution_json, '$.cancellation') IS NOT NULL))`;
+  OR (task_execution_json IS NOT NULL AND (${TASK_EXECUTION_RECEIPTS}))`;
 
 import { normalizeInterstreamOrigin } from "../../domain/interstream-message.mjs";
 
@@ -359,6 +360,10 @@ function configureSchema(database) {
     database.exec("ALTER TABLE hub_mcp_operations ADD COLUMN receipt_state TEXT NOT NULL DEFAULT 'pending'");
     database.exec("UPDATE hub_mcp_operations SET receipt_state = status");
   }
+  // Lease checks must see fresh cancellations without visiting every completed Task receipt.
+  database.exec(`CREATE INDEX IF NOT EXISTS hub_task_execution_pending_idx
+    ON hub_mcp_operations(json_extract(task_execution_json, '$.taskId'), created_at_ms)
+    WHERE ${TASK_EXECUTION_RECEIPTS}`);
   database.exec(`CREATE INDEX IF NOT EXISTS hub_mcp_lock_inventory_idx
     ON hub_mcp_operations(created_at_ms, request_id) WHERE ${LOCK_INVENTORY_RECEIPTS}`);
   database.exec(`CREATE TRIGGER IF NOT EXISTS hub_preparation_forward_legacy_fence
@@ -1664,8 +1669,7 @@ export class WorkspaceCatalogStore {
   taskOperationExecutions(taskId) {
     return this.#database.prepare(`SELECT * FROM hub_mcp_operations
       WHERE json_extract(task_execution_json, '$.taskId')=?
-      AND (receipt_state NOT IN ('succeeded', 'failed')
-        OR json_extract(task_execution_json, '$.cancellation') IS NOT NULL) ORDER BY created_at_ms`)
+      AND (${TASK_EXECUTION_RECEIPTS}) ORDER BY created_at_ms, request_id`)
       .all(taskId).map(mcpOperationFromRow);
   }
 

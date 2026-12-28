@@ -971,6 +971,66 @@ test("Workspace catalog startup backfills old MCP receipts before indexing lock 
   }
 });
 
+test("Task execution reads seek live and interrupted receipts after upgrade and reopen", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-execution-index-"));
+  const databaseFile = path.join(directory, "journal.sqlite");
+  const initial = new WorkspaceCatalogStore({ databaseFile });
+  try { await initial.load(); }
+  finally { initial.close(); }
+  const writer = new DatabaseSync(databaseFile);
+  t.after(async () => {
+    writer.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  });
+  writer.exec("DROP INDEX IF EXISTS hub_task_execution_pending_idx");
+  const insert = writer.prepare(`INSERT INTO hub_mcp_operations
+    (request_id, actor_kind, tool_name, arguments_hash, status, receipt_state, created_at_ms, task_execution_json)
+    VALUES (?, 'authenticated-user', 'hub_task_status_update', 'hash', ?, ?, ?, ?)`);
+  function add(id, state, time, taskId = "target", cancellation = null) {
+    insert.run(id, ["unknown", "reconciling"].includes(state) ? "pending" : state, state, time,
+      JSON.stringify({ protocol: "task-operation-interruption-v1", taskId, taskWorkspaceId: null, cancellation }));
+  }
+  add("done", "succeeded", 1);
+  add("failure", "failed", 2);
+  add("other", "pending", 3, "other");
+  add("stopped", "failed", 4, "target", { phase: "stopped" });
+  add("unknown", "unknown", 3);
+  add("recovering", "reconciling", 3);
+  add("active", "pending", 5);
+
+  const expected = ["recovering", "unknown", "stopped", "active"];
+  for (const phase of ["before upgrade", "upgrade", "reopen"]) {
+    const readOnly = phase === "before upgrade";
+    const catalog = new WorkspaceCatalogStore({ databaseFile, readOnly });
+    try {
+      await catalog.load();
+      const prepare = DatabaseSync.prototype.prepare;
+      const plans = [];
+      const capture = t.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+        plans.push(...prepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all("target"));
+        return prepare.call(this, sql);
+      });
+      let rows;
+      try { rows = catalog.taskOperationExecutions("target"); }
+      finally { capture.mock.restore(); }
+      assert.deepEqual(rows.map(row => row.requestId), expected, phase);
+      if (readOnly) continue;
+      assert.ok(plans.some(({ detail }) => detail.includes("SEARCH hub_mcp_operations USING INDEX hub_task_execution_pending_idx")),
+        JSON.stringify(plans));
+      if (phase === "upgrade") {
+        writer.exec(`UPDATE hub_mcp_operations SET receipt_state='succeeded', status='succeeded' WHERE request_id='active';
+          UPDATE hub_mcp_operations SET task_execution_json=json_set(task_execution_json,
+            '$.cancellation', json_object('phase', 'requested')) WHERE request_id='failure'`);
+        expected.pop();
+        expected.unshift("failure");
+      }
+      const updated = catalog.taskOperationExecutions("target");
+      assert.deepEqual(updated.map(row => row.requestId), expected);
+      assert.equal(updated[0].taskExecution.cancellation.phase, "requested");
+    } finally { catalog.close(); }
+  }
+});
+
 test("MCP mutation audit is idempotent and scoped to its Workspace", async (t) => {
   const store = await fixture(t);
   const workspace = store.createWorkspace({ name: "Agent HUB" });
