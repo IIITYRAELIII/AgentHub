@@ -13,10 +13,11 @@ export function createSnapshotCollectionDelta({
   if (typeof serialize !== "function") throw new TypeError("Snapshot collection serializer must be a function");
   const snapshots = new Map();
   const sourceSnapshots = new Map();
+  let latestSourceKeys;
   const collectedByContext = new Map();
   const limit = Math.max(2, Number(cacheLimit) || DEFAULT_CACHE_LIMIT);
 
-  function collect(items, contextKey, timing) {
+  function collect(items, contextKey, timing, previousKeys) {
     if (reuseItems) {
       const current = collectReusable(items, collectedByContext.get(contextKey), timing);
       collectedByContext.delete(contextKey);
@@ -34,7 +35,9 @@ export function createSnapshotCollectionDelta({
       if (keyed.has(key)) throw new Error(`Snapshot collection contains duplicate key: ${key}`);
       const serialized = serialize(item);
       hash.update(String(serialized.length)).update(":").update(serialized);
-      keyed.set(key, serialized);
+      // Share only identical strings across board revisions. Keep this revision's own values.
+      const previous = previousKeys?.get(key);
+      keyed.set(key, previous === serialized ? previous : serialized);
       values.set(key, item);
       order.push(key);
     }
@@ -90,6 +93,7 @@ export function createSnapshotCollectionDelta({
   function rememberSource(sourceVersion, current) {
     sourceSnapshots.delete(sourceVersion);
     sourceSnapshots.set(sourceVersion, current);
+    latestSourceKeys = current.keyed;
     while (sourceSnapshots.size > limit) sourceSnapshots.delete(sourceSnapshots.keys().next().value);
     return current;
   }
@@ -99,7 +103,7 @@ export function createSnapshotCollectionDelta({
     const exactSourceVersion = String(sourceVersion ?? "");
     const current = exactSourceVersion
       ? sourceSnapshots.get(exactSourceVersion)
-        ?? rememberSource(exactSourceVersion, collect(values, contextKey, timing))
+        ?? rememberSource(exactSourceVersion, collect(values, contextKey, timing, latestSourceKeys))
       : collect(values, contextKey, timing);
     const { version } = current;
     const previous = snapshots.get(String(knownVersion ?? ""));

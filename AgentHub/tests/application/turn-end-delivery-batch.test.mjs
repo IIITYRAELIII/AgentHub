@@ -430,6 +430,44 @@ const historicalCompletion = {
   startedAt: "2026-11-19T09:25:06.232Z", completedAt: "2026-11-19T10:25:10.714Z",
 };
 
+test("legacy terminal without a model settles once against an enriched journal record", async t => {
+  const state = await completionRecoveryFixture(t);
+  const { commits, runJournal } = state.openOwner();
+  const known = { ...historicalCompletion, projectRoot: state.root };
+  const legacy = { ...known, model: "" };
+  const { outbox } = await commits.commit(legacy);
+  await runJournal.projectTurn(known, { body: known.finalAnswer, deferProjection: true });
+  await runJournal.ensureTurnUsageFact(known);
+  await runJournal.flushTurnProjections([known]);
+  assert.equal((await runJournal.turnProjectionStatus(legacy)).current, true);
+
+  state.service.projectTurn = async () => assert.fail("the enriched journal is already current");
+  assert.equal((await state.service.deliverOutbox(outbox)).projection, true);
+  await state.service.retryPendingProjections();
+  assert.deepEqual(await commits.pendingProjections(), []);
+  assert.equal((await state.journal.getRecord(legacy)).model, known.model);
+  assert.equal((await commits.get(legacy)).payload.completion.model, "");
+});
+
+test("terminal readback still rejects a different supplied model, usage or body", async t => {
+  const state = await completionRecoveryFixture(t);
+  const { commits, runJournal } = state.openOwner();
+  for (const [field, value] of Object.entries({
+    model: "another-model", usage: { inputTokens: 17, outputTokens: 100 }, body: "Different final",
+  })) {
+    const completion = { ...historicalCompletion, projectRoot: state.root, turnId: field,
+      model: field === "model" ? historicalCompletion.model : "" };
+    const { outbox } = await commits.commit(completion);
+    state.service.readTurnProjection = async input => {
+      const status = await runJournal.turnProjectionStatus(input);
+      if (!status?.record) return status;
+      return { ...status, record: { ...status.record, [field]: value } };
+    };
+    await assert.rejects(state.service.deliverOutbox(outbox), /readback is incomplete/u, field);
+    assert.ok((await commits.pendingProjections()).some(item => item.turnId === field));
+  }
+});
+
 test("journal delivery settles saved and legacy project bindings after worktree removal", async t => {
   const state = await completionRecoveryFixture(t, { includeNestedProjects: true });
   const repository = state.root;

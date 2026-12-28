@@ -63,11 +63,13 @@ function projectionRecordMatches(status, completion, body) {
   const record = status?.record;
   if (status?.current !== true || !projectionIdentityMatches(record, completion)) return false;
   if (completion.journalProjectRoot && !sameProjectRoot(record.projectRoot, completion.journalProjectRoot)) return false;
+  // Like mergeLedgerRecord, keep the known journal model when the terminal omitted it.
+  const model = String(completion.model ?? "").trim().toLowerCase();
   // The journal retains independently reported usage over an unreported input.
   // A retained journal time can cover sparse input only when no exact terminal time was recovered.
   return journalAccountingCoversTerminal(record, completion)
     && String(record.status ?? "") === String(completion.status ?? "")
-    && String(record.model ?? "").trim().toLowerCase() === String(completion.model ?? "").trim().toLowerCase()
+    && (!model || String(record.model ?? "").trim().toLowerCase() === model)
     && normalizeServiceTier(record.serviceTier) === normalizeServiceTier(completion.serviceTier)
     && String(record.startedAt ?? "") === String(completion.startedAt ?? "")
     && (!completion.completedAt
