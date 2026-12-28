@@ -657,6 +657,10 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   proof or multiple matches keep the existing citation behavior. A retained
   UUID alone does not establish a compact marker. The exact native final must
   confirm the compact address at the saved citation range in the same body.
+  An ordinary cold page displays the saved body before that lookup. Its
+  selected-history refresh can then add the confirmed citation at the same
+  reading position. A changed answer or navigation supersedes that result.
+  Full and addressed history include the exact proof in their response.
   Explicit references to different batches retain their positions even when
   a case change makes one of their compact encodings invalid.
   The original answer, references and source annotations in storage stay

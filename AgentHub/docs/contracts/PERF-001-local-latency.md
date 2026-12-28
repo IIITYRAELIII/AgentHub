@@ -1662,6 +1662,10 @@ An empty local page with missing-turn recovery pending is also available for
 this early response. Empty pages without pending recovery and explicit repairs
 retain the provider-first path. The provider work keeps the initiating history
 trace ID and its duration is reported separately from the local response.
+The ordinary cold page also excludes proof of legacy compact citation
+addresses from its critical path. Its existing post-paint refresh retains
+the original opening trace ID and obtains proof for the current retained
+answer. The addressed and full-read paths include the proof in their result.
 See ADR-HUB-517, ADR-HUB-536, ADR-HUB-583-latest-history-delivery and ADR-HUB-619.
 
 ## Explicit consumable technical disposal (ADR-HUB-425)
