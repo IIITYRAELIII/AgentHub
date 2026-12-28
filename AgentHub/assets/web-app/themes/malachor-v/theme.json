@@ -4,6 +4,7 @@
   "color": "#050708",
   "order": 190,
   "styles": "theme.css",
+  "variants": ["Trayus", "Magma", "Ravager", "Mass Shadow"],
   "assets": {
     "grain": "malachor-v-grain.webp",
     "panel": "malachor-v-panel.webp",
@@ -12,20 +13,36 @@
   "backgrounds": [
     {
       "id": "malachor-v",
+      "defaultForVariant": "Trayus",
       "name": "Спуск Трайус",
       "asset": "malachor-v-trayus-descent.webp",
+      "preload": true
+    },
+    {
+      "id": "malachor-v-magma",
+      "defaultForVariant": "Magma",
+      "name": "Река лавы",
+      "asset": "malachor-v-magma.webp",
+      "preload": true
+    },
+    {
+      "id": "malachor-v-ravager",
+      "defaultForVariant": "Ravager",
+      "name": "Разрушитель",
+      "asset": "malachor-v-ravager.webp",
+      "preload": true
+    },
+    {
+      "id": "malachor-v-mass-shadow",
+      "defaultForVariant": "Mass Shadow",
+      "name": "Массовая тень",
+      "asset": "malachor-v-mass-shadow.webp",
       "preload": true
     },
     {
       "id": "malachor-v-storm-rift",
       "name": "Грозовой разлом",
       "asset": "malachor-v-storm-rift.webp",
-      "preload": true
-    },
-    {
-      "id": "malachor-v-mass-shadow",
-      "name": "Массовая тень",
-      "asset": "malachor-v-mass-shadow.webp",
       "preload": true
     },
     {

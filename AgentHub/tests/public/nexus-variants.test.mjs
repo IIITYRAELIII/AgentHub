@@ -8,11 +8,18 @@ const themeRegistry = registry.loadThemeRegistry(fileURLToPath(new URL("../../as
 const variants = ["Sapphire", "Graphite", "Aurora"];
 const skyVariants = ["Azure", "Pearl", "Lagoon", "Iris", "Dawn", "Storm"];
 
-test("Nexus and Nexus Sky remember separate palettes and scenes, other themes show only <Default>", async () => {
+test("Variants inherit their theme's old scene until individually changed, themes without variants show <Default>", async () => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage();
     const errors = await openFixture(page, { themeRegistry });
+    await page.evaluate(() => {
+      localStorage.setItem("agent-hub-background:nexus", "nexus-field");
+      localStorage.setItem("agent-hub-background:nexus-sky", "nexus-sky-refraction");
+    });
+    await page.reload();
+    const painted = id => page.waitForFunction(value => document.documentElement.dataset.background === value, id);
+    await painted("nexus-field");
     const theme = page.locator("[data-theme-select]");
     const variant = page.locator("[data-theme-variant-select]");
     const background = page.locator("[data-background-select]");
@@ -21,16 +28,21 @@ test("Nexus and Nexus Sky remember separate palettes and scenes, other themes sh
     assert.equal(await variant.inputValue(), "Sapphire");
     await background.selectOption({ index: 1 }, { force: true });
     const scene = await background.inputValue();
+    await painted(scene);
     await variant.selectOption("Aurora", { force: true });
-    assert.equal(await background.inputValue(), scene);
+    await painted("nexus-field");
+    assert.equal(await background.inputValue(), "nexus-field");
     await theme.selectOption("nexus-sky", { force: true });
     assert.deepEqual(await variant.locator("option").allTextContents(), skyVariants);
     assert.ok(await variant.isEnabled());
     assert.equal(await variant.inputValue(), "Azure");
+    await painted("nexus-sky-refraction");
     await background.selectOption("nexus-sky-field", { force: true });
+    await painted("nexus-sky-field");
     await variant.selectOption("Dawn", { force: true });
+    await painted("nexus-sky-refraction");
     for (const id of await theme.evaluate(node => Array.from(node.options, option => option.value))) {
-      if (id === "nexus" || id === "nexus-sky") continue;
+      if (themeRegistry.themes.find(item => item.id === id)?.variants.length) continue;
       await theme.selectOption(id, { force: true });
       assert.equal(await page.locator("html").getAttribute("data-theme-variant"), null, id);
       assert.deepEqual(await variant.locator("option").allTextContents(), ["<Default>"], id);
@@ -42,11 +54,14 @@ test("Nexus and Nexus Sky remember separate palettes and scenes, other themes sh
     await page.reload();
     await page.waitForFunction(() => document.documentElement.dataset.themeVariant === "Aurora");
     assert.equal(await variant.inputValue(), "Aurora");
+    await painted("nexus-field");
+    await variant.selectOption("Sapphire", { force: true });
+    await painted(scene);
     assert.equal(await background.inputValue(), scene);
     await theme.selectOption("nexus-sky", { force: true });
     assert.equal(await variant.inputValue(), "Dawn");
     await page.reload();
-    await page.waitForFunction(() => document.documentElement.dataset.background === "nexus-sky-field");
+    await painted("nexus-sky-refraction");
     assert.equal(await variant.inputValue(), "Dawn");
     assert.equal(await page.locator('button[aria-label="Вариант"] .themed-select-value').textContent(), "Dawn");
     await page.evaluate(() => localStorage.setItem("agent-hub-theme-variant:nexus-sky", "Unknown"));
@@ -56,6 +71,36 @@ test("Nexus and Nexus Sky remember separate palettes and scenes, other themes sh
     assert.equal(await background.inputValue(), "nexus-sky-field");
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
+});
+
+test("Malachor V starts with the concept scenes even on upgrade, then restores a custom scene per variant", async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors = await openFixture(page, { themeRegistry });
+  const theme = page.locator("[data-theme-select]");
+  const variant = page.locator("[data-theme-variant-select]");
+  const background = page.locator("[data-background-select]");
+  const painted = id => page.waitForFunction(value => document.documentElement.dataset.background === value, id);
+  await page.evaluate(() => localStorage.setItem("agent-hub-background:malachor-v", "malachor-v-storm-rift"));
+  await theme.selectOption("malachor-v", { force: true });
+  assert.deepEqual(await variant.locator("option").allTextContents(), ["Trayus", "Magma", "Ravager", "Mass Shadow"]);
+  assert.equal(await background.locator("option").count(), 7);
+  await painted("malachor-v");
+  await variant.selectOption("Magma", { force: true });
+  await painted("malachor-v-magma");
+  await background.selectOption("malachor-v-trayus-core", { force: true });
+  await painted("malachor-v-trayus-core");
+  await variant.selectOption("Ravager", { force: true });
+  await painted("malachor-v-ravager");
+  await variant.selectOption("Mass Shadow", { force: true });
+  await painted("malachor-v-mass-shadow");
+  await page.reload();
+  await painted("malachor-v-mass-shadow");
+  await variant.selectOption("Magma", { force: true });
+  await painted("malachor-v-trayus-core");
+  assert.equal(await background.inputValue(), "malachor-v-trayus-core");
+  assert.deepEqual(errors, []);
 });
 
 test("Nexus Sky keeps each palette across all three scenes on desktop and compact screens", async () => {
