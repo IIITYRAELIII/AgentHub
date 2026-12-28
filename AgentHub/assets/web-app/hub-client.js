@@ -1030,7 +1030,7 @@ function retireAcceptedOutgoingQueue(message) {
   });
 }
 
-function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
+function updateOutgoing(taskIdValue, clientUserMessageId, patch, { reuseUnchanged = false } = {}) {
   const resolvedTaskId = outgoingTaskId(outgoingByTask, clientUserMessageId, taskIdValue);
   if (!resolvedTaskId) return "";
   const pending = outgoingMessages(resolvedTaskId);
@@ -1044,9 +1044,12 @@ function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
     && patch.providerAccepted === true && Boolean(patch.turnId);
   if (replacesRefusal && ((taskIdValue && resolvedTaskId !== taskIdValue)
     || ["provider", "threadId", "streamId"].some(field => patch[field] && patch[field] !== message[field]))) return "";
-  Object.assign(message, patch.projectionState && absorbingProjection && !replacesRefusal
+  const nextFields = patch.projectionState && absorbingProjection && !replacesRefusal
     ? window.AgentHubMessageProjection.reduceProjectionEntity(message, { ...message, ...patch })
-    : patch);
+    : patch;
+  if (reuseUnchanged && !replacesRefusal && Object.entries(nextFields).every(([key, value]) =>
+    Object.hasOwn(message, key) && sameProjectionData(message[key], value))) return "";
+  Object.assign(message, nextFields);
   if (replacesRefusal) message.intakeRejected = false;
   pending.touch();
   retireAcceptedOutgoingQueue(message);
@@ -1056,8 +1059,8 @@ function updateOutgoing(taskIdValue, clientUserMessageId, patch) {
   return resolvedTaskId;
 }
 
-function patchOutgoing(taskIdValue, clientUserMessageId, patch) {
-  const resolvedTaskId = updateOutgoing(taskIdValue, clientUserMessageId, patch);
+function patchOutgoing(taskIdValue, clientUserMessageId, patch, options) {
+  const resolvedTaskId = updateOutgoing(taskIdValue, clientUserMessageId, patch, options);
   if (!resolvedTaskId) return;
   renderTaskMessages(resolvedTaskId);
 }
@@ -1314,13 +1317,13 @@ function observeCompletedLiveFinal(id, live, started, requestTraceId, incomingRe
   paint.resume();
 }
 
-function sameLiveConversationInput(left, right) {
+function sameProjectionData(left, right) {
   if (left === right) return true;
   if (!left || !right || typeof left !== "object" || typeof right !== "object"
     || Array.isArray(left) !== Array.isArray(right)) return false;
   const keys = Object.keys(left);
   return keys.length === Object.keys(right).length
-    && keys.every(key => Object.hasOwn(right, key) && sameLiveConversationInput(left[key], right[key]));
+    && keys.every(key => Object.hasOwn(right, key) && sameProjectionData(left[key], right[key]));
 }
 
 function canonicalTerminalCitationSlot(messages, terminal, answer, revision) {
@@ -1729,6 +1732,11 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       || (local.streamId && local.streamId !== streamId))) continue;
     if (receipt.intakeRejected === true && local?.providerAccepted === true) continue;
     const projection = queueHistoryReceiptProjection(receipt);
+    // A snapshot can repeat an accepted receipt while the live reply advances.
+    // Reuse its projection only when there is no queue visibility to reconcile.
+    const reuseUnchanged = local?.providerAccepted === true && projection.providerAccepted === true
+      && !optimisticDeferredClientUserMessageIds.has(clientUserMessageId)
+      && !deferredClientUserMessageIds.has(clientUserMessageId);
     if (projection.ownsDeferredQueue && acknowledgedQueueRemovals.has(String(receipt.id ?? ""))) continue;
     if (!projection.ownsDeferredQueue) {
       if (projection.providerAccepted && String(receipt.turnId ?? "").trim()
@@ -1820,7 +1828,7 @@ function applyMessageReceipts(snapshot, onAcceptedQueue = null) {
       ...(receipt.accepted && !receipt.steered ? { turnUserSlot: "root" } : {}),
       ...(receipt.steered ? { turnUserSlot: "steer" } : {}),
       ...patch,
-    });
+    }, { reuseUnchanged });
   }
   observedCancellationReceipts = currentCancellationReceipts;
 }
@@ -2352,7 +2360,7 @@ function updateLiveMessage(taskIdValue, selected, inboxSteers = []) {
     inboxSteers,
   };
   const previousLiveUsers = liveUserMessagesByTask.get(taskIdValue);
-  const liveUsersChanged = !sameLiveConversationInput(previousLiveUsers, nextLiveUsers);
+  const liveUsersChanged = !sameProjectionData(previousLiveUsers, nextLiveUsers);
   if (liveUsersChanged) liveUserMessagesByTask.set(taskIdValue, nextLiveUsers);
   const response = String(run.response ?? "");
   if (run.turnId) {
