@@ -16,6 +16,12 @@ index, address and citation range. The existing indexed command lookup
 protects exact references outside the projected turn. Different unresolved
 compact addresses keep their own positions until exact resolution.
 
+The ordinary cold page returns the stored text without the legacy lookup.
+The browser's existing post-paint history refresh resolves the address and
+keeps its selection and reading position. It rechecks the exact stored
+answer after reading the proof. Full and addressed reads still return the
+verified citation in the same response.
+
 The correction is a read projection. Source locators, range hashes and
 durable messages retain their existing owners. No scan or migration rewrites
 stored answers. The decoded-UUID compatibility remains necessary while

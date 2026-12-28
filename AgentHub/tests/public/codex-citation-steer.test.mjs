@@ -49,6 +49,16 @@ function liveSnapshot(run, version) {
 const historyFor = activity => ({ provider: "codex", threadId: "thread-a", streamId: "stream-a",
   start: 0, end: 1, total: 1, messageTotal: 1, version: "citation-context",
   items: codexRolloutHistory(activity) });
+const batchMarker = batch => `:agent-annotation{index="1" batch="${batch}"}`;
+function compactCitationInput(batch, itemId, selected) {
+  const { clientUserMessageId } = codexAssistantResponseProjection(batchMarker(batch)).responseAnnotationReferences[0].target;
+  const responseAnnotations = [{ text: selected, annotation: "" }];
+  const instruction = `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.`;
+  const prompt = `# Response annotations:\n${instruction}\n<response-annotations>\n${JSON.stringify(responseAnnotations)}\n</response-annotations>`;
+  const text = codexAnnotationPromptReferences(prompt, clientUserMessageId, 1);
+  assert.ok(text.includes(batchMarker(batch)));
+  return { role: "user", itemId, clientUserMessageId, text, responseAnnotations };
+}
 
 test("a live final and its retained alias quote the same canonical body across handoff", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
@@ -1440,19 +1450,11 @@ test("Codex recovers the citation changed only by case from the exact original i
   const browser = await launchBrowser();
   try {
     await store.load();
-    const marker = batch => `:agent-annotation{index="1" batch="${batch}"}`;
+    const marker = batchMarker;
     const original = "~TKlqzzo7THaiVKpt_tNqaQ";
     const changed = "~TKlqzzo7THAiVKpt_tNqaQ";
     const collision = "~TKlqzzo7ThaIVKpt_tNqaQ";
-    const makePacket = (batch, itemId, selected) => {
-      const { clientUserMessageId } = codexAssistantResponseProjection(marker(batch)).responseAnnotationReferences[0].target;
-      const responseAnnotations = [{ text: selected, annotation: "" }];
-      const instruction = `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.`;
-      const prompt = `# Response annotations:\n${instruction}\n<response-annotations>\n${JSON.stringify(responseAnnotations)}\n</response-annotations>`;
-      const text = codexAnnotationPromptReferences(prompt, clientUserMessageId, 1);
-      assert.ok(text.includes(marker(batch)));
-      return { role: "user", itemId, clientUserMessageId, text, responseAnnotations };
-    };
+    const makePacket = compactCitationInput;
     const source = makePacket(original, "original-packet", "Original selected fragment");
     const other = makePacket(collision, "other-packet", "Other selected fragment");
     const rawAnswer = marker(changed);
@@ -1586,6 +1588,151 @@ test("Codex recovers the citation changed only by case from the exact original i
     await browser.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("cold history paints stored text before proving a legacy citation", { timeout: 45_000 }, async () => {
+  const browser = await launchBrowser();
+  const local = { ...binding, streamId: "stream-b", threadId: "thread-b" };
+  const source = compactCitationInput("~TKlqzzo7THaiVKpt_tNqaQ", "cold-source", "Original selected fragment");
+  const distinct = compactCitationInput("~TKlqzzo7ThaIVKpt_tNqaQ", "cold-ambiguous", "Different selected fragment");
+  const marker = batchMarker("~TKlqzzo7THAiVKpt_tNqaQ");
+  const paragraphs = Array.from({ length: 20 }, (_, i) => `Retained paragraph ${i + 1} of the answer.`);
+  const native = codexAssistantResponseProjection(["Stored response before citation proof.", marker, ...paragraphs].join("\n\n"));
+  const final = {
+    role: "agent", itemId: "msg_cold-citation", phase: "final_answer", text: native.text,
+    responseAnnotationReferences: native.responseAnnotationReferences.map(({ target: { compactBatch, ...target }, ...reference }) =>
+      ({ ...reference, target })),
+  };
+  try {
+    for (const scenario of ["recovered", "navigation", "superseded", "ambiguous"]) {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 760 } });
+      page.setDefaultTimeout(7_000);
+      const held = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      const followed = Promise.withResolvers();
+      const clientEvents = [];
+      const proofEvents = [];
+      let traceId;
+      let firstReadAt;
+      let turn = { id: turnId, status: "completed", completed: true, terminalRevision: 1, answer: final.text,
+        messages: scenario === "ambiguous" ? [source, distinct, final] : [source, final] };
+      const api = createDesktopTaskHistoryFactory({
+        selection: { activeProvider: () => local.provider, threadId: () => local.threadId, chatId: () => 42 },
+        catalog: { entries: () => [local] },
+        historyReader: {
+          readPage: () => ({ total: 1, start: 0, messageTotal: turn.messages.length, items: [{ ...local, turn }] }),
+          readTurn: () => turn,
+          refresh: () => ({ sourceFresh: true }),
+          readCodexAnnotationSource: async () => {
+            started.resolve();
+            await held.promise;
+            return { text: native.text.trim(), references: native.responseAnnotationReferences };
+          },
+        },
+        runs: { forTask: () => null, list: () => [] },
+        responseBudget: { fit: fitTaskHistoryPayload },
+      });
+      try {
+        page.on("request", request => {
+          if (request.url().endsWith("/api/command-trace/client-events")) clientEvents.push(...request.postDataJSON().events);
+        });
+        const errors = await openFixture(page, { surface: "web" });
+        await page.route(url => url.pathname === "/api/control", async route => {
+          const { action, params } = route.request().postDataJSON();
+          if (action !== "task-history" || params.streamId !== local.streamId) return route.fallback();
+          if (params.coldHistory) {
+            traceId = params.clientTraceId;
+            firstReadAt = performance.now();
+          }
+          const historyTiming = {
+            sync: (_stage, read) => read(),
+            measure: async (stage, read) => {
+              if (stage !== "history-annotation-native-final") return read();
+              proofEvents.push({ traceId: params.clientTraceId, phase: "started", at: performance.now() });
+              const result = await read();
+              proofEvents.push({ traceId: params.clientTraceId, phase: "finished", at: performance.now() });
+              return result;
+            },
+          };
+          try {
+            const result = await api(params, { historyTiming });
+            await route.fulfill({ json: { ok: true, result } }).catch(() => {});
+            if (!params.coldHistory) followed.resolve(result);
+          } catch (error) {
+            followed.reject(error);
+            await route.abort().catch(() => {});
+          }
+        });
+        const select = id => page.locator(`[data-stream-task-id="${id}"]:visible`).first().click();
+        await select(local.streamId);
+        const article = page.locator('[data-item-id="msg_cold-citation"]');
+        await article.getByText("Stored response before citation proof.", { exact: true }).waitFor();
+        assert.ok(traceId);
+        const link = article.locator("button[data-response-citation-target]");
+        assert.equal(await link.count(), 0);
+        if (scenario === "ambiguous") {
+          await followed.promise;
+          await article.locator("[data-citation-unavailable]").waitFor();
+          assert.deepEqual(proofEvents, []);
+          continue;
+        }
+        await started.promise;
+        await page.evaluate(async () => {
+          const trace = window.AgentHubCommandTrace;
+          while (trace.diagnostics().pending || trace.diagnostics().flushing) await trace.flush();
+        });
+        const recordedPaint = clientEvents.find(event => event.commandId === traceId
+          && event.metadata?.action === "history-page-paint" && event.metadata?.trigger === "cold-page" && event.outcome === "succeeded");
+        assert.ok(recordedPaint, "first paint is traced while the native read is held");
+        assert.deepEqual(proofEvents.map(event => [event.phase, event.traceId]), [["started", traceId]]);
+
+        const viewport = page.locator("[data-chat-scroll]");
+        await viewport.evaluate(node => {
+          node.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+          node.scrollTop = Math.floor((node.scrollHeight - node.clientHeight) / 2);
+        });
+        const anchorOffset = node => node.getBoundingClientRect().top
+          - node.closest("[data-chat-scroll]").getBoundingClientRect().top;
+        const before = await article.evaluate(anchorOffset);
+        if (scenario === "navigation") {
+          await select("stream-a");
+          await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-a");
+        } else if (scenario === "superseded") {
+          const revised = { ...final, text: final.text.replace("Stored response", "Replacement response") };
+          turn = { ...turn, terminalRevision: 2, answer: revised.text, messages: [source, revised] };
+        }
+        held.resolve();
+        const refreshed = await followed.promise;
+        const finished = proofEvents.find(event => event.phase === "finished" && event.traceId === traceId);
+        assert.ok(finished);
+        if (scenario === "recovered") {
+          await link.waitFor();
+          const after = await article.evaluate(anchorOffset);
+          assert.ok(before < 0 && Math.abs(after - before) <= 2, `citation update moved the message anchor: ${before} → ${after}`);
+          console.log(JSON.stringify({ traceId, paintMsFromSelection: recordedPaint.monotonicDurationMs,
+            proofCompleteMsFromFirstRequest: Math.round(finished.at - firstReadAt), anchorBefore: before, anchorAfter: after }));
+          await link.click();
+          await page.locator('[data-item-id="cold-source"] .msg-annotation-content.is-citation-target')
+            .getByText("Original selected fragment", { exact: true }).waitFor();
+          const focused = await api({ ...local, coldHistory: true, focusTurnId: turnId });
+          assert.equal(focused.items[0].messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
+            source.clientUserMessageId);
+        } else if (scenario === "navigation") {
+          assert.equal(await page.locator("[data-chat-pane]").getAttribute("data-stream-chat-task-id"), "stream-a");
+          assert.equal(await article.count(), 0);
+        } else {
+          assert.notEqual(refreshed.items?.[0]?.messages.at(-1).responseAnnotationReferences[0].target.clientUserMessageId,
+            source.clientUserMessageId);
+          assert.equal(await link.count(), 0);
+        }
+        assert.deepEqual(errors, []);
+      } finally {
+        held.resolve();
+        await page.unrouteAll({ behavior: "ignoreErrors" });
+        await page.close();
+      }
+    }
+  } finally { await browser.close(); }
 });
 
 test("one response citation click reveals its exact loaded annotation after a deferred snapshot", { timeout: 30_000 }, async () => {

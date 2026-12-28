@@ -689,7 +689,7 @@ export function createDesktopTaskHistoryFactory({
     return restoreCodexCitationBatchReferences(references, markers, hasExact, nativeReferences);
   }
 
-  async function legacyCompactReferences(turn, message, messages, messageIndex, identity, measure) {
+  async function legacyCompactReferences(turn, message, messages, messageIndex, identity, measure, { recheckTurn = false } = {}) {
     const itemId = message.itemId;
     if (!historyReader.readCodexAnnotationSource || identity.provider !== "codex"
       || turn.completed !== true || turn.active || message.role !== "agent" || message.kind === "subagent"
@@ -701,7 +701,23 @@ export function createDesktopTaskHistoryFactory({
       const source = await measure("history-annotation-native-final", () => historyReader.readCodexAnnotationSource({
         threadId: identity.threadId, turnId: turn.id, itemId, includeCompactReferences: true,
       }, turn.startedAt));
-      if (source?.text === String(message.text ?? "").trim() && Array.isArray(source.references)) return source.references;
+      if (source?.text !== String(message.text ?? "").trim()
+        || !Array.isArray(source.references) || !source.references.length) return;
+      if (recheckTurn) {
+        const current = await measure("history-annotation-native-final-recheck", () => historyReader.readTurn?.({
+          ...identity, turnId: turn.id,
+        }));
+        const currentMessages = current?.messages ?? [];
+        const matches = currentMessages.filter(candidate => candidate.role === "agent" && candidate.itemId === itemId);
+        const currentMessage = matches[0];
+        if (current?.id !== turn.id || !completedHistoryTurn(current) || matches.length !== 1
+          || currentMessage.text !== message.text || currentMessage.phase !== message.phase
+          || !Object.is(historyTerminalRevision(current), historyTerminalRevision(turn))) return;
+        const currentInputs = annotationRecoveryInputs(currentMessage, currentMessages, currentMessages.indexOf(currentMessage), identity);
+        if (JSON.stringify(currentInputs.references) !== JSON.stringify(references)
+          || JSON.stringify(currentInputs.markers) !== JSON.stringify(markers)) return;
+      }
+      return source.references;
     } catch (error) {
       warn("Cannot verify compact citation in native final", error?.code ?? error?.name);
     }
@@ -1734,13 +1750,17 @@ export function createDesktopTaskHistoryFactory({
     }
     const annotationBatches = new Map();
     const nativeReferences = new Map();
-    if (historyReader.readCodexAnnotationSource) {
+    // The browser settles the selected history again after painting its cold
+    // local page. Keep exact, full and paginated reads on the synchronous path.
+    const coldLatestPage = deferProviderRefresh && !params.focusTurnId && !refreshRequested;
+    if (!coldLatestPage && historyReader.readCodexAnnotationSource) {
+      const recheckTurn = params.preferLocalHistory === true && params.before == null && !params.focusTurnId && !fullHistory;
       await Promise.all(page.flatMap((item, index) => {
         const source = pageSources[index];
         const identity = { provider: source?.provider ?? provider, threadId: source?.threadId ?? selectedThreadId };
         if (identity.provider !== "codex" || item.completed !== true || !Array.isArray(item.messages)) return [];
         return item.messages.map(async (message, messageIndex) => {
-          const references = await legacyCompactReferences(item, message, item.messages, messageIndex, identity, measure);
+          const references = await legacyCompactReferences(item, message, item.messages, messageIndex, identity, measure, { recheckTurn });
           if (!references?.length) return;
           if (!nativeReferences.has(item)) nativeReferences.set(item, new Map());
           nativeReferences.get(item).set(message.itemId, references);
