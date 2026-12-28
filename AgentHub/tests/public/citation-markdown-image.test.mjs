@@ -11,17 +11,22 @@ test("saved citations map exact offsets across Markdown thumbnail decoding", { t
   const messageKey = ["provider", provider, threadId, identity.turnId, identity.itemId, "agent"].join("\u001f");
   const label = "Diagram.png";
   const quote = "Exact fragment";
-  const text = `![${label}](</C:/hub/data/task-artifacts/task/diagram.png> "hub-result")\n\n${quote}`;
+  const otherLabel = "Second.png";
+  const text = [
+    `![${label}](</C:/hub/data/task-artifacts/task/diagram.png> "hub-result")`,
+    `![${otherLabel}](</C:/hub/data/task-artifacts/task/second.png> "hub-result")`,
+    quote,
+  ].join("\n\n");
   const hash = value => "sha256:" + createHash("sha256").update(value).digest("hex");
   const contentHash = hash(JSON.stringify({ version: 2, ...identity, messageKey, text }));
-  const withLabel = `${label}⋯${quote}`;
-  const withoutLabel = `⋯${quote}`;
+  const withLabel = `${label}⋯${otherLabel}⋯${quote}`;
+  const withoutLabel = `⋯${otherLabel}⋯${quote}`;
   const locator = surface => {
     const start = surface.indexOf(quote);
     return { version: 2, ...identity, messageKey, surfaceKind: "message-body", surfaceIndex: 0,
       start, end: start + quote.length, contentHash, surfaceHash: hash(surface), selectionHash: hash(quote) };
   };
-  const citations = [locator(withoutLabel), locator(withLabel), { ...locator(withLabel), surfaceHash: hash("mismatch") }];
+  const citations = [locator(withoutLabel), locator(withLabel), { ...locator(withoutLabel), surfaceHash: hash("mismatch") }];
   const proof = { ...identity, messageKey, text };
   const focusedItem = { provider, threadId, id: identity.turnId, status: "completed", completed: true,
     messages: [{ itemId: identity.itemId, role: "agent", phase: "final", text }] };
@@ -42,6 +47,10 @@ test("saved citations map exact offsets across Markdown thumbnail decoding", { t
       focusedHistoryReader: () => ({ ...fixtureHistory, focusedItem }),
     });
     await page.route("**/api/workspace-file?*", async route => {
+      if (!new URL(route.request().url()).searchParams.get("path")?.endsWith("diagram.png")) {
+        await route.fulfill({ status: 404 });
+        return;
+      }
       await allowImage.promise;
       await route.fulfill({ contentType: "image/png", body: Buffer.from(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL5sAAAAASUVORK5CYII=", "base64") });

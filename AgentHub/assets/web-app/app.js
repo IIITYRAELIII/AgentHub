@@ -11436,40 +11436,61 @@ async function matchingRuleCitationRange(surface, source, contentDigest) {
   return null;
 }
 
+function markdownImageCitationVariant(displayed, changes, source) {
+  let text = "", cursor = 0, shift = 0;
+  for (const { position, currentLabel, savedLabel } of changes) {
+    text += displayed.slice(cursor, position);
+    if (text.length + savedLabel.length <= source.start) {
+      shift += currentLabel.length - savedLabel.length;
+    } else if (text.length < source.end) {
+      return null;
+    }
+    text += savedLabel;
+    cursor = position + currentLabel.length;
+  }
+  text += displayed.slice(cursor);
+  if (source.end > text.length) return null;
+  return { text, start: source.start + shift, end: source.end + shift };
+}
+
 async function matchingMarkdownImageCitationRange(surface, source, contentDigest) {
-  const selector = "a[data-markdown-image-label]";
-  if (!surface.querySelector(selector) || await contentDigest !== source.contentHash) return null;
+  const links = [...surface.querySelectorAll("a[data-markdown-image-label]")];
+  const contentHash = links.length ? await contentDigest : null;
+  if (contentHash !== source.contentHash) return null;
   const displayed = surface.textContent;
   // Decoding an image replaces its link label with a textless thumbnail.
-  // Verify the exact saved presentation before translating any offsets.
-  for (const withLabels of [false, true]) {
-    const original = surface.cloneNode(true);
-    let shift = 0;
-    let changed = false;
-    let overlaps = false;
-    for (const link of original.querySelectorAll(selector)) {
-      const currentLabel = link.textContent;
-      const savedLabel = withLabels ? link.dataset.markdownImageLabel : "";
-      if (currentLabel === savedLabel) continue;
-      const before = document.createRange();
-      before.selectNodeContents(original);
-      before.setEndBefore(link);
-      const position = before.toString().length;
-      if (position + savedLabel.length <= source.start) {
-        shift += currentLabel.length - savedLabel.length;
-      } else if (position < source.end) {
-        overlaps = true;
-        break;
-      }
-      link.textContent = savedLabel;
-      changed = true;
-    }
-    if (overlaps || !changed || !await verifiedCitationSurface(original, source, contentDigest)) continue;
-    const start = source.start + shift;
-    const end = source.end + shift;
+  const changes = links.map(link => {
+    const before = document.createRange();
+    before.selectNodeContents(surface);
+    before.setEndBefore(link);
+    const currentLabel = link.textContent;
+    return {
+      position: before.toString().length,
+      currentLabel,
+      savedLabel: currentLabel ? "" : link.dataset.markdownImageLabel,
+    };
+  });
+  const hideLabels = changes.filter(change => change.currentLabel);
+  const showLabels = changes.filter(change => !change.currentLabel);
+  const candidates = [hideLabels, showLabels];
+  // A saved surface can show a mixture of loaded images and link labels.
+  for (const group of [hideLabels, showLabels]) {
+    if (group.length > 1) candidates.push(...group.map(change => [change]));
+  }
+  for (const variant of candidates) {
+    if (!variant.length) continue;
+    const mapped = markdownImageCitationVariant(displayed, variant, source);
+    if (!mapped) continue;
+    const { text, start, end } = mapped;
     const selected = domRangeFromOffsets(surface, start, end);
-    if (selected && await responseAnnotationSha256(selected.toString().trim()) === source.selectionHash
-        && surface.textContent === displayed) return { start, end };
+    const quote = text.slice(source.start, source.end).trim();
+    if (selected?.toString().trim() !== quote) continue;
+    const [surfaceHash, selectionHash] = await Promise.all([
+      responseAnnotationSha256(text),
+      responseAnnotationSha256(quote),
+    ]);
+    if (surface.textContent === displayed
+        && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash })) return { start, end };
   }
   return null;
 }
