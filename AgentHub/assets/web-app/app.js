@@ -9541,6 +9541,7 @@ function restoreMarkdownImages(rootNode, images) {
 }
 
 function observeMarkdownImage(link, preview, label) {
+  link.dataset.markdownImageLabel = label;
   link.dataset.markdownImage = JSON.stringify([preview.localPath, link.href, label, link.title, link.hasAttribute("data-hub-result")]);
   // Keep the link usable, but let a later redraw start a new read after failure.
   const failed = () => { delete link.dataset.markdownImage; };
@@ -11817,6 +11818,65 @@ async function matchingRuleCitationRange(surface, source, contentDigest) {
   return null;
 }
 
+function markdownImageCitationVariant(displayed, changes, source) {
+  let text = "", cursor = 0, shift = 0;
+  for (const { position, currentLabel, savedLabel } of changes) {
+    text += displayed.slice(cursor, position);
+    if (text.length + savedLabel.length <= source.start) {
+      shift += currentLabel.length - savedLabel.length;
+    } else if (text.length < source.end) {
+      return null;
+    }
+    text += savedLabel;
+    cursor = position + currentLabel.length;
+  }
+  text += displayed.slice(cursor);
+  if (source.end > text.length) return null;
+  return { text, start: source.start + shift, end: source.end + shift };
+}
+
+async function matchingMarkdownImageCitationRange(surface, source, contentDigest) {
+  const links = [...surface.querySelectorAll("a[data-markdown-image-label]")];
+  const contentHash = links.length ? await contentDigest : null;
+  if (contentHash !== source.contentHash) return null;
+  const displayed = surface.textContent;
+  // Decoding an image replaces its link label with a textless thumbnail.
+  const changes = links.map(link => {
+    const before = document.createRange();
+    before.selectNodeContents(surface);
+    before.setEndBefore(link);
+    const currentLabel = link.textContent;
+    return {
+      position: before.toString().length,
+      currentLabel,
+      savedLabel: currentLabel ? "" : link.dataset.markdownImageLabel,
+    };
+  });
+  const hideLabels = changes.filter(change => change.currentLabel);
+  const showLabels = changes.filter(change => !change.currentLabel);
+  const candidates = [hideLabels, showLabels];
+  // A saved surface can show a mixture of loaded images and link labels.
+  for (const group of [hideLabels, showLabels]) {
+    if (group.length > 1) candidates.push(...group.map(change => [change]));
+  }
+  for (const variant of candidates) {
+    if (!variant.length) continue;
+    const mapped = markdownImageCitationVariant(displayed, variant, source);
+    if (!mapped) continue;
+    const { text, start, end } = mapped;
+    const selected = domRangeFromOffsets(surface, start, end);
+    const quote = text.slice(source.start, source.end).trim();
+    if (selected?.toString().trim() !== quote) continue;
+    const [surfaceHash, selectionHash] = await Promise.all([
+      responseAnnotationSha256(text),
+      responseAnnotationSha256(quote),
+    ]);
+    if (surface.textContent === displayed
+        && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash })) return { start, end };
+  }
+  return null;
+}
+
 async function matchingCitationRange(message, surface, source) {
   const contentDigest = responseAnnotationSha256(responseAnnotationSourceContent(message, source));
   if (await verifiedCitationSurface(surface, source, contentDigest)) return source;
@@ -11824,6 +11884,8 @@ async function matchingCitationRange(message, surface, source) {
   if (mapped) return mapped;
   const localized = await matchingLocalizedAnnotationRange(surface, source, contentDigest, matchingRuleCitationRange);
   if (localized) return localized;
+  const preview = await matchingMarkdownImageCitationRange(surface, source, contentDigest);
+  if (preview) return preview;
 
   // A receipt can update an inline card without changing the saved answer.
   // Verify the old offsets against its reconstructed presentation, then
